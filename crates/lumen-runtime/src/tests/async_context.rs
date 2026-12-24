@@ -85,10 +85,25 @@ fn async_local_storage_run_does_not_retain_fresh_bindings() {
         explicit.run('value', () => {});
         if (explicit.getStore() !== undefined) throw new Error('explicit undefined was not restored');
         if (!capture().has(explicit)) throw new Error('explicit undefined binding was deleted');
-        console.log(JSON.stringify({ size: afterThrow.size, companion: companion.getStore() }));
+        const beforeScope = capture();
+        const beforeScopeSize = beforeScope instanceof Map ? beforeScope.size : 0;
+        for (let i = 0; i < 100; i++) {
+            const fresh = new AsyncLocalStorage();
+            const scope = fresh.withScope(i);
+            companion.enterWith('scope-' + i);
+            scope.dispose();
+            const current = capture();
+            if (current.has(fresh)) throw new Error('withScope retained a fresh ALS binding');
+            if (companion.getStore() !== 'scope-' + i) throw new Error('withScope lost independent store');
+        }
+        const afterScope = capture();
+        if (!(afterScope instanceof Map) || afterScope.size !== beforeScopeSize) {
+            throw new Error('withScope grew the active context map: ' + (afterScope && afterScope.size));
+        }
+        console.log(JSON.stringify({ size: afterScope.size, companion: companion.getStore() }));
         "#,
     );
-    assert_eq!(output.lines(), [r#"{"size":1,"companion":"keep-99"}"#]);
+    assert_eq!(output.lines(), [r#"{"size":2,"companion":"scope-99"}"#]);
     assert!(errors.lines().is_empty(), "{:?}", errors.lines());
 }
 

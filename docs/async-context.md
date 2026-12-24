@@ -13,7 +13,9 @@ the caller's context afterward, including when JavaScript throws or changes the 
 `AsyncLocalStorage` uses engine context snapshots. It does not install promise hooks. Independent
 instances can hold different stores, and concurrent requests keep their own snapshots. `run`,
 `enterWith`, `exit`, `disable`, static `bind` and `snapshot`, and the `name` and `defaultValue`
-constructor options are supported. Like Node.js 24.22.1, `disable` removes the store from the active
+constructor options are supported. `withScope(store)` returns a disposable `RunScope` that enters
+the store immediately and restores the previous binding when disposed, including through `using`.
+Like Node.js 24.22.1, `disable` removes the store from the active
 frame; snapshots captured from other frames can still hold their stores.
 
 `AsyncResource` captures the current stores and assigns execution and trigger IDs. Its

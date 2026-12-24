@@ -448,6 +448,41 @@ const __asyncContext = (() => {
     return context instanceof Map ? context : undefined;
   }
 
+  function captureBinding(storage) {
+    const entered = currentStores();
+    const hadBinding = entered !== undefined && entered.has(storage);
+    return { hadBinding, prior: hadBinding ? entered.get(storage) : undefined };
+  }
+
+  function restoreBinding(storage, snapshot) {
+    const next = new Map(currentStores());
+    if (snapshot.hadBinding) next.set(storage, snapshot.prior);
+    else next.delete(storage);
+    ops.exchange(next);
+  }
+
+  class RunScope {
+    #storage;
+    #snapshot;
+    #disposed = false;
+
+    constructor(storage, store) {
+      this.#storage = storage;
+      this.#snapshot = captureBinding(storage);
+      storage.enterWith(store);
+    }
+
+    dispose() {
+      if (this.#disposed) return;
+      this.#disposed = true;
+      restoreBinding(this.#storage, this.#snapshot);
+    }
+
+    [Symbol.dispose]() {
+      this.dispose();
+    }
+  }
+
   class AsyncLocalStorage {
     #defaultValue;
     #name;
@@ -479,17 +514,12 @@ const __asyncContext = (() => {
       // Capture presence separately from getStore(): an absent binding is not the same as an
       // explicit undefined value or defaultValue, and restoring with enterWith() would retain
       // every fresh instance in the active context map.
-      const entered = currentStores();
-      const hadBinding = entered !== undefined && entered.has(this);
-      const prior = hadBinding ? entered.get(this) : undefined;
+      const snapshot = captureBinding(this);
       this.enterWith(store);
       try {
         return Reflect.apply(callback, null, args);
       } finally {
-        const next = new Map(currentStores());
-        if (hadBinding) next.set(this, prior);
-        else next.delete(this);
-        ops.exchange(next);
+        restoreBinding(this, snapshot);
       }
     }
 
@@ -502,6 +532,10 @@ const __asyncContext = (() => {
       // Previously captured frames from a completed run() keep their own stores.
       const context = currentStores();
       if (context) context.delete(this);
+    }
+
+    withScope(store) {
+      return new RunScope(this, store);
     }
 
     static bind(callback) {

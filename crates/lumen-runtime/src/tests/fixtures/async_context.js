@@ -259,6 +259,70 @@ async function work(name) {
   assert.equal(local.getStore(), undefined);
 }
 
+{
+  const local = new AsyncLocalStorage();
+  {
+    using scope = local.withScope("test");
+    assert.equal(local.getStore(), "test");
+    assert.equal(scope.constructor.name, "RunScope");
+    assert.equal(typeof scope.dispose, "function");
+    assert.equal(typeof scope[Symbol.dispose], "function");
+  }
+  assert.equal(local.getStore(), undefined);
+
+  local.enterWith("initial");
+  {
+    using scope = local.withScope("scoped");
+    assert.equal(local.getStore(), "scoped");
+  }
+  assert.equal(local.getStore(), "initial");
+
+  const scope = local.withScope("manual");
+  assert.equal(local.getStore(), "manual");
+  scope.dispose();
+  assert.equal(local.getStore(), "initial");
+  local.enterWith("later");
+  scope.dispose();
+  assert.equal(local.getStore(), "later");
+}
+
+{
+  const local = new AsyncLocalStorage({ defaultValue: "def" });
+  {
+    using scope = local.withScope("custom");
+    assert.equal(local.getStore(), "custom");
+  }
+  assert.equal(local.getStore(), "def");
+  local.enterWith(undefined);
+  {
+    using scope = local.withScope("custom");
+    assert.equal(local.getStore(), "custom");
+  }
+  assert.equal(local.getStore(), undefined);
+}
+
+{
+  const local = new AsyncLocalStorage();
+  const companion = new AsyncLocalStorage();
+  companion.enterWith("keep");
+  {
+    using scope = local.withScope("scoped");
+    companion.enterWith("changed");
+    local.enterWith("inside");
+  }
+  assert.equal(local.getStore(), undefined);
+  assert.equal(companion.getStore(), "changed");
+}
+
+{
+  const local = new AsyncLocalStorage();
+  assert.throws(() => {
+    using scope = local.withScope("during");
+    throw new Error("scope");
+  }, /scope/);
+  assert.equal(local.getStore(), undefined);
+}
+
 const first = storage.run("first", () => other.run("one", () => work("first")));
 const second = storage.run("second", () => other.run("two", () => work("second")));
 Promise.all([first, second]).then(() => {
