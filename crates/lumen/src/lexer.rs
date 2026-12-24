@@ -7,6 +7,7 @@ use crate::token::{keyword, punctuator, Tok, Token, TplPart};
 pub struct LexError {
     pub message: String,
     pub line: u32,
+    pub offset: u32,
     /// The lexer ran out of input mid-construct (unterminated template/comment/...). A REPL uses
     /// this to keep reading lines instead of reporting a SyntaxError.
     pub at_eof: bool,
@@ -109,6 +110,7 @@ impl<'a> Lexer<'a> {
         LexError {
             message: message.into(),
             line: self.line,
+            offset: self.tok_start as u32,
             at_eof: self.pos >= self.src.len(),
         }
     }
@@ -588,7 +590,10 @@ impl<'a> Lexer<'a> {
                     cooked.clear();
                     self.bump(); // '$'
                     self.bump(); // '{'
-                    parts.push(TplPart::Sub(self.read_template_sub()?));
+                    parts.push(TplPart::Sub {
+                        offset: self.pos as u32,
+                        source: self.read_template_sub()?,
+                    });
                     raw_start = self.pos;
                 }
                 Some('\\') => {

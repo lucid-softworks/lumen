@@ -849,7 +849,7 @@ pub enum Exotic {
     /// ordinary properties, and the tag lets `Error.prototype.toString` / the test262 runner
     /// recognise an error cheaply.
     /// `None` means capture was disabled, distinct from a captured stack with zero frames.
-    Error(Box<Option<ErrorFrames>>),
+    Error(Box<ErrorData>),
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
@@ -862,6 +862,14 @@ pub enum Exotic {
 
 pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
 
+#[derive(Clone, Default)]
+pub(crate) struct ErrorData {
+    pub frames: Option<ErrorFrames>,
+    pub files: Vec<crate::diagnostics::FileFrame>,
+    pub continuation: Option<u32>,
+    pub syntax: Option<String>,
+}
+
 impl Exotic {
     pub(crate) fn str_wrap(value: crate::lstr::LStr) -> Exotic {
         Exotic::StrWrap(Box::new(value))
@@ -872,7 +880,10 @@ impl Exotic {
     }
 
     pub(crate) fn error(stack: Option<ErrorFrames>) -> Exotic {
-        Exotic::Error(Box::new(stack))
+        Exotic::Error(Box::new(ErrorData {
+            frames: stack,
+            ..Default::default()
+        }))
     }
 }
 

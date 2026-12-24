@@ -99,6 +99,7 @@ operations! {
     },
     op_stmt_throw: Stmt::Throw(e) => {
         let v = self.eval(e, env)?;
+        self.reset_primitive_trace(&v);
         Err(Abrupt::Throw(v))
     },
     op_stmt_if: Stmt::If { test, cons, alt } => {
@@ -212,7 +213,7 @@ operations! {
     op_expr_bool: Expr::Bool(b) => Ok(Value::Bool(*b)),
     op_expr_null: Expr::Null => Ok(Value::Null),
     op_expr_undefined: Expr::Undefined => Ok(Value::Undefined),
-    op_expr_ident: Expr::Ident(name) => self.get_var(name, env),
+    op_expr_ident: Expr::Ident(name) => self.get_var(name, env).inspect_err(|err| crate::diagnostics::expression_error(err, name.offset())),
     op_expr_this: Expr::This => self.lexical_this(env),
     op_expr_regex: Expr::Regex { body, flags } => self.make_regexp(body, flags),
     op_expr_array: Expr::Array(elems) => self.eval_array(elems, env),
@@ -390,6 +391,7 @@ operations! {
         obj,
         prop,
         optional,
+        offset,
     } => {
         if matches!(**obj, Expr::Super) {
             // GetThisBinding first (TDZ ReferenceError), then Get(base, key, actualThis):
@@ -417,12 +419,13 @@ operations! {
             let k = self.resolve_private(prop, env);
             return self.get_private_member(&base, &k);
         }
-        self.get_member(&base, prop)
+        self.get_member(&base, prop).inspect_err(|err| crate::diagnostics::expression_error(err, *offset))
     },
     op_expr_index: Expr::Index {
         obj,
         index,
         optional,
+        offset,
     } => {
         if matches!(**obj, Expr::Super) {
             // GetThisBinding, the key expression, GetSuperBase, then ToPropertyKey.
@@ -448,13 +451,13 @@ operations! {
             return Ok(Value::Undefined);
         }
         let idx = self.eval(index, env)?;
-        crate::bytecode::get_element(self, &base, &idx)
+        crate::bytecode::get_element(self, &base, &idx).inspect_err(|err| crate::diagnostics::expression_error(err, *offset))
     },
     op_expr_call: Expr::Call {
         callee,
         args,
         optional,
-    } => self.eval_call(callee, args, *optional, env),
+    } => self.eval_call(callee, args, *optional, env).inspect_err(|err| crate::diagnostics::expression_error(err, callee.continuation())),
     op_expr_tagged_template: Expr::TaggedTemplate { tag, parts } => {
         self.eval_tagged_template(tag, &parts.quasis, &parts.subs, env)
     },
@@ -701,7 +704,7 @@ impl Interp {
         Ok(last)
     }
 
-    pub(crate) fn exec_block(&mut self, stmts: &[Stmt], parent: &Env) -> Completion {
+    pub(crate) fn exec_block(&mut self, stmts: &Block, parent: &Env) -> Completion {
         // An empty block needs no environment (a hot case in machine-generated code).
         if stmts.is_empty() {
             return Ok(Value::Empty);
@@ -711,14 +714,17 @@ impl Interp {
         // skips a scope allocation + declaration walk per entry (hot for loop and if bodies).
         if !stmts.iter().any(block_declares_lexical) {
             let mut v = Value::Empty;
-            for s in stmts {
+            for (index, s) in stmts.iter().enumerate() {
                 match self.exec_stmt(s, parent) {
                     Ok(sv) => {
                         if !matches!(sv, Value::Empty) {
                             v = sv;
                         }
                     }
-                    Err(e) => return Err(crate::interpreter::update_abrupt_empty(e, v)),
+                    Err(e) => {
+                        self.record_block_error(stmts, index, &e);
+                        return Err(crate::interpreter::update_abrupt_empty(e, v));
+                    }
                 }
             }
             return Ok(v);
@@ -726,7 +732,7 @@ impl Interp {
         self.exec_lexical_block(stmts, &new_scope(Some(parent.clone())))
     }
 
-    fn exec_lexical_block(&mut self, stmts: &[Stmt], scope: &Env) -> Completion {
+    fn exec_lexical_block(&mut self, stmts: &Block, scope: &Env) -> Completion {
         self.declare_block_lexicals(stmts, scope, true);
         // A block is a disposal boundary only when it actually declares a `using` resource.
         let has_using = stmts.iter().any(stmt_declares_using);
@@ -737,7 +743,7 @@ impl Interp {
         // break/continue escaping the block carries V per UpdateEmpty.
         let mut v = Value::Empty;
         let mut result = Ok(Value::Empty);
-        for s in stmts {
+        for (index, s) in stmts.iter().enumerate() {
             match self.exec_stmt(s, scope) {
                 Ok(sv) => {
                     if !matches!(sv, Value::Empty) {
@@ -746,6 +752,7 @@ impl Interp {
                     result = Ok(v.clone());
                 }
                 Err(e) => {
+                    self.record_block_error(stmts, index, &e);
                     result = Err(crate::interpreter::update_abrupt_empty(e, v.clone()));
                     break;
                 }
@@ -2054,9 +2061,9 @@ impl Interp {
 
     fn exec_try(
         &mut self,
-        block: &[Stmt],
-        handler: &Option<P<(Option<Pattern>, Vec<Stmt>)>>,
-        finalizer: &Option<Vec<Stmt>>,
+        block: &Block,
+        handler: &Option<P<(Option<Pattern>, Block)>>,
+        finalizer: &Option<Block>,
         env: &Env,
     ) -> Completion {
         // HasCallInTailPosition: the try block is never a tail position (its calls must run
@@ -2069,6 +2076,7 @@ impl Interp {
         let after_catch = match result {
             Err(Abrupt::Throw(ex)) => 'catch: {
                 if let Some((param, body)) = handler.as_deref() {
+                    self.reset_primitive_trace(&ex);
                     // The catch parameter lives in its own environment (flagged so a sloppy `eval`'s
                     // var-hoisting walk skips it); the body's lexicals + statements run in a child
                     // block environment.
@@ -3119,6 +3127,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } => {
                 if matches!(**obj, Expr::Super) {
                     let this = self.get_var("this", env)?;
@@ -3153,6 +3162,7 @@ impl Interp {
                 obj,
                 index,
                 optional,
+                ..
             } => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit
@@ -3215,7 +3225,9 @@ impl Interp {
     fn eval_return_expr(&mut self, e: &Expr, env: &Env) -> Result<TailEval, Abrupt> {
         match e {
             Expr::Call { .. } => {
-                if let Some(result) = self.eval_tail_call(e, env)? {
+                if let Some(result) = self.eval_tail_call(e, env).inspect_err(|err| {
+                    crate::diagnostics::expression_error(err, e.continuation())
+                })? {
                     return Ok(result);
                 }
                 Ok(TailEval::Val(self.eval(e, env)?))
@@ -3292,6 +3304,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3512,6 +3525,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3533,6 +3547,7 @@ impl Interp {
                 obj,
                 index,
                 optional,
+                ..
             } => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3747,8 +3762,14 @@ impl Interp {
         // A rejection with no reactions attached yet is (so far) unhandled — track it. A later
         // `.then`/`.catch` clears it (see `promise_then_into`).
         if !fulfilled && reactions.is_empty() {
+            let pending = crate::diagnostics::PendingRejection {
+                promise: promise.clone(),
+                reason: value.clone(),
+                #[cfg(feature = "embed")]
+                primitive_frames: self.primitive_frames(&value),
+            };
             self.unhandled_rejections
-                .insert(Rc::as_ptr(obj) as usize, (promise.clone(), value.clone()));
+                .insert(Rc::as_ptr(obj) as usize, pending);
         }
         for reaction in reactions {
             self.microtasks
@@ -5845,6 +5866,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } if *optional => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -5860,6 +5882,7 @@ impl Interp {
                 obj,
                 index,
                 optional,
+                ..
             } if *optional => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
