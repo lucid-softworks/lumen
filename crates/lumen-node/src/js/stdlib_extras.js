@@ -474,7 +474,9 @@ __builtins.set("sys", __builtins.get("util"));
 // all work).
 {
   const { EventEmitter } = __builtins.get("events");
+  const { StringDecoder } = __builtins.get("string_decoder");
   const kKeypressWired = Symbol("readline.keypressWired");
+  const kLineEnding = /[\r\n\u2028\u2029]/;
 
   class Interface extends EventEmitter {
     constructor(options) {
@@ -483,21 +485,41 @@ __builtins.set("sys", __builtins.get("util"));
       this.input = opts.input;
       this.output = opts.output;
       this._buf = "";
+      this._decoder = new StringDecoder("utf8");
       this._closed = false;
       if (this.input && typeof this.input.on === "function") {
         this.input.on("data", (chunk) => this._onData(chunk));
-        this.input.on("end", () => this.close());
+        this.input.on("end", () => this._onEnd());
       }
     }
 
     _onData(chunk) {
-      this._buf += chunk.toString();
-      let idx;
-      while ((idx = this._buf.indexOf("\n")) >= 0) {
-        const line = this._buf.slice(0, idx).replace(/\r$/, "");
-        this._buf = this._buf.slice(idx + 1);
+      this._buf += this._decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      while (true) {
+        const match = kLineEnding.exec(this._buf);
+        if (!match) break;
+        const idx = match.index;
+        const ending = this._buf[idx];
+        // A CR at a chunk boundary may be the first half of CRLF. Keep it until the next
+        // chunk (or end) so CRLF produces one line event, not two.
+        if (ending === "\r" && idx + 1 === this._buf.length) break;
+        const width = ending === "\r" && this._buf[idx + 1] === "\n" ? 2 : 1;
+        const line = this._buf.slice(0, idx);
+        this._buf = this._buf.slice(idx + width);
         this.emit("line", line);
       }
+    }
+
+    _onEnd() {
+      this._buf += this._decoder.end();
+      // A terminal CR is a complete line ending; a non-terminated final line is handled
+      // separately from this delimiter fix.
+      if (this._buf.endsWith("\r")) {
+        const line = this._buf.slice(0, -1);
+        this._buf = "";
+        this.emit("line", line);
+      }
+      this.close();
     }
 
     question(query, callback) {
