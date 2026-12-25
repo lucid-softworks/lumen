@@ -533,6 +533,34 @@
     throw new AssertionError({ message: typeof message === "string" ? message : "Failed", operator: "fail" });
   };
 
+  function collectionEqual(a, b, isMap, strict, seen) {
+    if (a.size !== b.size) return false;
+    let remaining;
+    for (const key of a.keys()) {
+      // Primitive keys retain the collection's native SameValueZero lookup.
+      if (key === null || typeof key !== "object") {
+        if (!b.has(key) || (isMap && !deepEq(a.get(key), b.get(key), strict, seen))) return false;
+        continue;
+      }
+      // Equal-looking keys can have different values. Match the entire entry
+      // and consume each candidate once, even when the key identity is shared.
+      remaining ??= new Set(b.keys());
+      let matched = false;
+      for (const candidate of remaining) {
+        if (candidate === null || typeof candidate !== "object") continue;
+        // A failed comparison must not leave visited pairs for the next attempt.
+        const trial = new Map(seen);
+        if (!deepEq(key, candidate, strict, trial)) continue;
+        if (isMap && !deepEq(a.get(key), b.get(candidate), strict, trial)) continue;
+        remaining.delete(candidate);
+        matched = true;
+        break;
+      }
+      if (!matched) return false;
+    }
+    return true;
+  }
+
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
   function deepEq(a, b, strict, seen) {
@@ -549,14 +577,8 @@
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     }
-    if (a instanceof Map && b instanceof Map) {
-      if (a.size !== b.size) return false;
-      for (const [k, v] of a) { if (!b.has(k) || !deepEq(v, b.get(k), strict, seen)) return false; }
-    }
-    if (a instanceof Set && b instanceof Set) {
-      if (a.size !== b.size) return false;
-      for (const v of a) { if (!b.has(v)) return false; }
-    }
+    if (a instanceof Map && b instanceof Map && !collectionEqual(a, b, true, strict, seen)) return false;
+    if (a instanceof Set && b instanceof Set && !collectionEqual(a, b, false, strict, seen)) return false;
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView)) {
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
