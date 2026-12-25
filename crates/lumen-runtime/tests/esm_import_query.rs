@@ -166,3 +166,40 @@ fn malformed_percent_and_invalid_utf8_file_urls_reject() {
         .unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn package_imports_preserve_exact_keys_with_query_or_hash() {
+    let dir = std::env::temp_dir().join(format!("lumen-pkg-imports-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r##"{"imports":{"#foo":"./a.mjs","#foo?bar":"./b.mjs","#foo#baz":"./c.mjs"}}"##,
+    )
+    .unwrap();
+    fs::write(dir.join("a.mjs"), "export default 1;").unwrap();
+    fs::write(dir.join("b.mjs"), "export default 2;").unwrap();
+    fs::write(dir.join("c.mjs"), "export default 3;").unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r##"
+            const foo = await import("#foo");
+            const query = await import("#foo?bar");
+            const hash = await import("#foo#baz");
+            if (foo.default !== 1 || query.default !== 2 || hash.default !== 3) {
+              throw Error("wrong package import target: " + [foo.default, query.default, hash.default]);
+            }
+            let rejected = false;
+            try {
+              await import("#foo?missing");
+            } catch {
+              rejected = true;
+            }
+            if (!rejected) throw Error("accepted unmapped package import #foo?missing");
+            "##,
+            &dir.join("entry.mjs").to_string_lossy(),
+        )
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

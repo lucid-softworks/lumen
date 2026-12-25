@@ -187,13 +187,15 @@ fn resolve(
     };
     let referrer = mapped_referrer.as_deref().unwrap_or(referrer);
     let is_file_url_specifier = specifier.starts_with("file://");
-    let fragment_start = usize::from(!is_file_url_specifier && specifier.starts_with('#'));
-    let (specifier, suffix) = match specifier[fragment_start..].find(['?', '#']) {
-        Some(i) => {
-            let cut = fragment_start + i;
-            (&specifier[..cut], &specifier[cut..])
+    let (specifier, suffix) = if !is_file_url_specifier && specifier.starts_with('#') {
+        // Package subpath imports are exact `package.json#imports` keys, so `#foo?bar`
+        // or `#foo#bar` must not be split into `#foo` plus a suffix.
+        (specifier, "")
+    } else {
+        match specifier.find(['?', '#']) {
+            Some(i) => (&specifier[..i], &specifier[i..]),
+            None => (specifier, ""),
         }
-        None => (specifier, ""),
     };
     let decoded_specifier = if is_file_url_specifier {
         Some(file_url_to_path(specifier)?)
