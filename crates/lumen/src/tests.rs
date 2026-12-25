@@ -17057,6 +17057,24 @@ fn small_area_conformance_fixes() {
 }
 
 #[test]
+fn regex_after_async_function_declaration() {
+    assert_eq!(run("async function f() {} /ok/.source"), "ok");
+    assert_eq!(
+        run("async function f() {} function g() {} /^en/i.test('English')"),
+        "true"
+    );
+    assert_eq!(
+        run("function f() {} async function* g() {}/ok/.source"),
+        "ok"
+    );
+    assert_eq!(run("const n = async function() {} / 2; String(n)"), "NaN");
+    assert_eq!(
+        run("let async = 1; async\nfunction f() {} /ok/.source"),
+        "ok"
+    );
+}
+
+#[test]
 fn sub_ten_area_fixes() {
     // BigInt: constructor coercion + toString radix/length.
     assert_eq!(throws("BigInt(Infinity)"), "RangeError");
