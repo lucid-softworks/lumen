@@ -712,7 +712,16 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
   const prior = seen.get(a);
   if (prior !== undefined) return prior === b;
   seen.set(a, b);
+  const equal = sameContents(a, b, tag, seen, skipPrototype);
+  // Only cycles need the pair. An object shared within `a` may match separate copies in `b`.
+  seen.delete(a);
+  return equal;
+}
 
+function sameContents(a, b, tag, seen, skipPrototype) {
+  if (isNativeError(a) || isNativeError(b)) {
+    if (!sameErrorFields(a, b, (x, y) => deepStrictEqual(x, y, seen, skipPrototype))) return false;
+  }
   if (tag === "Date") {
     const ta = a.getTime();
     const tb = b.getTime();

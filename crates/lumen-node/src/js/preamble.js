@@ -106,6 +106,17 @@ Object.defineProperty(Error.prototype, "stack", {
   },
 });
 
+// Errors keep these fields off their enumerable keys, so deep equality has to ask for them.
+// The stack is left out because it can differ between otherwise equal errors.
+function sameErrorFields(a, b, equal) {
+  if (!isNativeError(a) || !isNativeError(b)) return false;
+  for (const key of ["message", "name", "cause", "errors"]) {
+    if ((key === "cause" || key === "errors") && Object.hasOwn(a, key) !== Object.hasOwn(b, key)) return false;
+    if (!equal(a[key], b[key])) return false;
+  }
+  return true;
+}
+
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
 
