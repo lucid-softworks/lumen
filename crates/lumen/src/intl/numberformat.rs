@@ -1654,10 +1654,9 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let parts = if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
-        && !crate::intl::data::currency_symbol_after(lang, region)
         && !whole.starts_with('(')
     {
-        // Separate the currency before parsing compact prefixes with an internal sign.
+        // Separate the currency before parsing the compact affixes, which can hold a sign.
         let symbol = currency_symbol_loc(
             lang,
             &get_str(&o, "__nf_currency"),
@@ -1674,7 +1673,16 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             rest = unsigned;
         }
         let currency = symbol.trim_end_matches(is_space);
-        if let Some(body) = rest.strip_prefix(currency) {
+        let mut after = Vec::new();
+        if crate::intl::data::currency_symbol_after(lang, region) {
+            if let Some(body) = rest.strip_suffix(currency) {
+                rest = body.trim_end_matches(is_space);
+                if body.len() > rest.len() {
+                    after.push(("literal", body[rest.len()..].to_string()));
+                }
+                after.push(("currency", currency.to_string()));
+            }
+        } else if let Some(body) = rest.strip_prefix(currency) {
             p.push(("currency", currency.to_string()));
             rest = body.trim_start_matches(is_space);
             if body.len() > rest.len() {
@@ -1682,6 +1690,7 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             }
         }
         p.extend(decompose_parts(rest, "compact", dec, grp, loc_nan(&o)));
+        p.extend(after);
         p
     } else if style == "unit" && (finite || lang == "sw") {
         // Rebuild the unit affixes around the number using the CLDR pattern.
