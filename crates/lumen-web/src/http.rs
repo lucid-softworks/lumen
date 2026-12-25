@@ -888,7 +888,16 @@ mod tests {
     #[test]
     #[ignore = "requires external network and a system OpenSSL trust store"]
     fn https_uses_verified_tls() {
-        let response = request("GET", "https://example.com/", &[], None, None, None).unwrap();
+        let response = request(
+            "GET",
+            "https://example.com/",
+            &[],
+            None,
+            None,
+            None,
+            RedirectMode::Follow,
+        )
+        .unwrap();
         assert_eq!(response.status, 200);
     }
 }
