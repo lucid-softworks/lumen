@@ -23,14 +23,14 @@ import urllib.request
 
 CLDR_PACKAGE_VERSION = "48.2.0"
 BASE_URL = (
-    "https://raw.githubusercontent.com/unicode-org/cldr-json/main/"
-    "cldr-json/cldr-units-full/main"
+    "https://raw.githubusercontent.com/unicode-org/cldr-json/"
+    f"{CLDR_PACKAGE_VERSION}/cldr-json/cldr-units-full/main"
 )
 
 # Locales carried by the engine, in table order.
 LOCALES = [
     "en", "en-IN", "de", "fr", "es", "it", "pt", "nl",
-    "ja", "ko", "zh-Hant", "zh-Hans", "ru", "ar", "pl",
+    "ja", "ko", "zh-Hant", "zh-Hans", "ru", "ar", "pl", "sw",
 ]
 
 STYLES = ["long", "short", "narrow"]

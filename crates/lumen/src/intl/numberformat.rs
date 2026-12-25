@@ -1067,6 +1067,17 @@ impl ExactDec {
 
 /// `exact` carries a BigInt or decimal-string input whose digits must not round through f64.
 fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> String {
+    assemble_with_unit_pattern(i, o, x, exact).0
+}
+
+// Keep the selected pattern with the rendered number. Re-selecting it from the raw input
+// in formatToParts can pick a different plural after compact scaling or rounding.
+fn assemble_with_unit_pattern(
+    i: &mut Interp,
+    o: &Gc,
+    x: f64,
+    exact: Option<ExactDec>,
+) -> (String, Option<&'static str>) {
     let style = get_str(o, "__nf_style");
     // Scaling and rounding work on the decimal digits. `value` follows along for the sign and the
     // plural category: a BigInt past the f64 range is infinite there but still has finite digits.
@@ -1214,6 +1225,32 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
     } else {
         group_integer(&int_part, &grouping, grp_sep, sizes)
     };
+    let unit_pattern = if style == "unit" {
+        // Swahili has one iff the rounded amount is an integer 1 with no visible fraction.
+        // A compact or scientific mantissa of 1 is not one unit when its exponent is nonzero.
+        let category = if lang == "sw" {
+            if finite
+                && int_part.trim_start_matches('0') == "1"
+                && frac_part.is_none()
+                && exponent.unwrap_or(0) == 0
+                && compact.map_or(0, |(_, scale)| scale) == 0
+            {
+                "one"
+            } else {
+                "other"
+            }
+        } else {
+            crate::intl::data::plural_cardinal(
+                o_lang(o),
+                value.abs().trunc() as u64,
+                value.is_finite() && value.fract() != 0.0,
+                0,
+            )
+        };
+        unit_pattern_of(o, category)
+    } else {
+        None
+    };
     let mut num = match frac_part {
         Some(f) => format!("{grouped}{dec_sep}{f}"),
         None => grouped,
@@ -1320,7 +1357,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
             let body = if after {
                 format!("{num}\u{a0}{sym}")
             } else {
-                let space = if lang == "sw" && compacting && !sym.ends_with(is_space) {
+                let space = if lang == "sw" && !sym.ends_with(is_space) {
                     "\u{a0}"
                 } else {
                     ""
@@ -1328,9 +1365,9 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
                 format!("{sym}{space}{num}")
             };
             // Accounting wraps a negative in parentheses in symbol-before locales; symbol-after
-            // locales (de) keep the minus sign.
+            // locales (de) keep the minus sign. Swahili uses its standard pattern for accounting.
             let accounting = get_str(o, "__nf_currencysign") == "accounting";
-            if accounting && sign == "-" && !after {
+            if accounting && sign == "-" && !after && lang != "sw" {
                 num = format!("({body})");
             } else {
                 num = format!("{sign}{body}");
@@ -1338,7 +1375,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         }
         "unit" => {
             let signed = format!("{sign}{num}");
-            num = match unit_pattern_of(o, value) {
+            num = match unit_pattern {
                 Some(p) => p.replace("{0}", &signed),
                 None => {
                     let unit = get_str(o, "__nf_unit");
@@ -1358,7 +1395,7 @@ fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>
         }
     }
     let _ = i;
-    num
+    (num, unit_pattern)
 }
 
 /// Whether the currency symbol follows the amount (with a NBSP) in this locale.
@@ -1590,7 +1627,7 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let o = instance(i, this)?;
     let IntlNumber { value: n, exact } = to_intl_number(i, x)?;
     let finite = n.is_finite() || exact.is_some();
-    let whole = assemble_number_exact(i, &o, n, exact);
+    let (whole, unit_pattern) = assemble_with_unit_pattern(i, &o, n, exact);
     let nu = get_str(&o, "__nf_nu");
     let (dec, grp) = loc_seps(&o);
     let style = get_str(&o, "__nf_style");
@@ -1628,9 +1665,9 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
         }
         p.extend(decompose_parts(rest, "compact", dec, grp, loc_nan(&o)));
         p
-    } else if style == "unit" && finite {
+    } else if style == "unit" && (finite || lang == "sw") {
         // Rebuild the unit affixes around the number using the CLDR pattern.
-        if let Some(pat) = unit_pattern_of(&o, n) {
+        if let Some(pat) = unit_pattern {
             let (pre, post) = pat.split_once("{0}").unwrap_or(("", ""));
             let num_only = whole
                 .strip_prefix(pre)
@@ -1694,8 +1731,8 @@ fn o_lang(o: &Gc) -> &'static str {
 }
 
 /// The CLDR unit-display pattern ("{0} km/h") for a formatter and value (plural category from the
-/// value; zh split by script, en-IN region-specific).
-fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
+/// rounded amount; zh split by script, en-IN region-specific).
+fn unit_pattern_of(o: &Gc, cat: &str) -> Option<&'static str> {
     let unit = get_str(o, "__nf_unit");
     let disp = get_str(o, "__nf_unitdisplay");
     let style = if disp.is_empty() {
@@ -1709,24 +1746,24 @@ fn unit_pattern_of(o: &Gc, value: f64) -> Option<String> {
     let region = lp
         .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
         .unwrap_or("");
+    // For a percent unit outside compact notation, the short and narrow forms use the
+    // Swahili percent number pattern (#,##0%), without the percent style's factor of 100.
+    if lang == "sw"
+        && unit == "percent"
+        && style != "long"
+        && get_str(o, "__nf_notation") != "compact"
+    {
+        return Some("{0}%");
+    }
     let cldr_loc = match (lang, region) {
         ("zh", "TW" | "HK" | "MO") => "zh-Hant",
         ("zh", _) => "zh-Hans",
         ("en", "IN") => "en-IN",
-        // No Swahili unit data yet: keep the English patterns sw used when it resolved to en.
-        ("sw", _) => "en",
         _ => lang,
     };
-    let cat = crate::intl::data::plural_cardinal(
-        o_lang(o),
-        value.abs().trunc() as u64,
-        value.is_finite() && value.fract() != 0.0,
-        0,
-    );
     crate::cldr::unit_pattern(cldr_loc, &unit, style, cat)
         .or_else(|| crate::cldr::unit_pattern(cldr_loc, &unit, style, "other"))
         .or_else(|| crate::cldr::unit_pattern(lang, &unit, style, "other"))
-        .map(|s| s.to_string())
 }
 
 /// Tokenize a unit pattern's pre/post affix into (unit, literal) parts: the unit name is the
