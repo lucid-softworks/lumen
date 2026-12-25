@@ -63,6 +63,11 @@ const encOf = (options) => (typeof options === "string" ? options : options && o
 // throw: ignoring it would create the file with the default, wider permissions.
 function parseMode(mode) {
   if (mode === undefined || mode === null) return undefined;
+  return parseRequiredMode(mode);
+}
+
+// chmod has no default mode, so a missing one throws too.
+function parseRequiredMode(mode) {
   if (typeof mode === "string") {
     if (!/^[0-7]+$/.test(mode)) {
       throw Object.assign(
@@ -361,7 +366,7 @@ const nodeFs = {
     __node.access(toPath(path));
   },
   chmodSync(path, mode) {
-    __node.chmod(toPath(path), Number(mode) || 0);
+    __node.chmod(toPath(path), parseRequiredMode(mode));
   },
   utimesSync(path, atime, mtime) {
     __node.utimes(toPath(path), toUnixSeconds(atime), toUnixSeconds(mtime));
@@ -409,7 +414,7 @@ const nodeFs = {
   },
   fsyncSync(fd) { __fs_native.fsyncSync(fd); },
   fdatasyncSync(fd) { __fs_native.fdatasyncSync(fd); },
-  fchmodSync(fd, mode) { __fs_native.fchmodSync(fd, Number(mode) || 0); },
+  fchmodSync(fd, mode) { __fs_native.fchmodSync(fd, parseRequiredMode(mode)); },
   futimesSync(fd, atime, mtime) {
     __fs_native.futimesSync(fd, toUnixSeconds(atime), toUnixSeconds(mtime));
   },
@@ -478,7 +483,7 @@ const nodeFs = {
   chownSync(path, uid, gid) { __node.chown(toPath(path), Number(uid), Number(gid)); },
   lchownSync(path, uid, gid) { __node.lchown(toPath(path), Number(uid), Number(gid)); },
   fchownSync(fd, uid, gid) { __fs_native.fchownSync(fd, Number(uid), Number(gid)); },
-  lchmodSync(path, mode) { __node.lchmod(toPath(path), Number(mode) || 0); },
+  lchmodSync(path, mode) { __node.lchmod(toPath(path), parseRequiredMode(mode)); },
 };
 nodeFs.realpathSync.native = nodeFs.realpathSync;
 
