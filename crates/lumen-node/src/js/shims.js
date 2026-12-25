@@ -543,15 +543,12 @@
       if (tag !== other || a.byteLength !== b.byteLength) return false;
       const bytes = (v) => tag === "DataView" ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v);
       const x = bytes(a), y = bytes(b);
-      return x.every((byte, i) => byte === y[i]);
+      // An own `byteLength` can hide a difference in the real lengths.
+      return x.length === y.length && x.every((byte, i) => byte === y[i]);
     }
-    if (BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) {
-      if (tag !== other) return false;
-      const x = a.valueOf(), y = b.valueOf();
-      // An object can claim a boxed tag through Symbol.toStringTag. Only its keys are compared.
-      return Object.is(x, y) || (typeof x === "object" && typeof y === "object");
-    }
-    return true;
+    if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
+    // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+    return (tag === "Object" && other === "Object") || Object.is(boxedValue(a), boxedValue(b));
   }
 
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on

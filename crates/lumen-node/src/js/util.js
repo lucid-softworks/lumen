@@ -730,9 +730,8 @@ function sameContents(a, b, tag, seen, skipPrototype) {
   if (tag === "RegExp") {
     if (a.source !== b.source || a.flags !== b.flags) return false;
   }
-  if (BOXED_TAGS.has(tag)) {
-    if (!Object.is(a.valueOf(), b.valueOf())) return false;
-  }
+  // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+  if (tag !== "Object" && !Object.is(boxedValue(a), boxedValue(b))) return false;
   if (tag === "ArrayBuffer" || tag === "SharedArrayBuffer") {
     if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
   }

@@ -27,6 +27,10 @@ fn deep_equality_compares_values_outside_enumerable_keys() {
             const error = (message, cause) => new Error(message, {cause});
             const buffer = (...bytes) => new Uint8Array(bytes).buffer;
             const view = (...bytes) => new DataView(buffer(...bytes));
+            const hide = (object, key, value) => Object.defineProperty(object, key, {value});
+            const box = (value) => hide(Object(value), "valueOf", () => 0);
+            const untouchable = (value) => hide(Object(value), "valueOf", () => { throw Error("own valueOf was called"); });
+            const symbol = Symbol("a");
             const shared = {x: 1};
             const cycle = () => { const o = {}; o.error = error("a", o); return o; };
 
@@ -49,6 +53,7 @@ fn deep_equality_compares_values_outside_enumerable_keys() {
 
             check("buffer bytes", buffer(1), buffer(2), false);
             check("buffer length", buffer(1), buffer(1, 2), false);
+            check("hidden buffer length", hide(buffer(1), "byteLength", 1), hide(buffer(1, 2), "byteLength", 1), false);
             check("buffer and object", buffer(1), {}, false);
             check("same buffer", buffer(1, 2), buffer(1, 2), true);
             check("view bytes", view(1), view(2), false);
@@ -62,6 +67,25 @@ fn deep_equality_compares_values_outside_enumerable_keys() {
             check("boxed and object", Object(1), {}, false);
             check("same boxed number", Object(NaN), Object(NaN), true);
             check("same boxed string", Object("a"), Object("a"), true);
+
+            check("boxed number with own valueOf", box(1), box(2), false);
+            check("boxed string with own valueOf", box("a"), box("b"), false);
+            check("boxed boolean with own valueOf", box(true), box(false), false);
+            check("boxed bigint with own valueOf", box(1n), box(2n), false);
+            check("boxed symbol with own valueOf", box(Symbol("a")), box(Symbol("a")), false);
+            for (const value of [1, "a", true, 1n, symbol]) {
+                check(`same boxed ${typeof value} with throwing valueOf`, untouchable(value), untouchable(value), true);
+            }
+            const tagged = (object, tag) => hide(object, Symbol.toStringTag, tag);
+            check("claimed boxed tag", tagged({}, "Number"), tagged({}, "Number"), true);
+            check("claimed and real boxed number", tagged({}, "Number"), Object.setPrototypeOf(Object(1), Object.prototype), false);
+            check("boxed number with own tag", tagged(Object(1), "X"), tagged(Object(2), "X"), false);
+            check("same boxed number with own tag", tagged(Object(1), "X"), tagged(Object(1), "X"), true);
+
+            const numberValueOf = Number.prototype.valueOf;
+            Number.prototype.valueOf = () => 0;
+            try { check("replaced Number.prototype.valueOf", Object(1), Object(2), false); }
+            finally { Number.prototype.valueOf = numberValueOf; }
 
             if (wrong.length) throw Error(wrong.join("\n"));
             "#,
