@@ -242,6 +242,19 @@ fn shared_field_creation_rechecks_displaced_prototypes() {
 }
 
 #[test]
+fn jit_constructor_after_large_function_body() {
+    // Keep the constructor beyond a 16-bit bytecode index, with a nonzero
+    // argument count and a result that depends on the preceding statements.
+    let script = format!(
+        "function Pair(a,b){{this.sum=a+b;}}
+         function build(n){{ {} return new Pair(n, 7); }}
+         build(1).sum",
+        "n += 1;".repeat(33_000)
+    );
+    assert_eq!(run_jit(&script), "33008");
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(
