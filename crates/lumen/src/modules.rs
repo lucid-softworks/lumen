@@ -186,7 +186,22 @@ enum Resolution {
     NotFound,
 }
 
+#[cfg(feature = "embed")]
+struct ImportMetaResolver(fn(&mut Interp, &str, &[Value]) -> Result<Value, Value>);
+
 impl Interp {
+    /// Install a native `import.meta.resolve` for subsequently created module metadata.
+    /// Register before loading modules. Each function retains its original module URL,
+    /// even when detached or after script changes `import.meta.url`. The host handles
+    /// argument conversion, specifier resolution and any exceptions.
+    #[cfg(feature = "embed")]
+    pub fn set_import_meta_resolver_for_host(
+        &mut self,
+        resolver: fn(&mut Self, &str, &[Value]) -> Result<Value, Value>,
+    ) {
+        self.op_state().put(ImportMetaResolver(resolver));
+    }
+
     /// Explicit export names for a host's static interop scan. Do not load
     /// dependencies or execute the module while discovering names.
     #[cfg(feature = "embed")]
@@ -762,6 +777,18 @@ impl Interp {
         let file_url = file_url_from_path(key);
         let is_path = file_url.is_some();
         let url = file_url.unwrap_or_else(|| key.to_string());
+        #[cfg(feature = "embed")]
+        if let Some(resolve) = self.op_state().get::<ImportMetaResolver>().map(|r| r.0) {
+            let base = url.clone();
+            let function = self.new_native_fn(
+                "resolve",
+                1,
+                Rc::new(move |ctx, _, args| resolve(ctx, &base, args)),
+            );
+            meta.borrow_mut()
+                .props
+                .insert("resolve", Property::data(function, true, true, true));
+        }
         {
             let mut b = meta.borrow_mut();
             b.props.insert(
