@@ -437,6 +437,39 @@ fn literal_imports_in_a_spaced_entry_name_stay_embedded() {
 }
 
 #[test]
+fn query_bearing_import_preserves_metadata_without_sources() {
+    Fixture::new().run_without_sources(
+        "app.mjs",
+        &[
+            (
+                "app.mjs",
+                r#"
+                const a = await import("./mod.mjs?v=1");
+                const b = await import("./mod.mjs?v=1");
+                console.log(
+                    a === b,
+                    new URL(a.url).search,
+                    a.filename.endsWith("mod.mjs"),
+                    !a.filename.includes("\0"),
+                    await a.load(),
+                );
+                "#,
+            ),
+            (
+                "mod.mjs",
+                r#"
+                export const url = import.meta.url;
+                export const filename = import.meta.filename;
+                export const load = async () => (await import("./helper.mjs")).default;
+                "#,
+            ),
+            ("helper.mjs", "export default 7;"),
+        ],
+        "true ?v=1 true true 7",
+    );
+}
+
+#[test]
 fn linked_function_uses_its_compiled_entry_and_rejects_missing_code() {
     use lumen_runtime::{native::linked::*, Ctx, Runtime, Value};
     fn replacement(_: &mut Ctx, _: &Env, _: &[Stmt]) -> Flow {
