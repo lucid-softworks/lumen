@@ -1028,34 +1028,62 @@ impl Drop for Object {
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
-        // An abandoned pending chain can own its entire tail through reactions.
-        // Drain those owners iteratively, without holding a borrow across drop.
+        // An abandoned pending chain or proxy chain can own its entire tail.
+        // Drain all recursive ownership edges through one shared queue without holding a borrow across drop.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
+            || matches!(&self.exotic, Exotic::Proxy(_))
         {
             drain(
-                &state.dropping_promises,
-                std::mem::replace(&mut self.exotic, Exotic::None),
+                &state.dropping,
+                DeferredDrop::Exotic(std::mem::replace(&mut self.exotic, Exotic::None)),
+            );
+        }
+        // Chained iterator helpers own each other through their slots.
+        if let Exotic::IteratorHelper(slots) = &mut self.exotic {
+            drain(
+                &state.dropping,
+                DeferredDrop::Props(std::mem::take(&mut **slots)),
             );
         }
         // A deeply nested acyclic object/array graph can own its entire chain through `props`.
         // Drain those owners iteratively so dropping deep trees never overflows the native stack.
         if self.props.has_drop_children() {
-            drain(&state.dropping_props, std::mem::take(&mut self.props));
+            drain(
+                &state.dropping,
+                DeferredDrop::Props(std::mem::take(&mut self.props)),
+            );
         }
-        // The same for a long prototype chain. The properties go first because they can hold the
-        // other reference to the prototype.
+        // Bound functions, closures, wrapped callables, and native closures can form deep chains.
+        if matches!(&self.call, Callable::Bound(_) | Callable::WrappedCross(_))
+            || matches!(&self.call, Callable::User(u) if Rc::strong_count(u) == 1)
+            || matches!(&self.call, Callable::WrappedShadow(w) if Rc::strong_count(w) == 1)
+            || matches!(&self.call, Callable::NativeData(n) if Rc::strong_count(n) == 1)
+        {
+            drain(
+                &state.dropping,
+                DeferredDrop::Callable(std::mem::replace(&mut self.call, Callable::None)),
+            );
+        }
+        // The same for a long prototype chain. The properties and callable go first because they
+        // can hold the other reference to the prototype.
         if self
             .proto
             .as_ref()
             .is_some_and(|proto| Rc::strong_count(proto) == 1)
         {
-            drain(&state.dropping_protos, self.proto.take());
-        }
-        // Chained iterator helpers own each other through their slots.
-        if let Exotic::IteratorHelper(slots) = &mut self.exotic {
-            drain(&state.dropping_props, std::mem::take(&mut **slots));
+            if let Some(proto) = self.proto.take() {
+                drain(&state.dropping, DeferredDrop::Object(proto));
+            }
         }
     }
+}
+
+#[allow(dead_code, reason = "Variants are held only to defer their Drop")]
+enum DeferredDrop {
+    Exotic(Exotic),
+    Props(Props),
+    Callable(Callable),
+    Object(Gc),
 }
 
 /// Drop `owner`. What the drops inside it hand to the same `queue` is dropped here in a loop, so a
@@ -1087,9 +1115,7 @@ struct GcRegistry {
 
 struct GcState {
     registry: RefCell<GcRegistry>,
-    dropping_promises: RefCell<Option<Vec<Exotic>>>,
-    dropping_props: RefCell<Option<Vec<Props>>>,
-    dropping_protos: RefCell<Option<Vec<Option<Gc>>>>,
+    dropping: RefCell<Option<Vec<DeferredDrop>>>,
     live: Cell<i64>,
     #[cfg(feature = "embed")]
     allocated: Cell<u64>,
@@ -1106,9 +1132,7 @@ thread_local! {
         live: Cell::new(0),
         #[cfg(feature = "embed")]
         allocated: Cell::new(0),
-        dropping_promises: RefCell::new(None),
-        dropping_props: RefCell::new(None),
-        dropping_protos: RefCell::new(None),
+        dropping: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));

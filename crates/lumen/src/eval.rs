@@ -7385,29 +7385,39 @@ impl Interp {
 
     /// IsConstructor: whether `v` has a [[Construct]] internal method.
     pub(crate) fn value_is_constructor(&self, v: &Value) -> bool {
-        let Value::Obj(o) = v else { return false };
-        if let Some((target, _)) = self.proxy_at(o) {
-            // A proxy is a constructor exactly when its target is.
-            return self.value_is_constructor(&target);
-        }
-        let b = o.borrow();
-        match &b.call {
-            Callable::User(user) => {
-                !(user.func.is_arrow
-                    || user.func.is_method
-                    || user.func.is_generator
-                    || user.func.is_async)
+        let mut current = match v {
+            Value::Obj(o) => o.clone(),
+            _ => return false,
+        };
+        loop {
+            if let Some((target, _)) = self.proxy_at(&current) {
+                match target {
+                    Value::Obj(next) => {
+                        current = next;
+                        continue;
+                    }
+                    _ => return false,
+                }
             }
-            Callable::Native(_) | Callable::NativeData(_) => {
-                b.is_constructor
-                    || b.props
-                        .get("prototype")
-                        .map(|p| !p.accessor())
-                        .unwrap_or(false)
-            }
-            // A bound function constructs exactly when its target does.
-            Callable::Bound(bound) => self.value_is_constructor(&Value::Obj(bound.target.clone())),
-            _ => false,
+            let b = current.borrow();
+            return match &b.call {
+                Callable::User(user) => {
+                    !(user.func.is_arrow
+                        || user.func.is_method
+                        || user.func.is_generator
+                        || user.func.is_async)
+                }
+                Callable::Native(_) | Callable::NativeData(_) => {
+                    b.is_constructor
+                        || b.props
+                            .get("prototype")
+                            .map(|p| !p.accessor())
+                            .unwrap_or(false)
+                }
+                // A bound function caches its target's constructor state at creation time.
+                Callable::Bound(_) => b.is_constructor,
+                _ => false,
+            };
         }
     }
 
