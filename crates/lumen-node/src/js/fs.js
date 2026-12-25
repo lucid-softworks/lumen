@@ -191,6 +191,14 @@ function flagToMode(flags) {
   }
 }
 
+// Resolve the options at call time. A callback may only receive errors from the operation
+// itself, not argument validation errors, and the caller can mutate its options afterwards.
+function mkdirArgs(path, options) {
+  const isMode = typeof options === "number" || typeof options === "string";
+  const mode = parseMode(isMode ? options : options?.mode);
+  return [toPath(path), !!options?.recursive, mode];
+}
+
 function validateReadFileBuffer(buffer) {
   if (buffer !== undefined && typeof buffer !== "function" && !ArrayBuffer.isView(buffer)) {
     throw Object.assign(new TypeError("options.buffer must be a view or allocator function"), {
@@ -310,10 +318,7 @@ const nodeFs = {
     try { return __fs_native.existsSync(toPath(path)); } catch { return false; }
   },
   mkdirSync(path, options) {
-    // The second argument can be the mode itself.
-    const isMode = typeof options === "number" || typeof options === "string";
-    const mode = parseMode(isMode ? options : options?.mode);
-    return __node.mkdir(toPath(path), !!(options && options.recursive), mode);
+    return __node.mkdir(...mkdirArgs(path, options));
   },
   rmdirSync(path, options) {
     __node.rm(toPath(path), !!(options && options.recursive), false);
@@ -542,7 +547,11 @@ nodeFs.readFile = function (...args) {
 };
 nodeFs.writeFile = callbackify(nodeFs.writeFileSync);
 nodeFs.appendFile = callbackify(nodeFs.appendFileSync);
-nodeFs.mkdir = callbackify(nodeFs.mkdirSync);
+const mkdirCallback = callbackify(__node.mkdir);
+nodeFs.mkdir = function (path, options, cb) {
+  if (typeof options === "function") { cb = options; options = undefined; }
+  return mkdirCallback(...mkdirArgs(path, options), cb);
+};
 nodeFs.rmdir = callbackify(nodeFs.rmdirSync);
 nodeFs.rm = callbackify(nodeFs.rmSync);
 nodeFs.readdir = callbackify(nodeFs.readdirSync);
