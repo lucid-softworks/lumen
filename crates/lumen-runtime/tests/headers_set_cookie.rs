@@ -221,3 +221,37 @@ fn write_head_list_sends_one_value_for_other_repeats() {
         }
     "#);
 }
+
+#[test]
+fn lumen_serve_sends_each_set_cookie_field() {
+    run(r#"
+        import net from "node:net";
+        const headers = [["Set-Cookie", "a=1"], ["set-cookie", "b=2"], ["X-T", "1"], ["x-t", "2"]];
+        const server = Lumen.serve((request) => {
+          if (!request.url.endsWith("/upgrade")) return new Response("body", { headers });
+          // The 101 reply goes out here, so the returned value is ignored.
+          Lumen.upgradeWebSocket(request, { headers: new Headers(headers) });
+        }, { hostname: "127.0.0.1", port: 0 });
+        const handshake = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+        // An open server keeps the runtime alive, which would turn a failure into a hang.
+        try {
+          for (const [path, status, rest] of [["/", "200", "Connection: close\r\n\r\n"], ["/upgrade", "101", handshake]]) {
+            const text = await new Promise((resolve, reject) => {
+              let text = "";
+              const socket = net.connect(server.port, "127.0.0.1", () =>
+                socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\n${rest}`));
+              socket.on("data", (data) => {
+                text += data;
+                if (text.includes("\r\n\r\n")) socket.destroy();
+              }).on("close", () => resolve(text)).on("error", reject);
+            });
+            const values = (name) => [...text.matchAll(new RegExp(`^${name}: (.*)\r$`, "gim"))].map((match) => match[1]);
+            const got = JSON.stringify([text.split(" ")[1], values("set-cookie"), values("x-t")]);
+            if (got !== JSON.stringify([status, ["a=1", "b=2"], ["1, 2"]])) throw Error(`${path}: ${got}`);
+          }
+        } finally {
+          await server.shutdown();
+        }
+    "#);
+}
