@@ -50,6 +50,29 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
         same('01 Jan 2026 10:xx:00 GMT', NaN);
         same('01 Jan 2026 10:00:xx GMT', NaN);
         same('01 Jan 2026 10:00 GMT', ten);
+        // The whole offset is read, with minutes or without.
+        same('01 Jan 2026 10:00:00 +02:xx', NaN);
+        same('01 Jan 2026 10:00:00 +02', ten - 2 * hour);
+        same('01 Jan 2026 10:00:00 -530', ten + 5.5 * hour);
+        same('01 Jan 2026 10:00:00 +2', ten - 2 * hour);
+        same('01 Jan 2026 10:00:00 +05:30', ten - 5.5 * hour);
+        same('01 Jan 2026 10:00:00 GMT-6', ten + 6 * hour);
+        same('01 Jan 2026 10:00:00 UTC+02:00', ten - 2 * hour);
+        same('01 Jan 2026 UTC +0200', ten - 12 * hour);
+        same('01 Jan 2026 10:00:00 GMT;', ten);
+        same('"Thu, 01 Jan 2026 10:00:00 GMT"', ten);
+        same('Thursday - January 1, 2026 0:30 AM', ten - 9.5 * hour);
+        same('Jan 1, 2026 0:30 PM', ten + 2.5 * hour);
+        // Refused, where the 5 was lost before and the 10 taken for the day.
+        same('Jan-05 2026 10 GMT', NaN);
+        for (const text of [
+            '01 Jan 2026 10:00:00 +', '01 Jan 2026 10:00:00 +0x', '01 Jan 2026 10:00:00 +02:60',
+            '01 Jan 2026 10:00:00 +24', '01 Jan 2026 10:00:00 +00200', '01 Jan 2026 10:00:00 +1\u20ac',
+            '2026-01-01 10:00+1\u20ac', '01 Jan 2026 10:00:00 GMT+0100x',
+            // A zone that isn't known and a number that is left over aren't ignored either.
+            '01 Jan 2026 10:00:00 CET', '01 Jan 2026 10:00 11:00', '01 Jan 2026 10 00 00 GMT',
+            '01 Jan 2026 10:00:00,012 GMT', '02 Jan +0100', '01 Jan 2026 +0100',
+        ]) same(text, NaN);
         same('Thu, 01 Jan 2026 10:00:00 GMT', ten);
         same('Thu, 01 Jan 2026 10:00:00 +0200', ten - 2 * hour);
         same('Thu, 01 Jan 2026 10:00:00 -0530', ten + 5.5 * hour);

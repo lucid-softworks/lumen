@@ -259,7 +259,7 @@ fn parse_rfc(s: &str) -> f64 {
     let (mut year, mut month, mut day): (Option<i64>, Option<i64>, Option<i64>) =
         (None, None, None);
     let (mut hh, mut mm, mut ss) = (0i64, 0i64, 0i64);
-    let mut offset: i64 = 0; // minutes east of UTC
+    let mut offset: Option<i64> = None; // minutes east of UTC
     let mut got_time = false;
     // A comment in parentheses can name a zone, as in "GMT-0600 (CST)", but does not set it.
     let mut depth = 0usize;
@@ -282,11 +282,19 @@ fn parse_rfc(s: &str) -> f64 {
         .collect();
     for tok in text.split(|c: char| c.is_whitespace() || c == ',') {
         let tok = tok.trim();
-        if tok.is_empty() {
+        let numbered = day.is_some() || year.is_some() || got_time;
+        // A sign alone before the numbers only separates, as in "Monday - January 5, 2026".
+        if tok.is_empty() || !numbered && matches!(tok, "-" | "+") {
             continue;
         }
         let low = tok.to_lowercase();
+        // Quotes or the end of a sentence can touch a word, as in "10:00:00 GMT;".
+        let low = low.trim_matches(['.', ';', '"', '\'']);
         if let Some(idx) = MONTHS.iter().position(|m| low.starts_with(m)) {
+            // A number joined to the month, as in "Jan-05", would be lost.
+            if low.contains(|c: char| c.is_ascii_digit()) {
+                return f64::NAN;
+            }
             month = Some(idx as i64);
         } else if tok.contains(':') && !got_time {
             let mut p = tok.split(':');
@@ -308,47 +316,75 @@ fn parse_rfc(s: &str) -> f64 {
             got_time = true;
         } else if let (Ok(n), true) = (
             tok.parse::<i64>(),
-            // A sign belongs to the year before the time, and to the zone after it.
-            !tok.starts_with(['+', '-']) || year.is_none() && !got_time,
+            // A "-" belongs to the year before the time, and to the zone after it. A "+" is always
+            // of the zone.
+            !tok.starts_with(['+', '-']) || tok.starts_with('-') && year.is_none() && !got_time,
         ) {
             // A year of two digits is one of 1950 to 2049.
             let full = match n {
-                _ if tok.len() > 2 || tok.starts_with(['+', '-']) => n,
+                _ if tok.len() > 2 || tok.starts_with('-') => n,
                 0..50 => n + 2000,
                 _ => n + 1900,
             };
-            if tok.len() >= 4 || tok.starts_with(['+', '-']) || n > 31 {
-                year = Some(full);
-            } else if day.is_none() {
+            let is_year = tok.len() >= 4 || tok.starts_with('-') || n > 31;
+            if day.is_none() && !is_year {
                 day = Some(n);
-            } else if year.is_none() {
-                year = Some(full);
+            } else if year.replace(full).is_some() {
+                return f64::NAN; // One number too many.
             }
-        } else if (low == "am" || low == "pm") && got_time && (1..=12).contains(&hh) {
+        } else if (low == "am" || low == "pm") && got_time && (0..=12).contains(&hh) {
             hh = hh % 12 + if low == "pm" { 12 } else { 0 };
-        } else if let Some(hours) = us_zone(&low) {
-            offset = hours * 60;
-        } else if low.starts_with("gmt") || low.starts_with('+') || low.starts_with('-') {
-            let rest = low.trim_start_matches("gmt");
-            let sign = rest.chars().next();
-            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() >= 4 {
-                let oh: i64 = digits[..2].parse().unwrap_or(0);
-                let om: i64 = digits[2..4].parse().unwrap_or(0);
-                if digits.len() > 4 || oh > 23 || om > 59 {
-                    return f64::NAN;
-                }
-                let mag = oh * 60 + om;
-                offset = if sign == Some('-') { -mag } else { mag };
+        } else if let Some(hours) = us_zone(low) {
+            offset = Some(hours * 60);
+        } else if let Some(rest) = zone_offset(low) {
+            // An offset without a name comes after the time or after the name of UTC.
+            if !got_time && offset != Some(0) && rest.len() == low.len() {
+                return f64::NAN;
             }
+            let Some(minutes) = zone_minutes(rest) else {
+                return f64::NAN;
+            };
+            offset = Some(minutes);
+        } else if low.contains(|c: char| c.is_ascii_digit() || numbered && c >= 'A') {
+            // A number that wasn't read, or a word after the numbers, which can be a zone that isn't
+            // known here. As in V8, every character from 'A' on is one of a word.
+            return f64::NAN;
         }
     }
     match (year, month, day) {
         (Some(y), Some(mo), Some(d)) if d > 0 && is_time(hh, mm, ss, 0) => {
-            time_clip(parts_to_ms(y, mo, d, hh, mm, ss, 0) - (offset as f64) * 60000.0)
+            time_clip(parts_to_ms(y, mo, d, hh, mm, ss, 0) - (offset.unwrap_or(0) as f64) * 60000.0)
         }
         _ => f64::NAN,
     }
+}
+
+/// What follows the name of UTC in a zone, as the "-0600" of "GMT-0600". The name can be missing.
+fn zone_offset(word: &str) -> Option<&str> {
+    let named = ["gmt", "utc", "ut", "z"]
+        .iter()
+        .find_map(|name| word.strip_prefix(name));
+    let rest = named.unwrap_or(word);
+    (rest.starts_with(['+', '-']) || named.is_some() && rest.is_empty()).then_some(rest)
+}
+
+/// Minutes east of UTC of a numeric offset. "+2" and "+02" are hours; "+530", "+0530" and "+05:30"
+/// are hours and minutes.
+fn zone_minutes(offset: &str) -> Option<i64> {
+    let Some(digits) = offset.strip_prefix(['+', '-']) else {
+        return offset.is_empty().then_some(0);
+    };
+    let (hours, minutes) = match digits.split_once(':') {
+        Some(fields) => fields,
+        None if digits.len() <= 2 => (digits, "0"),
+        None => digits.split_at_checked(digits.len() - 2)?,
+    };
+    let field = |text: &str, limit: i64| -> Option<i64> {
+        let number = matches!(text.len(), 1 | 2) && text.bytes().all(|b| b.is_ascii_digit());
+        text.parse().ok().filter(|n| number && *n < limit)
+    };
+    let all = field(hours, 24)? * 60 + field(minutes, 60)?;
+    Some(if offset.starts_with('-') { -all } else { all })
 }
 
 /// Hours east of UTC of the zones that a date of this form may name (RFC 5322, 4.3).
@@ -471,7 +507,10 @@ fn parse_iso(s: &str) -> f64 {
                 if strict {
                     return f64::NAN;
                 }
-                z.split_at(2)
+                match z.split_at_checked(2) {
+                    Some(parts) => parts,
+                    None => return f64::NAN, // Four bytes, but not four digits.
+                }
             } else if z.len() == 2 {
                 if strict {
                     return f64::NAN;
