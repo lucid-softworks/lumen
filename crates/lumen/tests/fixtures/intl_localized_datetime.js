@@ -66,6 +66,25 @@ eq(dtf("pt-PT", ym("short", undefined, "2-digit")).format(t), "03/22", "numeric 
 eq(dtf("pt-PT", ym("short")).resolvedOptions().month, "2-digit", "resolved numeric month");
 eq(dtf("pt-PT", ym("short", "short")).resolvedOptions().month, "short", "era keeps named month");
 
+// ISO8601 does not use pt-PT's Gregorian numeric skeleton. Node 22.24.0
+// and 24.18.1 leave abbreviated ISO month text empty (ICU); 24.22.3
+// renders the abbreviated name. All three agree on the narrow name.
+for (const [month, year, text, parts] of [
+  ["short", "2-digit", "22 mar.", [["year","22"],["literal"," "],["month","mar."]]],
+  ["narrow", "numeric", "2022 M", [["year","2022"],["literal"," "],["month","M"]]],
+]) {
+  for (const [locale, options] of [
+    ["pt-PT", { calendar: "iso8601" }],
+    ["pt-PT-u-ca-iso8601", {}],
+  ]) {
+    const f = dtf(locale, { ...options, month, year });
+    eq(f.resolvedOptions().month, month, "ISO8601 resolved month " + month);
+    eq(f.format(t), text, "ISO8601 year-first named month " + month);
+    eq(describe(f), parts, "ISO8601 year-first month parts " + month);
+    eq(f.formatRange(t,t), text, "ISO8601 equal range " + month);
+  }
+}
+
 eq(describe(dtf("ca", { dateStyle: "long" })), [
   ["day","5"], ["literal"," "], ["month","de març"], ["literal"," del "], ["year","2022"]
 ], "Catalan date formatting context");

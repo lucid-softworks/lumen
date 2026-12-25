@@ -2081,9 +2081,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         o.borrow().props.get("__dtf_locale").map(|p| p.value()),
         o.borrow().props.get("__dtf_ca").map(|p| p.value()),
     ) {
-        (Some(Value::Str(tag)), Some(Value::Str(cal)))
-            if matches!(cal.as_str(), "gregory" | "iso8601") =>
-        {
+        (Some(Value::Str(tag)), Some(Value::Str(cal))) if cal.as_str() == "gregory" => {
             let field = |key| match o.borrow().props.get(key).map(|p| p.value()) {
                 Some(Value::Str(value)) => Some(value.to_string()),
                 _ => None,

@@ -333,6 +333,11 @@ pub(super) fn date_parts(
         // When Temporal trims a style's date fields, choose a matching
         // skeleton rather than reintroducing fields the receiver has no slot for.
     }
+    // European Portuguese's Gregorian short/narrow year-month skeleton is
+    // numeric. ISO8601 selects the year-first named month instead.
+    if date.iso && data.key == "pt-PT" && month_falls_back_to_numeric(data, fields) {
+        return render("y MMM", data, date, Some(fields));
+    }
     if let Some(pattern) = select_pattern(data, fields) {
         return render(pattern, data, date, Some(fields));
     }
