@@ -641,12 +641,17 @@
     if (typeof expected === "object") {
       if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
       if (expected instanceof Error) {
-        if (!Object.is(err.name, expected.name) || !Object.is(err.message, expected.message)) return false;
+        if (!matchErrorField(err.name, expected.name) || !matchErrorField(err.message, expected.message)) return false;
       }
-      for (const k of Object.keys(expected)) { if (!deepEq(err[k], expected[k], true)) return false; }
+      for (const k of Object.keys(expected)) { if (!matchErrorField(err[k], expected[k])) return false; }
       return true;
     }
     return false;
+  }
+  // A RegExp in a validation object also matches a string property it tests true against.
+  function matchErrorField(actual, expected) {
+    if (typeof actual === "string" && expected instanceof RegExp && expected.test(actual)) return true;
+    return deepEq(actual, expected, true);
   }
 
   function throws(fn, expected, message) {
