@@ -164,10 +164,9 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Whether a `class` keyword (about to be pushed) sits in statement position (a declaration —
-    /// so its body's closing `}` ends a statement and a following `/` starts a regex).
-    fn class_is_declaration(&self) -> bool {
-        match self.out.last().map(|t| &t.kind) {
+    /// A declaration ends at statement position, where a slash can start a regex.
+    fn declaration_position(&self, previous: Option<&Tok<'_>>) -> bool {
+        match previous {
             None => true,
             Some(Tok::Punct(p)) => match *p {
                 ";" | "{" => true,
@@ -181,21 +180,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Whether a `function` keyword (about to be pushed) sits in statement position (a declaration)
-    /// rather than expression position.
     fn function_is_declaration(&self) -> bool {
-        match self.out.last().map(|t| &t.kind) {
-            None => true,
-            Some(Tok::Punct(p)) => match *p {
-                ";" | "{" => true,
-                "}" => self.last_close_block,
-                _ => false,
-            },
-            Some(Tok::Keyword(k)) => {
-                matches!(*k, "else" | "do" | "try" | "finally" | "export" | "default")
+        let mut tokens = self.out.iter().rev();
+        let mut previous = tokens.next();
+        if matches!(previous.map(|t| &t.kind), Some(Tok::Ident("async"))) {
+            // A line break separates the identifier from a new declaration.
+            // Otherwise classify the entire async function from its prefix.
+            if self.nl_pending {
+                return true;
             }
-            _ => false,
+            previous = tokens.next();
         }
+        self.declaration_position(previous.map(|t| &t.kind))
     }
 
     fn push(&mut self, kind: Tok<'a>) {
@@ -205,7 +201,8 @@ impl<'a> Lexer<'a> {
                 self.pending_fn.push(is_expr);
             }
             Tok::Keyword(k) if *k == "class" => {
-                self.pending_class = Some(self.class_is_declaration());
+                self.pending_class =
+                    Some(self.declaration_position(self.out.last().map(|t| &t.kind)));
             }
             Tok::Punct("(") => {
                 let mut prev = self.out.iter().rev().map(|t| &t.kind);
