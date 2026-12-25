@@ -578,6 +578,17 @@
     seen = seen || new Map();
     if (seen.get(expected) === actual) return true;
     seen.set(expected, actual);
+    const actualIsError = actual instanceof Error;
+    const expectedIsError = expected instanceof Error;
+    if (actualIsError !== expectedIsError) return false;
+    if (actualIsError) {
+      if (!Object.is(actual.name, expected.name)) return false;
+      if (expected.message !== "" && !Object.is(actual.message, expected.message)) return false;
+      if (Object.prototype.hasOwnProperty.call(expected, "cause")) {
+        if (!Object.prototype.hasOwnProperty.call(actual, "cause")) return false;
+        if (!partialMatch(actual.cause, expected.cause, seen)) return false;
+      }
+    }
     for (const k of Object.keys(expected)) {
       if (!(k in actual)) return false;
       if (!partialMatch(actual[k], expected[k], seen)) return false;
@@ -628,6 +639,10 @@
     }
     if (expected instanceof RegExp) return expected.test(String(err && err.message !== undefined ? err.message : err));
     if (typeof expected === "object") {
+      if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
+      if (expected instanceof Error) {
+        if (!Object.is(err.name, expected.name) || !Object.is(err.message, expected.message)) return false;
+      }
       for (const k of Object.keys(expected)) { if (!deepEq(err[k], expected[k], true)) return false; }
       return true;
     }
