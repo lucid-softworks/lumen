@@ -178,18 +178,18 @@ pub(crate) fn bind_this(i: &mut Interp, target: Value, this_arg: Value) -> Value
     target
 }
 
-struct DigitOpts {
-    min_int: u32,
-    min_frac: u32,
-    max_frac: u32,
-    min_sig: Option<u32>,
-    max_sig: Option<u32>,
+pub(super) struct DigitOpts {
+    pub(super) min_int: u32,
+    pub(super) min_frac: u32,
+    pub(super) max_frac: u32,
+    pub(super) min_sig: Option<u32>,
+    pub(super) max_sig: Option<u32>,
     /// "significant" | "fraction" | "morePrecision" | "lessPrecision".
-    rounding_type: &'static str,
+    pub(super) rounding_type: &'static str,
 }
 
 /// The raw significant/fraction-digit options, read in spec order before the rounding options.
-struct RawDigits {
+pub(super) struct RawDigits {
     min_int: u32,
     mnfd: Option<u32>,
     mxfd: Option<u32>,
@@ -290,21 +290,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         .unwrap_or(2);
     let raw_digits = read_raw_digits(i, &options)?;
 
-    let rounding_increment = {
-        let v = ab(i.get_member(&options, "roundingIncrement"))?;
-        if matches!(v, Value::Undefined) {
-            1u32
-        } else {
-            let n = ab(i.to_number(&v))?;
-            let allowed = [
-                1u32, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000,
-            ];
-            if n.fract() != 0.0 || !allowed.contains(&(n as u32)) {
-                return Err(i.make_error("RangeError", "invalid roundingIncrement"));
-            }
-            n as u32
-        }
-    };
+    let rounding_increment = read_rounding_increment(i, &options)?;
     let rounding_mode = get_option(
         i,
         &options,
@@ -340,22 +326,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         cur_digits,
         rounding_increment,
     )?;
-    // A roundingIncrement other than 1 requires fraction-digit rounding (TypeError otherwise), and
-    // then maximumFractionDigits must equal minimumFractionDigits (RangeError otherwise).
-    if rounding_increment != 1 {
-        if digits.rounding_type != "fraction" {
-            return Err(i.make_error(
-                "TypeError",
-                "roundingIncrement is only supported with fractionDigits rounding",
-            ));
-        }
-        if digits.min_frac != digits.max_frac {
-            return Err(i.make_error(
-                "RangeError",
-                "maximumFractionDigits must equal minimumFractionDigits with roundingIncrement",
-            ));
-        }
-    }
+    check_rounding_increment(i, &digits, rounding_increment)?;
     let trailing_zero = get_option(
         i,
         &options,
@@ -456,7 +427,7 @@ fn currency_fraction_digits(code: &str) -> u32 {
 /// SetNumberFormatDigitOptions, phase 1: read the raw digit options (spec order: minInt, minFrac,
 /// maxFrac, minSig, maxSig). The rounding options are read by the caller afterwards; interpretation
 /// happens in `interpret_digits` once the rounding priority is known.
-fn read_raw_digits(i: &mut Interp, options: &Value) -> Result<RawDigits, Value> {
+pub(super) fn read_raw_digits(i: &mut Interp, options: &Value) -> Result<RawDigits, Value> {
     let min_int = read_range(i, options, "minimumIntegerDigits", 1, 21, 1)?;
     let mnfd = read_range_opt(i, options, "minimumFractionDigits", 0, 100)?;
     let mxfd = read_range_opt(i, options, "maximumFractionDigits", 0, 100)?;
@@ -471,9 +442,50 @@ fn read_raw_digits(i: &mut Interp, options: &Value) -> Result<RawDigits, Value> 
     })
 }
 
+/// The `roundingIncrement` option: one of the allowed increments, or 1 when absent.
+pub(super) fn read_rounding_increment(i: &mut Interp, options: &Value) -> Result<u32, Value> {
+    let v = ab(i.get_member(options, "roundingIncrement"))?;
+    if matches!(v, Value::Undefined) {
+        return Ok(1);
+    }
+    let n = ab(i.to_number(&v))?;
+    let allowed = [
+        1u32, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000,
+    ];
+    if n.fract() != 0.0 || !allowed.contains(&(n as u32)) {
+        return Err(i.make_error("RangeError", "invalid roundingIncrement"));
+    }
+    Ok(n as u32)
+}
+
+/// A roundingIncrement other than 1 requires fraction-digit rounding (TypeError otherwise), and then
+/// maximumFractionDigits must equal minimumFractionDigits (RangeError otherwise).
+pub(super) fn check_rounding_increment(
+    i: &mut Interp,
+    digits: &DigitOpts,
+    increment: u32,
+) -> Result<(), Value> {
+    if increment == 1 {
+        return Ok(());
+    }
+    if digits.rounding_type != "fraction" {
+        return Err(i.make_error(
+            "TypeError",
+            "roundingIncrement is only supported with fractionDigits rounding",
+        ));
+    }
+    if digits.min_frac != digits.max_frac {
+        return Err(i.make_error(
+            "RangeError",
+            "maximumFractionDigits must equal minimumFractionDigits with roundingIncrement",
+        ));
+    }
+    Ok(())
+}
+
 /// SetNumberFormatDigitOptions, phase 2: derive the effective digit bounds and rounding type from the
 /// raw options, the style/notation defaults, and the rounding priority.
-fn interpret_digits(
+pub(super) fn interpret_digits(
     i: &mut Interp,
     raw: &RawDigits,
     style: &str,
@@ -675,7 +687,7 @@ fn get_num(o: &Gc, k: &str) -> Option<u32> {
 }
 
 /// The digit string for |x| per digit options. The sign only steers the directed rounding modes.
-fn format_magnitude(x: &ExactDec, negative: bool, o: &Gc) -> String {
+pub(super) fn format_magnitude(x: &ExactDec, negative: bool, o: &Gc) -> String {
     let min_int = get_num(o, "__nf_minint").unwrap_or(1);
     let min_frac = get_num(o, "__nf_minfrac").unwrap_or(0);
     let max_frac = get_num(o, "__nf_maxfrac").unwrap_or(0);
@@ -995,7 +1007,7 @@ fn group_integer(int_part: &str, grouping: &Value, sep: &str, sizes: (usize, usi
 /// The integer and fraction digits of an unsigned decimal value. A BigInt or a plain decimal
 /// string input keeps all of its digits here instead of rounding through f64.
 #[derive(Clone)]
-struct ExactDec {
+pub(super) struct ExactDec {
     pub int: String,
     pub frac: String,
 }
@@ -1028,7 +1040,7 @@ impl ExactDec {
 
     /// The digits of a finite `|x|` as Number::toString prints them. Rounding is performed on this
     /// decimal expansion (not the binary f64) so `1.015` rounds like the source `1.015`.
-    fn from_f64(x: f64) -> ExactDec {
+    pub(super) fn from_f64(x: f64) -> ExactDec {
         let text = Interp::format_number(x.abs());
         let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
         let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
@@ -1598,13 +1610,13 @@ fn suffix_type_of(o: &Gc) -> String {
 
 /// An intl mathematical value: the nearest Number, plus the digits when the input was a BigInt or a
 /// decimal string.
-struct IntlNumber {
-    value: f64,
-    exact: Option<ExactDec>,
+pub(super) struct IntlNumber {
+    pub(super) value: f64,
+    pub(super) exact: Option<ExactDec>,
 }
 
 /// ToIntlMathematicalValue. Objects convert to a primitive once, so `valueOf` can return a BigInt.
-fn to_intl_number(i: &mut Interp, x: &Value) -> Result<IntlNumber, Value> {
+pub(super) fn to_intl_number(i: &mut Interp, x: &Value) -> Result<IntlNumber, Value> {
     let primitive = ab(i.to_primitive(x, Hint::Number))?;
     if let Value::BigInt(b) = &primitive {
         return Ok(IntlNumber {
