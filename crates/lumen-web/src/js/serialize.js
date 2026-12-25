@@ -29,9 +29,9 @@ const T_ARRAYBUFFER = 14;
 const T_TYPEDARRAY = 15;
 const T_DATAVIEW = 16;
 const T_ERROR = 17;
-const T_BOOLOBJ = 18;
-const T_NUMOBJ = 19;
-const T_STROBJ = 20;
+const T_BOXED = 18; // a wrapper object; its primitive follows
+const T_SPARSE_ARRAY = 19; // an array with holes or named properties
+const T_HOLE = 20; // in place of an array property that a getter removed
 
 // TypedArray kinds by constructor name — index is the wire byte.
 const TA_KINDS = [
@@ -133,20 +133,33 @@ function serializeForClone(value) {
       str(v.message);
       return str(v.stack ?? "");
     }
-    // Boxed primitives.
-    const tag = Object.prototype.toString.call(v);
-    if (tag === "[object Boolean]") { memory.set(v, ref); u8(T_BOOLOBJ); return u8(v.valueOf() ? 1 : 0); }
-    if (tag === "[object Number]") { memory.set(v, ref); u8(T_NUMOBJ); return f64(v.valueOf()); }
-    if (tag === "[object String]") { memory.set(v, ref); u8(T_STROBJ); return str(v.valueOf()); }
-
     if (Array.isArray(v)) {
       memory.set(v, ref);
-      u8(T_ARRAY);
-      u32(v.length);
-      // Own enumerable string keys beyond indices are cloned too (sparse arrays keep holes as
-      // undefined, matching structuredClone's behavior here).
-      for (let i = 0; i < v.length; i++) write(v[i]);
+      const keys = sparseKeys(v);
+      const n = v.length;
+      u8(keys ? T_SPARSE_ARRAY : T_ARRAY);
+      u32(n);
+      if (keys) {
+        u32(keys.length);
+        for (const k of keys) {
+          str(k);
+          if (Object.hasOwn(v, k)) write(v[k]);
+          else u8(T_HOLE);
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          const item = v[i];
+          if (item !== undefined || i in v) write(item);
+          else u8(T_HOLE);
+        }
+      }
       return;
+    }
+    const primitive = unboxPrimitive(v);
+    if (primitive !== undefined) {
+      memory.set(v, ref);
+      u8(T_BOXED);
+      return write(primitive); // throws for a Symbol
     }
     // Plain object (its own enumerable string-keyed properties).
     memory.set(v, ref);
@@ -241,14 +254,22 @@ function deserializeClone(buf) {
         memory.push(e);
         return e;
       }
-      case T_BOOLOBJ: { const o = new Boolean(u8() === 1); memory.push(o); return o; }
-      case T_NUMOBJ: { const o = new Number(f64()); memory.push(o); return o; }
-      case T_STROBJ: { const o = new String(str()); memory.push(o); return o; }
+      case T_BOXED: { const o = Object(read()); memory.push(o); return o; }
       case T_ARRAY: {
-        const a = [];
-        memory.push(a);
         const len = u32();
-        for (let i = 0; i < len; i++) a[i] = read();
+        const a = new Array(len);
+        memory.push(a);
+        for (let i = 0; i < len; i++) if (buf[pos] === T_HOLE) pos++; else a[i] = read();
+        return a;
+      }
+      case T_SPARSE_ARRAY: {
+        const a = new Array(u32());
+        memory.push(a);
+        const n = u32();
+        for (let i = 0; i < n; i++) {
+          const k = str();
+          if (buf[pos] === T_HOLE) pos++; else setArrayProperty(a, k, read());
+        }
         return a;
       }
       case T_OBJECT: {
