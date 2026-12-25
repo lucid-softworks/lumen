@@ -1,0 +1,223 @@
+use lumen_runtime::Runtime;
+
+fn run(source: &str) {
+    Runtime::new()
+        .eval_module(source, "headers_set_cookie.mjs")
+        .unwrap();
+}
+
+#[test]
+fn headers_keep_each_set_cookie_value() {
+    run(r#"
+        const equal = (actual, expected, label) => {
+          [actual, expected] = [JSON.stringify(actual), JSON.stringify(expected)];
+          if (actual !== expected) throw Error(`${label}: ${actual} is not ${expected}`);
+        };
+        const dated = "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT";
+        const pairs = [["Set-Cookie", dated], ["x", "1"], ["set-cookie", "b=2"], ["X", "2"]];
+        const cookies = [dated, "b=2"];
+
+        const headers = new Headers(pairs);
+        equal([...headers], [["set-cookie", dated], ["set-cookie", "b=2"], ["x", "1, 2"]], "entries");
+        equal([...headers.keys()], ["set-cookie", "set-cookie", "x"], "keys");
+        equal([...headers.values()], [dated, "b=2", "1, 2"], "values");
+        const seen = [];
+        headers.forEach((value, name) => seen.push([name, value]));
+        equal(seen, [...headers], "forEach");
+        equal(headers.get("SET-COOKIE"), `${dated}, b=2`, "get");
+        equal(headers.getSetCookie(), cookies, "getSetCookie");
+        headers.getSetCookie().push("changed");
+        equal(headers.getSetCookie(), cookies, "getSetCookie copy");
+
+        const copy = new Headers(headers);
+        copy.append("set-cookie", "c=3");
+        equal([headers.getSetCookie().length, copy.getSetCookie().length], [2, 3], "independent copy");
+        copy.set("Set-Cookie", "d=4");
+        equal([copy.getSetCookie(), copy.get("set-cookie")], [["d=4"], "d=4"], "set");
+        copy.append("set-cookie", "e=5");
+        equal(copy.getSetCookie(), ["d=4", "e=5"], "append after set");
+        copy.delete("set-cookie");
+        equal([copy.has("set-cookie"), copy.getSetCookie(), [...copy]], [false, [], [["x", "1, 2"]]], "delete");
+
+        equal(new Headers({ "set-cookie": "a=1, b=2" }).getSetCookie(), ["a=1, b=2"], "record");
+        equal(new Headers({ "set-cookie": "a", "Set-Cookie": "b" }).getSetCookie(), ["a", "b"], "record names");
+        equal([...new Headers([["set-cookie2", "a"], ["set-cookie2", "b"]])], [["set-cookie2", "a, b"]], "set-cookie2");
+
+        const request = new Request("http://localhost/", { headers: pairs });
+        const response = new Response("body", { headers: pairs });
+        for (const owner of [request, new Request(request), request.clone(),
+                             response, response.clone(), Response.json({}, { headers: pairs })]) {
+          equal(owner.headers.getSetCookie(), cookies, owner.constructor.name);
+        }
+    "#);
+}
+
+#[test]
+fn http_messages_keep_each_set_cookie_field() {
+    run(r#"
+        import http from "node:http";
+        const equal = (actual, expected, label) => {
+          [actual, expected] = [JSON.stringify(actual), JSON.stringify(expected)];
+          if (actual !== expected) throw Error(`${label}: ${actual} is not ${expected}`);
+        };
+        const fields = (raw) => raw.filter((_, i) => i % 2 && raw[i - 1].toLowerCase() === "set-cookie");
+        const get = (options) => new Promise((resolve, reject) => {
+          http.get(options, (message) => message.resume().on("end", () => resolve(message))).on("error", reject);
+        });
+        let seen;
+        const server = http.createServer((request, response) => {
+          seen = [request.headers["set-cookie"], fields(request.rawHeaders)];
+          response.setHeader("Vary", ["a", "b"]);
+          if (request.url !== "/none") response.appendHeader("Set-Cookie", "a=1");
+          if (request.url === "/two") response.appendHeader("Set-Cookie", "b=2");
+          response.end("body");
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        // An open server keeps the runtime alive, which would turn a failure into a hang.
+        try {
+          const { port } = server.address();
+          for (const [path, cookies] of [["/none", undefined], ["/one", ["a=1"]], ["/two", ["a=1", "b=2"]]]) {
+            const headers = cookies ? { "Set-Cookie": cookies, "X-After": "1" } : {};
+            const message = await get({ host: "127.0.0.1", port, path, headers });
+            equal(message.headers["set-cookie"], cookies, `${path} response`);
+            equal(fields(message.rawHeaders), cookies ?? [], `${path} raw response`);
+            equal(message.headers.vary, "a, b", `${path} vary`);
+            equal(seen, [cookies, cookies ?? []], `${path} request`);
+            const response = await fetch(`http://127.0.0.1:${port}${path}`);
+            await response.text();
+            equal(response.headers.getSetCookie(), cookies ?? [], `${path} fetch`);
+          }
+        } finally {
+          server.close();
+        }
+    "#);
+}
+
+#[test]
+fn write_head_list_keeps_repeated_set_cookie() {
+    run(r#"
+        import http from "node:http";
+        import net from "node:net";
+        const lists = {
+          "/plain": [undefined, ["Set-Cookie", "a=1", "set-cookie", "b=2"], "a=1|b=2"],
+          "/replace": ["old=1", ["Set-Cookie", "a=1", "Set-Cookie", "b=2"], "a=1|b=2"],
+          "/arrays": [undefined, ["Set-Cookie", ["a=1", "b=2"], "Set-Cookie", "c=3"], "a=1|b=2|c=3"],
+          "/empty": ["old=1", [], "old=1"],
+        };
+        const server = http.createServer((request, response) => {
+          const [earlier, list] = lists[request.url];
+          if (earlier) response.setHeader("Set-Cookie", earlier);
+          response.writeHead(200, list);
+          response.end();
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        // An open server keeps the runtime alive, which would turn a failure into a hang.
+        try {
+          for (const [path, [, , expected]] of Object.entries(lists)) {
+            const text = await new Promise((resolve, reject) => {
+              let text = "";
+              const socket = net.connect(server.address().port, "127.0.0.1", () =>
+                socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+              socket.on("data", (data) => (text += data)).on("close", () => resolve(text)).on("error", reject);
+            });
+            const cookies = [...text.matchAll(/^set-cookie: (.*)\r$/gim)].map((match) => match[1]);
+            if (cookies.join("|") !== expected) throw Error(`${path}: ${JSON.stringify(text)}`);
+          }
+        } finally {
+          server.close();
+        }
+    "#);
+}
+
+// Answers each connection with `reply(request text)` and records the set-cookie lines it was sent.
+const RAW_SERVER: &str = r#"
+        import http from "node:http";
+        import net from "node:net";
+        const sent = [];
+        const listen = async (reply) => {
+          const server = net.createServer((socket) => socket.once("data", (data) => {
+            sent.push(...(data.toString().match(/^set-cookie: .*$/gim) ?? []).map((line) => line.trim().toLowerCase()));
+            socket.end(reply(data.toString()));
+          }));
+          await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+          return server;
+        };
+"#;
+
+#[test]
+fn upgrade_replies_keep_repeated_headers() {
+    let body = r#"
+        const server = await listen((request) => `HTTP/1.1 ${request.includes("/yes") ? "101 Switching Protocols" : "401 Unauthorized"}\r\n` +
+          "Connection: Upgrade\r\nUpgrade: test\r\nSet-Cookie: a=1\r\nX-T: 1\r\nset-cookie: b=2\r\nx-t: 2\r\nConstructor: c\r\n" +
+          "Location: /a\r\nLocation: /b\r\nContent-Length: 0\r\ncontent-length: 0\r\n\r\n");
+        try {
+          for (const [path, expected] of [["/yes", "upgrade"], ["/no", "response"]]) {
+            const [event, message] = await new Promise((resolve, reject) => {
+              http.get({ host: "127.0.0.1", port: server.address().port, path, headers: { Connection: "Upgrade", Upgrade: "test" } })
+                .on("upgrade", (message, socket) => { socket.destroy(); resolve(["upgrade", message]); })
+                .on("response", (message) => message.resume().on("end", () => resolve(["response", message])))
+                .on("error", reject);
+            });
+            const { "set-cookie": cookies, "x-t": repeated, constructor, location, "content-length": length } = message.headers;
+            const got = JSON.stringify([event, cookies, repeated, constructor, location, length]);
+            if (got !== JSON.stringify([expected, ["a=1", "b=2"], "1, 2", "c", "/a", "0"])) throw Error(`${path}: ${got}`);
+          }
+        } finally {
+          server.close();
+        }
+    "#;
+    run(&format!("{RAW_SERVER}{body}"));
+}
+
+#[test]
+fn requests_send_set_cookie_like_node() {
+    let body = r#"
+        const server = await listen((request) => request.startsWith("GET /hop ")
+          ? "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+          : "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        const check = (label, ...expected) => {
+          const got = sent.splice(0);
+          if (got.join("|") !== expected.join("|")) throw Error(`${label}: ${JSON.stringify(got)}`);
+        };
+        try {
+          const { port } = server.address();
+          const headers = [["set-cookie", "a=1"], ["Set-Cookie", "b=2"]];
+          // fetch() joins the values on one line. The http client gives each one its own line.
+          await (await fetch(`http://127.0.0.1:${port}/`, { headers })).text();
+          check("fetch", "set-cookie: a=1, b=2");
+          await (await fetch(`http://127.0.0.1:${port}/hop`, { headers })).text();
+          check("fetch redirect", "set-cookie: a=1, b=2", "set-cookie: a=1, b=2");
+          await new Promise((resolve, reject) => {
+            http.get({ host: "127.0.0.1", port, headers: { "Set-Cookie": ["a=1", "b=2"] } },
+              (message) => message.resume().on("end", resolve)).on("error", reject);
+          });
+          check("http.get", "set-cookie: a=1", "set-cookie: b=2");
+        } finally {
+          server.close();
+        }
+    "#;
+    run(&format!("{RAW_SERVER}{body}"));
+}
+
+#[test]
+fn write_head_list_sends_one_value_for_other_repeats() {
+    run(r#"
+        import http from "node:http";
+        const server = http.createServer((request, response) => {
+          response.writeHead(201, ["Location", "/a", "location", "/b", "Content-Length", "4", "Content-Length", "4"]);
+          response.end("body");
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        // An open server keeps the runtime alive, which would turn a failure into a hang.
+        try {
+          const message = await new Promise((resolve, reject) => {
+            http.get({ host: "127.0.0.1", port: server.address().port },
+              (message) => message.resume().on("end", () => resolve(message))).on("error", reject);
+          });
+          const { location, "content-length": length } = message.headers;
+          if (location !== "/b" || length !== "4") throw Error(`${location} ${length}`);
+        } finally {
+          server.close();
+        }
+    "#);
+}

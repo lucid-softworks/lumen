@@ -40,10 +40,18 @@ function normalizeHeaderValue(value) {
   return value;
 }
 
+// Only set-cookie keeps `cookies`, one item per append. A cookie date contains a comma, so the joined
+// value cannot be split again.
+function headerField(name, value) {
+  const field = { name, value };
+  if (name === "set-cookie") field.cookies = [value];
+  return field;
+}
+
 class Headers {
   constructor(init) {
     uncloneableObjects.add(this);
-    this._map = new Map(); // lower-name -> { name, value }
+    this._map = new Map(); // lower-name -> { name, value }, plus cookies for set-cookie
     if (init === undefined) return;
     for (const entry of headerEntries(init)) {
       if (entry.length !== 2) throw new TypeError("Headers: init pair needs two items");
@@ -54,7 +62,12 @@ class Headers {
     const key = normalizeHeaderName(name);
     value = normalizeHeaderValue(value);
     const existing = this._map.get(key);
-    this._map.set(key, { name: key, value: existing ? `${existing.value}, ${value}` : value });
+    if (!existing) {
+      this._map.set(key, headerField(key, value));
+      return;
+    }
+    existing.value += `, ${value}`;
+    if (existing.cookies) existing.cookies.push(value);
   }
   delete(name) {
     this._map.delete(normalizeHeaderName(name));
@@ -63,12 +76,16 @@ class Headers {
     const hit = this._map.get(normalizeHeaderName(name));
     return hit ? hit.value : null;
   }
+  getSetCookie() {
+    const hit = this._map.get("set-cookie");
+    return hit ? [...hit.cookies] : [];
+  }
   has(name) {
     return this._map.has(normalizeHeaderName(name));
   }
   set(name, value) {
     const key = normalizeHeaderName(name);
-    this._map.set(key, { name: key, value: normalizeHeaderValue(value) });
+    this._map.set(key, headerField(key, normalizeHeaderValue(value)));
   }
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
@@ -76,7 +93,11 @@ class Headers {
   *entries() {
     // Sorted by name, per spec.
     const keys = [...this._map.keys()].sort();
-    for (const k of keys) yield [k, this._map.get(k).value];
+    for (const k of keys) {
+      const { value, cookies } = this._map.get(k);
+      if (!cookies) yield [k, value];
+      else for (const cookie of cookies) yield [k, cookie];
+    }
   }
   *keys() {
     for (const [k] of this) yield k;
@@ -639,7 +660,9 @@ function fetch(input, init = {}) {
     // Set transport defaults on fetch's private Request, not the caller's Headers.
     if (!request.headers.has("accept-language")) request.headers.set("accept-language", "*");
     request.headers.set("sec-fetch-mode", request[kRequestMode]);
-    let headerPairs = request.headers._pairs();
+    // One pair per name. Node's fetch() also sends its set-cookie values on one line.
+    const fields = request.headers._map;
+    let headerPairs = [...fields.keys()].sort().map((name) => [name, fields.get(name).value]);
     const names = init?.[Symbol.for("lumen.http.headerNames")];
     if (names) {
       // Node preserves insertion order and spelling. Keep values from the
@@ -650,7 +673,9 @@ function fetch(input, init = {}) {
         const name = String(original);
         const key = normalizeHeaderName(name);
         if (remaining.has(key)) {
-          headerPairs.push([name, remaining.get(key)]);
+          // Node's http client sends each cookie on its own line.
+          const values = fields.get(key).cookies || [remaining.get(key)];
+          for (const value of values) headerPairs.push([name, value]);
           remaining.delete(key);
         }
       }

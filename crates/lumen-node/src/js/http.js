@@ -47,6 +47,19 @@ class IncomingMessage extends Readable {
   destroy(err) { this.aborted = true; return super.destroy(err); }
 }
 
+// Node keeps the first value of these when a message repeats them.
+const SINGLE_HEADERS = new Set([
+  "age", "authorization", "content-length", "content-type", "etag", "expires", "from", "host",
+  "if-modified-since", "if-unmodified-since", "last-modified", "location", "max-forwards",
+  "proxy-authorization", "referer", "retry-after", "server", "user-agent",
+]);
+// It gives set-cookie as an array and joins repeats of any other name.
+function addIncomingHeader(headers, name, value) {
+  if (name === "set-cookie") (headers[name] ??= []).push(value);
+  else if (!Object.hasOwn(headers, name)) headers[name] = value;
+  else if (!SINGLE_HEADERS.has(name)) headers[name] += (name === "cookie" ? "; " : ", ") + value;
+}
+
 class ServerResponse extends Writable {
   constructor(req) {
     super();
@@ -109,7 +122,15 @@ class ServerResponse extends Writable {
     }
     if (headers) {
       if (Array.isArray(headers)) {
-        for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+        // The list replaces earlier values, but keeps each set-cookie in it. The last value wins for
+        // other repeats: the response joins them on one line, which would break a Location.
+        let cookieListed = false;
+        for (let i = 0; i < headers.length; i += 2) {
+          const isCookie = String(headers[i]).toLowerCase() === "set-cookie";
+          if (isCookie && cookieListed) this.appendHeader(headers[i], headers[i + 1]);
+          else this.setHeader(headers[i], headers[i + 1]);
+          cookieListed ||= isCookie;
+        }
       } else {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
@@ -230,9 +251,10 @@ class Server extends __builtins.get("net").Server {
     const names = [...headers.keys()].sort();
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
-      const value = headers.get(name).value;
-      req.headers[name] = value;
-      req.rawHeaders.push(name, value);
+      const { value, cookies } = headers.get(name);
+      req.headers[name] = cookies || value;
+      if (cookies) for (const cookie of cookies) req.rawHeaders.push(name, cookie);
+      else req.rawHeaders.push(name, value);
     }
 
     if (info.takeUpgrade && this.listenerCount("upgrade") &&
@@ -501,7 +523,7 @@ class ClientRequest extends OutgoingMessage {
         if (colon < 1) return fail(new Error("Invalid HTTP header"));
         const name = line.slice(0, colon), value = line.slice(colon + 1).trim();
         res.rawHeaders.push(name, value);
-        res.headers[name.toLowerCase()] = value;
+        addIncomingHeader(res.headers, name.toLowerCase(), value);
       }
       this._clearTimer();
       socket.removeListener("data", receive);
@@ -593,7 +615,7 @@ class ClientRequest extends OutgoingMessage {
     res.url = url;
     res.method = this.method;
     for (const [k, v] of fetchRes.headers) {
-      res.headers[k] = res.headers[k] !== undefined ? res.headers[k] + ", " + v : v;
+      addIncomingHeader(res.headers, k, v);
       res.rawHeaders.push(k, v);
     }
     this.res = res;
