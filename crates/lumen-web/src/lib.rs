@@ -424,8 +424,8 @@ fn op_gunzip(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
 
 // ---- fetch ----
 
-/// `(method, url, headerPairs, bodyOrUndefined, resolve, reject)`: one HTTP request on the
-/// threadpool, settled through the TaskRegistry like every async op.
+/// `(method, url, headerPairs, bodyOrUndefined, resolve, reject, address, proxy, bypass, redirect)`:
+/// run the HTTP exchange on the threadpool and settle it through the TaskRegistry.
 fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let method = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
@@ -447,6 +447,16 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
                 .map_err(|_| ctx.make_error("TypeError", "Invalid connection address"))?,
         ),
         _ => None,
+    };
+    let redirect = match args.get(9) {
+        Some(Value::Str(mode)) => match mode.as_str() {
+            "follow" => http::RedirectMode::Follow,
+            "manual" => http::RedirectMode::Manual,
+            "error" => http::RedirectMode::Error,
+            _ => return Err(ctx.make_error("TypeError", "invalid request redirect mode")),
+        },
+        None | Some(Value::Undefined) => http::RedirectMode::Follow,
+        _ => return Err(ctx.make_error("TypeError", "invalid request redirect mode")),
     };
     let body = match args.get(3) {
         None | Some(Value::Undefined) | Some(Value::Null) => None,
@@ -478,6 +488,7 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
             body.as_deref(),
             address,
             proxy,
+            redirect,
         ))
     });
     Ok(Value::Undefined)
@@ -561,6 +572,12 @@ fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     let response = match result {
         Ok(r) => r,
         Err(http::FetchError::Other(message)) => return Err(ctx.make_error("TypeError", message)),
+        Err(http::FetchError::UnexpectedRedirect) => {
+            let cause = ctx.make_error("Error", "unexpected redirect");
+            let error = ctx.make_error("TypeError", "fetch failed");
+            let _ = ctx.set_member(&error, "cause", cause);
+            return Err(error);
+        }
         Err(http::FetchError::Refused(message)) => {
             let cause = ctx.make_error("Error", message);
             let _ = ctx.set_member(&cause, "code", Value::str("ECONNREFUSED"));
@@ -574,6 +591,7 @@ fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     let _ = ctx.set_member(&obj, "status", Value::Num(response.status as f64));
     let _ = ctx.set_member(&obj, "statusText", Value::from_string(response.status_text));
     let _ = ctx.set_member(&obj, "url", Value::from_string(response.url));
+    let _ = ctx.set_member(&obj, "redirected", Value::Bool(response.redirected));
     let pairs: Vec<Value> = response
         .headers
         .into_iter()
