@@ -63,6 +63,11 @@ const encOf = (options) => (typeof options === "string" ? options : options && o
 // throw: ignoring it would create the file with the default, wider permissions.
 function parseMode(mode) {
   if (mode === undefined || mode === null) return undefined;
+  return parseRequiredMode(mode);
+}
+
+// chmod has no default mode, so a missing one throws too.
+function parseRequiredMode(mode) {
   if (typeof mode === "string") {
     if (!/^[0-7]+$/.test(mode)) {
       throw Object.assign(
@@ -191,6 +196,14 @@ function flagToMode(flags) {
   }
 }
 
+// Resolve the options at call time. A callback may only receive errors from the operation
+// itself, not argument validation errors, and the caller can mutate its options afterwards.
+function mkdirArgs(path, options) {
+  const isMode = typeof options === "number" || typeof options === "string";
+  const mode = parseMode(isMode ? options : options?.mode);
+  return [toPath(path), !!options?.recursive, mode];
+}
+
 function validateReadFileBuffer(buffer) {
   if (buffer !== undefined && typeof buffer !== "function" && !ArrayBuffer.isView(buffer)) {
     throw Object.assign(new TypeError("options.buffer must be a view or allocator function"), {
@@ -310,13 +323,10 @@ const nodeFs = {
     try { return __fs_native.existsSync(toPath(path)); } catch { return false; }
   },
   mkdirSync(path, options) {
-    // The second argument can be the mode itself.
-    const isMode = typeof options === "number" || typeof options === "string";
-    const mode = parseMode(isMode ? options : options?.mode);
-    return __node.mkdir(toPath(path), !!(options && options.recursive), mode);
+    return __node.mkdir(...mkdirArgs(path, options));
   },
   rmdirSync(path, options) {
-    __node.rm(toPath(path), !!(options && options.recursive), false);
+    __node.rm(toPath(path), !!(options && options.recursive), false, true);
   },
   rmSync(path, options) {
     __node.rm(toPath(path), !!(options && options.recursive), !!(options && options.force));
@@ -361,7 +371,7 @@ const nodeFs = {
     __node.access(toPath(path));
   },
   chmodSync(path, mode) {
-    __node.chmod(toPath(path), Number(mode) || 0);
+    __node.chmod(toPath(path), parseRequiredMode(mode));
   },
   utimesSync(path, atime, mtime) {
     __node.utimes(toPath(path), toUnixSeconds(atime), toUnixSeconds(mtime));
@@ -409,7 +419,7 @@ const nodeFs = {
   },
   fsyncSync(fd) { __fs_native.fsyncSync(fd); },
   fdatasyncSync(fd) { __fs_native.fdatasyncSync(fd); },
-  fchmodSync(fd, mode) { __fs_native.fchmodSync(fd, Number(mode) || 0); },
+  fchmodSync(fd, mode) { __fs_native.fchmodSync(fd, parseRequiredMode(mode)); },
   futimesSync(fd, atime, mtime) {
     __fs_native.futimesSync(fd, toUnixSeconds(atime), toUnixSeconds(mtime));
   },
@@ -478,7 +488,7 @@ const nodeFs = {
   chownSync(path, uid, gid) { __node.chown(toPath(path), Number(uid), Number(gid)); },
   lchownSync(path, uid, gid) { __node.lchown(toPath(path), Number(uid), Number(gid)); },
   fchownSync(fd, uid, gid) { __fs_native.fchownSync(fd, Number(uid), Number(gid)); },
-  lchmodSync(path, mode) { __node.lchmod(toPath(path), Number(mode) || 0); },
+  lchmodSync(path, mode) { __node.lchmod(toPath(path), parseRequiredMode(mode)); },
 };
 nodeFs.realpathSync.native = nodeFs.realpathSync;
 
@@ -542,7 +552,11 @@ nodeFs.readFile = function (...args) {
 };
 nodeFs.writeFile = callbackify(nodeFs.writeFileSync);
 nodeFs.appendFile = callbackify(nodeFs.appendFileSync);
-nodeFs.mkdir = callbackify(nodeFs.mkdirSync);
+const mkdirCallback = callbackify(__node.mkdir);
+nodeFs.mkdir = function (path, options, cb) {
+  if (typeof options === "function") { cb = options; options = undefined; }
+  return mkdirCallback(...mkdirArgs(path, options), cb);
+};
 nodeFs.rmdir = callbackify(nodeFs.rmdirSync);
 nodeFs.rm = callbackify(nodeFs.rmSync);
 nodeFs.readdir = callbackify(nodeFs.readdirSync);

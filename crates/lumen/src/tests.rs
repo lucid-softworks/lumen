@@ -242,6 +242,19 @@ fn shared_field_creation_rechecks_displaced_prototypes() {
 }
 
 #[test]
+fn jit_constructor_after_large_function_body() {
+    // Keep the constructor beyond a 16-bit bytecode index, with a nonzero
+    // argument count and a result that depends on the preceding statements.
+    let script = format!(
+        "function Pair(a,b){{this.sum=a+b;}}
+         function build(n){{ {} return new Pair(n, 7); }}
+         build(1).sum",
+        "n += 1;".repeat(33_000)
+    );
+    assert_eq!(run_jit(&script), "33008");
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(
@@ -978,22 +991,29 @@ fn gc_reclaims_cycles_in_a_loop_without_calls() {
     for tier in [
         crate::bytecode::Tier::Interp,
         crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
     ] {
-        let mut e = Engine::new();
-        e.set_tier(tier);
-        e.set_tier_threshold(0);
-        match e
-            .eval(
-                "function f() { for (let i = 0; i < 300000; i++) { const o = {}; o.self = o; } } f(); 'done'",
-                false,
-            )
-            .expect("parse")
-        {
-            Completion::Value(v) => assert_eq!(v, "done"),
-            Completion::Throw { name, message } => panic!("{tier:?}: threw {name}: {message}"),
+        for body in [
+            "const o = {}; o.self = o;",
+            "const a = []; a[0] = a;",
+            "const f = () => 0; f.self = f;",
+            "const { ...r } = source; r.self = r;",
+        ] {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(0);
+            let source = format!(
+                "function f(source) {{ for (let i = 0; i < 300000; i++) {{ {body} }} }} f({{}}); 'done'"
+            );
+            match e.eval(&source, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "done"),
+                Completion::Throw { name, message } => {
+                    panic!("{tier:?} {body}: threw {name}: {message}")
+                }
+            }
+            let live = crate::value::live_objects();
+            assert!(live < 250_000, "{tier:?} {body}: {live} objects are live");
         }
-        let live = crate::value::live_objects();
-        assert!(live < 250_000, "{tier:?}: {live} objects are live");
     }
 }
 
@@ -17033,6 +17053,24 @@ fn small_area_conformance_fixes() {
         run("var got; Object.defineProperty(Number.prototype, 'p', { set(v) { got = typeof this + ':' + v; } });
              (5).p = 7; got"),
         "object:7" // sloppy-mode receiver boxing; the setter itself ran with the primitive base
+    );
+}
+
+#[test]
+fn regex_after_async_function_declaration() {
+    assert_eq!(run("async function f() {} /ok/.source"), "ok");
+    assert_eq!(
+        run("async function f() {} function g() {} /^en/i.test('English')"),
+        "true"
+    );
+    assert_eq!(
+        run("function f() {} async function* g() {}/ok/.source"),
+        "ok"
+    );
+    assert_eq!(run("const n = async function() {} / 2; String(n)"), "NaN");
+    assert_eq!(
+        run("let async = 1; async\nfunction f() {} /ok/.source"),
+        "ok"
     );
 }
 

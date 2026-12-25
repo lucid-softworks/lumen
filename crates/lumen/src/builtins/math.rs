@@ -170,17 +170,34 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "hypot", 2, |i, _t, a| {
         // Coerce every argument (in order), then: any infinite operand yields +Infinity (even
         // alongside a NaN), otherwise any NaN yields NaN, otherwise the Euclidean norm.
-        let mut sum = 0.0;
+        // Accumulate normalized squares. A power-of-two scale keeps changes of units
+        // exact for normal values, including when rescaling the compensation.
+        let mut scale = f64::MIN_POSITIVE;
+        let mut sum = 0.0_f64;
+        let mut error = 0.0;
         let mut any_inf = false;
         let mut any_nan = false;
         for v in a {
-            let n = ab(i.to_number(v))?;
+            let n = ab(i.to_number(v))?.abs();
             if n.is_infinite() {
                 any_inf = true;
             } else if n.is_nan() {
                 any_nan = true;
-            } else {
-                sum += n * n;
+            } else if n != 0.0 {
+                if n >= 2.0 * scale {
+                    // Clear the fraction bits to get the power of two at or below n.
+                    let next_scale = f64::from_bits(n.to_bits() & (0x7ff << 52));
+                    let shift = scale / next_scale;
+                    sum = sum * shift * shift;
+                    error = error * shift * shift;
+                    scale = next_scale;
+                }
+                let ratio = n / scale;
+                // Kahan summation carries each addition's rounding error to the next.
+                let term = ratio * ratio - error;
+                let next = sum + term;
+                error = (next - sum) - term;
+                sum = next;
             }
         }
         Ok(Value::Num(if any_inf {
@@ -188,7 +205,7 @@ pub(super) fn install_math(it: &mut Interp) {
         } else if any_nan {
             f64::NAN
         } else {
-            sum.sqrt()
+            scale * sum.sqrt()
         }))
     });
     it.def_method(&math, "imul", 2, nf_math_imul);

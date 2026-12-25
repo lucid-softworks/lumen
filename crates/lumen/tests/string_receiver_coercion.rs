@@ -89,6 +89,30 @@ fn string_methods_allow_the_receiver_to_change_during_conversion() {
     }
 }
 
+#[test]
+fn repeat_truncates_count_before_range_check() {
+    let source = r#"
+        function checkRepeat() {
+            if ('ab'.repeat(-0.5) !== '') throw new Error('negative fraction');
+            if ('ab'.repeat('2.9') !== 'abab') throw new Error('positive fraction');
+            if ('ab'.repeat(NaN) !== '') throw new Error('NaN');
+            for (const count of [-1, -1.5, Infinity, -Infinity]) {
+                try { 'ab'.repeat(count); }
+                catch (error) {
+                    if (error instanceof RangeError) continue;
+                    throw error;
+                }
+                throw new Error('expected RangeError for ' + count);
+            }
+        }
+        checkRepeat();
+        'passed'
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        check(source, tier);
+    }
+}
+
 fn check(source: &str, tier: Tier) {
     let mut engine = Engine::new();
     engine.set_tier(tier);

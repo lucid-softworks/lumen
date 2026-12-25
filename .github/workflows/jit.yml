@@ -44,10 +44,9 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
           - lucid-macos-arm64
-          - lucid-macos-x64
           - windows-latest
           - windows-11-arm
-    # The ARM64 and x64 pools provision a disposable macOS VM per job.
+    # The ARM64 pool provisions a disposable macOS VM per job.
     runs-on: ${{ matrix.os }}
     env:
       # x64 benefits from faster runtime helpers; ARM tests are already quick,
@@ -66,6 +65,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Cache Rust compilations
+        id: rust-cache
         if: matrix.os != 'windows-11-arm'
         uses: ./.github/actions/rust-cache
         with:
@@ -83,3 +83,11 @@ jobs:
           done
       - name: Compile and run tests
         run: cargo test -p lumen
+      - name: Save Rust compilations
+        if: steps.rust-cache.outputs.save-key != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.KACHE_CACHE_DIR }}
+          key: ${{ steps.rust-cache.outputs.save-key }}
