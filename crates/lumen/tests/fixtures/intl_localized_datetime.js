@@ -1,0 +1,146 @@
+// Oracle values checked against Node 22.24.0 (ICU 78.3, CLDR 48).
+function eq(actual, expected, context) {
+  const left = JSON.stringify(actual);
+  const right = JSON.stringify(expected);
+  if (left !== right) throw Error(context + ": got " + left + ", expected " + right);
+}
+const t = Date.UTC(2022, 2, 5, 15, 4);
+const date = new Date(t);
+const dtf = (locale, opts) => new Intl.DateTimeFormat(locale, { timeZone: "UTC", ...opts });
+const describe = (f, options = t) => f.formatToParts(options).map(p => [p.type, p.value]);
+const ym = (month, era, year = "numeric") => ({ month, year, era });
+
+const languages = [
+  // Locale, localized default, [short, medium, long, full], month name
+  ["ka", "5.3.2022", ["05.03.22", "5 მარ. 2022", "5 მარტი, 2022", "შაბათი, 05 მარტი, 2022"], "მარტი"],
+  ["uz", "05/03/2022", ["05/03/22", "5-mar, 2022", "5-mart, 2022", "shanba, 5-mart, 2022"], "Mart"],
+  ["uz-Cyrl", "05/03/2022", ["05/03/22", "5 мар, 2022", "5 март, 2022", "шанба, 05 март, 2022"], "март"],
+  ["am", "5/3/2022", ["05/03/2022", "5 ማርች 2022", "5 ማርች 2022", "ቅዳሜ 5 ማርች 2022"], "ማርች"],
+  ["sq", "5.3.2022", ["5.3.22", "5 mar 2022", "5 mars 2022", "e shtunë, 5 mars 2022"], "mars"],
+  ["ca", "5/3/2022", ["5/3/22", "5 de març 2022", "5 de març del 2022", "dissabte, 5 de març del 2022"], "març"],
+];
+
+for (const [locale, fallback, styles, standalone] of languages) {
+  eq(dtf(locale).resolvedOptions().locale, locale, locale + " resolved locale");
+  eq(dtf(["qaa", locale]).resolvedOptions().locale, locale, locale + " requested fallback");
+  eq(Intl.DateTimeFormat.supportedLocalesOf(["qaa", locale], { localeMatcher: "lookup" }),
+    [locale], locale + " supported locale");
+  eq(Intl.NumberFormat.supportedLocalesOf([locale]), [], locale + " is only newly supported for dates");
+  eq(dtf(locale).format(t), fallback, locale + " numeric default");
+  eq(date.toLocaleDateString(locale, { timeZone: "UTC" }), fallback, locale + " date method");
+  eq(dtf(locale, { month: "long" }).format(t), standalone, locale + " stand-alone month");
+  for (const [i, style] of ["short", "medium", "long", "full"].entries()) {
+    const f = dtf(locale, { dateStyle: style });
+    eq(f.format(t), styles[i], locale + " dateStyle " + style);
+    eq(f.formatToParts(t).map(p => p.value).join(""), styles[i], locale + " date style parts " + style);
+    eq(f.formatRange(t,t), styles[i], locale + " equal range " + style);
+  }
+}
+
+const namedYearCases = [
+  ["ka", "long", undefined, "მარტი, 2022"], ["ka", "short", undefined, "მარ. 2022"],
+  ["uz", "long", undefined, "mart, 2022"], ["uz", "short", "short", "mar, milodiy 2022"],
+  ["uz-Cyrl", "long", undefined, "март, 2022"],
+  ["am", "long", undefined, "ማርች 2022"], ["am", "narrow", "long", "ማ 2022 ዓመተ ምሕረት"],
+  ["sq", "long", undefined, "mars 2022"], ["sq", "short", "short", "mar 2022 mb.K."],
+  ["ca", "long", undefined, "març del 2022"], ["ca", "narrow", undefined, "MÇ del 2022"],
+  ["es", "long", undefined, "marzo de 2022"], ["es", "short", undefined, "mar 2022"],
+  ["es-MX", "long", "short", "marzo de 2022 d.C."],
+  ["pt", "long", undefined, "março de 2022"], ["pt-BR", "short", undefined, "mar. de 2022"],
+  ["pt-PT", "short", undefined, "03/2022"], ["pt-PT", "narrow", undefined, "03/2022"],
+  ["pt-PT", "short", "short", "mar. de 2022 d.C."],
+  ["ru", "long", undefined, "март 2022 г."], ["ru", "short", undefined, "март 2022 г."],
+  ["ku", "long", undefined, "adara 2022an"], ["ku", "short", undefined, "adr, 2022"],
+  ["ku", "short", "short", "PM adr 2022"], ["ku", "long", "long", "Piştî Mîladê adar 2022"],
+  ["ckb", "long", undefined, "٢٠٢٢ ئازار"], ["ckb", "short", undefined, "ئازاری ٢٠٢٢"],
+  ["ckb", "short", "short", "زایینی ٢٠٢٢ ئازار"], ["ckb", "narrow", undefined, "ئی ٢٠٢٢"],
+];
+
+for (const [locale, month, era, expected] of namedYearCases) {
+  const f = dtf(locale, ym(month, era));
+  eq(f.format(t), expected, locale + " " + month + " " + era);
+  eq(f.formatRange(t, t), expected, locale + " equal range " + month + " " + era);
+}
+
+eq(dtf("pt-PT", ym("short", undefined, "2-digit")).format(t), "03/22", "numeric month and short year");
+eq(dtf("pt-PT", ym("short")).resolvedOptions().month, "2-digit", "resolved numeric month");
+eq(dtf("pt-PT", ym("short", "short")).resolvedOptions().month, "short", "era keeps named month");
+
+eq(describe(dtf("ca", { dateStyle: "long" })), [
+  ["day","5"], ["literal"," "], ["month","de març"], ["literal"," del "], ["year","2022"]
+], "Catalan date formatting context");
+const april = Date.UTC(2022, 3, 5);
+eq(describe(dtf("ca", { dateStyle: "long" }), april), [
+  ["day","5"], ["literal"," "], ["month","d’abril"], ["literal"," del "], ["year","2022"]
+], "Catalan preposition elision");
+eq(describe(dtf("ca", ym("long")), april), [
+  ["month","abril"], ["literal"," del "], ["year","2022"]
+], "Catalan month/year stand-alone context");
+eq(describe(dtf("ru", ym("short"))), [
+  ["month","март"], ["literal"," "], ["year","2022"], ["literal","\u202fг."]
+], "Russian stand-alone month, year and narrow no-break space");
+eq(describe(dtf("ku", ym("long"))), [
+  ["month","adar"], ["literal","a "], ["year","2022"], ["literal","an"]
+], "Kurdish affixes as literals");
+eq(describe(dtf("ckb", ym("short"))), [
+  ["month","ئازار"], ["literal","ی "], ["year","٢٠٢٢"]
+], "Central Kurdish year digits and morphology");
+eq(describe(dtf("pt-PT", ym("short"))), [
+  ["month","03"], ["literal","/"], ["year","2022"]
+], "Portuguese numeric skeleton type");
+
+const earlier = new Date(0);
+earlier.setUTCFullYear(-42, 2, 5);
+eq(dtf("ca", ym("long", "short")).format(earlier), "març del 43 aC", "Catalan prior era");
+eq(dtf("ku", ym("short", "short")).format(earlier), "BM adr 43", "Kurdish prior era");
+eq(dtf("ckb-u-nu-latn", ym("long")).format(t), "2022 ئازار", "numbering system override");
+
+const ckbRange = dtf("ckb", ym("long"));
+const end = Date.UTC(2023, 2, 5);
+eq(ckbRange.formatRange(t, end), "٢٠٢٢ ئازار\u2009–\u2009٢٠٢٣ ئازار", "distinct Kurdish range digits");
+eq(ckbRange.formatRangeToParts(t, end).map(p => [p.type, p.value, p.source]), [
+  ["year","٢٠٢٢","startRange"], ["literal"," ","startRange"], ["month","ئازار","startRange"],
+  ["literal","\u2009–\u2009","shared"],
+  ["year","٢٠٢٣","endRange"], ["literal"," ","endRange"], ["month","ئازار","endRange"]
+], "distinct Kurdish range parts");
+eq(ckbRange.formatRangeToParts(t, t).map(p => p.source), ["shared","shared","shared"], "equal range sources");
+
+const components = [
+  ["ka", { weekday: "long", month: "long" }, "მარტი შაბათი"],
+  ["ka", { weekday: "long", month: "long", day: "numeric", year: "numeric" }, "შაბათი, 5 მარტი, 2022"],
+  ["uz", { weekday: "short", day: "numeric" }, "5, Shan"],
+  ["uz-Cyrl", { weekday: "long", month: "long", day: "numeric", year: "numeric" }, "шанба, 5 март, 2022"],
+  ["am", { month: "long", day: "numeric", year: "numeric" }, "5 ማርች 2022"],
+  ["am", { month: "long", day: "numeric", year: "numeric", weekday: "long" }, "ቅዳሜ 5 ማርች 2022"],
+  ["sq", { weekday: "short", day: "numeric" }, "sht, 5"],
+  ["ca", { weekday: "narrow", month: "long", day: "numeric", year: "numeric" }, "ds., 5 de març del 2022"],
+  ["ca", { year: "numeric", day: "numeric" }, "2022 (dia: 5)"],
+];
+for (const [locale, options, expected] of components) {
+  eq(dtf(locale, options).format(t), expected, locale + " components " + JSON.stringify(options));
+}
+
+for (const [locale, short, long] of [
+  ["ka", "05.03.22, 15:04", "5 მარტი, 2022, 15:04"],
+  ["uz", "05/03/22, 15:04", "5-mart, 2022, 15:04"],
+  ["uz-Cyrl", "05/03/22 15:04", "5 март, 2022 15:04"],
+  ["am", "05/03/2022 3:04 ከሰዓት", "5 ማርች 2022 3:04 ከሰዓት"],
+  ["sq", "5.3.22, 3:04 m.d.", "5 mars 2022 në 3:04 m.d."],
+  ["ca", "5/3/22 15:04", "5 de març del 2022, a les 15:04"],
+]) {
+  eq(dtf(locale, { dateStyle: "short", timeStyle: "short" }).format(t), short, locale + " short date and time");
+  eq(dtf(locale, { dateStyle: "long", timeStyle: "short" }).format(t), long, locale + " long date and time");
+}
+eq(dtf("am", { hour: "numeric", minute: "numeric" }).format(t), "ከሰዓት 3:04", "Amharic period precedes clock in explicit components");
+eq(dtf("ca", { timeStyle: "short", hour12: true }).format(t), "3:04 p. m.", "Catalan localized hourly period");
+eq(describe(dtf("ca", { timeStyle: "short", hour12: true })), [
+  ["hour","3"], ["literal",":"], ["minute","04"], ["literal","\u202f"], ["dayPeriod","p.\u202fm."]
+], "Catalan parts retain original no-break spaces");
+eq(dtf("am", { hour: "numeric", minute: "numeric", hour12: false }).format(t), "15:04", "Amharic hour-cycle override");
+eq(dtf("sq", { timeStyle: "short" }).resolvedOptions().hourCycle, "h12", "Albanian hour-cycle default");
+
+const dst = dtf("ca", { dateStyle: "long", timeStyle: "short", timeZone: "America/New_York" });
+eq(dst.format(Date.UTC(2024,2,10,6,59)), "10 de març del 2024, a les 1:59", "localized wall time before DST");
+eq(dst.format(Date.UTC(2024,2,10,7,0)), "10 de març del 2024, a les 3:00", "localized wall time after DST");
+eq(dtf("ka-u-nu-arab", { dateStyle: "full" }).format(t), "შაბათი, ٠٥ მარტი, ٢٠٢٢", "script-independent numbering");
+"passed";
