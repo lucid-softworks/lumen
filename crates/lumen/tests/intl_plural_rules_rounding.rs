@@ -151,6 +151,19 @@ fn plural_rules_round_before_selecting() {
         check('en', { notation: 'scientific', maximumFractionDigits: 0 }, 1.2, 'one');
         check('en', { notation: 'scientific' }, 1000, 'other');
 
+        // trailingZeroDisplay is read before the digit options are validated together, so its getter's
+        // error wins. With an ordinary value the combination is refused.
+        const invalid = [
+            [{ roundingIncrement: 5, maximumSignificantDigits: 2 }, 'TypeError'],
+            [{ roundingIncrement: 5, minimumFractionDigits: 0, maximumFractionDigits: 1 }, 'RangeError'],
+            [{ minimumFractionDigits: 5, maximumFractionDigits: 2 }, 'RangeError'],
+        ];
+        for (const [options, error] of invalid) {
+            const thrower = { ...options, get trailingZeroDisplay() { throw new Error('read'); } };
+            check('en', thrower, 1, 'ERR:Error');
+            check('en', { ...options, trailingZeroDisplay: 'auto' }, 1, 'ERR:' + error);
+        }
+
         failures.join('\n') || 'passed'
     "#;
 

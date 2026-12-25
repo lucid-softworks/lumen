@@ -34,6 +34,19 @@ fn number_format_round_priority_after_carry_and_rounding_increment() {
         check(1, { roundingIncrement: 5000.5, minimumFractionDigits: 0, maximumFractionDigits: 0 }, 'ERR:RangeError');
         check(1, { roundingIncrement: 0.5, minimumFractionDigits: 0, maximumFractionDigits: 0 }, 'ERR:RangeError');
 
+        // trailingZeroDisplay is read before the digit options are validated together, so its getter's
+        // error wins. With an ordinary value the combination is refused.
+        const invalid = [
+            [{ roundingIncrement: 5, maximumSignificantDigits: 2 }, 'TypeError'],
+            [{ roundingIncrement: 5, minimumFractionDigits: 0, maximumFractionDigits: 1 }, 'RangeError'],
+            [{ minimumFractionDigits: 5, maximumFractionDigits: 2 }, 'RangeError'],
+        ];
+        for (const [options, error] of invalid) {
+            const thrower = { ...options, get trailingZeroDisplay() { throw new Error('read'); } };
+            check(1, thrower, 'ERR:Error');
+            check(1, { ...options, trailingZeroDisplay: 'auto' }, 'ERR:' + error);
+        }
+
         failures.join('\n') || 'passed'
     "#;
 

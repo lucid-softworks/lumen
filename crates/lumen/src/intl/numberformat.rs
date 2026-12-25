@@ -317,6 +317,15 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         Some("auto"),
     )?
     .unwrap();
+    // Every digit option is read before they are validated together.
+    let trailing_zero = get_option(
+        i,
+        &options,
+        "trailingZeroDisplay",
+        &["auto", "stripIfInteger"],
+        Some("auto"),
+    )?
+    .unwrap();
     let digits = interpret_digits(
         i,
         &raw_digits,
@@ -327,14 +336,6 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
         rounding_increment,
     )?;
     check_rounding_increment(i, &digits, rounding_increment)?;
-    let trailing_zero = get_option(
-        i,
-        &options,
-        "trailingZeroDisplay",
-        &["auto", "stripIfInteger"],
-        Some("auto"),
-    )?
-    .unwrap();
 
     let compact_display = get_option(
         i,

@@ -88,6 +88,15 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         Some("auto"),
     )?
     .unwrap();
+    // Every digit option is read before they are validated together.
+    let trailing_zero = get_option(
+        i,
+        &options,
+        "trailingZeroDisplay",
+        &["auto", "stripIfInteger"],
+        Some("auto"),
+    )?
+    .unwrap();
     // The digit bounds and rounding type, derived as NumberFormat derives them (SetNumberFormatDigitOptions).
     // Compact uses the standard defaults in resolvedOptions; its select stays unrounded.
     let digit_notation = if notation == "compact" {
@@ -105,14 +114,6 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         rounding_increment,
     )?;
     check_rounding_increment(i, &digits, rounding_increment)?;
-    let trailing_zero = get_option(
-        i,
-        &options,
-        "trailingZeroDisplay",
-        &["auto", "stripIfInteger"],
-        Some("auto"),
-    )?
-    .unwrap();
     let resolved = resolve_locale(i, &requested, &[]);
     let resolved_lang = resolved
         .locale
