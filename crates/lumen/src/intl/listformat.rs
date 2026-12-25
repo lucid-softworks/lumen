@@ -16,7 +16,8 @@ fn list_language(lang: &str) -> bool {
 }
 
 /// The language whose patterns a locale uses: Chinese splits by script (or by region when no
-/// script is given), and European Portuguese has its own unit lists.
+/// script is given), European Portuguese has its own unit lists, and most English regions
+/// inherit from `en-001`.
 fn pattern_language(locale: &str) -> &str {
     let mut subtags = locale.split('-').take_while(|p| p.len() > 1);
     let lang = subtags.next().unwrap_or("en");
@@ -29,6 +30,8 @@ fn pattern_language(locale: &str) -> &str {
             "zh-Hant"
         }
         "pt" if rest.contains(&"PT") => "pt-PT",
+        "en" if rest.contains(&"IN") => "en-IN",
+        "en" if rest.iter().any(|p| data::is_world_english_region(p)) => "en-001",
         _ => lang,
     }
 }
