@@ -1215,10 +1215,7 @@ fn assemble_with_unit_pattern(
     let locale = get_str(o, "__nf_locale");
     let mut lparts = locale.split('-');
     let lang = lparts.next().unwrap_or("en");
-    let region = lparts
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-        .unwrap_or("");
-    let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
+    let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, symbol_region(&locale));
     // Grouping is suppressed in scientific/engineering notation.
     let grouped = if exponent.is_some() || !finite {
         int_part.clone()
@@ -1797,6 +1794,21 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
     v
 }
 
+/// The region whose number symbols apply. A script subtag (es-Latn-MX) makes CLDR fall back to the
+/// language, so the region is ignored there.
+fn symbol_region(locale: &str) -> &str {
+    let subtags = || locale.split('-').skip(1).take_while(|p| p.len() != 1);
+    if subtags().any(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic())) {
+        return "";
+    }
+    subtags()
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or("")
+}
+
 fn number_symbols(
     o: &Gc,
     lang: &str,
@@ -1812,12 +1824,8 @@ fn number_symbols(
 /// The (decimal, group) separator chars for a formatter's locale.
 fn loc_seps(o: &Gc) -> (char, char) {
     let loc = get_str(o, "__nf_locale");
-    let mut lp = loc.split('-');
-    let lang = lp.next().unwrap_or("en");
-    let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-        .unwrap_or("");
-    let (dec, grp, _) = number_symbols(o, lang, region);
+    let lang = loc.split('-').next().unwrap_or("en");
+    let (dec, grp, _) = number_symbols(o, lang, symbol_region(&loc));
     (
         dec.chars().next().unwrap_or('.'),
         grp.chars().next().unwrap_or(','),
