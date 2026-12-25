@@ -23,6 +23,13 @@ fn assert_matches_collection_objects_once_in_any_order() {
             );
             assert.notDeepStrictEqual(new Set([1]), new Set(["1"]));
             assert.deepStrictEqual(new Map([[NaN, key()]]), new Map([[NaN, key()]]));
+            const tag = Symbol("tag");
+            assert.notDeepStrictEqual(new Set([{ [tag]: 1 }]), new Set([{ [tag]: 2 }]));
+            assert.notDeepStrictEqual(new Map([[{ [tag]: 1 }, 0]]), new Map([[{}, 0]]));
+            const hidden = Object.defineProperty(key(), tag, { value: 1 });
+            assert.deepStrictEqual(new Set([hidden]), new Set([key()]));
+            assert.notDeepStrictEqual(new Set([new Number(1)]), new Set([new Number(2)]));
+            assert.notDeepStrictEqual(new Set([new ArrayBuffer(1)]), new Set([new ArrayBuffer(2)]));
             const a = new Set(), b = new Set();
             a.add({ parent: a });
             b.add({ parent: b });

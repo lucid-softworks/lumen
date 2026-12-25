@@ -533,6 +533,13 @@
     throw new AssertionError({ message: typeof message === "string" ? message : "Failed", operator: "fail" });
   };
 
+  const { isDeepStrictEqual: compareSlots } = __builtins.get("util");
+
+  function enumerableKeys(value, strict) {
+    if (!strict) return Object.keys(value);
+    return Reflect.ownKeys(value).filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
+  }
+
   function collectionEqual(a, b, isMap, strict, seen) {
     if (a.size !== b.size) return false;
     let remaining;
@@ -569,6 +576,11 @@
       return strict ? Object.is(a, b) : a == b;
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+    // These objects can have different internal values but no enumerable keys.
+    if (strict && (a instanceof Number || a instanceof String || a instanceof Boolean ||
+        a instanceof BigInt || a instanceof Symbol || a instanceof ArrayBuffer ||
+        (typeof SharedArrayBuffer !== "undefined" && a instanceof SharedArrayBuffer) ||
+        a instanceof DataView)) return compareSlots(a, b);
     if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
     if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
     seen = seen || new Map();
@@ -583,10 +595,10 @@
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
     }
-    const ka = Object.keys(a), kb = Object.keys(b);
+    const ka = enumerableKeys(a, strict), kb = enumerableKeys(b, strict);
     if (ka.length !== kb.length) return false;
     for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!Object.prototype.propertyIsEnumerable.call(b, k)) return false;
       if (!deepEq(a[k], b[k], strict, seen)) return false;
     }
     return true;
