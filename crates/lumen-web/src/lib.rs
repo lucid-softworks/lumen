@@ -312,6 +312,7 @@ fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     let port = u.port.map(|p| p.to_string()).unwrap_or_default();
     let href = u.href();
     let origin = u.origin();
+    let _ = ctx.set_member(&obj, "hasAuthority", Value::Bool(u.has_authority));
     for (k, v) in [
         ("scheme", u.scheme),
         ("username", u.username),

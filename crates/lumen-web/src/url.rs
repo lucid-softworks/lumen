@@ -10,6 +10,8 @@ pub(crate) struct Url {
     pub username: String,
     pub password: String,
     pub host: String,
+    // An empty host (e.g. git:///a) is not the same as no host (git:/a).
+    pub(super) has_authority: bool,
     pub port: Option<u16>,
     pub path: String,
     opaque_path: bool,
@@ -41,8 +43,7 @@ impl Url {
 
     pub fn href(&self) -> String {
         let mut out = format!("{}:", self.scheme);
-        // With no host, a path that starts with `//` would otherwise be read back as one.
-        if !self.host.is_empty() || self.scheme == "file" || self.path.starts_with("//") {
+        if self.has_authority {
             out.push_str("//");
             if !self.username.is_empty() || !self.password.is_empty() {
                 out.push_str(&self.username);
@@ -56,6 +57,9 @@ impl Url {
             if let Some(p) = self.port {
                 out.push_str(&format!(":{p}"));
             }
+        } else if self.path.starts_with("//") {
+            // Keep the first path segment from being read back as an authority.
+            out.push_str("/.");
         }
         out.push_str(&self.path);
         out.push_str(&self.query);
@@ -214,7 +218,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             None => (userinfo, ""),
         };
         let (host, port) = parse_hostport(hostport, &scheme)?;
-        if is_special(&scheme) && host.is_empty() && scheme != "file" {
+        if host.is_empty() && (!authority.is_empty() || (is_special(&scheme) && scheme != "file")) {
             return Err(format!("invalid URL '{input}': missing host"));
         }
         let path = if path.is_empty() && is_special(&scheme) {
@@ -226,6 +230,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             scheme,
             username: username.to_string(),
             password: password.to_string(),
+            has_authority: true,
             host,
             port,
             path,
@@ -238,7 +243,11 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
     } else {
         let (path, query, fragment) = split_query_fragment(rest);
         let opaque_path = !path.starts_with('/');
-        let mut path = path.to_owned();
+        let mut path = if opaque_path {
+            path.to_owned()
+        } else {
+            normalize_path(path)
+        };
         // In an opaque path, only the space immediately before '?' or '#' is escaped.
         if opaque_path && path.ends_with(' ') && (!query.is_empty() || !fragment.is_empty()) {
             path.pop();
@@ -249,6 +258,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             username: String::new(),
             password: String::new(),
             host: String::new(),
+            has_authority: false,
             port: None,
             path,
             opaque_path,
@@ -576,6 +586,25 @@ mod tests {
         assert!(parse("http://", None).is_err());
         assert!(parse("nobase", None).is_err());
         assert!(parse("http://bücher.de/", None).is_err(), "IDNA flagged");
+    }
+
+    #[test]
+    fn empty_authority_is_distinct_from_a_hostless_path() {
+        for (input, expected, path) in [
+            ("git://", "git://", ""),
+            ("git:///demo", "git:///demo", "/demo"),
+            ("git:/x/..//demo", "git:/.//demo", "//demo"),
+            ("git:////demo", "git:////demo", "//demo"),
+            ("git:x/../demo", "git:x/../demo", "x/../demo"),
+        ] {
+            let url = p(input);
+            assert_eq!(url.href(), expected);
+            assert_eq!(url.path, path);
+            assert_eq!(p(expected), url);
+        }
+        for input in ["git://@/", "git://user@/", "git://:/", "git://:123/"] {
+            assert!(parse(input, None).is_err(), "{input}");
+        }
     }
 
     #[test]
