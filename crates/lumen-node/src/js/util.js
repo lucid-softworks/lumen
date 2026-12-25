@@ -215,11 +215,14 @@ function formatValue(value, options, seen, depth) {
   }
 
   if (seen.has(value)) return "[Circular *1]";
-  if (options.depth !== null && depth > options.depth) return Array.isArray(value) ? "[Array]" : "[Object]";
+  const truncated = options.depth !== null && depth > options.depth;
+  const nullProto = Object.getPrototypeOf(value) === null;
+  if (truncated && !nullProto) return Array.isArray(value) ? "[Array]" : "[Object]";
   seen.add(value);
   try {
     const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);
     if (typedArray || Array.isArray(value)) {
+      if (truncated) return Array.isArray(value) ? "[Array]" : "[Object]";
       const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
       const items = formatEntries(value, limit, options, seen, depth + 1);
       for (const key of options.showHidden ? Reflect.ownKeys(value) : Object.keys(value)) {
@@ -232,25 +235,25 @@ function formatValue(value, options, seen, depth) {
     let mapSize;
     try { mapSize = mapSizeGetter.call(value); } catch {}
     if (mapSize !== undefined) {
+      if (truncated) return "[Object]";
       const items = [...mapEntries.call(value)].map(
         ([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`,
       );
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? `[Map(${mapSize}): null prototype]` : `Map(${mapSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
     let setSize;
     try { setSize = setSizeGetter.call(value); } catch {}
     if (setSize !== undefined) {
+      if (truncated) return "[Object]";
       const items = [...setValues.call(value)].map((v) => formatValue(v, options, seen, depth + 1));
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? `[Set(${setSize}): null prototype]` : `Set(${setSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
     if (__node.isArrayBuffer(value)) {
+      if (truncated) return "[Object]";
       const byteLength = abByteLengthGetter.call(value);
       const detached = abDetachedGetter.call(value);
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
       if (detached) return `${header} { (detached), [byteLength]: 0 }`;
       const bytes = new Uint8Array(value);
@@ -263,9 +266,13 @@ function formatValue(value, options, seen, depth) {
     if (symbols.length > 0) {
       keys = keys.concat(symbols.filter((key) => Object.prototype.propertyIsEnumerable.call(value, key)));
     }
-    const ctor = constructorName(value);
-    const prefix = ctor && ctor !== "Object" ? `${ctor} ` : "";
-    if (keys.length === 0) return prefix ? `${prefix}{}` : "{}";
+    // Keep the null-prototype marker even when the recursion depth is exhausted. Empty
+    // objects still print their braces; objects with visible properties print just the marker.
+    const marker = "[Object: null prototype]";
+    const ctor = nullProto ? undefined : constructorName(value);
+    const prefix = nullProto ? marker + " " : ctor && ctor !== "Object" ? `${ctor} ` : "";
+    if (keys.length === 0) return prefix + "{}";
+    if (truncated) return marker;
     const items = keys.map((k) => {
       const label = propertyLabel(value, k, options);
       return `${label}: ${formatProperty(value, k, options, seen, depth + 1)}`;
