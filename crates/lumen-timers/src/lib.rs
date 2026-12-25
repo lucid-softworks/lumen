@@ -595,14 +595,25 @@ fn op_set_ref(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     Ok(Value::Undefined)
 }
 
+/// Convert a JavaScript number to a timer ID only when it is an exact integer that
+/// round-trips through `u64`. Fractional values must not truncate onto a live timer,
+/// and values `>= 2^64` must not saturate onto `u64::MAX`.
+fn numeric_timer_id(id: f64) -> Option<u64> {
+    if !(id.is_finite() && id >= 0.0 && id.fract() == 0.0 && id < u64::MAX as f64) {
+        return None;
+    }
+    let converted = id as u64;
+    (converted as f64 == id).then_some(converted)
+}
+
 /// Shared by `clearTimeout`/`clearInterval` (per spec either clears either kind). Unknown or
 /// non-numeric ids are ignored.
 fn op_clear_timer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(v) = args.first() {
         let id = ctx.coerce_number(v)?;
-        if id.is_finite() && id >= 0.0 {
+        if let Some(id) = numeric_timer_id(id) {
             let timers = ctx.host_mut::<Timers>().expect("timers state installed");
-            timers.clear(id as u64);
+            timers.clear(id);
         }
     }
     Ok(Value::Undefined)
@@ -803,6 +814,18 @@ mod tests {
         assert_eq!(due[0].0.as_num_opt(), Some(3.0));
         assert!(!timers.has_pending());
         assert!(timers.next_deadline().is_some());
+    }
+
+    #[test]
+    fn numeric_timer_id_rejects_fractions_and_saturating_bounds() {
+        assert_eq!(numeric_timer_id(1.0), Some(1));
+        assert_eq!(numeric_timer_id(0.0), Some(0));
+        assert_eq!(numeric_timer_id(1.5), None);
+        assert_eq!(numeric_timer_id(-1.0), None);
+        assert_eq!(numeric_timer_id(f64::NAN), None);
+        assert_eq!(numeric_timer_id(f64::INFINITY), None);
+        assert_eq!(numeric_timer_id(u64::MAX as f64), None);
+        assert_eq!(numeric_timer_id(2f64.powi(64)), None);
     }
 
     #[test]

@@ -136,6 +136,88 @@ lifecycleChecks.push(
     { label: 'cancelled timeout', actual: timeoutEvents, expected: ['destroy'] },
 );
 
+let fractionalFired = false;
+const fractionalTimer = setTimeout(() => {
+    fractionalFired = true;
+}, 20);
+const fractionalEvents = watch(fractionalTimer);
+clearTimeout(Number(fractionalTimer) + 0.5);
+clearInterval(Number(fractionalTimer) + 0.5);
+clearTimeout(NaN);
+clearTimeout(Infinity);
+clearTimeout(-1);
+clearTimeout(0);
+clearTimeout(Number.MAX_SAFE_INTEGER);
+clearTimeout(2 ** 64);
+await new Promise(resolve => setTimeout(resolve, 40));
+assert.equal(
+    fractionalFired,
+    true,
+    `fractional cancellation left timer active: actual fired=${fractionalFired}, expected=true`,
+);
+lifecycleChecks.push({
+    label: 'fractional cancellation',
+    actual: fractionalEvents,
+    expected: ['before', 'after', 'destroy'],
+});
+
+let cancelledFired = false;
+const cancelledTimer = setTimeout(() => {
+    cancelledFired = true;
+    throw new Error('Timer should have been cancelled');
+}, 1000);
+const cancelledEvents = watch(cancelledTimer);
+clearTimeout(Number(cancelledTimer) + 0.5);
+await drainCallbacks();
+assert.equal(
+    cancelledFired,
+    false,
+    `fractional cancellation callback: actual fired=${cancelledFired}, expected=false`,
+);
+assert.deepEqual(
+    cancelledEvents,
+    [],
+    `fractional cancellation destroy: actual=${JSON.stringify(cancelledEvents)}, expected=[]`,
+);
+clearTimeout(Number(cancelledTimer));
+clearInterval(cancelledTimer);
+clearTimeout(Number(cancelledTimer));
+await drainCallbacks();
+assert.equal(
+    cancelledFired,
+    false,
+    `valid cancellation callback: actual fired=${cancelledFired}, expected=false`,
+);
+lifecycleChecks.push({
+    label: 'fractional then valid cancellation',
+    actual: cancelledEvents,
+    expected: ['destroy'],
+});
+
+let handleFired = false;
+const handleTimer = setTimeout(() => {
+    handleFired = true;
+}, 20);
+clearTimeout(handleTimer);
+await new Promise(resolve => setTimeout(resolve, 40));
+assert.equal(
+    handleFired,
+    false,
+    `Timeout handle cancellation: actual fired=${handleFired}, expected=false`,
+);
+
+let numericFired = false;
+const numericTimer = setTimeout(() => {
+    numericFired = true;
+}, 20);
+clearInterval(Number(numericTimer));
+await new Promise(resolve => setTimeout(resolve, 40));
+assert.equal(
+    numericFired,
+    false,
+    `numeric clearInterval cancellation: actual fired=${numericFired}, expected=false`,
+);
+
 // The embedder calls this after a subsequent runtime checkpoint. Node calls it at idle.
 // A fixed number of timer callbacks does not guarantee deferred destruction has run.
 globalThis.verifyTimerLifecycle = () => {
