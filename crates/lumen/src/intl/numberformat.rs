@@ -451,7 +451,7 @@ pub(super) fn read_rounding_increment(i: &mut Interp, options: &Value) -> Result
     // GetNumberOption(options, "roundingIncrement", 1, 5000, 1): NaN and out-of-range values throw
     // before the value is floored, so 1.5 reads as 1 and 5000.5 throws.
     let n = ab(i.to_number(&v))?;
-    if n.is_nan() || !(1.0..=5000.0).contains(&n) {
+    if !(1.0..=5000.0).contains(&n) {
         return Err(i.make_error("RangeError", "invalid roundingIncrement"));
     }
     let n = n.floor() as u32;
@@ -925,20 +925,6 @@ fn msd_exponent(x: &ExactDec) -> i32 {
     }
 }
 
-/// The base-10 exponent of the most-significant digit of an unsigned decimal string such as a rounded
-/// result (0 for zero), as `msd_exponent` reads an `ExactDec`.
-fn msd_exponent_of_digits(s: &str) -> i32 {
-    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
-    let int = int.trim_start_matches('0');
-    if !int.is_empty() {
-        int.len() as i32 - 1
-    } else if frac.bytes().all(|b| b == b'0') {
-        0
-    } else {
-        -(1 + frac.bytes().take_while(|&b| b == b'0').count() as i32)
-    }
-}
-
 /// PartitionNumberPattern's morePrecision/lessPrecision disambiguation: round `x` both ways and pick
 /// the significant-digit or fraction-digit result. The rounding magnitude uses the *maximum*
 /// settings (ToRawPrecision: `e - maxSig + 1`; ToRawFixed: `-maxFrac`).
@@ -958,7 +944,8 @@ fn round_priority(
     let f_result = round_fraction_dec(x, negative, min_frac, max_frac, increment.max(1), mode);
     // ToRawPrecision: the rounding magnitude uses the exponent after rounding, so 9.96 with two
     // significant digits (10) has e = 1, not the e = 0 of the unrounded value.
-    let s_mag = msd_exponent_of_digits(&s_result) - max_sig as i32 + 1;
+    let e = ExactDec::parse(&s_result).map_or(0, |rounded| msd_exponent(&rounded));
+    let s_mag = e - max_sig as i32 + 1;
     let f_mag = -(max_frac as i32);
     let fixed_is_more_precise = f_mag < s_mag;
     if (more && fixed_is_more_precise) || (!more && !fixed_is_more_precise) {
