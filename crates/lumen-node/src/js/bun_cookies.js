@@ -93,6 +93,10 @@
       if (input == null) return;
       if (typeof input === "string") {
         const fields = __node.cookieFields(input);
+        if (!input.includes("%")) {
+          for (let i = 0; i < fields.length; i += 2) this._values.set(fields[i], fields[i + 1]);
+          return;
+        }
         for (let i = 0; i < fields.length; i += 2) {
           const value = fields[i + 1];
           this._values.set(fields[i], value.includes("%") ? decode(value) : value);
