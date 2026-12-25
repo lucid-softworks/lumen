@@ -7,10 +7,11 @@ fn binary_reads_keep_bytes_and_respect_grants() {
     fs::write(root.join("data.bin"), [239, 187, 191, 0, 255]).unwrap();
     fs::write(root.join("check.mjs"), r#"
         const url = new URL('./data.bin', import.meta.url);
-        for (const bytes of [Deno.readFileSync(url), await Deno.readFile('data.bin')]) {
+        const [text, binary] = await Promise.all([Deno.readTextFile(url), Deno.readFile('data.bin')]);
+        for (const bytes of [Deno.readFileSync(url), binary]) {
             if (!(bytes instanceof Uint8Array) || bytes.join() !== '239,187,191,0,255') throw Error('binary');
         }
-        if (Deno.readTextFileSync('data.bin') !== '\0�' || await Deno.readTextFile(url) !== '\0�') throw Error('text');
+        if (Deno.readTextFileSync('data.bin') !== '\0�' || text !== '\0�') throw Error('text');
         for (const read of [Deno.readFileSync, Deno.readFile]) {
             try { await read('check.mjs'); throw Error('unexpected read'); }
             catch (e) { if (!(e instanceof Deno.errors.NotCapable)) throw e; }
