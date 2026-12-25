@@ -46,8 +46,12 @@ fn does_not_throw_rejects_invalid_expected() {
             invalid(caught(() => assert.doesNotThrow(raise, { message: "a" })), "an instance of Object");
             invalid(caught(() => assert.doesNotThrow(raise, 5)), "type number (5)");
             invalid(caught(() => assert.doesNotThrow(raise, 5n)), "type bigint (5n)");
-            invalid(await assert.doesNotReject(Promise.reject(thrown), new Error()).then(() => null, (e) => e),
-                "an instance of Error");
+            // A constructor property without a name, primitive or not, falls back to inspect.
+            invalid(caught(() => assert.doesNotThrow(raise, { constructor: 1 })), "[Object]");
+            invalid(caught(() => assert.doesNotThrow(raise, { constructor: { name: "" } })), "[Object]");
+            const rejected = (expected) => assert.doesNotReject(Promise.reject(thrown), expected).then(() => null, (e) => e);
+            invalid(await rejected(new Error()), "an instance of Error");
+            invalid(await rejected({ constructor: 1 }), "[Object]");
 
             // `expected` is only checked once something throws.
             assert.doesNotThrow(() => {}, new Error());

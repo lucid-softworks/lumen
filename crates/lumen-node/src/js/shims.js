@@ -645,7 +645,7 @@
     if (typeof expected === "function" || expected instanceof RegExp) return matchError(err, expected);
     const received = typeof expected === "bigint" ? `type bigint (${expected}n)`
       : typeof expected !== "object" ? `type ${typeof expected} (${String(expected)})`
-      : expected.constructor && "name" in expected.constructor ? `an instance of ${expected.constructor.name}`
+      : expected.constructor?.name ? `an instance of ${expected.constructor.name}`
       : __builtins.get("util").inspect(expected, { depth: -1 });
     const error = new TypeError(`The "expected" argument must be of type function or an instance of RegExp. Received ${received}`);
     error.code = "ERR_INVALID_ARG_TYPE";
