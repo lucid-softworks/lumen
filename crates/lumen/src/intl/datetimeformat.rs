@@ -1036,12 +1036,12 @@ fn range_split(
 }
 
 fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'static str, String)> {
+    let epoch_sec = (ms / 1000.0).floor() as i64;
     // An absolute instant (number/Date kind 0, Temporal.Instant kind 6) is shifted into the
     // formatter's time zone; Temporal wall-clock values (kinds 1-5) already carry their local time.
     let ms = if kind == 0 || kind == 6 {
         match o.borrow().props.get("__dtf_tz").map(|p| p.value()) {
             Some(Value::Str(tz)) => {
-                let epoch_sec = (ms / 1000.0).floor() as i64;
                 let off_ms = crate::tz::offset_at(&tz, epoch_sec)
                     .map(|s| s as f64 * 1000.0)
                     .unwrap_or_else(|| tz_offset_ms(&tz));
@@ -1769,7 +1769,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             Some(Value::Str(s)) => s.to_string(),
             _ => "UTC".to_string(),
         };
-        let name = tz_display_name(&tz, &style);
+        let name = tz_display_name(&tz, &style, epoch_sec);
         if !parts.is_empty() {
             lit(&mut parts, " ");
         }
@@ -1867,8 +1867,8 @@ fn day_period_word(h: u32, width: &str) -> &'static str {
     }
 }
 
-/// The time-zone display name for the (UTC) zone under a `timeZoneName` style.
-fn tz_display_name(tz: &str, style: &str) -> String {
+/// The display name of `tz` under a `timeZoneName` style, for a date at `epoch_sec`.
+fn tz_display_name(tz: &str, style: &str, epoch_sec: i64) -> String {
     if tz == "UTC" {
         return match style {
             "long" | "longGeneric" => "Coordinated Universal Time",
@@ -1892,12 +1892,15 @@ fn tz_display_name(tz: &str, style: &str) -> String {
             format!("GMT{sign}{h}:{m:02}")
         };
     }
-    // Named zones: the short styles render a generic GMT offset; the long styles use the CLDR
+    // Named zones: the short styles render the GMT offset at that date; the long styles use the CLDR
     // standard-time metazone name where known, else the canonical identifier.
     let canon = crate::tz::canonicalize(tz).unwrap_or(tz).to_string();
     match style {
         "short" | "shortOffset" | "shortGeneric" => {
-            let off = crate::tz::offset_at(&canon, 0).unwrap_or(0) as i64;
+            let off = crate::tz::offset_at(&canon, epoch_sec).unwrap_or(0) as i64;
+            if off == 0 {
+                return "GMT".to_string();
+            }
             let sign = if off < 0 { "-" } else { "+" };
             let a = off.abs();
             let (h, m) = (a / 3600, (a % 3600) / 60);
