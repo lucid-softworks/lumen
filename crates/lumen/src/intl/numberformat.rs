@@ -223,8 +223,8 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     let options = coerce_options(i, &arg(a, 1))?;
     read_locale_matcher(i, &options)?;
     // numberingSystem is read right after localeMatcher, and must be a valid type identifier.
-    let numbering = get_option(i, &options, "numberingSystem", &[], None)?;
-    if let Some(ns) = &numbering {
+    let nu_option = get_option(i, &options, "numberingSystem", &[], None)?;
+    if let Some(ns) = &nu_option {
         if !ns
             .split('-')
             .all(|p| p.len() >= 3 && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -232,15 +232,15 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
             return Err(i.make_error("RangeError", format!("invalid numberingSystem: {ns}")));
         }
     }
-    let nu_option = numbering.is_some();
     let (resolved_locale, numbering) = super::service::resolve_matching_nu(
         &requested,
-        numbering.as_deref(),
+        nu_option.as_deref(),
         number_format_language,
     );
     // The tag's -u-nu- extension or the numberingSystem option asked for this system. Lumen's default
-    // (arab for ar and ar-AE, where Node uses latn) does not count.
-    let nu_requested = nu_option || resolved_locale.contains("-u-nu-");
+    // (arab for ar and ar-AE, where Node uses latn) and ignored values do not count.
+    let nu_requested =
+        nu_option.as_deref() == Some(numbering.as_str()) || resolved_locale.contains("-u-nu-");
 
     let style = get_option(
         i,

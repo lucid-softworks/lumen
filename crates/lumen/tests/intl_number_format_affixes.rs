@@ -94,6 +94,29 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
             .map(p => p.type + ':' + p.value).join('|');
         const arabRangeParts = 'integer:\u0660|decimal:\u066b|fraction:\u0665|literal:\u2013|integer:\u0665';
         if (rangeParts !== arabRangeParts) failures.push('range parts ' + rangeParts);
+        // An ignored numbering system is not a request: the output is the same as without it, as in Node.
+        const outputs = (locale, options) => {
+            const f = new Intl.NumberFormat(locale, options);
+            const sci = new Intl.NumberFormat(locale, { ...options, ...scientific });
+            const resolved = f.resolvedOptions();
+            return JSON.stringify([resolved.locale, resolved.numberingSystem, f.format(0.5),
+                sci.formatToParts(12345), f.formatRange(0.5, 5)]);
+        };
+        const same = (locale, options, plainLocale, plainOptions) => {
+            const got = outputs(locale, options);
+            const expected = outputs(plainLocale, plainOptions);
+            if (got !== expected) failures.push(got + ' should be ' + expected);
+        };
+        const ignored = { numberingSystem: 'foobar' };
+        const arab = { numberingSystem: 'arab' };
+        same('ar', ignored, 'ar', {});
+        same('ar-u-nu-foobar', {}, 'ar', {});
+        same('ar-u-nu-foobar', ignored, 'ar', {});
+        // A supported option still counts when the tag's value is ignored.
+        same('ar-u-nu-foobar', arab, 'ar', arab);
+        checkRange('ar-u-nu-foobar', arab, 0.5, 5, arabRange);
+        // ECMA-402 keeps the tag's value when the option is ignored (Node drops both).
+        same('ar-u-nu-arab', ignored, 'ar-u-nu-arab', {});
         failures.join('\n') || 'passed'
     "#;
 
