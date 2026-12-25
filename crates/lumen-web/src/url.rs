@@ -268,6 +268,81 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
     }
 }
 
+// WHATWG IPv4 numbers allow hexadecimal and legacy octal spelling. A syntactically
+// numeric last label commits the host to IPv4 even if conversion would overflow.
+fn ipv4_digits(part: &str) -> (&str, u32) {
+    if let Some(hex) = part.strip_prefix("0x") {
+        (hex, 16)
+    } else if part.len() > 1 && part.starts_with('0') {
+        (&part[1..], 8)
+    } else {
+        (part, 10)
+    }
+}
+
+fn special_host(raw: &str) -> Result<String, String> {
+    let mut host = String::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let mut hex = || {
+                bytes
+                    .next()
+                    .and_then(|b| (b as char).to_digit(16))
+                    .ok_or("invalid host escape")
+            };
+            (hex()? * 16 + hex()?) as u8
+        } else {
+            byte
+        };
+        if !byte.is_ascii_graphic() || b"#%/:<>?@[\\]^|".contains(&byte) {
+            return Err("invalid special host".into());
+        }
+        host.push(byte.to_ascii_lowercase() as char);
+    }
+    let name = host.strip_suffix('.').unwrap_or(&host);
+    let last = name.rsplit('.').next().unwrap_or("");
+    let numeric = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit());
+    let hex = last
+        .strip_prefix("0x")
+        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !numeric && !hex {
+        return Ok(host);
+    }
+
+    let mut parts = name.split('.').peekable();
+    let mut address = 0u32;
+    let mut shift = 24;
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            return Err("empty IPv4 component".into());
+        }
+        let (digits, radix) = ipv4_digits(part);
+        if digits.starts_with('+') {
+            return Err("invalid IPv4 component".into());
+        }
+        let number = if digits.is_empty() {
+            0
+        } else {
+            u32::from_str_radix(digits, radix).map_err(|_| "invalid IPv4 component")?
+        };
+        if parts.peek().is_none() {
+            // The last number fills all remaining octets.
+            if number > (u32::MAX >> (24 - shift)) {
+                return Err("IPv4 component overflow".into());
+            }
+            address |= number;
+        } else {
+            if number > 255 || shift == 0 {
+                return Err("invalid IPv4 address".into());
+            }
+            address |= number << shift;
+            shift -= 8;
+        }
+    }
+    Ok(std::net::Ipv4Addr::from(address).to_string())
+}
+
 fn parse_hostport(hostport: &str, scheme: &str) -> Result<(String, Option<u16>), String> {
     // [v6::addr]:port — the bracket form is the only place ':' is part of a host.
     let (host, port_str) = if let Some(rest) = hostport.strip_prefix('[') {
@@ -289,12 +364,7 @@ fn parse_hostport(hostport: &str, scheme: &str) -> Result<(String, Option<u16>),
             return Err("invalid host".into());
         }
         let host = if is_special(scheme) {
-            if !host.is_ascii() {
-                return Err(format!(
-                    "non-ASCII host '{host}' (IDNA is not implemented yet)"
-                ));
-            }
-            host.to_ascii_lowercase()
+            special_host(host)?
         } else {
             // In a non-special URL a backslash is not a path separator. Opaque hosts
             // preserve case and existing percent escapes, even malformed ones.
@@ -461,6 +531,33 @@ mod tests {
             assert_eq!(parse(input, base).unwrap().href(), expected);
         }
         assert!(parse("http://[::1]extra", None).is_err());
+    }
+
+    #[test]
+    fn numeric_special_hosts() {
+        for host in [
+            "192.0x00A80001",
+            "0300.0250.1",
+            "0xc0a80001",
+            "192.168.0.1.",
+            "%30%78%63%30%2e%30%32%35%30.01",
+        ] {
+            assert_eq!(p(&format!("http://{host}/")).href(), "http://192.168.0.1/");
+        }
+        for host in [
+            "1.2.3.256",
+            "1.2.3.4.5",
+            "1..2",
+            "1.09",
+            "a.1",
+            "0x100000000",
+            "%2f",
+            "1.+1.2",
+        ] {
+            assert!(parse(&format!("https://{host}/"), None).is_err(), "{host}");
+        }
+        assert_eq!(p("git://0300.0250.1/").host, "0300.0250.1");
+        assert_eq!(p("http://%41.test/").host, "a.test");
     }
 
     #[test]
