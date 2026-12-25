@@ -626,7 +626,7 @@
       if (expected === Error || Error.isPrototypeOf(expected)) return err instanceof expected;
       return expected(err) === true; // validation function
     }
-    if (expected instanceof RegExp) return expected.test(String(err && err.message !== undefined ? err.message : err));
+    if (expected instanceof RegExp) return expected.test(String(err));
     if (typeof expected === "object") {
       for (const k of Object.keys(expected)) { if (!deepEq(err[k], expected[k], true)) return false; }
       return true;
