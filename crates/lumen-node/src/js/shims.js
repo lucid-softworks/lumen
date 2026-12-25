@@ -628,10 +628,28 @@
     }
     if (expected instanceof RegExp) return expected.test(String(err && err.message !== undefined ? err.message : err));
     if (typeof expected === "object") {
-      for (const k of Object.keys(expected)) { if (!deepEq(err[k], expected[k], true)) return false; }
+      for (const k of Object.keys(expected)) { if (!matchErrorField(err[k], expected[k])) return false; }
       return true;
     }
     return false;
+  }
+  // A RegExp in a validation object also matches a string property it tests true against.
+  function matchErrorField(actual, expected) {
+    if (typeof actual === "string" && expected instanceof RegExp && expected.test(actual)) return true;
+    return deepEq(actual, expected, true);
+  }
+
+  // doesNotThrow/doesNotReject accept only a constructor, a validation function or a RegExp.
+  function matchUnwantedError(err, expected) {
+    if (!expected) return true;
+    if (typeof expected === "function" || expected instanceof RegExp) return matchError(err, expected);
+    const received = typeof expected === "bigint" ? `type bigint (${expected}n)`
+      : typeof expected !== "object" ? `type ${typeof expected} (${String(expected)})`
+      : expected.constructor && "name" in expected.constructor ? `an instance of ${expected.constructor.name}`
+      : __builtins.get("util").inspect(expected, { depth: -1 });
+    const error = new TypeError(`The "expected" argument must be of type function or an instance of RegExp. Received ${received}`);
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
   }
 
   function throws(fn, expected, message) {
@@ -646,7 +664,7 @@
   function doesNotThrow(fn, expected, message) {
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { fn(); } catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted exception.${message ? " " + message : ""}`, actual: e, operator: "doesNotThrow" }));
       }
       throw e;
@@ -666,7 +684,7 @@
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn); }
     catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted rejection.${message ? " " + message : ""}`, actual: e, operator: "doesNotReject" }));
       }
       throw e;
