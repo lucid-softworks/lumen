@@ -249,9 +249,17 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
 
 /// The cardinal category of a value that was rounded first (standard, scientific or engineering notation).
 /// Where a language's zero differs from its unrounded rules, this is the CLDR rule for a rounded value:
-/// Portuguese is one for integer part 0 or 1, Hindi for integer part 0 or an exact 1, and Sinhala and
-/// Lingala for an exact 0 or 1. Every other language uses `plural_cardinal`.
-pub fn plural_cardinal_rounded(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'static str {
+/// Portuguese is one for integer part 0 or 1, Hindi for integer part 0 or an exact 1, Lingala for an
+/// exact 0 or 1, and Sinhala for an exact 0 or 1 or for integer part 0 with `fraction_is_one` (the
+/// visible fraction digits read as an integer are 1: 0.1 and 0.01, not 0.10). Every other language
+/// uses `plural_cardinal`.
+pub fn plural_cardinal_rounded(
+    lang: &str,
+    i: u64,
+    has_fraction: bool,
+    fraction_is_one: bool,
+    e: i32,
+) -> &'static str {
     match lang {
         "pt" => {
             if i <= 1 {
@@ -268,7 +276,7 @@ pub fn plural_cardinal_rounded(lang: &str, i: u64, has_fraction: bool, e: i32) -
             }
         }
         "si" | "ln" => {
-            if i <= 1 && !has_fraction {
+            if (i <= 1 && !has_fraction) || (lang == "si" && i == 0 && fraction_is_one) {
                 "one"
             } else {
                 "other"

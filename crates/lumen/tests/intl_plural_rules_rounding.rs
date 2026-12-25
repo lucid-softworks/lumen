@@ -98,7 +98,8 @@ fn plural_rules_round_before_selecting() {
         // Compact notation keeps its unrounded digits, so a decimal string reads as Node reads it here.
         check('en', { notation: 'compact' }, '1.0000000000000001', 'one');
 
-        // roundingPriority, roundingIncrement and trailingZeroDisplay are applied as NumberFormat applies them.
+        // roundingPriority and roundingIncrement are applied as NumberFormat applies them. trailingZeroDisplay
+        // is applied here only: NumberFormat.format ignores it, so it does not match NumberFormat.
         // Node gives few, many, one, one, other, ERR:TypeError for these six.
         const morePrecision = { maximumSignificantDigits: 3, maximumFractionDigits: 1, roundingPriority: 'morePrecision' };
         check('sl', morePrecision, 100.5, 'few');
@@ -119,6 +120,15 @@ fn plural_rules_round_before_selecting() {
         check('pt', {}, 0, 'one');
         check('hi', {}, 0, 'one');
         check('pt-PT', {}, 0, 'other');
+        // Sinhala is one for 0 and 1, and for integer part 0 with a fraction of exactly 1 (CLDR i = 0 and f = 1).
+        check('si', {}, 0.1, 'one');
+        check('si', {}, 0.01, 'one');
+        check('si', { minimumFractionDigits: 3, maximumFractionDigits: 3 }, 0.001, 'one');
+        check('si', { minimumFractionDigits: 2 }, 0.01, 'one');
+        check('si', { minimumFractionDigits: 2 }, 0.1, 'other');
+        check('si', {}, 0.11, 'other');
+        check('si', {}, 0.5, 'other');
+        check('si', { maximumFractionDigits: 0 }, 0.1, 'one');
         check('pt', { roundingIncrement: 10, maximumFractionDigits: 0, roundingMode: 'floor' }, 1, 'one');
 
         // Scientific notation rounds the number, then selects on it, as Node does.

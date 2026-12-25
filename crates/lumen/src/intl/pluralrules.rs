@@ -169,6 +169,9 @@ struct Operands {
     /// which is all the rules look at.
     int: u64,
     has_fraction: bool,
+    /// Whether the visible fraction digits, read as an integer, are 1 (CLDR `f = 1`). Only the rounded
+    /// path sets it.
+    fraction_is_one: bool,
     /// The largest multiple of three not above the decimal exponent. Only `unrounded_operands` sets it,
     /// because compact notation is the only notation that reads it and it never takes the rounded path.
     exponent: i32,
@@ -207,6 +210,7 @@ fn operands(
     Ok(Ok(Operands {
         int: int_operand(int),
         has_fraction: frac.bytes().any(|b| b != b'0') || (zeros && !frac.is_empty()),
+        fraction_is_one: frac.trim_start_matches('0') == "1",
         exponent: 0,
     }))
 }
@@ -222,6 +226,7 @@ fn unrounded_operands(i: &mut Interp, value: &Value) -> Result<Result<Operands, 
         return Ok(Ok(Operands {
             int: int_operand(digits),
             has_fraction: false,
+            fraction_is_one: false,
             exponent: (digits.len() as i32 - 1) / 3 * 3,
         }));
     }
@@ -238,6 +243,7 @@ fn unrounded_operands(i: &mut Interp, value: &Value) -> Result<Result<Operands, 
     Ok(Ok(Operands {
         int: x.trunc() as u64,
         has_fraction: x.fract() != 0.0,
+        fraction_is_one: false,
         exponent,
     }))
 }
@@ -284,7 +290,7 @@ fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
         Ok(x) => {
             let e = if compact { x.exponent } else { 0 };
             if rounded {
-                data::plural_cardinal_rounded(lang, x.int, x.has_fraction, e)
+                data::plural_cardinal_rounded(lang, x.int, x.has_fraction, x.fraction_is_one, e)
             } else {
                 data::plural_cardinal(lang, x.int, x.has_fraction, e)
             }
