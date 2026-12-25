@@ -12,6 +12,7 @@ fn dates_that_do_not_exist_are_invalid() {
             '2026-13-01', '2026-00-01', '2026-01-32', '2026-01-00',
             '2026-01-01T25:00:00Z', '2026-01-01T24:00:01Z', '2026-01-01T10:60:00Z', '2026-01-01T10:00:60Z',
             '2026-01-01T10:00:00+24:00', '2026-01-01T10:00:00+01:60',
+            '2026-01-01T10:00:00+02:', '2026-01-01T24:00:00.0001Z',
             'Thu, 00 Jan 2026 10:00:00 GMT', 'Thu, 01 Jan 2026 25:00:00 GMT', 'Thu, 01 Jan 2026 10:60:00 GMT',
             'Thu, 01 Jan 2026 10:00:00 +0160', 'Thu, 01 Jan 2026 10:00:00 +2400', '14 Sep 275760 00:00:00 GMT',
             '01 Jan 1000000000 00:00:00 GMT', '01 Jan 9223372036854775807 00:00:00 GMT',
@@ -72,7 +73,13 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
             // A zone that isn't known and a number that is left over aren't ignored either.
             '01 Jan 2026 10:00:00 CET', '01 Jan 2026 10:00 11:00', '01 Jan 2026 10 00 00 GMT',
             '01 Jan 2026 10:00:00,012 GMT', '02 Jan +0100', '01 Jan 2026 +0100',
+            '01 Jan GMT -0500', '01 Jan 2026 10:00:00 Jan-PST', '01 Jan 2026 10:00:00, +0200',
+            '01 Jan 2026 10:00:00 +0200)', '01 Jan 2026 10:00:00(PST)', 'GMT+2 01 Jan 2026 10:00',
+            '01 Jan -1 00:00:00 GMT', '01 Jan -0000 00:00:00 GMT',
         ]) same(text, NaN);
+        // A zone before the numbers says nothing, as any other word there.
+        same('PST 01 Jan 2026 10:00', ten);
+        same('GMT 01 Jan 2026 10:00:00 +0200', ten - 2 * hour);
         same('Thu, 01 Jan 2026 10:00:00 GMT', ten);
         same('Thu, 01 Jan 2026 10:00:00 +0200', ten - 2 * hour);
         same('Thu, 01 Jan 2026 10:00:00 -0530', ten + 5.5 * hour);
@@ -82,8 +89,13 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
         same('Fri, 01 Jan 99 10:00:00 GMT', Date.UTC(1999, 0, 1, 10));
         same('Thu, 01 Jan 2026 10:00:00 GMT (PST)', ten);
         same('Thu, 01 Jan 2026 10:00:00 -0800 (a (PDT) comment)', ten + 8 * hour);
-        same('Thu, 01 Jan 2026 10:00:00 GMT (\\) PST)', ten);
-        same('01 Jan -1 00:00:00 GMT', Date.UTC(-1, 0, 1));
+        // As in V8, a backslash doesn't keep a comment open or closed.
+        same('Thu, 01 Jan 2026 10:00:00 GMT (\\) PST)', NaN);
+        same('Thu, 01 Jan 2026 10:00:00 (\\() PST', ten);
+        same('01 Jan -0001 00:00:00 GMT', Date.UTC(-1, 0, 1));
+        same('Thu, 01 Jan 026 10:00:00 GMT', ten);
+        same('Thu, 01 Jan 00026 10:00:00 GMT', ten);
+        same('Jan/ 1, 2026 10:00:00 \0 PST', ten);
         same('01 Jan 100 00:00:00 GMT', Date.UTC(100, 0, 1));
         same('Jan 1, 2026 10:00:00 PM GMT', ten + 12 * hour);
         same('Jan 1, 2026 12:00:00 AM GMT', ten - 10 * hour);

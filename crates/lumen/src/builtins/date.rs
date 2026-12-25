@@ -263,25 +263,24 @@ fn parse_rfc(s: &str) -> f64 {
     let mut got_time = false;
     // A comment in parentheses can name a zone, as in "GMT-0600 (CST)", but does not set it.
     let mut depth = 0usize;
-    let mut escaped = false;
     let text: String = s
         .chars()
+        .take_while(|c| *c != '\0') // V8 ends the text there.
         .map(|c| {
-            if std::mem::take(&mut escaped) {
-                return ' ';
-            }
             match c {
-                '\\' if depth > 0 => escaped = true,
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
+                '(' => {
+                    depth += 1;
+                    return ',';
+                }
+                ')' if depth > 0 => depth -= 1,
                 _ if depth == 0 => return c,
                 _ => {}
             }
             ' '
         })
         .collect();
-    for tok in text.split(|c: char| c.is_whitespace() || c == ',') {
-        let tok = tok.trim();
+    for word in text.split_inclusive(|c: char| c.is_whitespace() || c == ',') {
+        let tok = word.trim_end_matches(',').trim();
         let numbered = day.is_some() || year.is_some() || got_time;
         // A sign alone before the numbers only separates, as in "Monday - January 5, 2026".
         if tok.is_empty() || !numbered && matches!(tok, "-" | "+") {
@@ -291,12 +290,17 @@ fn parse_rfc(s: &str) -> f64 {
         // Quotes or the end of a sentence can touch a word, as in "10:00:00 GMT;".
         let low = low.trim_matches(['.', ';', '"', '\'']);
         if let Some(idx) = MONTHS.iter().position(|m| low.starts_with(m)) {
-            // A number joined to the month, as in "Jan-05", would be lost.
-            if low.contains(|c: char| c.is_ascii_digit()) {
+            // What is joined to the month, as in "Jan-05" or "Jan-PST", would be lost.
+            let joined = low.trim_start_matches(|c| c >= 'A');
+            if joined.contains(|c: char| c.is_ascii_digit() || c >= 'A' || matches!(c, '+' | ')')) {
                 return f64::NAN;
             }
             month = Some(idx as i64);
         } else if tok.contains(':') && !got_time {
+            // As in V8, a comma or a comment can't touch the time.
+            if word.ends_with(',') {
+                return f64::NAN;
+            }
             let mut p = tok.split(':');
             let field = |text: &str| {
                 text.bytes()
@@ -316,15 +320,21 @@ fn parse_rfc(s: &str) -> f64 {
             got_time = true;
         } else if let (Ok(n), true) = (
             tok.parse::<i64>(),
-            // A "-" belongs to the year before the time, and to the zone after it. A "+" is always
-            // of the zone.
-            !tok.starts_with(['+', '-']) || tok.starts_with('-') && year.is_none() && !got_time,
+            // A "-" belongs to the zone after the time or after the name of UTC, and before them to a
+            // year as toString prints it, with four digits or more. A "+" is always of the zone.
+            !tok.starts_with(['+', '-'])
+                || tok.starts_with('-')
+                    && tok.len() > 4
+                    && tok != "-0000"
+                    && year.is_none()
+                    && !got_time
+                    && offset.is_none(),
         ) {
-            // A year of two digits is one of 1950 to 2049.
+            // A year below 100 is one of 1950 to 2049, unless it has the four digits that toString prints.
             let full = match n {
-                _ if tok.len() > 2 || tok.starts_with('-') => n,
-                0..50 => n + 2000,
-                _ => n + 1900,
+                0..50 if tok.len() != 4 => n + 2000,
+                50..100 if tok.len() != 4 => n + 1900,
+                _ => n,
             };
             let is_year = tok.len() >= 4 || tok.starts_with('-') || n > 31;
             if day.is_none() && !is_year {
@@ -334,9 +344,9 @@ fn parse_rfc(s: &str) -> f64 {
             }
         } else if (low == "am" || low == "pm") && got_time && (0..=12).contains(&hh) {
             hh = hh % 12 + if low == "pm" { 12 } else { 0 };
-        } else if let Some(hours) = us_zone(low) {
+        } else if let (Some(hours), true) = (us_zone(low), numbered) {
             offset = Some(hours * 60);
-        } else if let Some(rest) = zone_offset(low) {
+        } else if let (Some(rest), true) = (zone_offset(low), numbered) {
             // An offset without a name comes after the time or after the name of UTC.
             if !got_time && offset != Some(0) && rest.len() == low.len() {
                 return f64::NAN;
@@ -345,9 +355,10 @@ fn parse_rfc(s: &str) -> f64 {
                 return f64::NAN;
             };
             offset = Some(minutes);
-        } else if low.contains(|c: char| c.is_ascii_digit() || numbered && c >= 'A') {
+        } else if low.contains(|c: char| c.is_ascii_digit() || numbered && (c >= 'A' || c == ')')) {
             // A number that wasn't read, or a word after the numbers, which can be a zone that isn't
-            // known here. As in V8, every character from 'A' on is one of a word.
+            // known here. As in V8, every character from 'A' on is one of a word, and the words before
+            // the numbers say nothing, not even the name of a zone.
             return f64::NAN;
         }
     }
@@ -502,6 +513,9 @@ fn parse_iso(s: &str) -> f64 {
             let sign = if z.starts_with('-') { -1 } else { 1 };
             let z = &z[1..];
             let (zh, zm) = if let Some((zh, zm)) = z.split_once(':') {
+                if zm.is_empty() {
+                    return f64::NAN;
+                }
                 (zh, zm)
             } else if z.len() == 4 {
                 if strict {
@@ -560,6 +574,10 @@ fn parse_iso(s: &str) -> f64 {
         };
         if let Some(f) = frac {
             if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return f64::NAN;
+            }
+            // Hour 24 is only the end of the day, also past the milliseconds.
+            if h == 24 && f.bytes().any(|b| b != b'0') {
                 return f64::NAN;
             }
             let f3: String = f
