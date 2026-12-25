@@ -78,3 +78,39 @@ fn pathname_setter_only_changes_the_path() {
         assert.strictEqual(url.pathname, "/undefined");
     "#);
 }
+
+#[test]
+fn empty_and_absent_authority_survive_url_updates() {
+    run(r#"
+        import assert from "node:assert/strict";
+        for (const [input, expected] of [
+            ["git:///dir/name", "git:///dir/next"],
+            ["git:/dir/name", "git:/dir/next"],
+            ["git:/.//dir/name", "git:/.//dir/next"],
+            ["git:////dir/name", "git:////dir/next"],
+        ]) {
+            const u = new URL("next", input);
+            assert.equal(u.href, expected);
+            u.searchParams.set("x", "1");
+            u.hash = "end";
+            assert.equal(u.href, expected + "?x=1#end");
+        }
+        const u = new URL("git:/path");
+        u.pathname = "//dir";
+        assert.equal(u.href, "git:/.//dir");
+        u.pathname = "";
+        assert.equal(u.href, "git:/");
+        u.hostname = "";
+        assert.equal(u.href, "git:///");
+        u.pathname = "";
+        assert.equal(u.href, "git://");
+        u.port = "80";
+        assert.equal(u.href, "git://");
+        u.pathname = "/new";
+        assert.equal(u.href, "git:///new");
+        const opaque = new URL("git:text");
+        opaque.hostname = "host";
+        opaque.pathname = "/new";
+        assert.equal(opaque.href, "git:text");
+    "#);
+}
