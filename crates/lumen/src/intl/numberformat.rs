@@ -1347,8 +1347,13 @@ fn assemble_with_unit_pattern(
             let disp = get_str(o, "__nf_currencydisplay");
             let sym = currency_symbol_loc(lang, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
-            let after = curr_symbol_after(lang, region);
-            let body = if after {
+            let after = curr_symbol_after(lang, region, &code);
+            // Swiss English places the sign between the non-euro symbol and digits.
+            let body = if (lang, region) == ("en", "CH") && code != "EUR" {
+                let sep = if sign.is_empty() { "\u{a0}" } else { sign };
+                sign = "";
+                format!("{}{sep}{num}", sym.trim_end_matches(is_space))
+            } else if after {
                 format!("{num}\u{a0}{}", sym.trim_end_matches(is_space))
             } else {
                 let space = if (lang == "sw" || matches!((lang, region), ("de" | "en", "AT")))
@@ -1360,11 +1365,13 @@ fn assemble_with_unit_pattern(
                 };
                 format!("{sym}{space}{num}")
             };
-            // Accounting wraps a negative in parentheses in symbol-before locales; symbol-after
-            // locales (de) keep the minus sign. Swahili uses its standard pattern for accounting.
-            let accounting = get_str(o, "__nf_currencysign") == "accounting";
-            if accounting && sign == "-" && !after && lang != "sw" && (lang, region) != ("de", "AT")
-            {
+            let parentheses = match (lang, region) {
+                ("sw", _) | ("de", "AT") | ("en", "AT" | "CH") => false,
+                ("en", "PL" | "RO") => code != "EUR",
+                ("en", "CZ" | "DK" | "HU" | "NO" | "SE" | "UA") => false,
+                _ => !after,
+            };
+            if sign == "-" && parentheses && get_str(o, "__nf_currencysign") == "accounting" {
                 num = format!("({body})");
             } else {
                 num = format!("{sign}{body}");
@@ -1396,7 +1403,14 @@ fn assemble_with_unit_pattern(
 }
 
 /// Whether the currency symbol follows the amount (with a NBSP) in this locale.
-fn curr_symbol_after(lang: &str, region: &str) -> bool {
+fn curr_symbol_after(lang: &str, region: &str, code: &str) -> bool {
+    if lang == "en" {
+        return code != "EUR"
+            && matches!(
+                region,
+                "CZ" | "DK" | "HU" | "NO" | "PL" | "RO" | "SE" | "UA"
+            );
+    }
     if (lang, region) == ("de", "AT") {
         return false;
     }
@@ -1636,7 +1650,7 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let parts = if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
-        && !curr_symbol_after(lang, region)
+        && !curr_symbol_after(lang, region, &get_str(&o, "__nf_currency"))
         && !whole.starts_with('(')
     {
         // Separate the currency before parsing compact prefixes with an internal sign.
@@ -1816,15 +1830,19 @@ fn number_symbols(
     let currency = get_str(o, "__nf_style") == "currency";
     match (lang, region, currency) {
         ("ckb", _, _) if get_str(o, "__nf_nu") == "arab" => ("٫", "٬", (3, 3)),
-        ("en", "CH", true) if get_str(o, "__nf_currency") == "EUR" => (".", ",", (3, 3)),
+        ("en", "CH" | "CZ" | "DK" | "HU" | "NO" | "PL" | "RO" | "SE" | "UA", true)
+            if get_str(o, "__nf_currency") == "EUR" =>
+        {
+            (".", ",", (3, 3))
+        }
         ("en", "CH", _) | ("fr", "CH", true) => (".", "'", (3, 3)),
         ("fr", "CH", false) => (",", "'", (3, 3)),
         ("de", "AT", false) | ("pt", "CV", false) => (",", "\u{a0}", (3, 3)),
         ("pt", "CV", true) => ("$", "\u{a0}", (3, 3)),
-        ("en", "AT", _) | ("en", "BE" | "DE" | "ES" | "IT" | "NL" | "SI", false) => {
-            (",", ".", (3, 3))
-        }
-        ("en", "FI" | "PT" | "SK", false) => (",", "\u{a0}", (3, 3)),
+        ("en", "AT" | "DK" | "PL" | "RO", _)
+        | ("en", "BE" | "DE" | "ES" | "IT" | "NL" | "SI", false) => (",", ".", (3, 3)),
+        ("en", "CZ" | "HU" | "NO" | "SE" | "UA", _)
+        | ("en", "EE" | "FI" | "LT" | "LV" | "PT" | "SK", false) => (",", "\u{a0}", (3, 3)),
         ("en", "FR", false) => (",", "\u{202f}", (3, 3)),
         _ => crate::intl::data::number_symbols(lang, region),
     }
@@ -1915,7 +1933,7 @@ fn decompose_parts(
         prefix.push(bytes[idx]);
         idx += 1;
     }
-    if !prefix.is_empty() && suffix_type == "compact" {
+    if !prefix.is_empty() && matches!(suffix_type, "compact" | "currency") {
         // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
         // before the number is its own literal, and a sign placed inside the pattern (sw
         // "elfu -1") follows it.
@@ -1925,7 +1943,14 @@ fn decompose_parts(
         };
         let word = body.trim_end_matches(is_space);
         if !word.is_empty() {
-            parts.push(("compact", word.to_string()));
+            parts.push((
+                if suffix_type == "compact" {
+                    "compact"
+                } else {
+                    "currency"
+                },
+                word.to_string(),
+            ));
         }
         if word.len() < body.len() {
             parts.push(("literal", body[word.len()..].to_string()));
