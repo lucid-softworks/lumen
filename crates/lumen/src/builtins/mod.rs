@@ -1133,7 +1133,7 @@ fn arr_require_coercible(i: &mut Interp, this: &Value) -> Result<(), Value> {
 }
 
 /// TypedArray info for `o`, if it is one.
-fn ta_info(i: &Interp, o: &Gc) -> Option<crate::value::TaInfo> {
+pub(crate) fn ta_info(i: &Interp, o: &Gc) -> Option<crate::value::TaInfo> {
     i.typed_arrays.get(&(Rc::as_ptr(o) as usize)).copied()
 }
 
@@ -4123,11 +4123,13 @@ fn install_object(it: &mut Interp) {
             }
             return Ok(Value::Obj(result));
         }
-        for key in o.borrow().props.ordered_keys() {
-            if Interp::is_private_key(&key) {
-                continue;
-            }
-            let prop = o.borrow().props.get(&key).cloned();
+        let ta = ta_info(i, &o);
+        for key in untrapped_own_keys(i, &o, ta.as_ref()) {
+            let prop = if ta.is_some() {
+                own_property_record(i, &o, &key)?
+            } else {
+                o.borrow().props.get(&key).cloned()
+            };
             if let Some(p) = prop {
                 let d = descriptor_from_prop(i, p);
                 result
@@ -4183,13 +4185,11 @@ fn install_object(it: &mut Interp) {
             }
             let o = from.as_obj().unwrap();
             // Snapshot keys, not attributes: a getter or target setter can change a later key.
-            let keys = o.borrow().props.ordered_keys();
-            for k in keys {
-                if !o.borrow().props.get(&k).is_some_and(|p| p.enumerable()) {
-                    continue;
+            let ta = ta_info(i, o);
+            for k in untrapped_own_keys(i, o, ta.as_ref()) {
+                if let Some(v) = ab(enumerable_own_value(i, &from, o, ta.as_ref(), &k))? {
+                    assign_set(i, &to_val, &k, v)?;
                 }
-                let v = ab(i.get_member(&from, &k))?;
-                assign_set(i, &to_val, &k, v)?;
             }
         }
         Ok(to_val)
@@ -7994,51 +7994,49 @@ fn iterator_zip(i: &mut Interp, a: &[Value], keyed: bool) -> Result<Value, Value
     Ok(Value::Obj(obj))
 }
 
-/// OrdinaryOwnPropertyKeys as internal key strings: array indices ascending, then other string
-/// keys in insertion order, then symbol keys in insertion order.
+/// Snapshot the keys of a non-proxy object, including the virtual integer indices of a typed
+/// array. Keep only the initial bounds, not the element values: user code can resize the buffer
+/// between copying two keys. Stored keys are already ordered (indices, strings, then symbols).
+pub(crate) fn untrapped_own_keys(
+    i: &Interp,
+    o: &Gc,
+    ta: Option<&TaInfo>,
+) -> impl Iterator<Item = Rc<str>> {
+    let mut stored = o.borrow().props.ordered_keys();
+    let len = ta.map_or(0, |info| {
+        stored.retain(|k| i.canonical_numeric_index(k).is_none());
+        i.ta_len(info).unwrap_or(0)
+    });
+    (0..len).map(|idx| Rc::from(idx.to_string())).chain(stored)
+}
+
+/// Read an enumerable own property at the time it is visited. A target setter may have
+/// invalidated a later element, or a getter may have deleted or hidden an expando.
+pub(crate) fn enumerable_own_value(
+    i: &mut Interp,
+    source: &Value,
+    o: &Gc,
+    ta: Option<&TaInfo>,
+    key: &str,
+) -> Result<Option<Value>, Abrupt> {
+    if let Some(info) = ta {
+        match i.ta_index_kind(info, key) {
+            TaIndex::Element(idx) => return Ok(Some(i.ta_read(info, idx))),
+            TaIndex::Exotic => return Ok(None),
+            TaIndex::Ordinary => {}
+        }
+    }
+    if o.borrow().props.get(key).is_some_and(|p| p.enumerable()) {
+        i.get_member(source, key).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn ordinary_own_keys_ordered(i: &Interp, o: &Gc) -> Vec<String> {
-    if let Some(info) = ta_info(i, o) {
-        // A TypedArray's own keys are its in-bounds integer indices followed by any string and
-        // symbol expandos; the metadata names are inherited accessors, not own properties.
-        let mut out: Vec<String> = (0..i.ta_len(&info).unwrap_or(0))
-            .map(|k| k.to_string())
-            .collect();
-        let all = o.borrow().props.ordered_keys();
-        let mut strings: Vec<String> = Vec::new();
-        let mut symbols: Vec<String> = Vec::new();
-        for k in all {
-            if Interp::is_sym_key(&k) {
-                symbols.push(k.to_string());
-            } else if i.canonical_numeric_index(k.as_ref()).is_none() {
-                strings.push(k.to_string());
-            }
-        }
-        out.extend(strings);
-        out.extend(symbols);
-        return out;
-    }
-    let all = o.borrow().props.ordered_keys();
-    let mut indices: Vec<u32> = Vec::new();
-    let mut strings: Vec<String> = Vec::new();
-    let mut symbols: Vec<String> = Vec::new();
-    for k in all {
-        if Interp::is_sym_key(&k) {
-            symbols.push(k.to_string());
-        } else if let Ok(n) = k.parse::<u32>() {
-            if n != u32::MAX && n.to_string() == *k {
-                indices.push(n);
-            } else {
-                strings.push(k.to_string());
-            }
-        } else {
-            strings.push(k.to_string());
-        }
-    }
-    indices.sort_unstable();
-    let mut out: Vec<String> = indices.into_iter().map(|n| n.to_string()).collect();
-    out.extend(strings);
-    out.extend(symbols);
-    out
+    untrapped_own_keys(i, o, ta_info(i, o).as_ref())
+        .map(|key| key.to_string())
+        .collect()
 }
 
 /// IteratorCloseAll over the zip iterator's still-open inputs, in reverse order. With a pending
@@ -9779,7 +9777,7 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "concat", 1, nf_string_concat);
     it.def_method(&sp, "repeat", 1, |i, this, args| {
         let s = this_string(i, &this)?;
-        let n = ab(i.to_number(&arg(args, 0)))?;
+        let n = ab(i.to_number(&arg(args, 0)))?.trunc();
         if n < 0.0 || n.is_infinite() {
             return Err(i.make_error("RangeError", "invalid count value"));
         }

@@ -241,6 +241,12 @@ fn to_radix_string(n: f64, radix: u32) -> String {
     let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
     let neg = n < 0.0;
     let x = n.abs();
+    if x >= u64::MAX as f64 {
+        // At this magnitude every finite f64 is integral, but the cast to u64 saturates.
+        return crate::bigint::JsBigInt::from_f64(n)
+            .expect("finite integer")
+            .to_string_radix(radix);
+    }
     let mut int = x.trunc() as u64;
     // Integer part (most-significant digit first after reversal).
     let mut ipart = Vec::new();

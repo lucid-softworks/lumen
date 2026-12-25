@@ -2590,6 +2590,9 @@ fn emit_code(
                     a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
                     a.bytes(&[0x80, 0x38, 0x00]);
                     a.jcc(0x85, interrupt);
+                    if super::loop_creates_objects(ops, *target as usize, pc) {
+                        a.helper_spflag(super::H_POLL, pc as u32, unwind);
+                    }
                 }
                 if !numeric_loop::emit(
                     &mut a,

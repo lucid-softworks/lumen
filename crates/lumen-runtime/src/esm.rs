@@ -89,6 +89,68 @@ pub(crate) fn require_esm(
     ctx.require_module(&key, src)
 }
 
+/// Turns a `file://` URL into a filesystem path, percent-decoding it once (as `pathToFileURL`
+/// encodes it). Anything without the `file://` prefix is a plain path and is returned unchanged.
+/// Reduces a `file://` URL to a path. Returns `None` when the path carries an encoded
+/// separator (`%2F`/`%2f`): that byte must not become `/` (it would load `a/b` for `a%2Fb`).
+/// On Windows `%5C`/`%5c` is a separator too, so it is refused as well. `%252F` and `%255C`
+/// are literal `%2F` and `%5C` in the name and pass through the single decode.
+fn file_url_to_path(s: &str) -> Option<String> {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return Some(s.to_string());
+    };
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2f") || (cfg!(windows) && lower.contains("%5c")) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            // A malformed or truncated escape is refused, not loaded as a literal path.
+            // Both bytes must be ASCII hex digits: from_str_radix alone accepts a leading `+`.
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let v = std::str::from_utf8(hex)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // Decoded bytes that are not UTF-8 are refused too, like decodeURIComponent does.
+    let mut path = String::from_utf8(out).ok()?;
+    // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it so the
+    // filesystem resolver sees `C:/x`.
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            path.remove(0);
+        }
+    }
+    Some(path)
+}
+
+/// An absolute specifier: a rooted path, or on Windows a drive path (`C:/x` or `C:\\x`), which
+/// `Path::join` treats as absolute rather than joining it onto the referrer's directory.
+fn is_absolute_specifier(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    let b = s.as_bytes();
+    cfg!(windows)
+        && b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'/' || b[2] == b'\\')
+}
+
 fn resolve(
     specifier: &str,
     referrer: &str,
@@ -108,12 +170,14 @@ fn resolve(
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
     // `file://` specifier) to a plain path for the filesystem resolver.
-    let referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
-    let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
+    // An encoded separator in a file URL is refused outright, not loaded as a different file.
+    let referrer_path = file_url_to_path(referrer)?;
+    let specifier_path = file_url_to_path(specifier)?;
+    let (referrer, specifier) = (referrer_path.as_str(), specifier_path.as_str());
 
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
-        || specifier.starts_with('/')
+        || is_absolute_specifier(specifier)
         || specifier.starts_with('#')
         || specifier.starts_with("node:")
     {
@@ -131,7 +195,7 @@ fn resolve(
             file
         } else if specifier.starts_with("./")
             || specifier.starts_with("../")
-            || specifier.starts_with('/')
+            || is_absolute_specifier(specifier)
         {
             let base = Path::new(referrer).parent()?.join(specifier);
             resolve_file_or_dir(&normalize(&base))?
@@ -145,7 +209,10 @@ fn resolve(
         return Some((key, read_raw(&file, attr_type)?));
     }
 
-    if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
+    if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || is_absolute_specifier(specifier)
+    {
         let base = Path::new(referrer).parent()?.join(specifier);
         let file = resolve_file_or_dir(&normalize(&base))?;
         // A relative `.js` or `.ts` file is CommonJS unless its nearest package.json is `type: module` —

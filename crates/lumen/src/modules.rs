@@ -186,7 +186,22 @@ enum Resolution {
     NotFound,
 }
 
+#[cfg(feature = "embed")]
+struct ImportMetaResolver(fn(&mut Interp, &str, &[Value]) -> Result<Value, Value>);
+
 impl Interp {
+    /// Install a native `import.meta.resolve` for subsequently created module metadata.
+    /// Register before loading modules. Each function retains its original module URL,
+    /// even when detached or after script changes `import.meta.url`. The host handles
+    /// argument conversion, specifier resolution and any exceptions.
+    #[cfg(feature = "embed")]
+    pub fn set_import_meta_resolver_for_host(
+        &mut self,
+        resolver: fn(&mut Self, &str, &[Value]) -> Result<Value, Value>,
+    ) {
+        self.op_state().put(ImportMetaResolver(resolver));
+    }
+
     /// Explicit export names for a host's static interop scan. Do not load
     /// dependencies or execute the module while discovering names.
     #[cfg(feature = "embed")]
@@ -759,12 +774,21 @@ impl Interp {
     /// plain paths.
     pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
-        let is_path = key.starts_with('/');
-        let url = if is_path {
-            format!("file://{key}")
-        } else {
-            key.to_string()
-        };
+        let file_url = file_url_from_path(key);
+        let is_path = file_url.is_some();
+        let url = file_url.unwrap_or_else(|| key.to_string());
+        #[cfg(feature = "embed")]
+        if let Some(resolve) = self.op_state().get::<ImportMetaResolver>().map(|r| r.0) {
+            let base = url.clone();
+            let function = self.new_native_fn(
+                "resolve",
+                1,
+                Rc::new(move |ctx, _, args| resolve(ctx, &base, args)),
+            );
+            meta.borrow_mut()
+                .props
+                .insert("resolve", Property::data(function, true, true, true));
+        }
         {
             let mut b = meta.borrow_mut();
             b.props.insert(
@@ -2416,4 +2440,67 @@ fn exported_decl_names(inner: &Stmt) -> Vec<String> {
         Stmt::ClassDecl(c) => c.name.clone().into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+/// Build the `file://` URL for an absolute module path, escaping the characters that
+/// `url.pathToFileURL` escapes so that the path round-trips through the ESM loader.
+pub(crate) fn file_url_from_path(path: &str) -> Option<String> {
+    module_file_url(path, cfg!(windows))
+}
+
+fn module_file_url(path: &str, windows: bool) -> Option<String> {
+    let mut out = String::with_capacity(path.len() + 8);
+    out.push_str("file://");
+    let path = if windows && !path.starts_with('/') {
+        // canonicalize returns verbatim drive paths. Keep the native key for the
+        // module cache, but expose the same URL as pathToFileURL.
+        let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+        match drive.as_bytes() {
+            [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => {
+                out.push('/');
+                drive
+            }
+            _ => return None,
+        }
+    } else if path.starts_with('/') {
+        path
+    } else {
+        return None;
+    };
+    for ch in path.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            ' ' => out.push_str("%20"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            // On POSIX a backslash is an ordinary name character; on Windows it is a separator.
+            '\\' if windows => out.push('/'),
+            '\\' => out.push_str("%5C"),
+            c => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn module_urls_escape_drive_paths_and_preserve_non_file_keys() {
+    for path in [
+        r"C:\dir name\a%20b.mjs",
+        r"\\?\C:\dir name\a%20b.mjs",
+        "C:/dir name/a%20b.mjs",
+    ] {
+        assert_eq!(
+            module_file_url(path, true).as_deref(),
+            Some("file:///C:/dir%20name/a%2520b.mjs")
+        );
+    }
+    assert_eq!(module_file_url("node:fs", true), None);
+    assert_eq!(module_file_url("C:relative.mjs", true), None);
+    assert_eq!(
+        module_file_url(r"/a\b.mjs", false).as_deref(),
+        Some("file:///a%5Cb.mjs")
+    );
 }

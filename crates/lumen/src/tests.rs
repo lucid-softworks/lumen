@@ -981,22 +981,29 @@ fn gc_reclaims_cycles_in_a_loop_without_calls() {
     for tier in [
         crate::bytecode::Tier::Interp,
         crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
     ] {
-        let mut e = Engine::new();
-        e.set_tier(tier);
-        e.set_tier_threshold(0);
-        match e
-            .eval(
-                "function f() { for (let i = 0; i < 300000; i++) { const o = {}; o.self = o; } } f(); 'done'",
-                false,
-            )
-            .expect("parse")
-        {
-            Completion::Value(v) => assert_eq!(v, "done"),
-            Completion::Throw { name, message } => panic!("{tier:?}: threw {name}: {message}"),
+        for body in [
+            "const o = {}; o.self = o;",
+            "const a = []; a[0] = a;",
+            "const f = () => 0; f.self = f;",
+            "const { ...r } = source; r.self = r;",
+        ] {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(0);
+            let source = format!(
+                "function f(source) {{ for (let i = 0; i < 300000; i++) {{ {body} }} }} f({{}}); 'done'"
+            );
+            match e.eval(&source, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "done"),
+                Completion::Throw { name, message } => {
+                    panic!("{tier:?} {body}: threw {name}: {message}")
+                }
+            }
+            let live = crate::value::live_objects();
+            assert!(live < 250_000, "{tier:?} {body}: {live} objects are live");
         }
-        let live = crate::value::live_objects();
-        assert!(live < 250_000, "{tier:?}: {live} objects are live");
     }
 }
 
@@ -18628,6 +18635,58 @@ fn numberformat_compact_cldr_patterns() {
     assert_eq!(
         parts("en-IN", "long", "1e6"),
         "integer:10,literal:\u{202f},compact:lakh"
+    );
+}
+#[cfg(feature = "intl")]
+#[test]
+fn numberformat_compact_swahili() {
+    for (amount, display, sign) in [
+        ("-1500", "auto", "minusSign:-"),
+        ("1500", "always", "plusSign:+"),
+    ] {
+        assert_eq!(
+            run(&format!(
+                "const f = new Intl.NumberFormat('sw', {{notation:'compact',style:'currency',\
+                 currency:'USD',signDisplay:'{display}'}}); const parts = f.formatToParts({amount});\
+                 parts.map(p => p.value).join('') === f.format({amount}) && \
+                 parts.map(p => p.type + ':' + p.value).join()"
+            )),
+            format!("currency:US$,literal:\u{a0},compact:elfu,literal:\u{a0},{sign},integer:1,decimal:.,fraction:5")
+        );
+    }
+    // Regression (issue #997): sw resolved to en, so compact notation used the English "K" suffix
+    // instead of the Swahili prefix pattern.
+    let compact = |display: &str, x: &str, options: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('sw',{{notation:'compact',compactDisplay:'{display}'{options}}})\
+             .format({x})"
+        ))
+    };
+    assert_eq!(compact("short", "12345", ""), "elfu\u{a0}12");
+    assert_eq!(compact("short", "1e6", ""), "1M");
+    assert_eq!(compact("long", "1e6", ""), "milioni 1");
+    // The negative subpattern ("elfu -0") puts the sign after the compact word.
+    assert_eq!(compact("short", "-1500", ""), "elfu\u{a0}-1.5");
+    assert_eq!(compact("short", "-1e6", ""), "-1M");
+    assert_eq!(compact("long", "-2e9", ""), "bilioni -2");
+    assert_eq!(
+        compact("short", "1500", ",signDisplay:'always'"),
+        "elfu\u{a0}+1.5"
+    );
+    assert_eq!(
+        run(
+            "new Intl.NumberFormat('sw',{notation:'compact'}).formatToParts(-1500)\
+             .map(p => p.type + ':' + p.value).join()"
+        ),
+        "compact:elfu,literal:\u{a0},minusSign:-,integer:1,decimal:.,fraction:5"
+    );
+    assert_eq!(
+        run("new Intl.NumberFormat('sw').resolvedOptions().locale"),
+        "sw"
+    );
+    assert_eq!(
+        run("new Intl.NumberFormat('sw').format(12345.678)"),
+        "12,345.678"
     );
 }
 #[cfg(feature = "intl")]

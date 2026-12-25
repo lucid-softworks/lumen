@@ -16,7 +16,7 @@ published = nightly["published"]
 sha = "a" * 40
 assets = [dict(name=name, size=1, state="uploaded", digest="sha256:" + "0" * 64)
           for name in nightly["asset_names"]()]
-assert len(assets) == 11
+assert len(assets) == 9
 release = dict(target_commitish=sha, prerelease=True, assets=assets,
                name="nightly (aaaaaaa)", body=f"Automated nightly build of {sha}.")
 

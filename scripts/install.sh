@@ -28,7 +28,13 @@ os="$(uname -s)"
 arch="$(uname -m)"
 case "$os-$arch" in
   Darwin-arm64)          target="aarch64-apple-darwin" ;;
-  Darwin-x86_64)         target="x86_64-apple-darwin" ;;
+  Darwin-x86_64)
+    # A translated shell on Apple Silicon still needs the native arm64 binary.
+    if [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" == 1 ]]; then
+      target="aarch64-apple-darwin"
+    else
+      error "macOS downloads require Apple Silicon. Build from source with cargo build --release -p lumen-cli"
+    fi ;;
   Linux-x86_64)          target="x86_64-unknown-linux-gnu" ;;
   Linux-aarch64|Linux-arm64) target="aarch64-unknown-linux-gnu" ;;
   *)

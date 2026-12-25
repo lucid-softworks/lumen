@@ -14,7 +14,7 @@ def run(*args):
 
 
 def asset_names():
-    targets = ("aarch64-apple-darwin", "x86_64-apple-darwin",
+    targets = ("aarch64-apple-darwin",
                "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu")
     names = [f"{binary}-{target}" for binary in ("lumen", "lumen-cli") for target in targets]
     names.extend((
@@ -105,8 +105,10 @@ def publish(directory, sha, attempt):
             operation(*args)
         raise
 
+    # Retire obsolete rolling downloads only after the replacement release succeeds.
+    retired = {"lumen-x86_64-apple-darwin", "lumen-cli-x86_64-apple-darwin"}
     for name, (asset_id, _) in assets.items():
-        if name in names or (name.startswith(("pending-", "previous-")) and not name.startswith(prefix)):
+        if name in names or name in retired or (name.startswith(("pending-", "previous-")) and not name.startswith(prefix)):
             run("gh", "api", "--method", "DELETE", f"repos/{{owner}}/{{repo}}/releases/assets/{asset_id}")
 
 

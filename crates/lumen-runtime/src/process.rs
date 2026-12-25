@@ -319,6 +319,7 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
 
     let platform = match std::env::consts::OS {
         "macos" => "darwin", // Node's name for it
+        "windows" => "win32", // Node's name for it; `process.platform` checks in the shims expect it
         other => other,
     };
     let _ = ctx.set_member(&process, "platform", Value::str(platform));
