@@ -16,6 +16,9 @@ fn math_max_preserves_signed_zero_and_ordered_coercions() {
             }
             same(max(a, b, c), [a, b, c].some(Number.isNaN) ? NaN : highest);
         }
+        for (const a of numbers) for (const b of numbers) {
+            same(Math.max(a, b), max(a, b, -Infinity));
+        }
         same(max(), -Infinity);
         same(max(-0), -0);
         same(max(-1, -0, -0), -0);

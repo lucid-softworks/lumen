@@ -314,6 +314,17 @@ pub(crate) fn nf_math_pow(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Valu
 }
 
 pub(crate) fn nf_math_max(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    if let [Value::Num(x), Value::Num(y)] = a {
+        // Equal zeros must prefer +0 even when the other operand is -0.
+        let result = if x.is_nan() || y.is_nan() {
+            f64::NAN
+        } else if x > y || (*x == 0.0 && *y == 0.0 && x.is_sign_positive()) {
+            *x
+        } else {
+            *y
+        };
+        return Ok(Value::Num(result));
+    }
     let mut m = f64::NEG_INFINITY;
     for v in a {
         // Keep coercing left to right after NaN: a later conversion can throw.
