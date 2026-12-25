@@ -57,6 +57,9 @@ fn currency_placement_and_minimum_grouping() {
             const after = locale === 'es-ES' || locale === 'it';
             same(parts.at(after ? -1 : 0).type, 'currency');
             same(parts.map(p => p.value).join(''), compact.format(1500000));
+            const values = type => parts.filter(p => p.type === type).map(p => p.value).join('|');
+            same(values('currency'), '€');
+            same(values('compact'), locale === 'it' ? 'Mln' : 'M');
         }
         'ok'
     "#;
