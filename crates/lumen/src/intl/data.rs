@@ -176,6 +176,7 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
 /// notation); `has_fraction` proxies the CLDR `v != 0` operand test.
 pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'static str {
     match lang {
+        "da" if has_fraction && i <= 1 => "one",
         // English-like: one iff i==1 and no fraction.
         "en" | "de" | "nl" | "it" | "es" | "pt" | "sv" | "da" | "et" | "fi" => {
             if i == 1 && !has_fraction {

@@ -1714,6 +1714,8 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
 fn o_lang(o: &Gc) -> &'static str {
     let loc = get_str(o, "__nf_locale");
     match loc.split('-').next().unwrap_or("en") {
+        "da" => "da",
+        "tr" => "tr",
         "de" => "de",
         "fr" => "fr",
         "es" => "es",

@@ -41,7 +41,7 @@ pub fn formatting_language(lang: &str) -> bool {
 /// NumberFormat also formats Swahili, whose number symbols match the English defaults and whose
 /// compact patterns come from CLDR.
 pub fn number_format_language(lang: &str) -> bool {
-    lang == "sw" || formatting_language(lang)
+    matches!(lang, "da" | "sw" | "tr") || formatting_language(lang)
 }
 
 pub fn collation_language(lang: &str) -> bool {

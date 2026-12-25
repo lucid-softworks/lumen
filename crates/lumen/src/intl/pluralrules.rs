@@ -1,8 +1,8 @@
 //! `Intl.PluralRules` (a subset: default digit options, cardinal + a coarse ordinal).
 
 use super::service::{
-    brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
-    resolve_locale,
+    brand_slot, get_option, install_matching_locales, instance_proto, read_locale_matcher,
+    resolve_matching, supported_language,
 };
 use super::{
     ab, arg, canonicalize_locale_list, data, get_options_object as coerce_options, make_service,
@@ -11,9 +11,21 @@ use crate::eval::Hint;
 use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Value};
 
+fn plural_language(lang: &str) -> bool {
+    matches!(lang, "da" | "tr") || supported_language(lang)
+}
+
+fn only_other(o: &crate::value::Gc, lang: &str) -> bool {
+    matches!(lang, "da" | "tr")
+        && matches!(
+            o.borrow().props.get("__pr_type").map(|p| p.value()),
+            Some(Value::Str(s)) if &*s == "ordinal"
+        )
+}
+
 pub fn install(it: &mut Interp, ns: &crate::value::Gc) {
     let (ctor, proto) = make_service(it, ns, "PluralRules", 0, construct);
-    install_supported_locales(it, &ctor);
+    install_matching_locales(it, &ctor, plural_language);
     it.def_method(&proto, "select", 1, |i, this, a| {
         select(i, &this, &arg(a, 0))
     });
@@ -114,7 +126,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         &["auto", "stripIfInteger"],
         Some("auto"),
     )?;
-    let resolved = resolve_locale(i, &requested, &[]);
+    let resolved = resolve_matching(&requested, &[], plural_language);
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.PluralRules")? {
@@ -234,6 +246,7 @@ fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
     );
     let lang = locale.split('-').next().unwrap_or("en");
     let cat = match x {
+        _ if only_other(&o, lang) => "other",
         Ok(x) => {
             let e = if compact { x.exponent } else { 0 };
             data::plural_cardinal(lang, x.int, x.has_fraction, e)
@@ -262,6 +275,9 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
     };
     let lang = locale.split('-').next().unwrap_or("en");
     let cat = match y {
+        _ if only_other(&o, lang) => "other",
+        // Turkish one–one ranges are plural, unlike other–one ranges.
+        Ok(_) if lang == "tr" && matches!(x, Ok(ref a) if a.int == 1 && !a.has_fraction) => "other",
         Ok(y) => data::plural_cardinal(lang, y.int, y.has_fraction, 0),
         Err(_) => "other",
     };
@@ -298,10 +314,12 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         _ => "en".to_string(),
     };
     let lang = locale.split('-').next().unwrap_or("en").to_string();
-    let cats: Vec<Value> = data::plural_categories(&lang)
-        .iter()
-        .map(|s| Value::str(*s))
-        .collect();
+    let categories: &[&str] = if only_other(&o, &lang) {
+        &["other"]
+    } else {
+        data::plural_categories(&lang)
+    };
+    let cats: Vec<Value> = categories.iter().map(|s| Value::str(*s)).collect();
     // pluralCategories precedes roundingMode in the resolvedOptions key order.
     set_data(&res, "pluralCategories", i.make_array(cats));
     set_data(&res, "roundingMode", get("__pr_roundingmode"));
