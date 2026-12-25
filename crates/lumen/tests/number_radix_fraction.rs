@@ -21,6 +21,8 @@ fn fractions_in_other_radices_stop_at_the_precision_of_the_number() {
         same((-0.1).toString(5), '-0.0222222222222222222222222');
         same((0.9999999999999999).toString(3), '0.222222222222222222222222222222222');
         same((4503599627370495.5).toString(2), '1'.repeat(52) + '.1');
+        same((8 / 9).toString(3), '0.22');
+        same((-8 / 9).toString(3), '-0.22');
         same(Number.MIN_VALUE.toString(2), '0.' + '0'.repeat(1073) + '1');
         'passed'
     "#;
