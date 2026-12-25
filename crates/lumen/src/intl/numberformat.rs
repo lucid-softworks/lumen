@@ -1213,11 +1213,7 @@ fn assemble_with_unit_pattern(
         .unwrap_or(Value::str("auto"));
     // Locale number symbols (decimal separator, grouping separator + sizes).
     let locale = get_str(o, "__nf_locale");
-    let mut lparts = locale.split('-');
-    let lang = lparts.next().unwrap_or("en");
-    let region = lparts
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-        .unwrap_or("");
+    let (lang, region) = number_locale(&locale);
     let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
     // Grouping is suppressed in scientific/engineering notation.
     let grouped = if exponent.is_some() || !finite {
@@ -1349,15 +1345,15 @@ fn assemble_with_unit_pattern(
         "currency" => {
             let code = get_str(o, "__nf_currency");
             let disp = get_str(o, "__nf_currencydisplay");
-            let loc = get_str(o, "__nf_locale");
-            let lang = loc.split('-').next().unwrap_or("en");
             let sym = currency_symbol_loc(lang, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
-            let after = curr_symbol_after(lang);
+            let after = curr_symbol_after(lang, region);
             let body = if after {
-                format!("{num}\u{a0}{sym}")
+                format!("{num}\u{a0}{}", sym.trim_end_matches(is_space))
             } else {
-                let space = if lang == "sw" && !sym.ends_with(is_space) {
+                let space = if (lang == "sw" || matches!((lang, region), ("de" | "en", "AT")))
+                    && !sym.ends_with(is_space)
+                {
                     "\u{a0}"
                 } else {
                     ""
@@ -1367,7 +1363,8 @@ fn assemble_with_unit_pattern(
             // Accounting wraps a negative in parentheses in symbol-before locales; symbol-after
             // locales (de) keep the minus sign. Swahili uses its standard pattern for accounting.
             let accounting = get_str(o, "__nf_currencysign") == "accounting";
-            if accounting && sign == "-" && !after && lang != "sw" {
+            if accounting && sign == "-" && !after && lang != "sw" && (lang, region) != ("de", "AT")
+            {
                 num = format!("({body})");
             } else {
                 num = format!("{sign}{body}");
@@ -1399,7 +1396,10 @@ fn assemble_with_unit_pattern(
 }
 
 /// Whether the currency symbol follows the amount (with a NBSP) in this locale.
-fn curr_symbol_after(lang: &str) -> bool {
+fn curr_symbol_after(lang: &str, region: &str) -> bool {
+    if (lang, region) == ("de", "AT") {
+        return false;
+    }
     matches!(
         lang,
         "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt"
@@ -1632,11 +1632,11 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let (dec, grp) = loc_seps(&o);
     let style = get_str(&o, "__nf_style");
     let locale = get_str(&o, "__nf_locale");
-    let lang = locale.split('-').next().unwrap_or("en");
+    let (lang, region) = number_locale(&locale);
     let parts = if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
-        && !curr_symbol_after(lang)
+        && !curr_symbol_after(lang, region)
         && !whole.starts_with('(')
     {
         // Separate the currency before parsing compact prefixes with an internal sign.
@@ -1797,26 +1797,43 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
     v
 }
 
+fn number_locale(locale: &str) -> (&str, &str) {
+    let mut lparts = locale.split('-');
+    let lang = lparts.next().unwrap_or("en");
+    let region = lparts
+        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .unwrap_or("");
+    (lang, region)
+}
+
 fn number_symbols(
     o: &Gc,
     lang: &str,
     region: &str,
 ) -> (&'static str, &'static str, (usize, usize)) {
-    if lang == "ckb" && get_str(o, "__nf_nu") == "arab" {
-        ("٫", "٬", (3, 3))
-    } else {
-        crate::intl::data::number_symbols(lang, region)
+    // Currency patterns may override either separator. Keep formatting and
+    // formatToParts on the same pair, including the Cape Verde dollar decimal.
+    let currency = get_str(o, "__nf_style") == "currency";
+    match (lang, region, currency) {
+        ("ckb", _, _) if get_str(o, "__nf_nu") == "arab" => ("٫", "٬", (3, 3)),
+        ("en", "CH", true) if get_str(o, "__nf_currency") == "EUR" => (".", ",", (3, 3)),
+        ("en", "CH", _) | ("fr", "CH", true) => (".", "'", (3, 3)),
+        ("fr", "CH", false) => (",", "'", (3, 3)),
+        ("de", "AT", false) | ("pt", "CV", false) => (",", "\u{a0}", (3, 3)),
+        ("pt", "CV", true) => ("$", "\u{a0}", (3, 3)),
+        ("en", "AT", _) | ("en", "BE" | "DE" | "ES" | "IT" | "NL" | "SI", false) => {
+            (",", ".", (3, 3))
+        }
+        ("en", "FI" | "PT" | "SK", false) => (",", "\u{a0}", (3, 3)),
+        ("en", "FR", false) => (",", "\u{202f}", (3, 3)),
+        _ => crate::intl::data::number_symbols(lang, region),
     }
 }
 
 /// The (decimal, group) separator chars for a formatter's locale.
 fn loc_seps(o: &Gc) -> (char, char) {
     let loc = get_str(o, "__nf_locale");
-    let mut lp = loc.split('-');
-    let lang = lp.next().unwrap_or("en");
-    let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-        .unwrap_or("");
+    let (lang, region) = number_locale(&loc);
     let (dec, grp, _) = number_symbols(o, lang, region);
     (
         dec.chars().next().unwrap_or('.'),

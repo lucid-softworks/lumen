@@ -38,6 +38,40 @@ fn format_to_parts_tells_an_exponent_from_a_letter_e() {
         failures.join('\n') || 'passed'
     "#;
 
+    check_tiers(source);
+}
+
+#[test]
+fn regional_number_and_currency_separators() {
+    let source = r#"
+        const failures = [];
+        for (const [locale, plain, money] of [
+            ["en-CH", "1'234'567.5", "CHF_1'234'567.50"],
+            ["de-AT", "1_234_567,5", "CHF_1.234.567,50"],
+            ["fr-CH", "1'234'567,5", "1'234'567.50_CHF"],
+            ["pt-CV", "1_234_567,5", "1_234_567$50_CHF"],
+            ["en-DE", "1.234.567,5", "CHF_1,234,567.50"],
+        ]) {
+            for (const [options, expected] of [[{}, plain], [{ style: "currency", currency: "CHF" }, money]]) {
+                const nf = new Intl.NumberFormat(locale, options);
+                const text = nf.format(1234567.5);
+                const parts = nf.formatToParts(1234567.5);
+                if (text.replaceAll("\u00a0", "_") !== expected ||
+                    parts.map(p => p.value).join("") !== text ||
+                    parts.filter(p => p.type === "group").length !== 2 ||
+                    parts.filter(p => p.type === "decimal").length !== 1) failures.push(locale + ": " + text);
+            }
+        }
+        for (const [locale, expected] of [["en-CH", "€1,234,567.50"], ["de-AT", "€_1.234.567,50"]]) {
+            const nf = new Intl.NumberFormat(locale, { style: "currency", currency: "EUR" });
+            if (nf.format(1234567.5).replaceAll("\u00a0", "_") !== expected) failures.push(locale + " EUR");
+        }
+        failures.join('\n') || 'passed'
+    "#;
+    check_tiers(source);
+}
+
+fn check_tiers(source: &str) {
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         let mut engine = Engine::new();
         engine.set_tier(tier);
