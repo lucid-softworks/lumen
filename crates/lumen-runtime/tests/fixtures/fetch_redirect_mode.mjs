@@ -88,6 +88,25 @@ try {
   assert.equal(once.redirect, "manual");
   assert.equal(reads, 1);
   assert.deepStrictEqual(visits, []);
+
+  // A Proxy can pass instanceof while lacking the redirect-mode internal slot.
+  // Node 24 and 26 reject this input; do not fall back to follow. The getter
+  // itself is branded, and ordinary Request subclasses remain valid.
+  for (const redirect of ["manual", "error"]) {
+    const request = new Request(url + "/302", { redirect });
+    const proxy = new Proxy(request, {});
+    assert.throws(() => new Request(proxy), TypeError);
+    assert.throws(() => new Request(proxy, { redirect: undefined }), TypeError);
+    assert.throws(() => new Request(proxy, { redirect: "follow" }), TypeError);
+    await assert.rejects(fetch(proxy), TypeError);
+    await assert.rejects(fetch(proxy, { redirect: "follow" }), TypeError);
+    assert.deepStrictEqual(visits, []);
+    assert.equal(new Request(new class extends Request {}(url, { redirect })).redirect, redirect);
+  }
+  const forged = Object.create(Request.prototype);
+  assert.throws(() => new Request(forged), TypeError);
+  await assert.rejects(fetch(forged), TypeError);
+  assert.deepStrictEqual(visits, []);
 } finally {
   await new Promise(resolve => server.close(resolve));
 }

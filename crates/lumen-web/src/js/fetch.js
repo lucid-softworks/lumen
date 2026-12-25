@@ -453,6 +453,9 @@ class Request {
       throw new TypeError("Request signal must be an AbortSignal");
     }
     if (input instanceof Request) {
+      // A prototype lookalike or Proxy has no Request internal slots. Reject
+      // rather than silently reset an inherited manual/error redirect policy.
+      if (!requestRedirects.has(input)) throw new TypeError("Invalid Request receiver");
       this.url = input.url;
       this.method = init.method ? String(init.method).toUpperCase() : input.method;
       this.headers = new Headers(init.headers || input.headers);
