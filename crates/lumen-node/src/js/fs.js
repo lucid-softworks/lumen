@@ -824,8 +824,12 @@ nodeFs.cp = function (src, dest, options, cb) {
     });
   }
   const o = cpOptions(options);
+  // Convert paths before scheduling the copy, so a malformed file URL throws
+  // to the caller instead of escaping the asynchronous callback.
+  src = toPath(src);
+  dest = toPath(dest);
   process.nextTick(() => {
-    cpAsyncImpl(toPath(src), toPath(dest), o).then(() => cb(null), cb);
+    cpAsyncImpl(src, dest, o).then(() => cb(null), cb);
   });
 };
 

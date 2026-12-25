@@ -79,6 +79,23 @@ async function options(copy, variant, src, dest, file) {
   assert.equal(read(dest), "old");
   assert.equal(reads, 1);
 
+  for (const [url, code] of [
+    [new URL("https://example.invalid"), "ERR_INVALID_URL_SCHEME"],
+    [new URL("file:///tmp/a%2Fb"), "ERR_INVALID_FILE_URL_PATH"],
+  ]) {
+    for (const [from, to] of [[url, dest], [src, url]]) {
+      if (variant === "callback") {
+        assert.throws(() => fs.cp(from, to, () => {
+          throw new Error("callback invoked for malformed URL");
+        }), { code });
+      } else {
+        await rejectsCopy(() => copy(from, to), code);
+      }
+      assert.equal(read(src), "new");
+      assert.equal(read(dest), "old");
+    }
+  }
+
   if (variant === "callback") {
     let ran = false;
     assert.throws(
