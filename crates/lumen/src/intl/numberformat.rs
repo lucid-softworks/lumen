@@ -70,7 +70,7 @@ fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Va
 }
 
 /// The numbering system whose digits a range prints. Only an explicit request changes them: a
-/// default locale keeps the Latin digits its ranges have on main.
+/// default locale prints Latin digits in ranges.
 fn range_nu(o: &Gc) -> String {
     if nu_requested(o) {
         get_str(o, "__nf_nu")
@@ -1682,7 +1682,7 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             let ob = i.new_object();
             set_data(&ob, "type", Value::str(t));
             // Localize the digits of numeric parts to the numbering system. Exponent digits follow
-            // only an explicit request: a default ar keeps the Latin ones it has on main.
+            // only an explicit request: a default ar prints Latin ones.
             let xlate =
                 matches!(t, "integer" | "fraction") || (t == "exponentInteger" && nu_requested(&o));
             let v = if xlate { xlate_digits(&v, &nu) } else { v };

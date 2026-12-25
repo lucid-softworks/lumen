@@ -2,8 +2,8 @@
 
 use lumen::{bytecode::Tier, Completion, Engine};
 
-/// Expected parts are Node's, except the default-Arabic lines, which pin main's output. A no-break
-/// space shows as `_`, a narrow no-break space as `~`.
+/// Expected parts are Node's, except the default-Arabic lines, where Node uses Latin digits. A
+/// no-break space shows as `_`, a narrow no-break space as `~`.
 #[test]
 fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
     let source = r#"
@@ -46,7 +46,7 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
             'currency:€|integer:12|compact:K');
 
         // Default Arabic: lumen resolves ar and ar-AE to arab digits, but without an explicit request
-        // the separators stay Latin, as on main. formatRange() keeps its output too.
+        // the separators stay Latin, and so do the digits of formatRange().
         for (const locale of ['ar', 'ar-AE']) {
             const plain = new Intl.NumberFormat(locale);
             const sci = new Intl.NumberFormat(locale, scientific);
@@ -55,7 +55,7 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
             if (sci.format(12345) !== '\u0661.\u0662\u0663\u0665E\u0664') failures.push(locale + ' sci ' + sci.format(12345));
             if (plain.formatRange(0.5, 5) !== '0.5\u20135') failures.push(locale + ' range ' + plain.formatRange(0.5, 5));
             if (sci.formatRange(999999, 1000001) !== '~1E6') failures.push(locale + ' range sci');
-            // main's parts keep Latin exponent digits while format() uses Arabic ones, so the join is
+            // The parts keep Latin exponent digits while format() uses Arabic ones, so the join is
             // not checked for these two lines.
             const parts = sci.formatToParts(12345).map(p => p.type + ':' + p.value).join('|');
             if (parts !== 'integer:\u0661|decimal:.|fraction:\u0662\u0663\u0665|exponentSeparator:E|exponentInteger:4') {
@@ -117,6 +117,24 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
         checkRange('ar-u-nu-foobar', arab, 0.5, 5, arabRange);
         // ECMA-402 keeps the tag's value when the option is ignored (Node drops both).
         same('ar-u-nu-arab', ignored, 'ar-u-nu-arab', {});
+
+        // RelativeTimeFormat and DurationFormat do not turn their default into a request either.
+        const relative = (locale, options) =>
+            new Intl.RelativeTimeFormat(locale, options).format(-1.5, 'hour');
+        const duration = (locale, options) =>
+            new Intl.DurationFormat(locale, { ...options, style: 'digital', fractionalDigits: 2 })
+                .format({ seconds: 1, milliseconds: 500 });
+        for (const [locale, options, decimal] of [
+            ['ar', {}, '.'], ['ar', ignored, '.'], ['ar-u-nu-foobar', {}, '.'],
+            ['ar', arab, '\u066b'], ['ar-u-nu-arab', {}, '\u066b'], ['ar-u-nu-arab', ignored, '\u066b'],
+        ]) {
+            const outputs = [relative(locale, options), duration(locale, options)];
+            const expected = [`\u0642\u0628\u0644 \u0661${decimal}\u0665 \u0633\u0627\u0639\u0629`,
+                `\u0660:\u0660\u0660:\u0660\u0661${decimal}\u0665\u0660`];
+            outputs.forEach((got, k) => {
+                if (got !== expected[k]) failures.push(got + ' should be ' + expected[k]);
+            });
+        }
         failures.join('\n') || 'passed'
     "#;
 
