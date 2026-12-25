@@ -443,6 +443,147 @@ fn promises_collected_while_destroy_hooks_are_disabled_do_not_emit_later() {
 }
 
 #[test]
+fn manual_async_resources_do_not_retain_destroy_ids_without_emit_destroy() {
+    let (mut runtime, output, errors) = whitebox_runtime();
+    install_whitebox_async_context(&mut runtime);
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { AsyncResource, createHook } = __whiteboxAsyncHooks;
+        globalThis.manualDestroys = 0;
+        globalThis.autoDestroys = 0;
+        globalThis.destroyHook = createHook({
+            destroy(id) {
+                if (globalThis.manualIds && manualIds.has(id)) manualDestroys++;
+                if (globalThis.autoIds && autoIds.has(id)) autoDestroys++;
+            },
+        }).enable();
+        globalThis.manualIds = new Set();
+        globalThis.autoIds = new Set();
+        globalThis.runManualBatch = function () {
+            for (let i = 0; i < 40; i++) {
+                const resource = new AsyncResource('manual', { requireManualDestroy: true });
+                manualIds.add(resource.asyncId());
+            }
+        };
+        "#,
+    );
+
+    collect_and_checkpoint(&mut runtime);
+    let baseline = whitebox_bookkeeping(&mut runtime, &output);
+
+    let mut sizes = Vec::new();
+    for _ in 0..5 {
+        eval_ok(&mut runtime, "runManualBatch()");
+        collect_and_checkpoint(&mut runtime);
+        sizes.push(whitebox_bookkeeping(&mut runtime, &output));
+    }
+    eval_ok(&mut runtime, "console.log('manual-gc', manualDestroys)");
+
+    eval_ok(
+        &mut runtime,
+        r#"
+        const emitted = new AsyncResource('manual-emit', { requireManualDestroy: true });
+        manualIds.add(emitted.asyncId());
+        emitted.emitDestroy();
+        "#,
+    );
+    collect_and_checkpoint(&mut runtime);
+    eval_ok(&mut runtime, "console.log('manual-emit', manualDestroys)");
+    let after_emit = whitebox_bookkeeping(&mut runtime, &output);
+
+    eval_ok(
+        &mut runtime,
+        r#"
+        globalThis.autoResource = new AsyncResource('auto');
+        autoIds.add(autoResource.asyncId());
+        "#,
+    );
+    eval_ok(&mut runtime, "autoResource = null");
+    runtime.engine().ctx().collect_garbage_for_host();
+    eval_ok(&mut runtime, "console.log('auto-before-checkpoint', autoDestroys)");
+    eval_ok(&mut runtime, "0");
+    eval_ok(&mut runtime, "console.log('auto-after-checkpoint', autoDestroys)");
+    let after_auto = whitebox_bookkeeping(&mut runtime, &output);
+
+    let manual_gc = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("manual-gc "))
+        .expect("manual gc destroys");
+    let manual_emit = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("manual-emit "))
+        .expect("manual emit destroys");
+    let auto_before = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("auto-before-checkpoint "))
+        .expect("auto destroy before checkpoint");
+    let auto_after = output
+        .lines()
+        .into_iter()
+        .find(|line| line.starts_with("auto-after-checkpoint "))
+        .expect("auto destroy after checkpoint");
+
+    assert!(
+        sizes.iter().all(|size| *size == baseline),
+        "manual resources retained destroy IDs after collection: baseline {baseline:?} batches {sizes:?}"
+    );
+    assert_eq!(
+        manual_gc, "manual-gc 0",
+        "discarded manual resources emitted automatic destroy callbacks"
+    );
+    assert_eq!(
+        manual_emit, "manual-emit 1",
+        "explicit emitDestroy did not deliver a destroy callback"
+    );
+    assert_eq!(
+        after_emit, baseline,
+        "explicit emitDestroy left destroy bookkeeping above baseline: {after_emit:?} vs {baseline:?}"
+    );
+    assert_eq!(
+        auto_before, "auto-before-checkpoint 0",
+        "GC ran JavaScript for an automatically managed resource"
+    );
+    assert_eq!(
+        auto_after, "auto-after-checkpoint 1",
+        "automatically managed resource was not destroyed after collection"
+    );
+    assert_eq!(
+        after_auto, baseline,
+        "automatic destruction left destroy bookkeeping above baseline: {after_auto:?} vs {baseline:?}"
+    );
+    assert!(errors.lines().is_empty(), "{:?}", errors.lines());
+}
+
+#[test]
+fn emit_destroy_while_hooks_are_disabled_does_not_fire_after_reenable() {
+    assert_matches_node(
+        r#"
+        const { AsyncResource, createHook } = require('node:async_hooks');
+        const seen = [];
+        const hook = createHook({
+            destroy(id) { seen.push(id); },
+        }).enable();
+        const manual = new AsyncResource('manual', { requireManualDestroy: true });
+        const automatic = new AsyncResource('auto');
+        hook.disable();
+        manual.emitDestroy();
+        automatic.emitDestroy();
+        hook.enable();
+        setImmediate(() => {
+            console.log(JSON.stringify({
+                manual: seen.includes(manual.asyncId()),
+                automatic: seen.includes(automatic.asyncId()),
+            }));
+        });
+        "#,
+    );
+}
+
+#[test]
 fn mixed_track_promises_hooks_filter_every_promise_lifecycle_event() {
     assert_matches_node(
         r#"

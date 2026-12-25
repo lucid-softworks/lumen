@@ -296,8 +296,9 @@ const __asyncContext = (() => {
   };
 
   function queueDestroy(id) {
-    const tracked = trackedDestroy.delete(id);
-    if (hasDestroyHook() || tracked) pendingDestroy.push(id);
+    trackedDestroy.delete(id);
+    // Node queues explicit destruction only while destroy hooks are active.
+    if (hasDestroyHook()) pendingDestroy.push(id);
   }
 
   function checkpoint() {
@@ -354,9 +355,9 @@ const __asyncContext = (() => {
       const resource = options[managedResourceKey] || this;
       this.#context = ops.capture();
       this.#info = { id: ++nextId, trigger, resource };
-      if (hasDestroyHook()) {
+      if (hasDestroyHook() && !options.requireManualDestroy) {
         trackedDestroy.add(this.#info.id);
-        if (!options.requireManualDestroy) ops.trackResource(this, this.#info.id);
+        ops.trackResource(this, this.#info.id);
       }
       emit("init", this.#info.id, type, trigger, resource);
     }
