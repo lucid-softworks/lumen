@@ -654,11 +654,13 @@ fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     }
 }
 
-/// `rm(path, recursive, force)` — remove a file or directory tree.
+/// `rm(path, recursive, force, rmdir)` — remove a file or directory tree.
+/// With `rmdir`, only a directory can be removed and errors name that syscall.
 fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let force = matches!(args.get(2), Some(Value::Bool(true)));
+    let rmdir = matches!(args.get(3), Some(Value::Bool(true)));
     // A trailing separator makes even lstat follow the final symlink.
     // Inspect and remove the same unadorned path so recursive deletion
     // never traverses a link before failing to remove it as a directory.
@@ -681,6 +683,9 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
             } else {
                 std::fs::remove_dir(path)
             }
+        } else if rmdir {
+            // The OS refuses files and symlinks here and supplies the errno.
+            std::fs::remove_dir(path)
         } else if path.len() != p.len() {
             Err(std::io::ErrorKind::NotADirectory.into())
         } else {
@@ -691,7 +696,7 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
         Ok(()) => Ok(Value::Undefined),
         // `force` swallows a missing path, as Node's rmSync does.
         Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "rm", &p, &e)),
+        Err(e) => Err(fs_error(ctx, if rmdir { "rmdir" } else { "rm" }, &p, &e)),
     }
 }
 

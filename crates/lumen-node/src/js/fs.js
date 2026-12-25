@@ -316,7 +316,7 @@ const nodeFs = {
     return __node.mkdir(toPath(path), !!(options && options.recursive), mode);
   },
   rmdirSync(path, options) {
-    __node.rm(toPath(path), !!(options && options.recursive), false);
+    __node.rm(toPath(path), !!(options && options.recursive), false, true);
   },
   rmSync(path, options) {
     __node.rm(toPath(path), !!(options && options.recursive), !!(options && options.force));
