@@ -108,9 +108,12 @@ fn plural_rules_round_before_selecting() {
         check('en', { trailingZeroDisplay: 'stripIfInteger', minimumFractionDigits: 2 }, '-1.0', 'one');
         check('en', { roundingIncrement: 5, minimumFractionDigits: 1, maximumFractionDigits: 1 }, 1.2, 'other');
         check('en', { roundingIncrement: 5, maximumSignificantDigits: 2 }, 1.2, 'ERR:TypeError');
-        check('en', { roundingIncrement: 5 }, 1, 'ERR:RangeError');
-        check('en', { roundingIncrement: 5, minimumFractionDigits: 0 }, 1, 'ERR:RangeError');
-        check('en', { roundingIncrement: 5, notation: 'compact' }, 1, 'ERR:RangeError');
+        // The default maximumFractionDigits is the default minimum when roundingIncrement is not 1
+        // (SetNumberFormatDigitOptions), so 1 rounds to 0. Node throws a RangeError for these four.
+        check('en', { roundingIncrement: 5 }, 1, 'other');
+        check('en', { roundingIncrement: 5, minimumFractionDigits: 0 }, 1, 'other');
+        check('en', { roundingIncrement: 5, minimumFractionDigits: 2 }, 1, 'other');
+        check('en', { roundingIncrement: 5, notation: 'compact' }, 1, 'one');
         check('en', { roundingIncrement: 5, maximumFractionDigits: 0 }, 1, 'other');
         check('en', { roundingIncrement: 5, minimumFractionDigits: 3 }, 1, 'other');
         check('en', { roundingPriority: 'lessPrecision', maximumSignificantDigits: 2, maximumFractionDigits: 1 }, 1.04, 'one');

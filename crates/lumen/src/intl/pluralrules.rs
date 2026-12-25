@@ -89,15 +89,21 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     )?
     .unwrap();
     // The digit bounds and rounding type, derived as NumberFormat derives them (SetNumberFormatDigitOptions).
-    // The default fraction digits are 0 to 3 whatever roundingIncrement is, as in Node, so an increment
-    // with no fraction digits throws RangeError. Compact uses the standard defaults in resolvedOptions;
-    // its select stays unrounded.
+    // Compact uses the standard defaults in resolvedOptions; its select stays unrounded.
     let digit_notation = if notation == "compact" {
         "standard"
     } else {
         notation.as_str()
     };
-    let digits = interpret_digits(i, &raw, "decimal", digit_notation, &priority, 2, 1)?;
+    let digits = interpret_digits(
+        i,
+        &raw,
+        "decimal",
+        digit_notation,
+        &priority,
+        2,
+        rounding_increment,
+    )?;
     check_rounding_increment(i, &digits, rounding_increment)?;
     let trailing_zero = get_option(
         i,
