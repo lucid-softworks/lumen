@@ -131,6 +131,19 @@ fn plural_rules_round_before_selecting() {
         check('si', { maximumFractionDigits: 0 }, 0.1, 'one');
         check('pt', { roundingIncrement: 10, maximumFractionDigits: 0, roundingMode: 'floor' }, 1, 'one');
 
+        // roundingPriority uses the magnitude after a carry: 9.96 rounds to 10 at two significant digits.
+        const carry = { minimumSignificantDigits: 2, maximumSignificantDigits: 2, minimumFractionDigits: 1, maximumFractionDigits: 1 };
+        check('sl', { ...carry, roundingPriority: 'morePrecision' }, 9.96, 'few');
+        check('gv', { ...carry, roundingPriority: 'morePrecision' }, 9.96, 'many');
+        check('pl', { ...carry, roundingPriority: 'morePrecision' }, 9.96, 'other');
+        check('sl', { ...carry, roundingPriority: 'lessPrecision' }, 9.96, 'other');
+        check('gv', { ...carry, roundingPriority: 'lessPrecision' }, 9.96, 'other');
+        check('pl', { ...carry, roundingPriority: 'lessPrecision' }, 9.96, 'many');
+        // roundingIncrement is range-checked, then floored: 1.5 reads as 1; 5000.5 is out of range.
+        check('en', { roundingIncrement: 1.5, minimumFractionDigits: 0, maximumFractionDigits: 0 }, 1, 'one');
+        check('en', { roundingIncrement: 1.5, minimumFractionDigits: 0, maximumFractionDigits: 0 }, 2, 'other');
+        check('en', { roundingIncrement: 5000.5, minimumFractionDigits: 0, maximumFractionDigits: 0 }, 1, 'ERR:RangeError');
+
         // Scientific notation rounds the number, then selects on it, as Node does.
         check('en', { notation: 'scientific', maximumFractionDigits: 0 }, 1.2, 'one');
         check('en', { notation: 'scientific' }, 1000, 'other');
