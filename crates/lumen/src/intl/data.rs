@@ -36,9 +36,27 @@ pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
     }
 }
 
+/// Whether English in `region` joins lists as `en-001` does: the regions whose CLDR 48.2 parent
+/// locale is `en-001` or `en-150` (supplemental/parentLocales.json), and Canada, whose own data
+/// repeats those patterns. India differs in one pattern, so it is handled separately.
+/// See LICENSES/Unicode-3.0.txt.
+pub(super) fn is_world_english_region(region: &str) -> bool {
+    [
+        "001", "150", "AG", "AI", "AT", "AU", "BB", "BE", "BM", "BS", "BW", "BZ", "CA", "CC", "CH",
+        "CK", "CM", "CX", "CY", "CZ", "DE", "DG", "DK", "DM", "EE", "ER", "ES", "FI", "FJ", "FK",
+        "FM", "FR", "GB", "GD", "GE", "GG", "GH", "GI", "GM", "GS", "GY", "HK", "HU", "ID", "IE",
+        "IL", "IM", "IO", "IT", "JE", "JM", "KE", "KI", "KN", "KY", "LC", "LR", "LS", "LT", "LV",
+        "MG", "MO", "MS", "MT", "MU", "MV", "MW", "MY", "NA", "NF", "NG", "NL", "NO", "NR", "NU",
+        "NZ", "PG", "PK", "PL", "PN", "PT", "PW", "RO", "RW", "SB", "SC", "SD", "SE", "SG", "SH",
+        "SI", "SK", "SL", "SS", "SX", "SZ", "TC", "TK", "TO", "TT", "TV", "TZ", "UA", "UG", "VC",
+        "VG", "VU", "WS", "ZA", "ZM", "ZW",
+    ]
+    .contains(&region)
+}
+
 /// The four list patterns (two, start, middle, end) for a (language, type, style), from CLDR 48.2
-/// listPatterns.json. `lang` is a language subtag, `zh-Hant` or `pt-PT`. `{0}`/`{1}` are the
-/// placeholders.
+/// listPatterns.json. `lang` is a language subtag, `zh-Hant`, `pt-PT`, `en-001` or `en-IN`.
+/// `{0}`/`{1}` are the placeholders.
 pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
     /// Items joined by one separator throughout.
     macro_rules! every {
@@ -88,6 +106,8 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
             ("zh-Hant", "narrow") => ["{0}、{1}", "{0}、{1}", "{0}、{1}", "{0}和{1}"],
             ("zh" | "zh-Hant", _) => ["{0}和{1}", "{0}、{1}", "{0}、{1}", "{0}和{1}"],
             ("gv" | "ln", _) => COMMA,
+            ("en-001" | "en-IN", "long" | "short") => last!(" and "),
+            ("en-IN", _) => last!(", ", ", and "),
             // English, and the default for any language without list data.
             (_, "long") => last!(" and ", ", and "),
             (_, "short") => last!(" & ", ", & "),
@@ -112,6 +132,7 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
             ("th", _) => last!("หรือ", " หรือ "),
             ("ja", _) => ["{0}または{1}", "{0}、{1}", "{0}、{1}", "{0}、または{1}"],
             ("zh" | "zh-Hant", _) => ["{0}或{1}", "{0}、{1}", "{0}、{1}", "{0}或{1}"],
+            ("en-001" | "en-IN", _) => last!(" or "),
             _ => last!(" or ", ", or "),
         },
         // Unit lists.
