@@ -6,8 +6,7 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     // (decimal, group, (primary_group, secondary_group))
     match (lang, region) {
         ("en", "IN") | ("hi", _) | ("bn", "IN") | ("ta", "IN") => (".", ",", (3, 2)),
-        ("ku", _)
-        | ("sr", _)
+        ("ku" | "sl" | "sr" | "ln", _)
         | ("de", _)
         | ("es", "ES")
         | ("it", _)
@@ -19,9 +18,8 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
         ("pt", "PT") => (",", "\u{00a0}", (3, 3)),
         // Polish groups with a plain no-break space (U+00A0) and applies minimumGroupingDigits=2.
         ("pl", _) => (",", "\u{00a0}", (3, 3)),
-        ("fr", _) | ("ru", _) | ("cs", _) | ("hu", _) | ("fi", _) | ("sv", _) => {
-            (",", "\u{202f}", (3, 3))
-        }
+        ("ru" | "sv", _) => (",", "\u{00a0}", (3, 3)),
+        ("fr", _) | ("cs", _) | ("hu", _) | ("fi", _) => (",", "\u{202f}", (3, 3)),
         ("es", _) => (",", ".", (3, 3)),
         ("pt", _) => (",", ".", (3, 3)),
         // English, Japanese, Chinese, Korean, and the default: "." decimal, "," group, 3;3.
@@ -231,6 +229,7 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
 /// notation); `has_fraction` proxies the CLDR `v != 0` operand test.
 pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'static str {
     match lang {
+        "da" if has_fraction && i <= 1 => "one",
         // English-like: one iff i==1 and no fraction.
         "en" | "de" | "nl" | "it" | "es" | "pt" | "sv" | "da" | "et" | "fi" => {
             if i == 1 && !has_fraction {

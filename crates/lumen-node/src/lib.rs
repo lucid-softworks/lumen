@@ -882,10 +882,67 @@ fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     copy_handles(from, to, exclusive)
 }
 
+/// Compare open handles so hard links and alternate path spellings are covered.
+#[cfg(windows)]
+fn same_windows_file(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(PartialEq)]
+    struct FileId {
+        volume: u64,
+        id: [u8; 16],
+    }
+    fn identity(file: &std::fs::File) -> std::io::Result<FileId> {
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: *mut std::ffi::c_void,
+                class: i32,
+                data: *mut FileId,
+                size: u32,
+            ) -> i32;
+        }
+        const FILE_ID_INFO: i32 = 18;
+        let mut data = FileId {
+            volume: 0,
+            id: [0; 16],
+        };
+        // SAFETY: the handle is live and data has the FILE_ID_INFO layout and size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO,
+                &mut data,
+                std::mem::size_of::<FileId>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(data)
+    }
+    let mut options = std::fs::File::options();
+    options.access_mode(0);
+    let a = options.open(from)?;
+    let b = options.open(to)?;
+    Ok(a.metadata()?.is_file() && identity(&a)? == identity(&b)?)
+}
+
 #[cfg(windows)]
 fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     if !exclusive {
-        return std::fs::copy(from, to).map(|_| ());
+        // CopyFileW can report ERROR_SHARING_VIOLATION for the same file.
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        return match std::fs::copy(from, to) {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && same_windows_file(from, to).unwrap_or(false) =>
+            {
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        };
     }
     extern "system" {
         fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;

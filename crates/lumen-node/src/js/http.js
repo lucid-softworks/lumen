@@ -39,7 +39,8 @@ function copyIncomingHeaders(message, headers, joinDuplicates) {
   const fields = headers._map;
   for (const name of [...fields.keys()].sort()) {
     const { value, values } = fields.get(name);
-    message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
+    if (name === "set-cookie") message.headers[name] = [...values];
+    else message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
     for (const item of values) message.rawHeaders.push(name, item);
   }
 }
@@ -75,6 +76,13 @@ class IncomingMessage extends Readable {
   destroy(err) { this.aborted = true; return super.destroy(err); }
 }
 
+// Upgrade replies arrive one raw field at a time.
+function addUpgradeHeader(headers, name, value, joinDuplicates) {
+  if (name === "set-cookie") (headers[name] ??= []).push(value);
+  else if (!Object.hasOwn(headers, name)) headers[name] = value;
+  else if (joinDuplicates || !singleHeaders.has(name)) headers[name] += (name === "cookie" ? "; " : ", ") + value;
+}
+
 function checkHeadersMutable(message) {
   if (message.headersSent) {
     const err = new Error("Cannot set headers after they are sent to the client");
@@ -90,7 +98,12 @@ function setHeaders(message, fields) {
     err.code = "ERR_INVALID_ARG_TYPE";
     throw err;
   }
-  for (const [name, value] of fields) message.setHeader(name, value);
+  const cookies = [];
+  for (const [name, value] of fields) {
+    if (fields instanceof Headers && name === "set-cookie") cookies.push(value);
+    else message.setHeader(name, value);
+  }
+  if (cookies.length) message.setHeader("set-cookie", cookies);
   return message;
 }
 
@@ -563,7 +576,7 @@ class ClientRequest extends OutgoingMessage {
         if (colon < 1) return fail(new Error("Invalid HTTP header"));
         const name = line.slice(0, colon), value = line.slice(colon + 1).trim();
         res.rawHeaders.push(name, value);
-        res.headers[name.toLowerCase()] = value;
+        addUpgradeHeader(res.headers, name.toLowerCase(), value, this._opts.joinDuplicateHeaders);
       }
       this._clearTimer();
       socket.removeListener("data", receive);
@@ -638,6 +651,7 @@ class ClientRequest extends OutgoingMessage {
         body,
         signal: this._controller.signal,
         redirect: "manual",
+        [Symbol.for("lumen.http.separateCookies")]: true,
         [Symbol.for("lumen.http.connectAddress")]: address,
       });
     } catch (err) {

@@ -17,7 +17,8 @@ use crate::interpreter::Interp;
 use crate::value::{set_builtin, set_data, Gc, Value};
 
 fn supports_plural(lang: &str) -> bool {
-    supported_language(lang) || matches!(lang, "he" | "cs" | "ro" | "cy" | "sk" | "uk")
+    supported_language(lang)
+        || matches!(lang, "he" | "cs" | "ro" | "cy" | "sk" | "uk" | "da" | "tr")
 }
 
 pub fn install(it: &mut Interp, ns: &crate::value::Gc) {
@@ -293,6 +294,7 @@ fn category(o: &Gc, x: &Operands) -> &'static str {
         };
     }
     match lang {
+        "da" | "tr" if get_str(o, "__pr_type") == "ordinal" => "other",
         "ru" | "uk" if visible => "other",
         "ru" | "uk" | "sr" => {
             let k = x.fraction.unwrap_or(n);
@@ -391,6 +393,7 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
     let locale = get_str(&o, "__pr_locale");
     let cat = match (locale.split('-').next().unwrap_or("en"), start_cat, end_cat) {
         ("en", _, _) => "other",
+        ("tr", "one", "one") => "other",
         ("ro", "few", "one") => "few",
         ("ro", _, "one") => "other",
         _ => end_cat,
@@ -436,6 +439,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     let lang = locale.split('-').next().unwrap_or("en").to_string();
     let categories: &[&str] = match lang.as_str() {
         "en" if get_str(&o, "__pr_type") == "ordinal" => &["one", "two", "few", "other"],
+        "da" | "tr" if get_str(&o, "__pr_type") == "ordinal" => &["other"],
         "he" => &["one", "two", "other"],
         "ro" | "sr" => &["one", "few", "other"],
         "cy" => &["zero", "one", "two", "few", "many", "other"],
