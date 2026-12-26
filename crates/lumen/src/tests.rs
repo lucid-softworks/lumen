@@ -3,6 +3,9 @@
 
 use crate::{Completion, Engine};
 
+mod async_context;
+mod promise_hooks;
+
 fn run(src: &str) -> String {
     match Engine::new().eval(src, false).expect("parse") {
         Completion::Value(v) => v,
@@ -1616,6 +1619,12 @@ fn missing_methods_batch2() {
     assert_eq!(run("Uint8Array.from('123').join(',')"), "1,2,3");
     assert_eq!(run("escape('a b+')"), "a%20b+");
     assert_eq!(run("unescape('a%20b%75')"), "a bu");
+    // Characters that aren't escaped stay as they are, outside the BMP too.
+    assert_eq!(run(r"unescape('😀%41') === '😀A'"), "true");
+    assert_eq!(run(r"unescape('a\ud83db%41') === 'a\ud83dbA'"), "true");
+    assert_eq!(run(r"unescape('\ud83d%uDE00') === '😀'"), "true");
+    // Only hex digits form an escape, not a sign.
+    assert_eq!(run("unescape('%+1%u+123%u12%4')"), "%+1%u+123%u12%4");
     assert_eq!(run("'a'.localeCompare('b')"), "-1");
     assert_eq!(run("(255).toLocaleString()"), "255");
 }
@@ -9678,6 +9687,11 @@ fn tagged_templates() {
     assert_eq!(run("typeof String.raw"), "function");
     assert_eq!(run("String.raw`a\\nb`"), "a\\nb");
     assert_eq!(run("String.raw`${1}+${2}`"), "1+2");
+    // `raw` is converted to an object, so a string gives its characters.
+    assert_eq!(run("String.raw({ raw: 'text' }, 1, 2)"), "t1e2xt");
+    assert_eq!(run("String.raw({ raw: 5 }, 1)"), "");
+    assert_eq!(throws("String.raw({ raw: null })"), "TypeError");
+    assert_eq!(throws("String.raw({})"), "TypeError");
 }
 #[test]
 fn bigint_prop_names() {
@@ -9734,6 +9748,24 @@ fn split_limit_and_radix() {
     assert_eq!(run("'abc'.split('',2).join('|')"), "a|b");
     assert_eq!(run("'abc'.split(/(?:)/).length"), "3");
     assert_eq!(run("'a,b,c'.split(',').length"), "3");
+    // The limit is ToUint32, also for numbers that don't fit in 64 bits.
+    for separator in ["','", "/,/"] {
+        for (limit, length) in [
+            ("Number.MAX_VALUE", "0"),
+            ("2 ** 63", "0"),
+            ("2 ** 84", "0"),
+            ("-(2 ** 64)", "0"),
+            ("2 ** 63 + 2 ** 11", "3"),
+            ("2 ** 32 + 2", "2"),
+            ("-1", "3"),
+        ] {
+            assert_eq!(
+                run(&format!("'a,b,c'.split({separator}, {limit}).length")),
+                length,
+                "{separator} {limit}"
+            );
+        }
+    }
     assert_eq!(run("(255).toString(16)"), "ff");
     assert_eq!(run("(3.5).toString(2)"), "11.1");
     assert_eq!(run("(0.5).toString(2)"), "0.1");
@@ -13536,6 +13568,21 @@ fn object_freeze_seal_integrity() {
 }
 
 #[test]
+fn array_includes_truncates_from_index() {
+    // A fraction between -1 and 0 is 0, for arrays and array-likes.
+    assert_eq!(run("[1, 2, 3].includes(1, -0.5)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(1, '-0.9')"), "true");
+    assert_eq!(
+        run("Array.prototype.includes.call({ length: 2, 0: 'a' }, 'a', -0.5)"),
+        "true"
+    );
+    // Other negative fractions still count from the end.
+    assert_eq!(run("[1, 2, 3].includes(3, -1.9)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(2, -1.9)"), "false");
+    assert_eq!(run("[1, 2, 3].includes(1, 0.9)"), "true");
+}
+
+#[test]
 fn object_define_properties_spec() {
     // create/defineProperties handle symbol-keyed descriptors and ToObject(Properties).
     assert_eq!(
@@ -13545,6 +13592,16 @@ fn object_define_properties_spec() {
     // A null Properties argument throws (ToObject(null)).
     assert_eq!(throws("Object.create({}, null)"), "TypeError");
     assert_eq!(throws("Object.defineProperties({}, null)"), "TypeError");
+    // The elements of a typed array are entries too, and a number isn't a descriptor.
+    assert_eq!(throws("Object.create({}, new Uint8Array(1))"), "TypeError");
+    assert_eq!(
+        throws("Object.defineProperties({}, new BigInt64Array(1))"),
+        "TypeError"
+    );
+    assert_eq!(
+        run("var p = new Uint8Array(0); p.x = {value: 3}; Object.create({}, p).x"),
+        "3"
+    );
     // Only enumerable descriptor entries are applied.
     assert_eq!(
         run("Object.defineProperties({}, Object.defineProperty({}, 'skip', {value:{value:1}, enumerable:false})).hasOwnProperty('skip')"),
@@ -17053,6 +17110,24 @@ fn small_area_conformance_fixes() {
         run("var got; Object.defineProperty(Number.prototype, 'p', { set(v) { got = typeof this + ':' + v; } });
              (5).p = 7; got"),
         "object:7" // sloppy-mode receiver boxing; the setter itself ran with the primitive base
+    );
+}
+
+#[test]
+fn regex_after_async_function_declaration() {
+    assert_eq!(run("async function f() {} /ok/.source"), "ok");
+    assert_eq!(
+        run("async function f() {} function g() {} /^en/i.test('English')"),
+        "true"
+    );
+    assert_eq!(
+        run("function f() {} async function* g() {}/ok/.source"),
+        "ok"
+    );
+    assert_eq!(run("const n = async function() {} / 2; String(n)"), "NaN");
+    assert_eq!(
+        run("let async = 1; async\nfunction f() {} /ok/.source"),
+        "ok"
     );
 }
 

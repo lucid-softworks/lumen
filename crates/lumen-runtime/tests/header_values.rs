@@ -57,7 +57,7 @@ fn node_http_and_servers_keep_values_on_one_line() {
           const text = await exchange(port, "X: y");
           if (client !== "ERR_INVALID_CHAR" ||
               seen !== "y,ERR_INVALID_CHAR,ERR_INVALID_HTTP_TOKEN,ERR_INVALID_CHAR,ERR_INVALID_CHAR" ||
-              /injected/i.test(text) || !text.includes("\r\nok: 1, 2\r\n")) {
+              /injected/i.test(text) || !text.includes("\r\nok: 1\r\nok: 2\r\n")) {
             throw Error(`${client} ${seen} ${JSON.stringify(text)}`);
           }
           // One CR before the line feed ends the line. Any other is part of the header.
@@ -65,6 +65,37 @@ fn node_http_and_servers_keep_values_on_one_line() {
             seen = undefined;
             const bad = await exchange(port, header);
             if (!bad.startsWith("HTTP/1.1 400") || seen !== undefined) throw Error(`${JSON.stringify(header)} ${seen} ${bad}`);
+          }
+        } finally {
+          server.close();
+        }
+    "#);
+}
+
+#[test]
+fn writehead_list_replaces_a_queued_header_on_the_wire() {
+    run(r#"
+        import http from "node:http";
+        import net from "node:net";
+        const exchange = (port) => new Promise((resolve, reject) => {
+          let text = "";
+          const socket = net.connect(port, "127.0.0.1", () =>
+            socket.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+          socket.on("data", (data) => (text += data)).on("close", () => resolve(text)).on("error", reject);
+        });
+        const server = http.createServer((request, response) => {
+          // setHeader queues "old"; the first occurrence in writeHead's list replaces it,
+          // and only the later occurrence of the same name appends.
+          response.setHeader("X-Test", "old");
+          response.writeHead(200, ["X-Test", "one", "X-Test", "two"]);
+          response.end("body");
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        // An open server keeps the runtime alive, which would turn a failure into a hang.
+        try {
+          const text = await exchange(server.address().port);
+          if (!/\r\nx-test: one\r\nx-test: two\r\n/.test(text) || /old/.test(text)) {
+            throw Error(JSON.stringify(text));
           }
         } finally {
           server.close();
