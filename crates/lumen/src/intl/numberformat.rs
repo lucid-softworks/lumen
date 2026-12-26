@@ -52,16 +52,33 @@ fn range_endpoints(
     Ok((o, a, b))
 }
 
+fn approximate_sign(o: &Gc) -> &'static str {
+    match o_lang(o) {
+        "de" => "≈",
+        "fr" => "≃",
+        "ja" => "約",
+        _ => "~",
+    }
+}
+
 fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Value, Value> {
     let (o, a, b) = range_endpoints(i, this, x, y)?;
     let sa = assemble_number_exact(i, &o, a.value, a.exact);
     let sb = assemble_number_exact(i, &o, b.value, b.exact);
+    let nu = get_str(&o, "__nf_nu");
     // Endpoints that FORMAT identically collapse to a single approximate value.
     if sa == sb {
-        return Ok(Value::from_string(format!("~{sa}")));
+        return Ok(Value::from_string(format!(
+            "{}{}",
+            approximate_sign(&o),
+            xlate_digits(&sa, &nu)
+        )));
     }
     let (start, sep, end) = range_join(&o, &sa, &sb);
-    Ok(Value::from_string(format!("{start}{sep}{end}")))
+    Ok(Value::from_string(xlate_digits(
+        &format!("{start}{sep}{end}"),
+        &nu,
+    )))
 }
 
 /// The locale's range join: separator plus the ICU affix-collapsing rules (a prefix-sign start
@@ -70,6 +87,13 @@ fn range_join(o: &Gc, sa: &str, sb: &str) -> (String, &'static str, String) {
     let lang = get_str(o, "__nf_locale");
     let lang = lang.split('-').next().unwrap_or("en").to_string();
     let currency = get_str(o, "__nf_style") == "currency";
+    if matches!(lang.as_str(), "ja" | "ko") {
+        return (
+            sa.to_string(),
+            if lang == "ja" { "～" } else { "~" },
+            sb.to_string(),
+        );
+    }
     if lang == "pt" {
         // Suffix-currency: the start keeps only its digits ("3 - 5 €").
         let start = if currency {
@@ -110,11 +134,12 @@ fn format_range_to_parts(
     let (dec, grp) = loc_seps(&o);
     let nan = loc_nan(&o);
     let mut out: Vec<Value> = Vec::new();
+    let nu = get_str(&o, "__nf_nu");
     let push_parts = |i: &mut Interp, whole: &str, source: &str, out: &mut Vec<Value>| {
         for (t, v) in decompose_parts(whole, &stype, dec, grp, nan) {
             let ob = i.new_object();
             set_data(&ob, "type", Value::str(t));
-            set_data(&ob, "value", Value::from_string(v));
+            set_data(&ob, "value", Value::from_string(xlate_digits(&v, &nu)));
             set_data(&ob, "source", Value::str(source));
             out.push(Value::Obj(ob));
         }
@@ -124,7 +149,7 @@ fn format_range_to_parts(
     if sa == sb {
         let approx = i.new_object();
         set_data(&approx, "type", Value::str("approximatelySign"));
-        set_data(&approx, "value", Value::str("~"));
+        set_data(&approx, "value", Value::str(approximate_sign(&o)));
         set_data(&approx, "source", Value::str("shared"));
         out.push(Value::Obj(approx));
         push_parts(i, &sa, "shared", &mut out);
@@ -212,12 +237,26 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
             return Err(i.make_error("RangeError", format!("invalid numberingSystem: {ns}")));
         }
     }
-    let (resolved_locale, numbering) = super::service::resolve_matching_nu(
+    let (resolved_locale, mut resolved_nu) = super::service::resolve_matching_nu(
         &requested,
         numbering.as_deref(),
         number_format_language,
     );
 
+    // Bare Arabic defaults to Latin digits. Keep explicit numbering systems.
+    if matches!(resolved_locale.as_str(), "ar" | "ar-AE" | "bn")
+        && !numbering
+            .as_deref()
+            .is_some_and(super::service::is_supported_nu)
+    {
+        resolved_nu = if resolved_locale == "bn" {
+            "beng"
+        } else {
+            "latn"
+        }
+        .to_string();
+    }
+    let numbering = resolved_nu;
     let style = get_option(
         i,
         &options,
@@ -1228,7 +1267,7 @@ fn assemble_with_unit_pattern(
     let unit_pattern = if style == "unit" {
         // Swahili has one iff the rounded amount is an integer 1 with no visible fraction.
         // A compact or scientific mantissa of 1 is not one unit when its exponent is nonzero.
-        let category = if lang == "sw" {
+        let category = if lang == "sw" || (lang == "ar" && compact.is_some()) {
             if finite
                 && int_part.trim_start_matches('0') == "1"
                 && frac_part.is_none()
@@ -1257,7 +1296,12 @@ fn assemble_with_unit_pattern(
     };
     if let Some(e) = exponent {
         // CLDR: "E" then the exponent with its sign ("E-6", "E6").
-        num = format!("{num}E{e}");
+        let separator = match get_str(o, "__nf_nu").as_str() {
+            "arab" => "اس",
+            "arabext" => "×۱۰^",
+            _ => "E",
+        };
+        num = format!("{num}{separator}{e}");
     }
     // Sign display. `auto`/`always` key off the sign bit (so -0 and values rounding to zero still
     // show "-0"); `exceptZero`/`negative` suppress the sign when the displayed value is zero or NaN.
@@ -1344,7 +1388,14 @@ fn assemble_with_unit_pattern(
             } else {
                 ""
             };
-            num = format!("{sign}{num}{sep}%");
+            num = match (lang, get_str(o, "__nf_nu").as_str()) {
+                ("tr", _) => format!("{sign}%{num}"),
+                ("eu", _) => format!("{sign}%\u{a0}{num}"),
+                (_, "arab") => format!("{sign}{num}٪\u{61c}"),
+                (_, "arabext") => format!("{sign}{num}٪"),
+                ("de", _) if notation == "compact" => format!("{sign}{num} %"),
+                _ => format!("{sign}{num}{sep}%"),
+            };
         }
         "currency" => {
             let code = get_str(o, "__nf_currency");
@@ -1354,7 +1405,9 @@ fn assemble_with_unit_pattern(
             let sym = currency_symbol_loc(lang, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
             let after = curr_symbol_after(lang);
-            let body = if after {
+            let body = if lang == "ar" {
+                format!("\u{200f}{num}\u{a0}{}", sym.trim_end_matches(is_space))
+            } else if after {
                 format!("{num}\u{a0}{sym}")
             } else {
                 let space = if lang == "sw" && !sym.ends_with(is_space) {
@@ -1695,7 +1748,7 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             let ob = i.new_object();
             set_data(&ob, "type", Value::str(t));
             // Localize the digits of numeric parts to the numbering system.
-            let v = if matches!(t, "integer" | "fraction") {
+            let v = if matches!(t, "integer" | "fraction" | "exponentInteger") {
                 xlate_digits(&v, &nu)
             } else {
                 v
@@ -1802,7 +1855,7 @@ fn number_symbols(
     lang: &str,
     region: &str,
 ) -> (&'static str, &'static str, (usize, usize)) {
-    if lang == "ckb" && get_str(o, "__nf_nu") == "arab" {
+    if matches!(get_str(o, "__nf_nu").as_str(), "arab" | "arabext") {
         ("٫", "٬", (3, 3))
     } else {
         crate::intl::data::number_symbols(lang, region)
@@ -1848,19 +1901,18 @@ fn decompose_parts(
     nan_sym: &str,
 ) -> Vec<(&'static str, String)> {
     let mut parts: Vec<(&'static str, String)> = Vec::new();
-    // Split off the exponent, if any: an E right after a digit. Any other E belongs to a currency
-    // code or a unit. What follows the exponent is the trailing affix.
-    let exponent = s
-        .match_indices('E')
-        .map(|(at, _)| at)
-        .find(|&at| s[..at].ends_with(|c: char| c.is_ascii_digit()));
+    // Only split an exponent marker immediately after the numeric mantissa.
+    let exponent = ["E", "اس", "×۱۰^"].into_iter().find_map(|marker| {
+        s.match_indices(marker)
+            .find(|(at, _)| s[..*at].ends_with(|c: char| c.is_ascii_digit()))
+    });
     let (main, exp, tail) = match exponent {
-        Some(at) => {
-            let rest = &s[at + 1..];
+        Some((at, marker)) => {
+            let rest = &s[at + marker.len()..];
             let end = rest
                 .find(|c: char| c != '-' && !c.is_ascii_digit())
                 .unwrap_or(rest.len());
-            (&s[..at], Some(&rest[..end]), &rest[end..])
+            (&s[..at], Some((marker, &rest[..end])), &rest[end..])
         }
         None => (s, None, ""),
     };
@@ -1898,7 +1950,14 @@ fn decompose_parts(
         prefix.push(bytes[idx]);
         idx += 1;
     }
-    if !prefix.is_empty() && suffix_type == "compact" {
+    if prefix.starts_with('%') {
+        parts.push(("percentSign", "%".to_string()));
+        if prefix.len() > 1 {
+            parts.push(("literal", prefix[1..].to_string()));
+        }
+    } else if prefix == "\u{200f}" {
+        parts.push(("literal", prefix));
+    } else if !prefix.is_empty() && suffix_type == "compact" {
         // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
         // before the number is its own literal, and a sign placed inside the pattern (sw
         // "elfu -1") follows it.
@@ -1961,8 +2020,8 @@ fn decompose_parts(
         parts.push(("fraction", bytes[frac_start..idx].iter().collect()));
     }
     // Exponent group.
-    if let Some(e) = exp {
-        parts.push(("exponentSeparator", "E".to_string()));
+    if let Some((marker, e)) = exp {
+        parts.push(("exponentSeparator", marker.to_string()));
         let mut ec = e.chars().peekable();
         if ec.peek() == Some(&'-') {
             parts.push(("exponentMinusSign", "-".to_string()));
@@ -1996,8 +2055,29 @@ fn decompose_parts(
             } else if !trimmed.is_empty() {
                 parts.push((tag, trimmed.to_string()));
             }
-        } else if suffix.contains('%') {
-            parts.push(("percentSign", suffix));
+        } else if let Some(body) = suffix
+            .strip_suffix(" %")
+            .filter(|_| suffix_type == "compact")
+        {
+            let word = body.trim_start_matches(is_space);
+            if word.len() < body.len() {
+                parts.push(("literal", body[..body.len() - word.len()].to_string()));
+            }
+            if !word.is_empty() {
+                parts.push(("compact", word.to_string()));
+            }
+            parts.push(("literal", " ".to_string()));
+            parts.push(("unit", "%".to_string()));
+        } else if let Some(at) = suffix.find(['%', '٪']) {
+            if at > 0 {
+                parts.push(("literal", suffix[..at].to_string()));
+            }
+            let symbol = suffix[at..].chars().next().unwrap();
+            parts.push(("percentSign", symbol.to_string()));
+            let tail = &suffix[at + symbol.len_utf8()..];
+            if !tail.is_empty() {
+                parts.push(("literal", tail.to_string()));
+            }
         } else if suffix_type == "compact" {
             // A leading space (regular, NBSP as in de "988 Mio.", or narrow NBSP as in en-IN
             // "10 lakh") separates the number from the compact word and is its own literal.
