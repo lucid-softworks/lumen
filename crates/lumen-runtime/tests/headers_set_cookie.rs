@@ -53,6 +53,29 @@ fn headers_keep_each_set_cookie_value() {
 }
 
 #[test]
+fn cookie_iteration_tracks_live_positions() {
+    run(r#"
+        import assert from "node:assert";
+        const h = new Headers([["set-cookie", "a=1"], ["set-cookie", "b=2"], ["z", "last"]]);
+        const values = h.values();
+        assert.strictEqual(values.next().value, "a=1");
+        h.append("Set-Cookie", "c=3");
+        assert.deepStrictEqual([...values], ["b=2", "c=3", "last"]);
+
+        const entries = h.entries();
+        assert.deepStrictEqual(entries.next().value, ["set-cookie", "a=1"]);
+        h.set("Set-Cookie", "replacement");
+        assert.deepStrictEqual([...entries], [["z", "last"]]);
+
+        h.append("set-cookie", "second");
+        const keys = h.keys();
+        assert.strictEqual(keys.next().value, "set-cookie");
+        h.delete("set-cookie");
+        assert.strictEqual(keys.next().done, true);
+    "#);
+}
+
+#[test]
 fn http_messages_keep_each_set_cookie_field() {
     run(r#"
         import http from "node:http";

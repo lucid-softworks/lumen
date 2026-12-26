@@ -53,6 +53,43 @@ function normalizeHeaderValue(value) {
   return value;
 }
 
+// Iterators keep a position in the live sorted list. Share the sorted names
+// until a mutation changes membership, but read each value at the time of next().
+const sortedHeaderNames = new WeakMap();
+const headerIteratorPrototype = Object.create(Iterator.prototype, {
+  [Symbol.toStringTag]: { value: "Headers Iterator", configurable: true },
+});
+function headerIterator(map, kind) {
+  let index = 0;
+  return {
+    __proto__: headerIteratorPrototype,
+    next() {
+      let sorted = sortedHeaderNames.get(map);
+      // Size catches additions. Deletion invalidates explicitly because
+      // delete followed by append can restore the old size with new names.
+      if (!sorted || sorted.names.length !== map.size) {
+        const names = [...map.keys()].sort();
+        sorted = { names, cookieIndex: names.indexOf("set-cookie") };
+        sortedHeaderNames.set(map, sorted);
+      }
+      // Each cookie occupies a position in the live list. Recompute the
+      // offset on every step because set/append can change only its length.
+      const { names, cookieIndex } = sorted;
+      let position = index;
+      if (cookieIndex >= 0 && index >= cookieIndex) {
+        const count = map.get("set-cookie").values.length;
+        position = Math.max(cookieIndex, index - count + 1);
+      }
+      if (position >= names.length) return { value: undefined, done: true };
+      const key = names[position];
+      const field = map.get(key);
+      const value = key === "set-cookie" ? field.values[index - cookieIndex] : field.value;
+      index++;
+      return { value: kind === "keys" ? key : kind === "values" ? value : [key, value], done: false };
+    },
+  };
+}
+
 // Keep insertion order and spelling. Copies and node:http preserve each
 // Set-Cookie field, while fetch sends a single combined request field.
 function headerWirePairs(fields, separateCookies) {
@@ -90,7 +127,7 @@ class Headers {
     });
   }
   delete(name) {
-    this._map.delete(normalizeHeaderName(name));
+    if (this._map.delete(normalizeHeaderName(name))) sortedHeaderNames.delete(this._map);
   }
   get(name) {
     const hit = this._map.get(normalizeHeaderName(name));
@@ -112,22 +149,9 @@ class Headers {
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
   }
-  *entries() {
-    // Sorted by name, per spec.
-    const keys = [...this._map.keys()].sort();
-    for (const k of keys) {
-      const field = this._map.get(k);
-      if (k === "set-cookie") {
-        for (const cookie of field.values) yield [k, cookie];
-      } else yield [k, field.value];
-    }
-  }
-  *keys() {
-    for (const [k] of this) yield k;
-  }
-  *values() {
-    for (const [, v] of this) yield v;
-  }
+  entries() { return headerIterator(this._map, "entries"); }
+  keys() { return headerIterator(this._map, "keys"); }
+  values() { return headerIterator(this._map, "values"); }
   [Symbol.iterator]() {
     return this.entries();
   }
