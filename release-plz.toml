@@ -9,16 +9,28 @@ git_tag_name = "v{{ version }}"   # so the Release workflow's `v*` trigger fires
 # Treat the workspace as one product: all crates share a version and a single tag.
 dependencies_update = false  # Keep unrelated dependency upgrades out of release PRs.
 
-# Only the `lumen` package mints the shared v{{ version }} tag — a second create of the same ref
-# from test262-runner 422s with "Reference already exists" (which failed the first release run).
-[[package]]
-name = "test262-runner"
-release = false
+# Include private crates in version calculation and commit collection. Only lumen
+# writes the shared changelog and creates the workspace tag.
+git_only = true
+git_tag_enable = false
+changelog_update = false
 
 [[package]]
-name = "lumen-wasm"
-release = false
-
-[[package]]
-name = "lumen-difftest"
-release = false
+name = "lumen"
+git_tag_enable = true
+changelog_update = true
+changelog_include = [
+    "lumen-cli",
+    "lumen-difftest",
+    "lumen-fs",
+    "lumen-host",
+    "lumen-node",
+    "lumen-repl",
+    "lumen-runtime",
+    "lumen-timers",
+    "lumen-tls",
+    "lumen-typescript",
+    "lumen-web",
+    "lumen-wasm",
+    "test262-runner",
+]
