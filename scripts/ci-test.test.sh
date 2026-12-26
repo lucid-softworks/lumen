@@ -14,7 +14,7 @@ name = "optional"
 required-features = ["embed"]
 TOML
 cp original crates/lumen/Cargo.toml
-touch crates/lumen/tests/{optional,first,second}.rs
+touch crates/lumen/tests/{optional,first,second,file_diagnostics}.rs
 echo 'std::env::current_exe()' >crates/lumen/tests/subprocess.rs
 cat >bin/cargo <<'CARGO'
 #!/usr/bin/env bash
@@ -23,6 +23,7 @@ test "$*" = 'test --locked -p lumen'
 cd crates/lumen
 grep -qx 'autotests = false' Cargo.toml
 grep -qx 'name = "subprocess"' Cargo.toml
+grep -qx 'name = "file_diagnostics"' Cargo.toml
 grep -qx 'name = "ci_integration"' Cargo.toml
 grep -Fxq 'required-features = ["embed"]' Cargo.toml
 grep -Fxq '#[path = "first.rs"] mod test_first;' tests/ci_integration.rs

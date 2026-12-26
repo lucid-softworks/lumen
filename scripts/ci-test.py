@@ -36,8 +36,11 @@ def batch(crate, cleanup):
             continue  # Keep Cargo's required-features and other target settings.
         if not source.stem.isidentifier():
             return
-        if "current_exe" in source.read_text(encoding="utf-8"):
-            # worker_threads re-launches itself with an exact test name.
+        # worker_threads relaunches itself by exact name. file_diagnostics
+        # uses the test name as a filename, where "::" is invalid on Windows.
+        if (crate == "lumen" and source.stem == "file_diagnostics") or (
+            "current_exe" in source.read_text(encoding="utf-8")
+        ):
             extra.append(f'\n[[test]]\nname = "{source.stem}"\n')
         else:
             modules.append(f'#[path = "{source.name}"] mod test_{source.stem};\n')
