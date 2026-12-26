@@ -569,16 +569,17 @@
 
   // Buffers, DataViews and boxed primitives hold their value outside their enumerable keys.
   const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
-  const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer", "DataView"]);
+  const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer"]);
   const BOXED_TAGS = new Set(["Number", "String", "Boolean", "Symbol", "BigInt"]);
   function sameHiddenValue(a, b) {
     const tag = tagOf(a), other = tagOf(b);
-    if (BYTE_TAGS.has(tag) || BYTE_TAGS.has(other)) {
+    const left = dataViewBytes(a), right = dataViewBytes(b);
+    if (left || right || BYTE_TAGS.has(tag) || BYTE_TAGS.has(other)) {
+      if ((left === undefined) !== (right === undefined)) return false;
       if (tag !== other || a.byteLength !== b.byteLength) return false;
-      const bytes = (v) => tag === "DataView" ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : new Uint8Array(v);
-      const x = bytes(a), y = bytes(b);
+      const x = left || new Uint8Array(a), y = right || new Uint8Array(b);
       // An own `byteLength` can hide a difference in the real lengths.
-      return x.length === y.length && x.every((byte, i) => byte === y[i]);
+      return bytesEqual(x, y);
     }
     if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
     // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.

@@ -59,6 +59,14 @@ fn deep_equality_compares_values_outside_enumerable_keys() {
             check("view bytes", view(1), view(2), false);
             check("same view", view(1, 2), view(1, 2), true);
 
+            const slice = (n) => new DataView(buffer(0, n, 0), 1, 1);
+            for (const [key, value] of [["byteLength", 0], ["byteOffset", 0], ["buffer", buffer(0, 0, 0)]]) {
+                const masked = (n) => hide(slice(n), key, value);
+                check(`view with own ${key}`, masked(1), masked(2), false);
+                check(`same view with own ${key}`, masked(1), masked(1), true);
+            }
+            check("same viewed bytes", slice(1), view(1), true);
+
             check("boxed number", Object(1), Object(2), false);
             check("boxed zero", Object(0), Object(-0), false);
             check("boxed boolean", Object(true), Object(false), false);

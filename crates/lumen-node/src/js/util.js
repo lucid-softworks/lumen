@@ -702,12 +702,6 @@ function ownEnumerableKeys(obj) {
   return keys;
 }
 
-function bytesEqual(a, b) {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
 function deepStrictEqual(a, b, seen, skipPrototype) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
@@ -743,14 +737,13 @@ function sameContents(a, b, tag, seen, skipPrototype) {
     if (a.byteLength !== b.byteLength) return false;
     if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
   }
-  if (ArrayBuffer.isView(a) && tag !== "DataView") {
+  const left = dataViewBytes(a), right = dataViewBytes(b);
+  if (left || right) {
+    if (!left || !right || a.byteLength !== b.byteLength || !bytesEqual(left, right)) return false;
+  } else if (ArrayBuffer.isView(a)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
       if (!deepStrictEqual(a[i], b[i], seen, skipPrototype)) return false;
-    }
-  } else if (tag === "DataView") {
-    if (!bytesEqual(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), new Uint8Array(b.buffer, b.byteOffset, b.byteLength))) {
-      return false;
     }
   }
   if (tag === "Map") {
