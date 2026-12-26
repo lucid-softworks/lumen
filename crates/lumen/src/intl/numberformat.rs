@@ -191,10 +191,10 @@ pub(super) struct DigitOpts {
 /// The raw significant/fraction-digit options, read in spec order before the rounding options.
 pub(super) struct RawDigits {
     min_int: u32,
-    mnfd: Option<u32>,
-    mxfd: Option<u32>,
-    mnsd: Option<u32>,
-    mxsd: Option<u32>,
+    mnfd: Value,
+    mxfd: Value,
+    mnsd: Value,
+    mxsd: Value,
 }
 
 fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
@@ -430,17 +430,16 @@ fn currency_fraction_digits(code: &str) -> u32 {
 /// maxFrac, minSig, maxSig). The rounding options are read by the caller afterwards; interpretation
 /// happens in `interpret_digits` once the rounding priority is known.
 pub(super) fn read_raw_digits(i: &mut Interp, options: &Value) -> Result<RawDigits, Value> {
-    let min_int = read_range(i, options, "minimumIntegerDigits", 1, 21, 1)?;
-    let mnfd = read_range_opt(i, options, "minimumFractionDigits", 0, 100)?;
-    let mxfd = read_range_opt(i, options, "maximumFractionDigits", 0, 100)?;
-    let mnsd = read_range_opt(i, options, "minimumSignificantDigits", 1, 21)?;
-    let mxsd = read_range_opt(i, options, "maximumSignificantDigits", 1, 21)?;
+    // Only minimumIntegerDigits is converted immediately. The remaining getters
+    // run now, but their results may never be used under automatic priority.
+    let integer = ab(i.get_member(options, "minimumIntegerDigits"))?;
+    let min_int = digit_in_range(i, &integer, "minimumIntegerDigits", 1, 21)?.unwrap_or(1);
     Ok(RawDigits {
         min_int,
-        mnfd,
-        mxfd,
-        mnsd,
-        mxsd,
+        mnfd: ab(i.get_member(options, "minimumFractionDigits"))?,
+        mxfd: ab(i.get_member(options, "maximumFractionDigits"))?,
+        mnsd: ab(i.get_member(options, "minimumSignificantDigits"))?,
+        mxsd: ab(i.get_member(options, "maximumSignificantDigits"))?,
     })
 }
 
@@ -513,8 +512,8 @@ pub(super) fn interpret_digits(
     if rounding_increment != 1 {
         mxfd_default = mnfd_default;
     }
-    let has_sd = raw.mnsd.is_some() || raw.mxsd.is_some();
-    let has_fd = raw.mnfd.is_some() || raw.mxfd.is_some();
+    let has_sd = !matches!(raw.mnsd, Value::Undefined) || !matches!(raw.mxsd, Value::Undefined);
+    let has_fd = !matches!(raw.mnfd, Value::Undefined) || !matches!(raw.mxfd, Value::Undefined);
     let mut need_sd = true;
     let mut need_fd = true;
     if priority == "auto" {
@@ -527,8 +526,8 @@ pub(super) fn interpret_digits(
     let (mut min_sig, mut max_sig) = (None, None);
     if need_sd {
         if has_sd {
-            let mn = raw.mnsd.unwrap_or(1);
-            let mx = raw.mxsd.unwrap_or(21);
+            let mn = digit_in_range(i, &raw.mnsd, "minimumSignificantDigits", 1, 21)?.unwrap_or(1);
+            let mx = digit_in_range(i, &raw.mxsd, "maximumSignificantDigits", 1, 21)?.unwrap_or(21);
             if mn > mx {
                 return Err(i.make_error(
                     "RangeError",
@@ -546,7 +545,9 @@ pub(super) fn interpret_digits(
     let (mut min_frac, mut max_frac) = (0u32, 0u32);
     if need_fd {
         let (mn, mx) = if has_fd {
-            match (raw.mnfd, raw.mxfd) {
+            let min = digit_in_range(i, &raw.mnfd, "minimumFractionDigits", 0, 100)?;
+            let max = digit_in_range(i, &raw.mxfd, "maximumFractionDigits", 0, 100)?;
+            match (min, max) {
                 (None, Some(mx)) => (mnfd_default.min(mx), mx),
                 (Some(mn), None) => (mn, mxfd_default.max(mn)),
                 (Some(mn), Some(mx)) => {
@@ -595,36 +596,24 @@ pub(super) fn interpret_digits(
     })
 }
 
-fn read_range(
+fn digit_in_range(
     i: &mut Interp,
-    options: &Value,
-    prop: &str,
-    lo: u32,
-    hi: u32,
-    fallback: u32,
-) -> Result<u32, Value> {
-    Ok(read_range_opt(i, options, prop, lo, hi)?.unwrap_or(fallback))
-}
-fn read_range_opt(
-    i: &mut Interp,
-    options: &Value,
+    v: &Value,
     prop: &str,
     lo: u32,
     hi: u32,
 ) -> Result<Option<u32>, Value> {
-    let v = ab(i.get_member(options, prop))?;
     if matches!(v, Value::Undefined) {
         return Ok(None);
     }
-    let n = ab(i.to_number(&v))?;
+    let n = ab(i.to_number(v))?;
     if n.is_nan() {
         return Err(i.make_error("RangeError", format!("{prop} is NaN")));
     }
-    let f = n.floor();
-    if f < lo as f64 || f > hi as f64 {
+    if n < lo as f64 || n > hi as f64 {
         return Err(i.make_error("RangeError", format!("{prop} out of range")));
     }
-    Ok(Some(f as u32))
+    Ok(Some(n.floor() as u32))
 }
 
 fn read_use_grouping(i: &mut Interp, options: &Value, notation: &str) -> Result<Value, Value> {
