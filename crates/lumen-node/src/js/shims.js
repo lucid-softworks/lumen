@@ -366,6 +366,9 @@
 // (parseurl, serve-static) calls on request targets like "/path?query" (origin-form, no host).
 {
   const querystring = __builtins.get("querystring");
+  // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
+  // mapping step that matters in practice.
+  const punycode = __builtins.get("punycode");
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
     const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
@@ -385,7 +388,7 @@
       let host = rest.slice(0, hostEnd);
       rest = rest.slice(hostEnd);
       const at = host.lastIndexOf("@");
-      if (at >= 0) { url.auth = host.slice(0, at); host = host.slice(at + 1); }
+      if (at >= 0) { url.auth = decodeURIComponent(host.slice(0, at)); host = host.slice(at + 1); }
       // A colon in a bracketed IPv6 hostname is not a port separator.
       const bracketed = host.startsWith("[");
       const endBracket = bracketed ? host.indexOf("]") : -1;
@@ -412,18 +415,52 @@
     return url;
   }
 
-  function format(urlObj) {
+  const invalidArgType = (message) => Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+  const slashedProtocol = /^(?:https?|ftp|gopher|file|wss?):$/;
+
+  function formatURL(urlObj, options) {
+    if (!options) return urlObj.href;
+    if (typeof options !== "object" || Array.isArray(options)) throw invalidArgType('The "options" argument must be of type object.');
+    const { fragment, search, auth, unicode } = options;
+    const url = new URL(urlObj.href);
+    if (fragment != null && !fragment) url.hash = "";
+    if (search != null && !search) url.search = "";
+    const { href, hostname } = url;
+    if (!hostname) return href;
+    const start = url.protocol.length + 2;
+    const hostStart = url.username || url.password ? href.indexOf("@") + 1 : start;
+    return href.slice(0, auth != null && !auth ? start : hostStart)
+      + (unicode ? punycode.toUnicode(hostname) : hostname)
+      + href.slice(hostStart + hostname.length);
+  }
+
+  function format(urlObj, options) {
     if (typeof urlObj === "string") return urlObj;
-    if (urlObj instanceof URL) return urlObj.href;
-    let out = "";
-    if (urlObj.protocol) out += urlObj.protocol + (urlObj.slashes || urlObj.host ? "//" : "");
-    if (urlObj.auth) out += urlObj.auth + "@";
-    if (urlObj.host) out += urlObj.host;
-    else if (urlObj.hostname) out += urlObj.hostname + (urlObj.port ? ":" + urlObj.port : "");
-    out += urlObj.pathname || "";
-    out += urlObj.search || (urlObj.query && typeof urlObj.query === "object" ? "?" + querystring.stringify(urlObj.query) : "") || "";
-    out += urlObj.hash || "";
-    return out;
+    if (typeof urlObj !== "object" || urlObj === null) throw invalidArgType('The "urlObject" argument must be one of type object or string.');
+    if (urlObj instanceof URL) return formatURL(urlObj, options);
+    let protocol = String(urlObj.protocol || "");
+    if (protocol && !protocol.endsWith(":")) protocol += ":";
+    let host = "";
+    if (urlObj.host) host = String(urlObj.host);
+    else if (urlObj.hostname) {
+      host = String(urlObj.hostname);
+      if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+      if (urlObj.port) host += ":" + urlObj.port;
+    }
+    if (host && urlObj.auth) host = encodeURIComponent(urlObj.auth).replace(/%3A/g, ":") + "@" + host;
+    let pathname = String(urlObj.pathname || "").replace(/[?#]/g, encodeURIComponent);
+    if (urlObj.slashes || slashedProtocol.test(protocol)) {
+      if (urlObj.slashes || host) {
+        if (pathname && !pathname.startsWith("/")) pathname = "/" + pathname;
+        host = "//" + host;
+      } else if (protocol === "file:") host = "//";
+    }
+    const query = urlObj.query !== null && typeof urlObj.query === "object" ? querystring.stringify(urlObj.query) : "";
+    let search = String(urlObj.search || (query && "?" + query)).replace(/#/g, "%23");
+    if (search && !search.startsWith("?")) search = "?" + search;
+    let hash = String(urlObj.hash || "");
+    if (hash && !hash.startsWith("#")) hash = "#" + hash;
+    return protocol + host + pathname + search + hash;
   }
 
   const resolve = (from, to) => new URL(to, new URL(from, "http://localhost")).href;
@@ -451,9 +488,6 @@
     return options;
   }
 
-  // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
-  // mapping step that matters in practice.
-  const punycode = __builtins.get("punycode");
   // Read at call time: the process data properties are installed after this shim runs.
   const isWinPlatform = () => typeof process !== "undefined" && process !== null && process.platform === "win32";
 
