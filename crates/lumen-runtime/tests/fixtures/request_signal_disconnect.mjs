@@ -45,7 +45,9 @@ const serveOnce = (path, handle) => new Promise((resolve, reject) => {
   };
 });
 const aborted = signal => new Promise(resolve => signal.addEventListener("abort", resolve));
-const stage = (label, run) => within(run(), label);
+const stage = (label, run) => within(run(), label).catch(error => {
+  throw new Error(`${label}: ${error}`);
+});
 
 // Everything that can fail belongs in here: a listening server would keep the runtime alive
 // and turn the failure into a hang.
@@ -74,6 +76,123 @@ try {
     await handled;
   });
 
+  // FIN after a complete request only closes the client's sending side. Keep the request alive
+  // long enough to check its signal, then send the complete response to the half-closed client.
+  await stage("half-close after complete request", async () => {
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    routes["/half-close"] = async request => {
+      const signal = request.signal;
+      entered();
+      await sleep(300);
+      assert.equal(signal.aborted, false);
+      return new Response("delayed");
+    };
+    const socket = await connect(get("/half-close"));
+    await started;
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 25);
+    try {
+      const ended = new Promise(resolve => socket.once("end", resolve));
+      socket.end();
+      await within(ended, "half-close response");
+      assert.match(socket.text, /HTTP\/1\.1 100 Continue/, socket.text);
+      assert.match(socket.text, /HTTP\/1\.1 200/, socket.text);
+      assert.ok(socket.text.endsWith("delayed"), `half-closed response was incomplete: ${socket.text}`);
+      assert.ok(ticks >= 5, "event loop keeps processing timers while the read side is closed");
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  // The FIN probe is an HTTP/1.1 interim response and must not be sent on HTTP/1.0.
+  await stage("HTTP/1.0 half-close", async () => {
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    routes["/http10-half-close"] = async request => {
+      const signal = request.signal;
+      entered();
+      await sleep(100);
+      assert.equal(signal.aborted, false);
+      return new Response("http10");
+    };
+    const request = "GET /http10-half-close HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    const socket = await connect(request);
+    await started;
+    const ended = new Promise(resolve => socket.once("end", resolve));
+    socket.end();
+    await within(ended, "HTTP/1.0 half-close response");
+    assert.doesNotMatch(socket.text, /100 Continue/);
+    assert.ok(socket.text.endsWith("http10"));
+  });
+
+  // Do not use the disconnect probe as a response to an Expect request. The complete body is
+  // already present here; Lumen.serve currently does not implement Expect while reading bodies.
+  await stage("Expect request", async () => {
+    let entered;
+    const started = new Promise(resolve => { entered = resolve; });
+    routes["/expect"] = async request => {
+      const signal = request.signal;
+      const body = await request.text();
+      entered();
+      await sleep(100);
+      assert.equal(signal.aborted, false);
+      return new Response("expect:" + body);
+    };
+    const request =
+      "POST /expect HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx";
+    const socket = await connect(request);
+    await started;
+    const ended = new Promise(resolve => socket.once("end", resolve));
+    socket.end();
+    await within(ended, "Expect response");
+    assert.doesNotMatch(socket.text, /100 Continue/);
+    assert.ok(socket.text.endsWith("expect:x"));
+  });
+
+  // A pipelined keep-alive connection gets at most one FIN probe across its queued requests.
+  await stage("one probe for pipelined requests", async () => {
+    let count = 0;
+    let bothEntered;
+    const entered = new Promise(resolve => { bothEntered = resolve; });
+    routes["/probe-pipeline"] = async request => {
+      const signal = request.signal;
+      const index = ++count;
+      if (count === 2) bothEntered();
+      await sleep(100);
+      assert.equal(signal.aborted, false);
+      return new Response(String(index), {
+        headers: { connection: index === 1 ? "keep-alive" : "close" },
+      });
+    };
+    const socket = await connect(get("/probe-pipeline") + get("/probe-pipeline"));
+    const ended = new Promise(resolve => socket.once("end", resolve));
+    socket.end();
+    await entered;
+    await within(ended, "pipelined response");
+    assert.equal((socket.text.match(/100 Continue/g) || []).length, 1, socket.text);
+    assert.equal((socket.text.match(/HTTP\/1\.1 200/g) || []).length, 2, socket.text);
+    assert.ok(socket.text.endsWith("2"));
+  });
+
+  // EOF before the declared request body is complete is a truncated request, not a valid
+  // half-closed request to dispatch to the handler.
+  await stage("half-close during request body", async () => {
+    let handled = false;
+    routes["/partial-body"] = () => {
+      handled = true;
+      return new Response("unexpected");
+    };
+    const socket = await connect(
+      "POST /partial-body HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 10\r\n\r\nx",
+    );
+    const ended = new Promise(resolve => socket.once("end", resolve));
+    socket.end();
+    await within(ended, "truncated request response");
+    assert.match(socket.text, /HTTP\/1\.1 400 Bad Request/);
+    assert.equal(handled, false, "handler does not receive an incomplete request");
+  });
+
   // Queued bytes of a pipelined request must not hide the disconnect.
   await stage("pipelined disconnect", async () => {
     let entered;
@@ -100,6 +219,8 @@ try {
       Object.freeze(request);
       entered();
       await gone;
+      const signal = request.signal;
+      await within(aborted(signal), "late signal disconnect");
       assert.equal(request.signal.aborted, true);
       assert.equal(request.signal.reason.name, "AbortError");
     });

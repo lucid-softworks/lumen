@@ -19,7 +19,7 @@
 //!   (formatting an HTTP-date without a date library is deferred), **no TLS/https** (same
 //!   STOP-AND-FLAG as the client: TLS can't be built on std alone).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,8 +58,10 @@ pub(crate) struct ServerRegistry {
 struct LiveSockets {
     next: u64,
     by_server: HashMap<u64, HashMap<u64, TcpStream>>,
-    /// Socket id -> (server id, abort callback) while its request is unanswered.
-    watched: HashMap<u64, (u64, TaskId)>,
+    /// Connections that have already received their single FIN probe.
+    probed: HashSet<u64>,
+    /// Socket id -> (server id, abort callback, stop watching FIN) while request is unanswered.
+    watched: HashMap<u64, (u64, TaskId, bool)>,
     /// Whether the thread that polls `watched` is running.
     watching: bool,
 }
@@ -69,6 +71,7 @@ struct TrackedSocket {
     server: u64,
     id: u64,
     pending: Option<Vec<u8>>,
+    probe_allowed: bool,
 }
 
 impl TrackedSocket {
@@ -87,6 +90,7 @@ impl TrackedSocket {
             server,
             id,
             pending: None,
+            probe_allowed: false,
         })
     }
 }
@@ -113,6 +117,7 @@ impl Drop for TrackedSocket {
                 set.by_server.remove(&self.server);
             }
         }
+        set.probed.remove(&self.id);
     }
 }
 
@@ -420,7 +425,7 @@ fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Result<Option<TrackedSocket>,
         .expect("socket registry poisoned")
         .watched
         .remove(&tracked.id);
-    if let Some((_, task)) = watch {
+    if let Some((_, task, _)) = watch {
         cancel_watch(ctx, task)?;
     }
     Ok(Some(tracked))
@@ -451,22 +456,29 @@ pub(crate) fn op_server_watch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Re
         |_, _| Ok(vec![]),
         "HTTPINCOMINGMESSAGE",
     )?;
-    let Some((server, id, sockets)) = ctx
+    let Some((server, id, sockets, probe_allowed)) = ctx
         .host_mut::<ServerRegistry>()
         .and_then(|reg| reg.dispatched.get(&(*conn_id as u32)))
-        .map(|s| (s.server, s.id, Arc::clone(&s.sockets)))
+        .map(|s| (s.server, s.id, Arc::clone(&s.sockets), s.probe_allowed))
     else {
         cancel_watch(ctx, task)?;
         return Ok(Value::Bool(false));
     };
     let mut live = sockets.lock().expect("socket registry poisoned");
-    if live.disconnected(server, id) {
+    let stop_watching_fin = !probe_allowed || live.probed.contains(&id);
+    let disconnected = live
+        .by_server
+        .get(&server)
+        .and_then(|streams| streams.get(&id))
+        .is_some_and(|stream| peer_state(stream, !stop_watching_fin).0);
+    if disconnected {
         drop(live);
         cancel_watch(ctx, task)?;
         return Ok(Value::Bool(true));
     }
 
-    live.watched.insert(id, (server, task));
+    // The 100 Continue probe is only valid for HTTP/1.1 and only before a final response.
+    live.watched.insert(id, (server, task, stop_watching_fin));
     if !live.watching {
         live.watching = true;
         let done = ctx
@@ -485,13 +497,41 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
     loop {
         std::thread::sleep(DISCONNECT_POLL);
         let mut live = sockets.lock().expect("socket registry poisoned");
-        let gone: Vec<u64> = live
+        let watched: Vec<(u64, u64, bool)> = live
             .watched
             .iter()
-            .filter_map(|(&id, &(server, _))| live.disconnected(server, id).then_some(id))
+            .map(|(&id, &(server, _, probe_done))| (id, server, probe_done))
             .collect();
+        let mut gone = Vec::new();
+        for (id, server, probe_done) in watched {
+            let Some(stream) = live
+                .by_server
+                .get(&server)
+                .and_then(|streams| streams.get(&id))
+            else {
+                gone.push(id);
+                continue;
+            };
+            let (disconnected, write_closed) = peer_state(stream, !probe_done);
+            if disconnected {
+                gone.push(id);
+            } else if write_closed && !probe_done {
+                // FIN alone is ambiguous: shutdown(SHUT_WR) and close() look the same here.
+                // An interim response lets a fully closed peer's TCP stack send a reset, while
+                // a half-closed peer can still read it and wait for the actual response.
+                let mut stream = stream;
+                if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                    gone.push(id);
+                } else {
+                    live.probed.insert(id);
+                    if let Some((_, _, done)) = live.watched.get_mut(&id) {
+                        *done = true;
+                    }
+                }
+            }
+        }
         for id in gone {
-            if let Some((_, task)) = live.watched.remove(&id) {
+            if let Some((_, task, _)) = live.watched.remove(&id) {
                 done.post(task, true, |ctx, callback| {
                     ctx.invoke(callback, Value::Undefined, &[]).map(|_| ())
                 });
@@ -504,18 +544,9 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
     }
 }
 
-impl LiveSockets {
-    fn disconnected(&self, server: u64, id: u64) -> bool {
-        self.by_server
-            .get(&server)
-            .and_then(|streams| streams.get(&id))
-            .is_some_and(peer_disconnected)
-    }
-}
-
-/// Whether the peer closed or reset the connection. Reads nothing, so pipelined requests stay
-/// queued and do not hide the close.
-fn peer_disconnected(stream: &TcpStream) -> bool {
+/// Return (fully disconnected, peer closed its sending side). Reads nothing, so pipelined
+/// requests stay queued and do not hide the close.
+fn peer_state(stream: &TcpStream, watch_fin: bool) -> (bool, bool) {
     #[cfg(unix)]
     use std::os::fd::AsRawFd;
     #[cfg(windows)]
@@ -544,12 +575,14 @@ fn peer_disconnected(stream: &TcpStream) -> bool {
     extern "C" {
         fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
     }
-    // Linux reports a peer's FIN as POLLRDHUP, on request. macOS adds POLLHUP to a requested
-    // POLLIN. Windows always reports POLLHUP. Each keeps doing so while data is queued.
+    // A peer's FIN only closes its sending side: it may still be waiting for our response.
+    // Linux reports that as POLLRDHUP. A reset or full hangup surfaces as POLLERR/POLLHUP.
+    // The watcher probes a FIN once to distinguish a clean close from a half-close.
+    // macOS adds POLLHUP to a requested POLLIN. Windows always reports POLLHUP.
     #[cfg(target_os = "linux")]
-    let (events, closed) = (0x2000, 0x2000 | 0x8 | 0x10);
+    let (events, closed) = (if watch_fin { 0x2000 } else { 0 }, 0x8 | 0x10);
     #[cfg(all(unix, not(target_os = "linux")))]
-    let (events, closed) = (0x1, 0x8 | 0x10);
+    let (events, closed) = (if watch_fin { 0x1 } else { 0 }, 0x8 | 0x10);
     #[cfg(windows)]
     let (events, closed) = (0, 0x1 | 0x2);
     #[cfg(unix)]
@@ -564,7 +597,11 @@ fn peer_disconnected(stream: &TcpStream) -> bool {
     // SAFETY: The socket is live, the count matches the single entry, and a zero timeout
     // returns at once.
     let ready = unsafe { poll(&mut entry, 1, 0) };
-    ready > 0 && entry.returned & closed != 0
+    let returned = if ready > 0 { entry.returned } else { 0 };
+    #[cfg(target_os = "linux")]
+    return (returned & closed != 0, returned & 0x2000 != 0);
+    #[cfg(not(target_os = "linux"))]
+    (returned & closed != 0, watch_fin && returned & events != 0)
 }
 
 /// `__http_server.version()` -> the runtime version string (backs `Lumen.version`).
@@ -878,6 +915,7 @@ fn read_request(
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let version = parts.next().unwrap_or("");
+    let http_11 = version.eq_ignore_ascii_case("HTTP/1.1");
     if method.is_empty() {
         return Err("malformed request line".to_string());
     }
@@ -921,6 +959,9 @@ fn read_request(
             value.trim_matches([' ', '\t']).to_string(),
         ));
     }
+    // Lumen.serve does not handle Expect: 100-continue while reading a body. Avoid emitting a
+    // second, unrelated interim response for requests that carry that expectation.
+    tracked.probe_allowed = http_11 && header(&headers, "expect").is_none();
 
     let host = match header(&headers, "host") {
         Some(host) => host,
