@@ -85,6 +85,24 @@ function parseRequiredMode(mode) {
   return mode;
 }
 
+// The COPYFILE_* flags of a copy. A bad value must throw: ignoring it would drop
+// COPYFILE_EXCL and overwrite the destination.
+function parseCopyMode(mode) {
+  if (mode === undefined || mode === null) return 0;
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  // copyFile truncates fractions, so -0.5 and 7.5 are valid.
+  if (!(mode > -1 && mode < 8)) throw outOfRange("mode", ">= 0 && <= 7", mode);
+  return mode | 0;
+}
+
+// cp takes the same flags but rejects fractions, and checks them before doing anything else.
+function checkCpMode(options) {
+  const mode = options?.mode;
+  if (parseCopyMode(mode) !== (mode ?? 0)) throw outOfRange("mode", "an integer", mode);
+}
+
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
     `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
@@ -345,8 +363,8 @@ const nodeFs = {
   renameSync(from, to) {
     __node.rename(toPath(from), toPath(to));
   },
-  copyFileSync(from, to, mode = 0) {
-    __node.copyFile(toPath(from), toPath(to), mode);
+  copyFileSync(from, to, mode) {
+    __node.copyFile(toPath(from), toPath(to), parseCopyMode(mode));
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
@@ -562,7 +580,11 @@ nodeFs.rm = callbackify(nodeFs.rmSync);
 nodeFs.readdir = callbackify(nodeFs.readdirSync);
 nodeFs.unlink = callbackify(nodeFs.unlinkSync);
 nodeFs.rename = callbackify(nodeFs.renameSync);
-nodeFs.copyFile = callbackify(nodeFs.copyFileSync);
+const copyFileCallback = callbackify(__node.copyFile);
+nodeFs.copyFile = function (from, to, mode, cb) {
+  if (typeof mode === "function") { cb = mode; mode = undefined; }
+  return copyFileCallback(toPath(from), toPath(to), parseCopyMode(mode), cb);
+};
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
 // Only synchronous lstat supports throwIfNoEntry.
@@ -690,7 +712,8 @@ function copyEntry(src, dest, o) {
   }
   const parent = p.dirname(toPath(dest));
   if (parent && parent !== ".") { try { nodeFs.mkdirSync(parent, { recursive: true }); } catch {} }
-  nodeFs.copyFileSync(src, dest, o.mode);
+  // `force` decides whether cp may replace a file, so COPYFILE_EXCL must not veto it.
+  nodeFs.copyFileSync(src, dest, noOverwrite ? o.mode : o.mode & ~1);
   if (o.preserveTimestamps) {
     // Use the snapshot taken before reading the source can change its atime.
     nodeFs.utimesSync(dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
@@ -704,6 +727,7 @@ function cpSyncImpl(src, dest, o = {}) {
   for (const entry of entries) cpSyncImpl(p.join(src, entry), p.join(dest, entry), o);
 }
 async function cpPromise(src, dest, options) {
+  checkCpMode(options);
   const o = options || {};
   if (!o.filter) return nodeFs.cpSync(src, dest, o);
   src = toPath(src);
@@ -714,9 +738,13 @@ async function cpPromise(src, dest, options) {
   const p = pathMod();
   for (const entry of entries) await cpPromise(p.join(src, entry), p.join(dest, entry), o);
 }
-nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(toPath(src), toPath(dest), options || {}); };
+nodeFs.cpSync = function (src, dest, options) {
+  checkCpMode(options);
+  cpSyncImpl(toPath(src), toPath(dest), options || {});
+};
 nodeFs.cp = function (src, dest, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
+  checkCpMode(options);
   process.nextTick(() => {
     cpPromise(src, dest, options).then(() => cb(null), cb);
   });

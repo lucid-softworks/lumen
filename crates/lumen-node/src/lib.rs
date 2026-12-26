@@ -791,6 +791,106 @@ fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> 
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Copy between two handles that are each opened once, as Node does. Renaming or replacing either
+/// path during the copy cannot redirect the write.
+#[cfg(unix)]
+fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let eisdir = || Error::from_raw_os_error(21);
+    let mut source = File::open(from)?;
+    let metadata = source.metadata()?;
+    // An exclusive copy reports an existing destination first.
+    if metadata.is_dir() && !exclusive {
+        return Err(eisdir());
+    }
+    let mut options = File::options();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(metadata.permissions().mode());
+    let (mut dest, created) = match options.open(to) {
+        Ok(file) => (file, true),
+        Err(e) if !exclusive && e.kind() == ErrorKind::AlreadyExists => {
+            (options.create_new(false).create(true).open(to)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    let mut remove_on_error = created;
+    let mut copy = || {
+        if metadata.is_dir() {
+            return Err(eisdir());
+        }
+        let existing = dest.metadata()?;
+        // Truncating the destination would empty the source.
+        if (existing.dev(), existing.ino()) == (metadata.dev(), metadata.ino()) {
+            return Ok(());
+        }
+        if existing.is_file() {
+            dest.set_permissions(metadata.permissions())?;
+            // Truncating a new file is needless, and makes ext4 flush it on close.
+            if !created {
+                dest.set_len(0)?;
+                remove_on_error = true;
+            }
+        }
+        // Pipes and devices have no size and may have no end. Node copies nothing from them.
+        if metadata.is_file() {
+            std::io::copy(&mut source, &mut dest)?;
+        }
+        Ok(())
+    };
+    let result = copy();
+    // Like Node, leave no partial copy behind. A destination that still has its contents stays.
+    if result.is_err() && remove_on_error {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    copy_handles(from, to, exclusive)
+}
+
+#[cfg(target_vendor = "apple")]
+fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Cloning and extended attributes need the system copy. It would empty a file copied onto
+    // itself, and an exclusive copy must create the destination first, so those use the handles.
+    if let (false, Ok(source)) = (exclusive, std::fs::metadata(from)) {
+        let same =
+            std::fs::metadata(to).is_ok_and(|d| (d.dev(), d.ino()) == (source.dev(), source.ino()));
+        if source.is_file() && !same {
+            return std::fs::copy(from, to).map(|_| ());
+        }
+    }
+    copy_handles(from, to, exclusive)
+}
+
+#[cfg(windows)]
+fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    if !exclusive {
+        return std::fs::copy(from, to).map(|_| ());
+    }
+    extern "system" {
+        fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;
+    }
+    if from.contains('\0') || to.contains('\0') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let from: Vec<u16> = from.encode_utf16().chain([0]).collect();
+    let to: Vec<u16> = to.encode_utf16().chain([0]).collect();
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let from = arg_path(ctx, args)?;
@@ -803,8 +903,8 @@ fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
             .map(|()| Value::Undefined)
             .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
     }
-    match std::fs::copy(&from, &to) {
-        Ok(_) => Ok(Value::Undefined),
+    match copy_file(&from, &to, mode & 1 != 0) {
+        Ok(()) => Ok(Value::Undefined),
         Err(e) => Err(fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e)),
     }
 }
