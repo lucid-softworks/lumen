@@ -105,7 +105,7 @@ class Headers {
     const values = existing ? [...existing.values, value] : [value];
     this._map.set(key, {
       name: existing ? existing.name : name,
-      value: values.join(", "),
+      value: values.join(key === "cookie" ? "; " : ", "),
       values,
     });
   }
