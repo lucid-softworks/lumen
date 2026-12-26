@@ -27,6 +27,24 @@ fn collator_orders_non_decomposing_latin_letters_like_node() {
         // Languages that move some of the letters.
         expect(sort("sv", "zöäæåøa"), "azåäæöø");
         expect(levels("sv", "ü", "y"), "0,1,0,1");
+        // CLDR's Swedish thorn is a th expansion with a distinct tertiary weight on the t.
+        for (const usage of ["sort", "search"]) {
+          for (const locale of ["sv", "sv-SE", "sv-FI"]) {
+            expect(levels(locale, "þ", "th", usage), "0,0,0,1");
+            expect(levels(locale, "Þ", "TH", usage), "0,0,0,1");
+            expect(levels(locale, "aþr", "aths", usage), "-1,-1,-1,-1");
+            expect(levels(locale, "éþ", "e\u0301th", usage), "0,0,0,1");
+            const words = ["þ", "TH", "tH", "Þ", "th", "Th"];
+            for (const [caseFirst, result] of [["lower", "th,tH,þ,Th,TH,Þ"], ["upper", "TH,Th,Þ,tH,th,þ"]]) {
+              expect([...words].sort(new Intl.Collator(locale, {usage, caseFirst}).compare).join(), result);
+            }
+          }
+        }
+        for (const locale of ["sv-u-co-eor", "sv-u-co-emoji"]) {
+          expect(levels(locale, "þ", "th", "sort"), "1,1,1,1");
+          expect(levels(locale, "þ", "th", "search"), "0,0,0,1");
+        }
+        expect(levels("en", "þ", "th"), "1,1,1,1");
         expect(sort("es", "oñn"), "nño");
         expect(sort("pl", "złlmżźŀ"), "lŀłmzźż");
         expect(levels("pl", "ł", "l", "search"), "0,1,0,1");
@@ -36,6 +54,18 @@ fn collator_orders_non_decomposing_latin_letters_like_node() {
         for (const locale of ["da", "nb", "is", "fi"]) expect(sort(locale, "æzb"), "bzæ");
         // The first locale with a known order decides.
         expect(sort(["xx", "sv"], "zöa"), "azö");
+
+        // These Extended-B letters have primary weights, even after an ASCII prefix with a suffix.
+        for (const usage of ["sort", "search"]) {
+          for (const [before, after] of [
+            ["fzz", "ƒ"], ["ƒ", "g"], ["gzz", "ǥ"], ["ǥ", "h"],
+            ["yzz", "ȝ"], ["ȝ", "z"], ["þzz", "ƿ"], ["ƿzz", "ŉ"]
+          ]) expect(levels("en", before, after, usage), "-1,-1,-1,-1");
+          for (const [lower, upper] of [["ƒ", "Ƒ"], ["ǥ", "Ǥ"], ["ȝ", "Ȝ"], ["ƿ", "Ƿ"]])
+            expect(levels("en", lower, upper, usage), "0,0,-1,-1");
+          expect(sort("sv", "öäåŉƿz", usage), "zƿŉåäö");
+        }
+        expect(sort("pl", "ŉƿþżźz"), "zźżþƿŉ");
 
         const words = ["a", "ae", "Æ", "ß", "ss", "ſ", "s", "ø", "o", "ö", "ł", "l", "ŀ", "ñ", "nz", "ı", "ĳ", "ij", "þ", "z", "å", "đ"];
         for (const locale of ["en", "sv", "es", "pl", "hr", "da"]) {
