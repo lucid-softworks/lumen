@@ -138,14 +138,37 @@ function validateReadBounds(buffer, offset, length) {
 // Node's fs accepts a path string, a Buffer, or a file: URL (string or URL object). Reduce any
 // of those to a filesystem path.
 function openPath(p) {
-  return p instanceof Uint8Array && process.platform !== "win32" ? p : toPath(p);
+  if (!(p instanceof Uint8Array) || process.platform === "win32") return toPath(p);
+  if (p.includes(0)) throw nullBytesInPath();
+  return p;
 }
 
 function toPath(p) {
-  if (typeof p === "string" && !p.startsWith("file://")) return p;
-  if (p instanceof URL) return __builtins.get("url").fileURLToPath(p);
-  const s = p instanceof Uint8Array ? Buffer.from(p).toString("utf8") : String(p);
-  return s.startsWith("file://") ? __builtins.get("url").fileURLToPath(s) : s;
+  let s = p;
+  if (p instanceof Uint8Array) {
+    s = Buffer.from(p).toString("utf8");
+  } else if (typeof p !== "string" && !(p instanceof URL)) {
+    throw Object.assign(
+      new TypeError('The "path" argument must be of type string or an instance of Buffer or URL'),
+      { code: "ERR_INVALID_ARG_TYPE" }
+    );
+  }
+  if (p instanceof URL || s.startsWith("file://")) s = __builtins.get("url").fileURLToPath(s);
+  if (s.includes("\0")) throw nullBytesInPath();
+  return s;
+}
+
+function nullBytesInPath() {
+  return Object.assign(
+    new TypeError('The argument "path" must be a string, Uint8Array, or URL without null bytes'),
+    { code: "ERR_INVALID_ARG_VALUE" }
+  );
+}
+
+function assertCallback(cb) {
+  if (typeof cb !== "function") {
+    throw Object.assign(new TypeError('The "cb" argument must be of type function'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
 }
 
 // Coerce write data (string | Buffer | TypedArray | DataView | ArrayBuffer) to a Buffer for the
@@ -508,7 +531,7 @@ nodeFs._toUnixTimestamp = toUnixSeconds;
 function callbackify(syncFn) {
   return function (...args) {
     const cb = args.pop();
-    if (typeof cb !== "function") throw new TypeError("callback is not a function");
+    assertCallback(cb);
     process.nextTick(() => {
       let result;
       try {
@@ -540,7 +563,7 @@ nodeFs.readFile = function (...args) {
   const [path, options] = args;
   if (fsBinding.open === defaultFsOpen || typeof path === "number" || options?.buffer !== undefined) return readFileCallback(...args);
   const callback = args[args.length - 1];
-  if (typeof callback !== "function") throw new TypeError("callback is not a function");
+  assertCallback(callback);
   const req = new fsBinding.FSReqCallback();
   req.context = new ReadFileContext(callback, encOf(options));
   req.oncomplete = function (error, fd) {
@@ -585,7 +608,9 @@ nodeFs.futimes = callbackify(nodeFs.futimesSync);
 nodeFs.mkdtemp = callbackify(nodeFs.mkdtempSync);
 nodeFs.realpath = callbackify(nodeFs.realpathSync);
 nodeFs.realpath.native = nodeFs.realpath;
-nodeFs.close = callbackify(nodeFs.closeSync);
+// Node makes close's callback optional.
+const closeCallback = callbackify(nodeFs.closeSync);
+nodeFs.close = (fd, cb = (error) => { if (error) throw error; }) => closeCallback(fd, cb);
 nodeFs.truncate = callbackify(nodeFs.truncateSync);
 nodeFs.ftruncate = callbackify(nodeFs.ftruncateSync);
 nodeFs.fsync = callbackify(nodeFs.fsyncSync);
@@ -595,11 +620,13 @@ nodeFs.fdatasync = callbackify(nodeFs.fdatasyncSync);
 nodeFs.open = function (path, flags, mode, cb) {
   if (typeof flags === "function") { cb = flags; flags = "r"; mode = undefined; }
   else if (typeof mode === "function") { cb = mode; mode = undefined; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { cb(null, nodeFs.openSync(path, flags, mode)); } catch (e) { cb(e); }
   });
 };
 nodeFs.exists = function (path, cb) {
+  assertCallback(cb);
   process.nextTick(() => cb(nodeFs.existsSync(path)));
 };
 
@@ -623,6 +650,7 @@ nodeFs.read = function (fd, a, b, c, d, e) {
     cb = (b != null && typeof b === "object") ? c : e;
   }
   validateReadBounds(buffer, offset, length);
+  assertCallback(cb);
   process.nextTick(() => {
     try { const n = nodeFs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); }
     catch (err) { cb(err); }
@@ -632,21 +660,24 @@ nodeFs.read = function (fd, a, b, c, d, e) {
 // write(fd, buffer, offset, length, position, cb) | write(fd, string, position, encoding, cb).
 // Callback receives (err, bytesWritten, buffer|string).
 nodeFs.write = function (fd, data, ...rest) {
-  const cb = typeof rest[rest.length - 1] === "function" ? rest.pop() : undefined;
+  const cb = rest.pop();
+  assertCallback(cb);
   process.nextTick(() => {
-    try { const n = nodeFs.writeSync(fd, data, rest[0], rest[1], rest[2]); if (cb) cb(null, n, data); }
-    catch (err) { if (cb) cb(err); }
+    try { const n = nodeFs.writeSync(fd, data, rest[0], rest[1], rest[2]); cb(null, n, data); }
+    catch (err) { cb(err); }
   });
 };
 
 nodeFs.readv = function (fd, buffers, position, cb) {
   if (typeof position === "function") { cb = position; position = null; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { const n = nodeFs.readvSync(fd, buffers, position); cb(null, n, buffers); } catch (e) { cb(e); }
   });
 };
 nodeFs.writev = function (fd, buffers, position, cb) {
   if (typeof position === "function") { cb = position; position = null; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { const n = nodeFs.writevSync(fd, buffers, position); cb(null, n, buffers); } catch (e) { cb(e); }
   });
@@ -709,6 +740,7 @@ async function cpPromise(src, dest, options) {
 nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(toPath(src), toPath(dest), options || {}); };
 nodeFs.cp = function (src, dest, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
+  assertCallback(cb);
   process.nextTick(() => {
     cpPromise(src, dest, options).then(() => cb(null), cb);
   });
@@ -771,6 +803,7 @@ function globSyncImpl(pattern, options) {
 nodeFs.globSync = function (pattern, options) { return globSyncImpl(pattern, options); };
 nodeFs.glob = function (pattern, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { cb(null, globSyncImpl(pattern, options)); } catch (e) { cb(e); }
   });
@@ -830,6 +863,7 @@ function opendirSyncImpl(path) {
 nodeFs.opendirSync = function (path, options) { return opendirSyncImpl(path); };
 nodeFs.opendir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { cb(null, opendirSyncImpl(path)); } catch (e) { cb(e); }
   });
