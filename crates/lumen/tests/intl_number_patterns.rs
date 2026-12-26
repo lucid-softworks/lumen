@@ -10,6 +10,7 @@ fn localized_numbers_and_ranges() {
             ["ar-u-nu-arab",{},1234,"١٬٢٣٤","integer,group,integer"],
             ["ar-u-nu-arab",{"style":"percent"},0.5,"٥٠٪\u061c","integer,percentSign,literal"],
             ["ar-u-nu-arab",{"style":"currency","currency":"EUR","maximumFractionDigits":0},5,"\u200f٥\u00a0€","literal,integer,literal,currency"],
+            ["ar-u-nu-arab",{"style":"currency","currency":"EUR","notation":"compact"},1000,"\u200f١\u00a0ألف\u00a0€","literal,integer,literal,compact,literal,currency"],
             ["ar",{"style":"unit","unit":"meter","notation":"compact"},1000,"1\u00a0ألف متر","integer,literal,compact,literal,unit"],
             ["ar-u-nu-arabext",{"notation":"scientific"},10000,"۱×۱۰^۴","integer,exponentSeparator,exponentInteger"],
             ["ckb",{"notation":"scientific"},10000,"١اس٤","integer,exponentSeparator,exponentInteger"],

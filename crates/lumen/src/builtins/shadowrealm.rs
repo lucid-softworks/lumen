@@ -121,6 +121,7 @@ fn shadow_import_value(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value
         // SAFETY: pinned Box target (see shadow_evaluate).
         let sub: &mut Interp = unsafe { &mut *subptr };
         sub.module_loader = Some(loader);
+        sub.module_path_resolver = i.module_path_resolver.clone();
         sub.import_base = base;
         let loaded = {
             let r = sub.load_module(&key, &src);
