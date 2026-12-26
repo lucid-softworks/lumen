@@ -1774,21 +1774,24 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     } else if style == "unit" && (finite || lang == "sw") {
         // Rebuild the unit affixes around the number using the CLDR pattern.
         if let Some(pat) = unit_pattern {
-            let (pre, post) = pat.split_once("{0}").unwrap_or(("", ""));
-            let num_only = whole
-                .strip_prefix(pre)
-                .and_then(|s| s.strip_suffix(post))
-                .unwrap_or(&whole);
-            let mut p = unit_affix_parts(pre, true);
-            // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
-            let affix = if get_str(&o, "__nf_notation") == "compact" {
-                "compact"
+            if let Some((pre, post)) = pat.split_once("{0}") {
+                let num_only = whole
+                    .strip_prefix(pre)
+                    .and_then(|s| s.strip_suffix(post))
+                    .unwrap_or(&whole);
+                let mut p = unit_affix_parts(pre, true);
+                // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
+                let affix = if get_str(&o, "__nf_notation") == "compact" {
+                    "compact"
+                } else {
+                    "literal"
+                };
+                p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
+                p.extend(unit_affix_parts(post, false));
+                p
             } else {
-                "literal"
-            };
-            p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
-            p.extend(unit_affix_parts(post, false));
-            p
+                vec![("unit", whole.clone())]
+            }
         } else {
             decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
         }
