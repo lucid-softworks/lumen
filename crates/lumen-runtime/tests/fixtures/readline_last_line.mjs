@@ -24,6 +24,7 @@ async function iterate(create, chunks) {
 }
 
 const euro = Buffer.from("\u20ac");
+const separator = Buffer.from("a\u2028b\n");
 for (const [chunks, expected] of [
   [["a\nb"], ["a", "b"]],
   [["a\nb\n"], ["a", "b"]],
@@ -32,6 +33,12 @@ for (const [chunks, expected] of [
   [["only"], ["only"]],
   [["a\n "], ["a", " "]],
   [["a\r"], ["a"]],
+  [["a\rb\n"], ["a", "b"]],
+  [["a\u2028b\n"], ["a", "b"]],
+  [["a\u2029b\n"], ["a", "b"]],
+  [["a\r", "\nb\n"], ["a", "b"]],
+  [["a\r", "\r\nb\u2029c"], ["a", "", "b", "c"]],
+  [[separator.subarray(0, 2), separator.subarray(2)], ["a", "b"]],
   [["\n"], [""]],
   [[], []],
   // A character split between two chunks, with and without a newline after it.
@@ -64,3 +71,12 @@ asking.question("", (first) => {
 });
 await new Promise((resolve) => asking.on("close", resolve));
 assert.deepEqual(answers, ["yes"]);
+
+// A trailing CR answers a question even before the next chunk arrives.
+const source = new Readable({ read() {} });
+const prompt = createInterface({ input: source });
+let answer;
+prompt.question("", (line) => { answer = line; });
+source.emit("data", "yes\r");
+assert.equal(answer, "yes");
+prompt.close();

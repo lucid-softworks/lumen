@@ -63,6 +63,12 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
             }
         }
 
+        // Swedish ×10^ contains digits that must round-trip through both parts APIs.
+        const sv = new Intl.NumberFormat("sv-u-nu-arab", scientific);
+        const join = parts => parts.map(p => p.value).join("");
+        if (join(sv.formatToParts(-0.00012)) !== sv.format(-0.00012)) failures.push("sv exponent");
+        if (join(sv.formatRangeToParts(12, 12000)) !== sv.formatRange(12, 12000)) failures.push("sv range");
+
         // Arabic numbering requested by the tag: decimal U+066B and exponent أس.
         check('ar-u-nu-arab', scientific, 12345,
             'integer:\u0661|decimal:\u066b|fraction:\u0662\u0663\u0665|exponentSeparator:\u0623\u0633|exponentInteger:\u0664');
