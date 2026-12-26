@@ -1223,7 +1223,14 @@ fn assemble_with_unit_pattern(
         }
     } else if value.is_nan() {
         let loc = get_str(o, "__nf_locale");
-        let (lang, region) = number_locale(&loc);
+        let mut lp = loc.split('-');
+        let lang = lp.next().unwrap_or("en");
+        let region = lp
+            .find(|p| {
+                (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                    || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .unwrap_or("");
         (
             crate::intl::data::nan_symbol(lang, region).to_string(),
             None,
@@ -1265,7 +1272,8 @@ fn assemble_with_unit_pattern(
         .unwrap_or(Value::str("auto"));
     // Locale number symbols (decimal separator, grouping separator + sizes).
     let locale = get_str(o, "__nf_locale");
-    let (lang, region) = number_locale(&locale);
+    let lang = locale.split('-').next().unwrap_or("en");
+    let region = symbol_region(&locale);
     let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
     // Grouping is suppressed in scientific/engineering notation.
     let grouped = if exponent.is_some() || !finite {
@@ -1712,7 +1720,8 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let nu = get_str(&o, "__nf_nu");
     let style = get_str(&o, "__nf_style");
     let locale = get_str(&o, "__nf_locale");
-    let (lang, region) = number_locale(&locale);
+    let lang = locale.split('-').next().unwrap_or("en");
+    let region = symbol_region(&locale);
     let parts = if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
@@ -1891,6 +1900,21 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
     v
 }
 
+/// The region whose number symbols apply. A script subtag (es-Latn-MX) makes CLDR fall back to the
+/// language, so the region is ignored there.
+fn symbol_region(locale: &str) -> &str {
+    let subtags = || locale.split('-').skip(1).take_while(|p| p.len() != 1);
+    if subtags().any(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic())) {
+        return "";
+    }
+    subtags()
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or("")
+}
+
 fn minus_sign(lang: &str) -> &'static str {
     match lang {
         "sv" | "sl" => "−",
@@ -1905,26 +1929,6 @@ fn exponent_separator(o: &Gc, lang: &str) -> &'static str {
         "sl" => "e",
         _ => "E",
     }
-}
-
-/// Whether the locale tag or the numberingSystem option asked for the numbering system.
-fn nu_requested(o: &Gc) -> bool {
-    matches!(
-        o.borrow().props.get("__nf_nu_requested").map(|p| p.value()),
-        Some(Value::Bool(true))
-    )
-}
-
-fn number_locale(locale: &str) -> (&str, &str) {
-    let mut lp = locale.split('-');
-    let lang = lp.next().unwrap_or("en");
-    let region = lp
-        .find(|p| {
-            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .unwrap_or("");
-    (lang, region)
 }
 
 fn number_symbols(
@@ -1949,12 +1953,12 @@ fn number_symbols(
         {
             (".", ",", (3, 3))
         }
-        ("en", "CH", _) | ("de" | "fr", "CH", true) => (".", "'", (3, 3)),
-        ("fr", "CH", false) => (",", "'", (3, 3)),
-        ("de", "AT", false) | ("pt", "CV", false) => (",", "\u{a0}", (3, 3)),
+        ("en", "CH", _) | ("fr", "CH", true) => (".", "'", (3, 3)),
+        ("de", "AT", false) => (",", "\u{a0}", (3, 3)),
         ("pt", "CV", true) => ("$", "\u{a0}", (3, 3)),
-        ("en", "AT" | "DK" | "PL" | "RO", _)
-        | ("en", "BE" | "DE" | "ES" | "IT" | "NL" | "SI", false) => (",", ".", (3, 3)),
+        ("en", "DK" | "PL" | "RO", _) | ("en", "BE" | "DE" | "ES" | "IT" | "NL" | "SI", false) => {
+            (",", ".", (3, 3))
+        }
         ("en", "CZ" | "HU" | "NO" | "SE" | "UA", _)
         | ("en", "EE" | "FI" | "LT" | "LV" | "PT" | "SK", false) => (",", "\u{a0}", (3, 3)),
         ("en", "FR", false) => (",", "\u{202f}", (3, 3)),
@@ -1962,11 +1966,19 @@ fn number_symbols(
     }
 }
 
+/// Whether the locale tag or the numberingSystem option asked for the numbering system.
+fn nu_requested(o: &Gc) -> bool {
+    matches!(
+        o.borrow().props.get("__nf_nu_requested").map(|p| p.value()),
+        Some(Value::Bool(true))
+    )
+}
+
 /// The (decimal, group) separator chars for a formatter's locale.
 fn loc_seps(o: &Gc) -> (char, char) {
     let loc = get_str(o, "__nf_locale");
-    let (lang, region) = number_locale(&loc);
-    let (dec, grp, _) = number_symbols(o, lang, region);
+    let lang = loc.split('-').next().unwrap_or("en");
+    let (dec, grp, _) = number_symbols(o, lang, symbol_region(&loc));
     (
         dec.chars().next().unwrap_or('.'),
         grp.chars().next().unwrap_or(','),
