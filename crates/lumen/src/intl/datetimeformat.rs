@@ -1293,7 +1293,16 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     } else {
         None
     };
-    if !ja_locale && style_parts.is_none() {
+    // In US English a weekday follows a partial date, before the year
+    // for a day without a month. Full month-day patterns keep their prefix.
+    let partial_weekday = weekday_name.filter(|_| {
+        greg_cal
+            && cldr_loc == "en"
+            && matches!(region_of(&locale_tag), "" | "US")
+            && style_slot.is_none()
+            && (get("__dtf_day").is_none() || get("__dtf_month").is_none())
+    });
+    if !ja_locale && style_parts.is_none() && partial_weekday.is_none() {
         if let Some(name) = weekday_name {
             parts.push(("weekday", name.to_string()));
             if ["__dtf_day", "__dtf_month", "__dtf_year"]
@@ -1481,6 +1490,30 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     // with field suffixes, not the standalone CLDR month name.
     if let Some(pp) = &style_parts {
         parts.extend(pp.iter().cloned());
+    } else if let Some(weekday) = partial_weekday {
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, " ");
+            parts.push(("weekday", weekday.to_string()));
+            if let Some(yy) = &year_str {
+                lit(&mut parts, " ");
+                parts.push(("year", yy.clone()));
+            }
+        } else {
+            if let Some(month) = &month_str {
+                parts.push(("month", month.clone()));
+            }
+            if let Some(yy) = &year_str {
+                if month_str.is_some() {
+                    lit(&mut parts, if named_month { " " } else { "/" });
+                }
+                parts.push(("year", yy.clone()));
+            }
+            if have_date {
+                lit(&mut parts, " ");
+            }
+            parts.push(("weekday", weekday.to_string()));
+        }
     } else if greg_cal
         && matches!(cldr_loc.as_str(), "zh-Hans" | "zh-Hant" | "ja")
         && get("__dtf_month").as_deref() == Some("long")
