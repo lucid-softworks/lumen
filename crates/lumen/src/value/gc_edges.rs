@@ -18,6 +18,9 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     if let Some(slots) = object.helper_slots() {
         slots.visit_values(|property| property.visit_edges(&mut edge));
     }
+    if let Some(Value::Obj(target)) = object.array_iterator().map(|state| &state.target) {
+        edge(target);
+    }
     if let super::Exotic::Promise(state) = &object.exotic {
         use crate::interpreter::Reaction;
         let visit_value = |v: &Value, edge: &mut dyn FnMut(&Gc)| {
