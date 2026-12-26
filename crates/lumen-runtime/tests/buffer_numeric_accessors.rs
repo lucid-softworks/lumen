@@ -75,6 +75,31 @@ fn buffer_accessors_reject_invalid_arguments_without_writing() {
 }
 
 #[test]
+fn buffer_bigint_writes_check_the_offset_before_the_value_type() {
+    check(
+        r#"
+        const buf = Buffer.alloc(8, 7);
+        const before = buf.toString('hex');
+        const cases = [
+            [() => buf.writeBigUInt64LE(1, 1), RangeError, 'ERR_OUT_OF_RANGE', 'The value of "offset" is out of range. It must be >= 0 and <= 0. Received 1'],
+            [() => buf.writeBigInt64BE(1, 1), RangeError, 'ERR_OUT_OF_RANGE', 'The value of "offset" is out of range. It must be >= 0 and <= 0. Received 1'],
+            // A Number at a valid offset still fails, because it cannot be mixed with a BigInt.
+            [() => buf.writeBigUInt64LE(1, 0), TypeError, undefined],
+            [() => buf.writeBigInt64BE(1, 0), TypeError, undefined],
+        ];
+        for (const [action, type, code, message] of cases) {
+            let error;
+            try { action(); } catch (e) { error = e; }
+            if (!(error instanceof type) || error.code !== code || (message && error.message !== message)) {
+                throw Error(`${action}: ${error?.name} ${error?.code} ${error?.message}`);
+            }
+            if (buf.toString('hex') !== before) throw Error(`${action} wrote ${buf.toString('hex')}`);
+        }
+        "#,
+    );
+}
+
+#[test]
 fn buffer_copies_ranges_and_swaps_byte_order() {
     check(
         r#"

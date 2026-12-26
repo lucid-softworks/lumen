@@ -304,10 +304,11 @@ function writeBigInteger(buf, value, offset, little, signed) {
   if (value > max || value < min) {
     throw rangeError("value", signed ? ">= -(2n ** 63n) and < 2n ** 63n" : ">= 0n and < 2n ** 64n", value);
   }
+  // Node reports a bad offset before a value that is not a BigInt.
+  checkOffset(buf, offset, 8);
   // Mixing in a value that is not a BigInt throws a TypeError here, before anything is written.
   const low = Number(value & 0xffffffffn);
   const high = Number((value >> 32n) & 0xffffffffn);
-  checkOffset(buf, offset, 8);
   for (let i = 0; i < 4; i++) {
     buf[little ? offset + i : offset + 7 - i] = low >>> (i * 8);
     buf[little ? offset + 4 + i : offset + 3 - i] = high >>> (i * 8);
