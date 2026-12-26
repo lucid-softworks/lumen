@@ -10,6 +10,8 @@ pub(crate) struct Url {
     pub username: String,
     pub password: String,
     pub host: String,
+    // An empty host (e.g. git:///a) is not the same as no host (git:/a).
+    pub(super) has_authority: bool,
     pub port: Option<u16>,
     pub path: String,
     opaque_path: bool,
@@ -41,8 +43,7 @@ impl Url {
 
     pub fn href(&self) -> String {
         let mut out = format!("{}:", self.scheme);
-        // With no host, a path that starts with `//` would otherwise be read back as one.
-        if !self.host.is_empty() || self.scheme == "file" || self.path.starts_with("//") {
+        if self.has_authority {
             out.push_str("//");
             if !self.username.is_empty() || !self.password.is_empty() {
                 out.push_str(&self.username);
@@ -56,6 +57,9 @@ impl Url {
             if let Some(p) = self.port {
                 out.push_str(&format!(":{p}"));
             }
+        } else if self.path.starts_with("//") {
+            // Keep the first path segment from being read back as an authority.
+            out.push_str("/.");
         }
         out.push_str(&self.path);
         out.push_str(&self.query);
@@ -110,6 +114,17 @@ pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Serialize the query and fragment of a file import without changing its filesystem path.
+pub fn serialize_file_url_suffix(suffix: &str) -> String {
+    let suffix = suffix
+        .trim_end_matches(|c| c <= ' ')
+        .replace(['\t', '\n', '\r'], "");
+    let (query, fragment) = suffix.split_at(suffix.find('#').unwrap_or(suffix.len()));
+    let mut out = encode_suffix(query, true, true);
+    out.push_str(&encode_suffix(fragment, false, false));
+    out
+}
+
 fn encode_suffix(input: &str, query: bool, special: bool) -> String {
     let mut out = String::new();
     for byte in input.bytes() {
@@ -128,9 +143,7 @@ fn encode_suffix(input: &str, query: bool, special: bool) -> String {
 
 fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
     // Special schemes treat backslashes as separators before the query.
-    let explicit = input
-        .split_once(':')
-        .filter(|(scheme, _)| !scheme.contains(['/', '?', '#']));
+    let explicit = split_scheme(input);
     let scheme = explicit
         .map(|(s, _)| s)
         .or_else(|| base?.split_once(':').map(|(s, _)| s))
@@ -172,25 +185,26 @@ fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
     resolve(input, base)
 }
 
+// A colon in the first path segment need not introduce a scheme. Relative references
+// must use their base scheme when interpreting backslashes.
+fn split_scheme(input: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = input.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    if bytes.next()?.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some((scheme, rest))
+    } else {
+        None
+    }
+}
+
 /// `Some(url)` when input has a scheme, `None` when it's relative.
 fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
-    let Some(colon) = input.find(':') else {
+    let Some((scheme, rest)) = split_scheme(input) else {
         return Ok(None);
     };
-    let scheme = &input[..colon];
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return Ok(None); // "a/b:c" style — not a scheme, treat as relative
-    }
     let scheme = scheme.to_ascii_lowercase();
-    let rest = &input[colon + 1..];
 
     if let Some(rest) = rest.strip_prefix("//") {
         // A special URL other than `file:` cannot have an empty host, so any further slashes
@@ -214,7 +228,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             None => (userinfo, ""),
         };
         let (host, port) = parse_hostport(hostport, &scheme)?;
-        if is_special(&scheme) && host.is_empty() && scheme != "file" {
+        if host.is_empty() && (!authority.is_empty() || (is_special(&scheme) && scheme != "file")) {
             return Err(format!("invalid URL '{input}': missing host"));
         }
         let path = if path.is_empty() && is_special(&scheme) {
@@ -226,6 +240,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             scheme,
             username: username.to_string(),
             password: password.to_string(),
+            has_authority: true,
             host,
             port,
             path,
@@ -238,7 +253,11 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
     } else {
         let (path, query, fragment) = split_query_fragment(rest);
         let opaque_path = !path.starts_with('/');
-        let mut path = path.to_owned();
+        let mut path = if opaque_path {
+            path.to_owned()
+        } else {
+            normalize_path(path)
+        };
         // In an opaque path, only the space immediately before '?' or '#' is escaped.
         if opaque_path && path.ends_with(' ') && (!query.is_empty() || !fragment.is_empty()) {
             path.pop();
@@ -249,6 +268,7 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
             username: String::new(),
             password: String::new(),
             host: String::new(),
+            has_authority: false,
             port: None,
             path,
             opaque_path,
@@ -454,6 +474,25 @@ mod tests {
     }
 
     #[test]
+    fn invalid_scheme_prefix_inherits_the_base_separator_rules() {
+        let base = Some("http://example.org/foo/bar");
+        for (reference, expected) in [
+            (r":foo.com\", "http://example.org/foo/:foo.com/"),
+            (r"1x:y\z", "http://example.org/foo/1x:y/z"),
+            (r"a*:b\c?q\x#f\y", r"http://example.org/foo/a*:b/c?q\x#f\y"),
+        ] {
+            assert_eq!(parse(reference, base).unwrap().href(), expected);
+            assert!(parse(reference, None).is_err());
+        }
+        // Non-special bases and valid explicit schemes retain literal backslashes.
+        assert_eq!(
+            parse(r"1x:y\z", Some("custom://h/a/b")).unwrap().href(),
+            r"custom://h/a/1x:y\z"
+        );
+        assert_eq!(parse(r"x+1-.z:y\z", base).unwrap().href(), r"x+1-.z:y\z");
+    }
+
+    #[test]
     fn absolute_basics() {
         let u = p("HTTP://User:Pw@Example.COM:8080/a/b?q=1#frag");
         assert_eq!(u.scheme, "http");
@@ -576,6 +615,25 @@ mod tests {
         assert!(parse("http://", None).is_err());
         assert!(parse("nobase", None).is_err());
         assert!(parse("http://bücher.de/", None).is_err(), "IDNA flagged");
+    }
+
+    #[test]
+    fn empty_authority_is_distinct_from_a_hostless_path() {
+        for (input, expected, path) in [
+            ("git://", "git://", ""),
+            ("git:///demo", "git:///demo", "/demo"),
+            ("git:/x/..//demo", "git:/.//demo", "//demo"),
+            ("git:////demo", "git:////demo", "//demo"),
+            ("git:x/../demo", "git:x/../demo", "x/../demo"),
+        ] {
+            let url = p(input);
+            assert_eq!(url.href(), expected);
+            assert_eq!(url.path, path);
+            assert_eq!(p(expected), url);
+        }
+        for input in ["git://@/", "git://user@/", "git://:/", "git://:123/"] {
+            assert!(parse(input, None).is_err(), "{input}");
+        }
     }
 
     #[test]

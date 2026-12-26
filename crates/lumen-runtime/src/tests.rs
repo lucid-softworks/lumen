@@ -1,3 +1,5 @@
+mod async_context;
+
 use super::*;
 use std::cell::RefCell;
 use std::io::Write;
@@ -719,7 +721,9 @@ fn spawn_blocking_completion_settles_on_the_loop() {
             let n = *payload.downcast::<u64>().expect("u64 payload");
             Ok(vec![Value::Num((n * 2) as f64)])
         },
-    );
+    )
+    .unwrap_or_else(|_| panic!("task registration failed"));
+
     // The in-flight task must hold the loop open until its completion arrives.
     rt.run_to_completion();
     assert_eq!(out.lines(), ["got 42"]);
@@ -4044,12 +4048,15 @@ fn completions_yield_to_the_next_immediate_batch_in_both_loops() {
                 false,
             )
             .unwrap();
-        let state = rt.engine.ctx().op_state();
-        let task = state.get_mut::<TaskRegistry>().unwrap().register(
+        let task = TaskRegistry::register(
+            rt.engine.ctx(),
             Value::Undefined,
             None,
             |_, _| unreachable!(),
-        );
+            "LUMENWORK",
+        )
+        .unwrap_or_else(|_| panic!("register completion test task"));
+        let state = rt.engine.ctx().op_state();
         let sender = state.get::<CompletionSender>().unwrap();
         for n in 0..=COMPLETIONS_PER_TURN {
             assert!(sender.post(task, n == COMPLETIONS_PER_TURN, move |ctx, _| {
@@ -4288,4 +4295,31 @@ fn runtime_drop_releases_the_realm_and_codec_helpers() {
         Rc::downgrade(value.as_obj().unwrap())
     };
     assert!(global.upgrade().is_none(), "runtime kept its global alive");
+}
+
+#[test]
+fn nested_ticks_share_cli_priority() {
+    for cli in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        if cli {
+            rt.throw_unhandled_rejections();
+        }
+        eval_ok(
+            &mut rt,
+            r#"
+            process.nextTick(() => {
+                console.log("first");
+                Promise.resolve().then(() => console.log("promise"));
+                queueMicrotask(() => console.log("microtask"));
+                process.nextTick(() => console.log("nested"));
+            });
+            process.nextTick(() => console.log("second"));
+        "#,
+        );
+        assert_eq!(
+            out.lines(),
+            ["first", "second", "nested", "promise", "microtask"]
+        );
+        assert!(err.lines().is_empty());
+    }
 }
