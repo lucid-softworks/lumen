@@ -1,5 +1,6 @@
 //! `Intl.PluralRules`.
 
+use super::set_slot;
 use super::numberformat::{
     check_rounding_increment, format_magnitude, get_str, interpret_digits, read_raw_digits,
     read_rounding_increment, to_intl_number, ExactDec,
@@ -14,7 +15,7 @@ use super::{
 };
 use crate::eval::Hint;
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 fn supports_plural(lang: &str) -> bool {
     supported_language(lang)
@@ -138,32 +139,32 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.PluralRules")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__pr", Value::Bool(true));
-    set_builtin(&obj, "__pr_locale", Value::from_string(resolved.locale));
-    set_builtin(&obj, "__pr_type", Value::from_string(kind));
-    set_builtin(&obj, "__pr_round", Value::Bool(supported));
+    set_slot(&obj, "__pr", Value::Bool(true));
+    set_slot(&obj, "__pr_locale", Value::from_string(resolved.locale));
+    set_slot(&obj, "__pr_type", Value::from_string(kind));
+    set_slot(&obj, "__pr_round", Value::Bool(supported));
     // Named as NumberFormat names them, whose rounding `operands` shares.
-    set_builtin(&obj, "__nf_minint", Value::Num(digits.min_int as f64));
-    set_builtin(&obj, "__nf_minfrac", Value::Num(digits.min_frac as f64));
-    set_builtin(&obj, "__nf_maxfrac", Value::Num(digits.max_frac as f64));
-    set_builtin(&obj, "__pr_notation", Value::from_string(notation.clone()));
-    set_builtin(
+    set_slot(&obj, "__nf_minint", Value::Num(digits.min_int as f64));
+    set_slot(&obj, "__nf_minfrac", Value::Num(digits.min_frac as f64));
+    set_slot(&obj, "__nf_maxfrac", Value::Num(digits.max_frac as f64));
+    set_slot(&obj, "__pr_notation", Value::from_string(notation.clone()));
+    set_slot(
         &obj,
         "__pr_compactdisplay",
         Value::from_string(compact_display),
     );
-    set_builtin(
+    set_slot(
         &obj,
         "__nf_roundingincrement",
         Value::Num(rounding_increment as f64),
     );
-    set_builtin(&obj, "__nf_roundingmode", Value::from_string(rounding_mode));
-    set_builtin(&obj, "__nf_roundingpriority", Value::from_string(priority));
-    set_builtin(&obj, "__nf_roundingtype", Value::str(digits.rounding_type));
-    set_builtin(&obj, "__nf_trailingzero", Value::from_string(trailing_zero));
+    set_slot(&obj, "__nf_roundingmode", Value::from_string(rounding_mode));
+    set_slot(&obj, "__nf_roundingpriority", Value::from_string(priority));
+    set_slot(&obj, "__nf_roundingtype", Value::str(digits.rounding_type));
+    set_slot(&obj, "__nf_trailingzero", Value::from_string(trailing_zero));
     if let (Some(mn), Some(mx)) = (digits.min_sig, digits.max_sig) {
-        set_builtin(&obj, "__nf_minsig", Value::Num(mn as f64));
-        set_builtin(&obj, "__nf_maxsig", Value::Num(mx as f64));
+        set_slot(&obj, "__nf_minsig", Value::Num(mn as f64));
+        set_slot(&obj, "__nf_maxsig", Value::Num(mx as f64));
     }
     Ok(Value::Obj(obj))
 }
@@ -200,7 +201,7 @@ fn operands(i: &mut Interp, o: &Gc, value: &Value) -> Result<Result<Operands, bo
     let mut text = format_magnitude(&x, number.value.is_sign_negative(), o);
     // stripIfInteger drops a fraction made only of zeros, as NumberFormat does for an integer result.
     let strip = matches!(
-        o.borrow().props.get("__nf_trailingzero").map(|p| p.value()),
+        o.borrow().builtin_slot("__nf_trailingzero"),
         Some(Value::Str(s)) if &*s == "stripIfInteger"
     );
     if let Some(dot) = text.find('.') {
@@ -266,10 +267,7 @@ fn int_operand(digits: &str) -> u64 {
 
 /// A boolean that `construct` stored on the instance.
 fn stored_flag(o: &Gc, key: &str) -> bool {
-    matches!(
-        o.borrow().props.get(key).map(|p| p.value()),
-        Some(Value::Bool(true))
-    )
+    matches!(o.borrow().builtin_slot(key), Some(Value::Bool(true)))
 }
 
 fn category(o: &Gc, x: &Operands) -> &'static str {
@@ -403,13 +401,7 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = brand_slot(i, &this, "__pr")?;
-    let get = |k: &str| {
-        o.borrow()
-            .props
-            .get(k)
-            .map(|p| p.value())
-            .unwrap_or(Value::Undefined)
-    };
+    let get = |k: &str| o.borrow().builtin_slot(k).unwrap_or(Value::Undefined);
     let res = i.new_object();
     set_data(&res, "locale", get("__pr_locale"));
     set_data(&res, "type", get("__pr_type"));

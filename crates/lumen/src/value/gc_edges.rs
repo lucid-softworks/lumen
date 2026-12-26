@@ -18,6 +18,13 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
     if let Some(slots) = object.helper_slots() {
         slots.visit_values(|property| property.visit_edges(&mut edge));
     }
+    match &object.exotic {
+        super::Exotic::DataView(buffer) => edge(buffer),
+        super::Exotic::BuiltinSlots(slots) => {
+            slots.visit_values(|property| property.visit_edges(&mut edge));
+        }
+        _ => {}
+    }
     if let super::Exotic::Promise(state) = &object.exotic {
         visit_value(&state.value, &mut edge);
         for reaction in &state.reactions {

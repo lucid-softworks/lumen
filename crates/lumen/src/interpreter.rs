@@ -2687,7 +2687,7 @@ impl Interp {
     }
 
     pub fn is_array_buffer(&self, v: &Value) -> bool {
-        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer))
+        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
     }
 
     /// Store a private host intrinsic with the lifetime of its realm. Retired realms and

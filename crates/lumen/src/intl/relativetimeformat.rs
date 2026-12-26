@@ -1,11 +1,12 @@
 //! `Intl.RelativeTimeFormat`, with the CLDR patterns of each supported language.
 
+use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Value};
+use crate::value::{set_data, Value};
 
 const UNITS: &[&str] = &[
     "year", "years", "quarter", "quarters", "month", "months", "week", "weeks", "day", "days",
@@ -57,12 +58,12 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.RelativeTimeFormat")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__rtf", Value::Bool(true));
-    set_builtin(&obj, "__rtf_locale", Value::from_string(resolved_locale));
-    set_builtin(&obj, "__rtf_numeric", Value::from_string(numeric));
-    set_builtin(&obj, "__rtf_style", Value::from_string(style));
-    set_builtin(&obj, "__rtf_nu", Value::from_string(numbering));
-    set_builtin(
+    set_slot(&obj, "__rtf", Value::Bool(true));
+    set_slot(&obj, "__rtf_locale", Value::from_string(resolved_locale));
+    set_slot(&obj, "__rtf_numeric", Value::from_string(numeric));
+    set_slot(&obj, "__rtf_style", Value::from_string(style));
+    set_slot(&obj, "__rtf_nu", Value::from_string(numbering));
+    set_slot(
         &obj,
         "__rtf_nu_option",
         nu_option.map_or(Value::Undefined, Value::from_string),
@@ -181,7 +182,7 @@ fn format(
     to_parts: bool,
 ) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__rtf")?;
-    let numeric = match o.borrow().props.get("__rtf_numeric").map(|p| p.value()) {
+    let numeric = match o.borrow().builtin_slot("__rtf_numeric") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "always".to_string(),
     };
@@ -193,11 +194,11 @@ fn format(
     let sing = singular(&unit_s)
         .ok_or_else(|| i.make_error("RangeError", format!("invalid unit: {unit_s}")))?;
 
-    let style = match o.borrow().props.get("__rtf_style").map(|p| p.value()) {
+    let style = match o.borrow().builtin_slot("__rtf_style") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "long".to_string(),
     };
-    let locale = match o.borrow().props.get("__rtf_locale").map(|p| p.value()) {
+    let locale = match o.borrow().builtin_slot("__rtf_locale") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "en".to_string(),
     };
@@ -234,7 +235,7 @@ fn format(
     // Format the number through NumberFormat so grouping and the numbering system apply. Polish uses
     // minimumGroupingDigits=2 ("min2" grouping): 1000 stays "1000", 123456 groups as "123 456".
     // The user's option, not the resolved system: a default must not look like a request.
-    let nu_option = o.borrow().props.get("__rtf_nu_option").map(|p| p.value());
+    let nu_option = o.borrow().builtin_slot("__rtf_nu_option");
     let nf_opts = i.new_object();
     set_data(
         &nf_opts,
@@ -307,13 +308,7 @@ pub(crate) fn fmt_num(n: f64) -> String {
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = brand_slot(i, &this, "__rtf")?;
-    let get = |k: &str| {
-        o.borrow()
-            .props
-            .get(k)
-            .map(|p| p.value())
-            .unwrap_or(Value::Undefined)
-    };
+    let get = |k: &str| o.borrow().builtin_slot(k).unwrap_or(Value::Undefined);
     let res = i.new_object();
     set_data(&res, "locale", get("__rtf_locale"));
     set_data(&res, "style", get("__rtf_style"));

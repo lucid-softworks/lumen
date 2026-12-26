@@ -5,9 +5,8 @@ use super::*;
 /// `DisposableStack` / `AsyncDisposableStack` (explicit resource management). Disposers are
 /// stored as `[fn, thisArg(, adoptedValue)]` entries in an internal array and run LIFO on
 /// `dispose()` / `disposeAsync()`; an async sentinel entry `[undefined]` awaits once.
-/// The `__ds_kind` marker ("sync"/"async") is the brand.
+/// The kind slot distinguishes sync stacks from async stacks.
 fn ds_brand(i: &mut Interp, this: &Value, async_kind: bool) -> Result<Gc, Value> {
-    let want = if async_kind { "async" } else { "sync" };
     let name = if async_kind {
         "AsyncDisposableStack"
     } else {
@@ -15,23 +14,56 @@ fn ds_brand(i: &mut Interp, this: &Value, async_kind: bool) -> Result<Gc, Value>
     };
     let o = this_obj(this)
         .ok_or_else(|| i.make_error("TypeError", format!("receiver is not a {name}")))?;
-    let kind = o.borrow().props.get("__ds_kind").map(|p| p.value());
+    let kind = o.borrow().builtin_slot("__ds_kind");
     match kind {
-        Some(Value::Str(k)) if &*k == want => Ok(o),
+        Some(Value::Bool(kind)) if kind == async_kind => Ok(o),
         _ => Err(i.make_error("TypeError", format!("receiver is not a {name}"))),
     }
 }
-fn ds_list(i: &mut Interp, this: &Value) -> Result<Value, Value> {
-    ab(i.get_member(this, "__ds"))
+// All callers validate the receiver before accessing its slots.
+fn ds_disposed(this: &Value) -> bool {
+    matches!(
+        this.as_obj()
+            .unwrap()
+            .borrow()
+            .builtin_slot("__ds_disposed"),
+        Some(Value::Bool(true))
+    )
 }
-fn ds_disposed(i: &mut Interp, this: &Value) -> Result<bool, Value> {
-    let v = ab(i.get_member(this, "__ds_disposed"))?;
-    Ok(i.to_boolean(&v))
+
+fn ds_init(stack: &Gc, list: Value, async_kind: bool) {
+    let mut stack = stack.borrow_mut();
+    stack.set_builtin_slot("__ds", list);
+    stack.set_builtin_slot("__ds_kind", Value::Bool(async_kind));
+    stack.set_builtin_slot("__ds_disposed", Value::Bool(false));
 }
+
+fn ds_take_list(this: &Value) -> Value {
+    let mut stack = this.as_obj().unwrap().borrow_mut();
+    let list = stack.builtin_slot("__ds").unwrap();
+    stack.set_builtin_slot("__ds_disposed", Value::Bool(true));
+    stack.set_builtin_slot("__ds", Value::Undefined);
+    list
+}
+
+fn ds_new_list(i: &mut Interp) -> Value {
+    let list = i.make_array(Vec::new());
+    // Internal list operations must not consult user properties on Array.prototype.
+    list.as_obj().unwrap().borrow_mut().proto = None;
+    list
+}
+
 fn ds_push(i: &mut Interp, this: &Value, entry: Value) -> Result<(), Value> {
-    let list = ds_list(i, this)?;
-    let push = ab(i.get_member(&list, "push"))?;
-    ab(i.call(push, list, &[entry]))?;
+    // A disposal-method getter can dispose or move the stack during registration.
+    if !ds_disposed(this) {
+        let list = this
+            .as_obj()
+            .unwrap()
+            .borrow()
+            .builtin_slot("__ds")
+            .unwrap();
+        nf_array_push(i, list, &[entry])?;
+    }
     Ok(())
 }
 
@@ -169,7 +201,7 @@ pub(super) fn install_disposable_stack(it: &mut Interp) {
 
     it.def_method(&proto, "use", 1, |i, this, a| {
         ds_brand(i, &this, false)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "DisposableStack already disposed"));
         }
         let v = arg(a, 0);
@@ -186,7 +218,7 @@ pub(super) fn install_disposable_stack(it: &mut Interp) {
     });
     it.def_method(&proto, "adopt", 2, |i, this, a| {
         ds_brand(i, &this, false)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "DisposableStack already disposed"));
         }
         let v = arg(a, 0);
@@ -200,7 +232,7 @@ pub(super) fn install_disposable_stack(it: &mut Interp) {
     });
     it.def_method(&proto, "defer", 1, |i, this, a| {
         ds_brand(i, &this, false)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "DisposableStack already disposed"));
         }
         let on = arg(a, 0);
@@ -213,11 +245,10 @@ pub(super) fn install_disposable_stack(it: &mut Interp) {
     });
     it.def_method(&proto, "dispose", 0, |i, this, _| {
         ds_brand(i, &this, false)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Ok(Value::Undefined);
         }
-        set_internal(this.as_obj().unwrap(), "__ds_disposed", Value::Bool(true));
-        let list = ds_list(i, &this)?;
+        let list = ds_take_list(&this);
         let len = ab(i.get_member(&list, "length"))?;
         let n = ab(i.to_number(&len))? as i64;
         // Every disposer runs; a later error suppresses the pending one (SuppressedError).
@@ -234,24 +265,18 @@ pub(super) fn install_disposable_stack(it: &mut Interp) {
     });
     it.def_method(&proto, "move", 0, |i, this, _| {
         ds_brand(i, &this, false)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "DisposableStack already disposed"));
         }
         let proto = i.extra_protos.get("DisposableStack").cloned();
         let fresh = Object::new(proto);
-        let list = ds_list(i, &this)?;
-        set_internal(&fresh, "__ds", list);
-        set_internal(&fresh, "__ds_kind", Value::str("sync"));
-        set_internal(&fresh, "__ds_disposed", Value::Bool(false));
-        let empty = i.make_array(Vec::new());
-        set_internal(this.as_obj().unwrap(), "__ds", empty);
-        set_internal(this.as_obj().unwrap(), "__ds_disposed", Value::Bool(true));
+        ds_init(&fresh, ds_take_list(&this), false);
         Ok(Value::Obj(fresh))
     });
     // `disposed` accessor + `[Symbol.dispose]` alias for `dispose`.
     let disposed_getter = it.make_native("get disposed", 0, |i, this, _| {
         ds_brand(i, &this, false)?;
-        Ok(Value::Bool(ds_disposed(i, &this)?))
+        Ok(Value::Bool(ds_disposed(&this)))
     });
     proto.borrow_mut().props.insert(
         "disposed",
@@ -269,10 +294,7 @@ pub(super) fn install_disposable_stack(it: &mut Interp) {
             return Err(i.make_error("TypeError", "Constructor DisposableStack requires 'new'"));
         }
         let obj = new_from_ctor(i, "DisposableStack")?;
-        let list = i.make_array(Vec::new());
-        set_internal(&obj, "__ds", list);
-        set_internal(&obj, "__ds_kind", Value::str("sync"));
-        set_internal(&obj, "__ds_disposed", Value::Bool(false));
+        ds_init(&obj, ds_new_list(i), false);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -298,7 +320,7 @@ pub(super) fn install_async_disposable_stack(it: &mut Interp) {
 
     it.def_method(&proto, "use", 1, |i, this, a| {
         ds_brand(i, &this, true)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "AsyncDisposableStack already disposed"));
         }
         let v = arg(a, 0);
@@ -335,7 +357,7 @@ pub(super) fn install_async_disposable_stack(it: &mut Interp) {
     });
     it.def_method(&proto, "adopt", 2, |i, this, a| {
         ds_brand(i, &this, true)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "AsyncDisposableStack already disposed"));
         }
         let v = arg(a, 0);
@@ -349,7 +371,7 @@ pub(super) fn install_async_disposable_stack(it: &mut Interp) {
     });
     it.def_method(&proto, "defer", 1, |i, this, a| {
         ds_brand(i, &this, true)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "AsyncDisposableStack already disposed"));
         }
         let on = arg(a, 0);
@@ -367,12 +389,11 @@ pub(super) fn install_async_disposable_stack(it: &mut Interp) {
             i.reject_promise(&result, e);
             return Ok(result);
         }
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             i.resolve_promise(&result, Value::Undefined);
             return Ok(result);
         }
-        set_internal(this.as_obj().unwrap(), "__ds_disposed", Value::Bool(true));
-        let list = ds_list(i, &this)?;
+        let list = ds_take_list(&this);
         let len = ab(i.get_member(&list, "length"))?;
         let n = ab(i.to_number(&len))? as i64;
         adisp_run(i, list, n - 1, result.clone(), None);
@@ -380,22 +401,16 @@ pub(super) fn install_async_disposable_stack(it: &mut Interp) {
     });
     it.def_method(&proto, "move", 0, |i, this, _| {
         ds_brand(i, &this, true)?;
-        if ds_disposed(i, &this)? {
+        if ds_disposed(&this) {
             return Err(i.make_error("ReferenceError", "AsyncDisposableStack already disposed"));
         }
         let fresh = Object::new(i.extra_protos.get("AsyncDisposableStack").cloned());
-        let list = ds_list(i, &this)?;
-        set_internal(&fresh, "__ds", list);
-        set_internal(&fresh, "__ds_kind", Value::str("async"));
-        set_internal(&fresh, "__ds_disposed", Value::Bool(false));
-        let empty = i.make_array(Vec::new());
-        set_internal(this.as_obj().unwrap(), "__ds", empty);
-        set_internal(this.as_obj().unwrap(), "__ds_disposed", Value::Bool(true));
+        ds_init(&fresh, ds_take_list(&this), true);
         Ok(Value::Obj(fresh))
     });
     let disposed_getter = it.make_native("get disposed", 0, |i, this, _| {
         ds_brand(i, &this, true)?;
-        Ok(Value::Bool(ds_disposed(i, &this)?))
+        Ok(Value::Bool(ds_disposed(&this)))
     });
     proto.borrow_mut().props.insert(
         "disposed",
@@ -416,10 +431,7 @@ pub(super) fn install_async_disposable_stack(it: &mut Interp) {
             ));
         }
         let obj = new_from_ctor(i, "AsyncDisposableStack")?;
-        let list = i.make_array(Vec::new());
-        set_internal(&obj, "__ds", list);
-        set_internal(&obj, "__ds_kind", Value::str("async"));
-        set_internal(&obj, "__ds_disposed", Value::Bool(false));
+        ds_init(&obj, ds_new_list(i), true);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(

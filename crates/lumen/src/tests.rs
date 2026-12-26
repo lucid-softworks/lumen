@@ -18253,6 +18253,42 @@ fn gc_retries_private_host_buffers_after_a_burst_of_reads() {
 }
 
 #[test]
+fn dataview_keeps_its_buffer_alive_and_allows_cycles_to_be_collected() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let views = engine.interp.data_views.len();
+    let buffers = engine.interp.array_buffers.len();
+    let result = engine
+        .eval(
+            r#"
+            function viewWithCycle() {
+                const buffer = new ArrayBuffer(1);
+                const view = new DataView(buffer);
+                buffer.view = view;
+                view.setUint8(0, 42);
+                return view;
+            }
+            let retained = viewWithCycle();
+            for (let i = 0; i < 3; ++i) viewWithCycle();
+            "ready"
+            "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "ready"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.data_views.len(), views + 1);
+    assert_eq!(engine.interp.array_buffers.len(), buffers + 1);
+    let result = engine
+        .eval(
+            "retained.buffer.view === retained && retained.getUint8(0) === 42",
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "true"));
+}
+
+#[test]
 fn gc_evicts_unreachable_pinned_objects_and_keeps_live_neighbors() {
     let mut engine = Engine::new();
     let counts = |e: &Engine| {
