@@ -685,11 +685,24 @@ function cpOptions(options) {
       code: "ERR_INVALID_ARG_TYPE",
     });
   }
-  // An omitted force enables replacement, but an explicitly undefined force is invalid.
-  // Snapshot own enumerable properties before validating or calling a filter.
-  const result = { force: true, ...options };
-  if (typeof result.force !== "boolean") {
-    throw Object.assign(new TypeError('The "options.force" property must be of type boolean'), {
+  // Omitted options take Node's defaults; an explicitly undefined boolean
+  // option is invalid. Snapshot own enumerable properties before validating
+  // or calling a filter, including getters that may mutate the input.
+  const result = {
+    dereference: false, errorOnExist: false, force: true,
+    preserveTimestamps: false, recursive: false, verbatimSymlinks: false,
+    ...options,
+  };
+  for (const key of ["dereference", "errorOnExist", "force", "preserveTimestamps",
+                     "recursive", "verbatimSymlinks"]) {
+    if (typeof result[key] !== "boolean") {
+      throw Object.assign(new TypeError(`The "options.${key}" property must be of type boolean`), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+  }
+  if (result.filter !== undefined && typeof result.filter !== "function") {
+    throw Object.assign(new TypeError('The "options.filter" property must be of type function'), {
       code: "ERR_INVALID_ARG_TYPE",
     });
   }

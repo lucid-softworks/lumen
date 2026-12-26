@@ -26,14 +26,23 @@ async function rejectsCopy(action, code, errno) {
 }
 
 async function options(copy, variant, src, dest, file) {
-  for (const force of [undefined, null, "true", 0]) {
-    write(dest, "old");
-    let filterCalls = 0;
-    await rejectsCopy(
-      () => copy(src, dest, { force, filter() { filterCalls++; return true; } }),
-      "ERR_INVALID_ARG_TYPE"
-    );
-    assert.equal(filterCalls, 0);
+  for (const key of ["force", "dereference", "recursive", "errorOnExist",
+                     "preserveTimestamps", "verbatimSymlinks"]) {
+    for (const value of [undefined, null, "false", 0]) {
+      write(dest, "old");
+      let filterCalls = 0;
+      await rejectsCopy(
+        () => copy(src, dest, { [key]: value, filter() { filterCalls++; return true; } }),
+        "ERR_INVALID_ARG_TYPE"
+      );
+      assert.equal(filterCalls, 0);
+      assert.equal(read(src), "new");
+      assert.equal(read(dest), "old");
+    }
+  }
+  for (const filter of [null, "true", false, 0]) {
+    await rejectsCopy(() => copy(src, dest, { filter }), "ERR_INVALID_ARG_TYPE");
+    assert.equal(read(src), "new");
     assert.equal(read(dest), "old");
   }
   for (const [mode, code] of [
