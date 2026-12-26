@@ -787,6 +787,46 @@ fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> 
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(windows)]
+fn copy_exclusive_windows(from: &str, to: &str) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    fn wide(path: &str) -> std::io::Result<Vec<u16>> {
+        if path.is_empty() || path.contains('\0') {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let raw: Vec<_> = path.encode_utf16().chain([0]).collect();
+        if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+            return Ok(raw);
+        }
+        // Extended paths must be absolute and have no relative components.
+        let absolute = std::path::absolute(path)?;
+        let wide: Vec<_> = absolute.as_os_str().encode_wide().collect();
+        if wide.len() < 260 {
+            return Ok(raw);
+        }
+        let (prefix, tail) = if wide.starts_with(&[92, 92]) {
+            (r"\\?\UNC\", &wide[2..])
+        } else {
+            (r"\\?\", &wide[..])
+        };
+        Ok(prefix
+            .encode_utf16()
+            .chain(tail.iter().copied())
+            .chain([0])
+            .collect())
+    }
+    extern "system" {
+        fn CopyFileW(source: *const u16, dest: *const u16, fail_if_exists: i32) -> i32;
+    }
+    let from = wide(from)?;
+    let to = wide(to)?;
+    // SAFETY: both paths are NUL-terminated and live through the synchronous call.
+    if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let from = arg_path(ctx, args)?;
@@ -796,6 +836,12 @@ fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
     if mode & 4 != 0 {
         return force_clone(&from, &to, mode & 1 != 0)
+            .map(|()| Value::Undefined)
+            .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
+    }
+    #[cfg(windows)]
+    if mode & 1 != 0 {
+        return copy_exclusive_windows(&from, &to)
             .map(|()| Value::Undefined)
             .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
     }
