@@ -213,8 +213,7 @@ function structuredClone(value, options = {}) {
         for (const k of keys) if (Object.hasOwn(v, k)) setArrayProperty(a, k, clone(v[k]));
       } else {
         for (let i = 0; i < a.length; i++) {
-          const item = v[i];
-          if (item !== undefined || i in v) a[i] = clone(item);
+          if (Object.hasOwn(v, i)) a[i] = clone(v[i]);
         }
       }
       return a;

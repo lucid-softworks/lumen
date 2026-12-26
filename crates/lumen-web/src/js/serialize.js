@@ -148,8 +148,7 @@ function serializeForClone(value) {
         }
       } else {
         for (let i = 0; i < n; i++) {
-          const item = v[i];
-          if (item !== undefined || i in v) write(item);
+          if (Object.hasOwn(v, i)) write(v[i]);
           else u8(T_HOLE);
         }
       }
