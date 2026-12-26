@@ -28,6 +28,58 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     }
 }
 
+/// Whether a Spanish region follows Latin American conventions (CLDR parent locale es-419) instead
+/// of those of Spain.
+fn latin_american_spanish(region: &str) -> bool {
+    matches!(
+        region,
+        "419"
+            | "AR"
+            | "BO"
+            | "BR"
+            | "BZ"
+            | "CL"
+            | "CO"
+            | "CR"
+            | "CU"
+            | "DO"
+            | "EC"
+            | "GT"
+            | "HN"
+            | "MX"
+            | "NI"
+            | "PA"
+            | "PE"
+            | "PR"
+            | "PY"
+            | "SV"
+            | "US"
+            | "UY"
+            | "VE"
+    )
+}
+
+/// CLDR `minimumGroupingDigits`: how many digits must come before the first separator. With 2,
+/// 1234 is not grouped and 12345 is.
+pub fn minimum_grouping_digits(lang: &str, region: &str) -> usize {
+    match (lang, region) {
+        ("es", r) if !latin_american_spanish(r) => 2,
+        ("it", _) => 2,
+        ("pl", _) | ("pt", "PT") => 2,
+        _ => 1,
+    }
+}
+
+/// Whether the currency symbol follows the amount (with a NBSP) in this locale.
+pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
+    match lang {
+        "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt" => true,
+        "es" => !latin_american_spanish(region),
+        "it" => region != "CH",
+        _ => false,
+    }
+}
+
 /// The localized "NaN" symbol (most locales use "NaN"; Traditional Chinese differs).
 pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
     match (lang, region) {

@@ -968,11 +968,22 @@ fn round_significant_dec(
     s
 }
 
-fn group_integer(int_part: &str, grouping: &Value, sep: &str, sizes: (usize, usize)) -> String {
+/// `min_digits` is the locale's own minimum before the first separator; "always" ignores it.
+fn group_integer(
+    int_part: &str,
+    grouping: &Value,
+    sep: &str,
+    sizes: (usize, usize),
+    min_digits: usize,
+) -> String {
     let enabled = !matches!(grouping, Value::Bool(false));
-    let min2 = matches!(grouping, Value::Str(s) if &**s == "min2");
+    let min_digits = match grouping {
+        Value::Str(s) if &**s == "always" => 1,
+        Value::Str(s) if &**s == "min2" => min_digits.max(2),
+        _ => min_digits,
+    };
     let (primary, secondary) = sizes;
-    if !enabled || int_part.len() <= primary || (min2 && int_part.len() <= primary + 1) {
+    if !enabled || int_part.len() < primary + min_digits {
         return int_part.to_string();
     }
     // Insert separators right-to-left: the first (rightmost) group is `primary` digits, the rest are
@@ -1170,7 +1181,10 @@ fn assemble_with_unit_pattern(
         let mut lp = loc.split('-');
         let lang = lp.next().unwrap_or("en");
         let region = lp
-            .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+            .find(|p| {
+                (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                    || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+            })
             .unwrap_or("");
         (
             crate::intl::data::nan_symbol(lang, region).to_string(),
@@ -1216,14 +1230,18 @@ fn assemble_with_unit_pattern(
     let mut lparts = locale.split('-');
     let lang = lparts.next().unwrap_or("en");
     let region = lparts
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
     // Grouping is suppressed in scientific/engineering notation.
     let grouped = if exponent.is_some() || !finite {
         int_part.clone()
     } else {
-        group_integer(&int_part, &grouping, grp_sep, sizes)
+        let min_digits = crate::intl::data::minimum_grouping_digits(lang, region);
+        group_integer(&int_part, &grouping, grp_sep, sizes, min_digits)
     };
     let unit_pattern = if style == "unit" {
         // Swahili has one iff the rounded amount is an integer 1 with no visible fraction.
@@ -1353,9 +1371,10 @@ fn assemble_with_unit_pattern(
             let lang = loc.split('-').next().unwrap_or("en");
             let sym = currency_symbol_loc(lang, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
-            let after = curr_symbol_after(lang);
+            let after = crate::intl::data::currency_symbol_after(lang, region);
             let body = if after {
-                format!("{num}\u{a0}{sym}")
+                // A code carries the space that separates it from a number after it.
+                format!("{num}\u{a0}{}", sym.trim_end_matches('\u{a0}'))
             } else {
                 let space = if lang == "sw" && !sym.ends_with(is_space) {
                     "\u{a0}"
@@ -1396,14 +1415,6 @@ fn assemble_with_unit_pattern(
     }
     let _ = i;
     (num, unit_pattern)
-}
-
-/// Whether the currency symbol follows the amount (with a NBSP) in this locale.
-fn curr_symbol_after(lang: &str) -> bool {
-    matches!(
-        lang,
-        "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt"
-    )
 }
 
 /// The locale-aware currency symbol. For USD the default "symbol" form is "$" in en/de but "US$"
@@ -1632,14 +1643,20 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let (dec, grp) = loc_seps(&o);
     let style = get_str(&o, "__nf_style");
     let locale = get_str(&o, "__nf_locale");
-    let lang = locale.split('-').next().unwrap_or("en");
+    let mut lparts = locale.split('-');
+    let lang = lparts.next().unwrap_or("en");
+    let region = lparts
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or("");
     let parts = if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
-        && !curr_symbol_after(lang)
         && !whole.starts_with('(')
     {
-        // Separate the currency before parsing compact prefixes with an internal sign.
+        // Separate the currency before parsing the compact affixes, which can hold a sign.
         let symbol = currency_symbol_loc(
             lang,
             &get_str(&o, "__nf_currency"),
@@ -1656,7 +1673,16 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             rest = unsigned;
         }
         let currency = symbol.trim_end_matches(is_space);
-        if let Some(body) = rest.strip_prefix(currency) {
+        let mut after = Vec::new();
+        if crate::intl::data::currency_symbol_after(lang, region) {
+            if let Some(body) = rest.strip_suffix(currency) {
+                rest = body.trim_end_matches(is_space);
+                if body.len() > rest.len() {
+                    after.push(("literal", body[rest.len()..].to_string()));
+                }
+                after.push(("currency", currency.to_string()));
+            }
+        } else if let Some(body) = rest.strip_prefix(currency) {
             p.push(("currency", currency.to_string()));
             rest = body.trim_start_matches(is_space);
             if body.len() > rest.len() {
@@ -1664,6 +1690,7 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             }
         }
         p.extend(decompose_parts(rest, "compact", dec, grp, loc_nan(&o)));
+        p.extend(after);
         p
     } else if style == "unit" && (finite || lang == "sw") {
         // Rebuild the unit affixes around the number using the CLDR pattern.
@@ -1744,7 +1771,10 @@ fn unit_pattern_of(o: &Gc, cat: &str) -> Option<&'static str> {
     let mut lp = loc.split('-');
     let lang = lp.next().unwrap_or("en");
     let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     // For a percent unit outside compact notation, the short and narrow forms use the
     // Swahili percent number pattern (#,##0%), without the percent style's factor of 100.
@@ -1815,7 +1845,10 @@ fn loc_seps(o: &Gc) -> (char, char) {
     let mut lp = loc.split('-');
     let lang = lp.next().unwrap_or("en");
     let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     let (dec, grp, _) = number_symbols(o, lang, region);
     (
@@ -1830,7 +1863,10 @@ fn loc_nan(o: &Gc) -> &'static str {
     let mut lp = loc.split('-');
     let lang = lp.next().unwrap_or("en");
     let region = lp
-        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
         .unwrap_or("");
     crate::intl::data::nan_symbol(lang, region)
 }
