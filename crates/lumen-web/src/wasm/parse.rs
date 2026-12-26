@@ -303,7 +303,11 @@ pub fn decode(data: &[u8]) -> Result<Rc<Module>, String> {
             last_section = id;
         }
         match id {
-            0 => {} // custom section — skip
+            0 => {
+                // The name is mandatory, but the remaining payload is opaque.
+                // A malformed name must never consume bytes of the next section.
+                Reader::new(r.bytes(size)?).name()?;
+            }
             1 => decode_types(&mut r, &mut m)?,
             2 => decode_imports(&mut r, &mut m)?,
             3 => decode_functions(&mut r, &mut m)?,
