@@ -744,7 +744,7 @@ fn ssl_candidates() -> &'static [&'static str] {
     }
     #[cfg(target_os = "linux")]
     {
-        &["libssl.so.3", "libssl.so"]
+        &["libssl.so.3", "libssl.so.4", "libssl.so"]
     }
 }
 fn crypto_candidates() -> &'static [&'static str] {
@@ -762,7 +762,7 @@ fn crypto_candidates() -> &'static [&'static str] {
     }
     #[cfg(target_os = "linux")]
     {
-        &["libcrypto.so.3", "libcrypto.so"]
+        &["libcrypto.so.3", "libcrypto.so.4", "libcrypto.so"]
     }
 }
 
