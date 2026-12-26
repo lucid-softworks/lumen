@@ -554,7 +554,11 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const createInterface = (options) => new Interface(options);
-  const questionPromise = (rl) => (query) => new Promise((resolve) => rl.question(query, resolve));
+  class PromiseInterface extends Interface {
+    question(query) {
+      return new Promise((resolve) => super.question(query, resolve));
+    }
+  }
 
   // emitKeypressEvents(stream) — turn a stream's incoming data into 'keypress' events. lumen has no
   // TTY key decoding, so this emits one keypress per character with a best-effort key descriptor,
@@ -604,12 +608,8 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const promisesModule = {
-    createInterface: (options) => {
-      const rl = new Interface(options);
-      rl.question = questionPromise(rl);
-      return rl;
-    },
-    Interface,
+    createInterface: (options) => new PromiseInterface(options),
+    Interface: PromiseInterface,
     Readline,
   };
 
