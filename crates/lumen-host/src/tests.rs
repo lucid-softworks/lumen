@@ -368,8 +368,18 @@ fn function_templates_keep_names_and_prototypes_local_to_each_function() {
 #[test]
 fn task_liveness_counts_each_reference_once() {
     let mut tasks = TaskRegistry::default();
-    let first = tasks.register(Value::Undefined, None, |_, _| unreachable!());
-    let last = tasks.register(Value::Undefined, None, |_, _| unreachable!());
+    let first = tasks.insert(
+        Value::Undefined,
+        None,
+        |_, _| unreachable!(),
+        AsyncScope::default(),
+    );
+    let last = tasks.insert(
+        Value::Undefined,
+        None,
+        |_, _| unreachable!(),
+        AsyncScope::default(),
+    );
     tasks.set_unref(first);
     tasks.set_unref(first);
     assert!(tasks.has_ref_pending());

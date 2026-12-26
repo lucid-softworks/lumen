@@ -19,6 +19,8 @@ fn english_calendar_eras() {
             if (month.formatToParts(date).some(p => p.type === "era")) throw Error(calendar);
         }
         check({calendar:"gregory"}, "3/5/2022", false);
+        check({calendar:"japanese", month:"numeric", year:"numeric"}, "3/4 R", true);
+        check({calendar:"japanese", year:"numeric"}, "4 Reiwa", true);
         check({calendar:"japanese", era:"short"}, "3/5/4 Reiwa", true);
         function check(options, expected, era) {
             const f = new Intl.DateTimeFormat("en-US", {...options, timeZone:"UTC"});

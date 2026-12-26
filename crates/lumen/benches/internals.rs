@@ -8,7 +8,7 @@
 mod harness;
 
 use harness::{black_box, Bench};
-use lumen::bench_api::{decode, encode, parse_script, tokenize};
+use lumen::bench_api::{decode, encode, parse_module, parse_script, tokenize};
 
 /// A small but feature-dense script (classes, async, destructuring, generators, arrows).
 const KITCHEN_SINK: &str = concat!(
@@ -59,6 +59,24 @@ fn main() {
 
     stage_group(&mut b, "kitchen-sink", KITCHEN_SINK);
     stage_group(&mut b, "large-500fn", &large);
+
+    // A generated barrel and the flat scope of a concatenated application stress
+    // declaration checks differently from independent handler bodies.
+    for count in [128, 4096] {
+        let mut src = String::new();
+        for i in 0..count {
+            src.push_str(&format!("const value{i} = {i};\n"));
+        }
+        b.run(&format!("bindings-{count}: script"), || {
+            black_box(parse_script(black_box(&src), false).unwrap_or_else(|_| panic!("parse")));
+        });
+        for i in 0..count {
+            src.push_str(&format!("export {{ value{i} }};\n"));
+        }
+        b.run(&format!("bindings-{count}: module"), || {
+            black_box(parse_module(black_box(&src)).unwrap_or_else(|_| panic!("parse")));
+        });
+    }
 
     b.report();
 }
