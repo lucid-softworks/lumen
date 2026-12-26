@@ -164,6 +164,13 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         format!("{}-u{}", resolved.locale, ext)
     };
 
+    // The letter order also knows languages that resolve to `en` here, such as Danish, so it comes
+    // from the requested locales.
+    let letter_order = requested
+        .iter()
+        .find_map(|tag| LetterOrder::for_locale(tag, &usage))
+        .unwrap_or(LetterOrder::Root);
+
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.Collator")? {
         obj.borrow_mut().proto = Some(proto);
@@ -176,6 +183,11 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     set_builtin(&obj, "__co_numeric", Value::Bool(numeric));
     set_builtin(&obj, "__co_collation", Value::from_string(collation));
     set_builtin(&obj, "__co_casefirst", Value::from_string(case_first));
+    set_builtin(
+        &obj,
+        "__co_letter_order",
+        Value::from_string(letter_order.name().to_string()),
+    );
     Ok(Value::Obj(obj))
 }
 
@@ -193,8 +205,14 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
     };
     let sa = ab(i.to_string(a))?.to_string();
     let sb = ab(i.to_string(b))?.to_string();
+    let order = LetterOrder::from_name(&get("__co_letter_order"));
     let opts = CollateOpts {
         kurdish: get("__co_locale").split('-').next() == Some("ku"),
+        order,
+        // Search imports Swedish standard; emoji and European ordering use their own tailoring.
+        expand_thorn: order == LetterOrder::Sv
+            && (get("__co_usage") == "search"
+                || !matches!(get("__co_collation").as_str(), "emoji" | "eor")),
         sensitivity: get("__co_sensitivity"),
         numeric: getb("__co_numeric"),
         ignore_punct: getb("__co_ignorepunct"),
@@ -216,19 +234,259 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
 
 struct CollateOpts {
     kurdish: bool,
+    order: LetterOrder,
     sensitivity: String,
     numeric: bool,
     ignore_punct: bool,
     upper_first: bool,
     expand_umlaut: bool,
+    expand_thorn: bool,
 }
 
-/// Per-primary-slot collation element: a lowercased base code point, its attached marks
-/// (secondary), and a case weight (tertiary).
+/// Where a language sorts the Latin letters that have no canonical decomposition (ß, ł, æ, ...).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LetterOrder {
+    /// By code point, so after z.
+    Code,
+    /// The CLDR root order of `special_letter`.
+    Root,
+    /// Root, plus the letters that Swedish, Spanish, Polish, Catalan search, or the languages with
+    /// đ after d move (see `tailored_letter` and `tailored_decomposed`).
+    Sv,
+    Es,
+    Pl,
+    CaSearch,
+    DStroke,
+}
+
+impl LetterOrder {
+    const ALL: [LetterOrder; 7] = [
+        LetterOrder::Code,
+        LetterOrder::Root,
+        LetterOrder::Sv,
+        LetterOrder::Es,
+        LetterOrder::Pl,
+        LetterOrder::CaSearch,
+        LetterOrder::DStroke,
+    ];
+
+    /// Every language uses the root order unless its own alphabet moves one of these letters. The
+    /// Nordic languages other than Swedish have no tailoring here: they keep the code-point order,
+    /// which puts their æ and ø after z. `None` leaves the choice to the next requested locale.
+    fn for_locale(tag: &str, usage: &str) -> Option<LetterOrder> {
+        let mut subtags = tag.split('-');
+        let language = subtags.next().unwrap_or("");
+        Some(match (language, usage) {
+            ("da" | "nb" | "nn" | "no" | "is" | "fo" | "fi" | "kl" | "se" | "smn", _) => {
+                LetterOrder::Code
+            }
+            ("sv", _) => LetterOrder::Sv,
+            ("es", _) => LetterOrder::Es,
+            ("pl", "sort") => LetterOrder::Pl,
+            ("ca", "search") => LetterOrder::CaSearch,
+            ("hr" | "bs", _) | ("sl" | "vi", "sort") => LetterOrder::DStroke,
+            ("sr", _) if subtags.next() == Some("Latn") => LetterOrder::DStroke,
+            _ if collation_language(language) => LetterOrder::Root,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            LetterOrder::Code => "code",
+            LetterOrder::Root => "root",
+            LetterOrder::Sv => "sv",
+            LetterOrder::Es => "es",
+            LetterOrder::Pl => "pl",
+            LetterOrder::CaSearch => "ca-search",
+            LetterOrder::DStroke => "d-stroke",
+        }
+    }
+
+    fn from_name(name: &str) -> LetterOrder {
+        Self::ALL
+            .into_iter()
+            .find(|order| order.name() == name)
+            .unwrap_or(LetterOrder::Root)
+    }
+}
+
+/// How a letter differs from its base letters when the primary weights and marks are equal.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    Plain,
+    /// ß, æ and œ differ from ss, ae and oe at the accent and variant levels.
+    Expansion,
+    /// ſ differs from s at the accent and variant levels.
+    LongS,
+    /// ĳ differs from ij at the variant level only.
+    Ligature,
+    /// Distinct after its base at tertiary strength, within the same case (Swedish thorn).
+    TailoredVariant,
+}
+
+/// One collation element: a primary (a lowercased letter and a slot that orders it after that
+/// letter), the marks attached to it (secondary), its case (tertiary) and its class.
 struct El {
     prim: u32,
+    slot: u8,
     marks: Vec<u32>,
     upper: bool,
+    class: Class,
+}
+
+impl El {
+    fn plain(prim: u32, upper: bool) -> El {
+        El {
+            prim,
+            slot: 0,
+            marks: Vec::new(),
+            upper,
+            class: Class::Plain,
+        }
+    }
+
+    fn placed(place: Place, upper: bool) -> El {
+        El {
+            slot: place.slot,
+            marks: place.mark.into_iter().collect(),
+            ..El::plain(place.letter as u32, upper)
+        }
+    }
+
+    /// The primary weight: the letter, then the slot after that letter.
+    fn primary(&self) -> u32 {
+        (self.prim << 8) | u32::from(self.slot)
+    }
+
+    fn secondary(&self) -> (Class, &[u32]) {
+        let class = match self.class {
+            Class::Ligature | Class::TailoredVariant => Class::Plain,
+            class => class,
+        };
+        (class, &self.marks)
+    }
+
+    fn tertiary(&self, upper_first: bool, variant: bool) -> (Class, bool, bool) {
+        let tailored = self.class == Class::TailoredVariant;
+        let class = if variant && !tailored {
+            self.class
+        } else {
+            Class::Plain
+        };
+        (class, self.upper != upper_first, variant && tailored)
+    }
+}
+
+/// Where a special letter sorts: after every word that starts with `letter` when `slot` is not 0,
+/// or as `letter` with an accent when it has a mark.
+struct Place {
+    letter: char,
+    slot: u8,
+    mark: Option<u32>,
+}
+
+fn after(letter: char, slot: u8) -> Place {
+    Place {
+        letter,
+        slot,
+        mark: None,
+    }
+}
+
+fn accented(letter: char, slot: u8, mark: u32) -> Place {
+    Place {
+        letter,
+        slot,
+        mark: Some(mark),
+    }
+}
+
+/// Pseudo marks (private use, so they never equal a real combining mark) for letters that do not
+/// decompose. They sort after the real marks, so ö comes before ø.
+const PSEUDO: u32 = 0xF0000;
+const AE_SV: u32 = PSEUDO + 1;
+// The ogonek of sv ę is absorbed into a pseudo mark, so ę sorts after æ and after ä (U+0308).
+const OGONEK_E_SV: u32 = PSEUDO + 2;
+const STROKE: u32 = PSEUDO + 3;
+const ETH: u32 = PSEUDO + 4;
+const DOUBLE_ACUTE_SV: u32 = PSEUDO + 5;
+const MIDDLE_DOT: u32 = PSEUDO + 6;
+const OE_SV: u32 = PSEUDO + 7;
+const CIRCUMFLEX_SV: u32 = PSEUDO + 8;
+const SV_U_MARK: u32 = PSEUDO + 9;
+
+/// Letters that sort as two base letters.
+fn expansion(c: char) -> Option<([char; 2], Class)> {
+    Some(match c {
+        'æ' => (['a', 'e'], Class::Expansion),
+        'œ' => (['o', 'e'], Class::Expansion),
+        'ß' => (['s', 's'], Class::Expansion),
+        'ĳ' => (['i', 'j'], Class::Ligature),
+        _ => return None,
+    })
+}
+
+/// The CLDR root place of the other lowercase letters without a canonical decomposition.
+fn special_letter(c: char) -> Option<Place> {
+    Some(match c {
+        'ø' => accented('o', 0, STROKE),
+        'đ' => accented('d', 0, STROKE),
+        'ð' => accented('d', 0, ETH),
+        'ħ' => accented('h', 0, STROKE),
+        'ł' => accented('l', 0, STROKE),
+        'ŀ' => accented('l', 0, MIDDLE_DOT),
+        'ƒ' => after('f', 1),
+        'ǥ' => after('g', 1),
+        'ı' => after('i', 1),
+        'ŋ' => after('n', 2),
+        'ĸ' => after('q', 1),
+        'ŧ' => after('t', 1),
+        'ȝ' => after('y', 1),
+        'þ' => after('z', 1),
+        'ƿ' => after('z', 2),
+        'ŉ' => after('z', 3),
+        _ => return None,
+    })
+}
+
+/// Letters that a tailoring moves away from their root place.
+fn tailored_letter(order: LetterOrder, c: char) -> Option<Place> {
+    Some(match (order, c) {
+        (LetterOrder::Sv, 'æ') => accented('z', 4, AE_SV),
+        (LetterOrder::Sv, 'ø') => accented('z', 5, STROKE),
+        (LetterOrder::Sv, 'œ') => accented('z', 5, OE_SV),
+        (LetterOrder::Sv, 'ŧ') => after('t', 2),
+        (LetterOrder::Pl, 'ł') => after('l', 1),
+        (LetterOrder::Pl, 'þ') => after('z', 3),
+        (LetterOrder::Pl, 'ƿ') => after('z', 4),
+        (LetterOrder::Pl, 'ŉ') => after('z', 5),
+        // Swedish moves thorn away from z and reserves the third slot for å.
+        (LetterOrder::Sv, 'ƿ') => after('z', 1),
+        (LetterOrder::Sv, 'ŉ') => after('z', 2),
+        (LetterOrder::CaSearch, 'ŀ') => after('l', 1),
+        (LetterOrder::DStroke, 'đ') => after('d', 1),
+        _ => return None,
+    })
+}
+
+/// A tailored letter that decomposes into a base letter and a mark: its place, and whether the
+/// mark is absorbed (the ring of å) instead of kept as a secondary weight.
+fn tailored_decomposed(order: LetterOrder, base: char, mark: u32) -> Option<(Place, bool)> {
+    Some(match (order, base, mark) {
+        (LetterOrder::Sv, 'a', 0x30A) => (after('z', 3), true),
+        (LetterOrder::Sv, 'a', 0x308) => (after('z', 4), false),
+        (LetterOrder::Sv, 'e', 0x328) => (accented('z', 4, OGONEK_E_SV), true),
+        (LetterOrder::Sv, 'o', 0x308) => (after('z', 5), false),
+        (LetterOrder::Sv, 'o', 0x302) => (accented('z', 5, CIRCUMFLEX_SV), true),
+        (LetterOrder::Sv, 'o', 0x30B) => (accented('z', 5, DOUBLE_ACUTE_SV), true),
+        (LetterOrder::Sv, 'u', 0x308 | 0x30B) => (accented('y', 0, SV_U_MARK), false),
+        (LetterOrder::Es, 'n', 0x303) => (after('n', 1), false),
+        (LetterOrder::Pl, 'a' | 'e', 0x328) => (after(base, 1), true),
+        (LetterOrder::Pl, 'c' | 'n' | 'o' | 's' | 'z', 0x301) => (after(base, 1), true),
+        (LetterOrder::Pl, 'z', 0x307) => (after('z', 2), true),
+        _ => return None,
+    })
 }
 
 fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
@@ -250,31 +508,61 @@ fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
         }
         let ch = char::from_u32(cp);
         let upper = ch.map(|c| c.is_uppercase()).unwrap_or(false);
-        let prim = ch
-            .and_then(|c| c.to_lowercase().next())
-            .map(|c| c as u32)
-            .unwrap_or(cp);
+        let lower = ch.map(|c| c.to_lowercase().next().unwrap_or(c));
+        let prim = lower.map(|c| c as u32).unwrap_or(cp);
         // German phonebook/search expansion: ä → "ae" at the primary level, with the umlaut
         // kept as a secondary difference (so AE < Ä).
         if opts.expand_umlaut && matches!(prim, 0x61 | 0x6F | 0x75) && nfd.get(k) == Some(&0x308) {
             k += 1;
             els.push(El {
-                prim,
                 marks: vec![0x308],
-                upper,
+                ..El::plain(prim, upper)
             });
-            els.push(El {
-                prim: 'e' as u32,
-                marks: Vec::new(),
-                upper: false,
-            });
+            els.push(El::plain('e' as u32, false));
             continue;
         }
-        els.push(El {
-            prim,
-            marks: Vec::new(),
-            upper,
-        });
+        if let Some(base) = lower.filter(|_| opts.order != LetterOrder::Code) {
+            if let Some((place, absorbs_mark)) = nfd
+                .get(k)
+                .and_then(|&mark| tailored_decomposed(opts.order, base, mark))
+            {
+                if absorbs_mark {
+                    k += 1;
+                }
+                els.push(El::placed(place, upper));
+                continue;
+            }
+            // CLDR Swedish standard: &t<<<þ/h and &T<<<Þ/H. Only the first element
+            // gets the tailored tertiary weight; the h (or H) is the ordinary extension.
+            if base == 'þ' && opts.expand_thorn {
+                els.push(El {
+                    class: Class::TailoredVariant,
+                    ..El::plain('t' as u32, upper)
+                });
+                els.push(El::plain('h' as u32, upper));
+                continue;
+            }
+            if let Some(place) = tailored_letter(opts.order, base).or_else(|| special_letter(base))
+            {
+                els.push(El::placed(place, upper));
+                continue;
+            }
+            if let Some((letters, class)) = expansion(base) {
+                els.extend(letters.map(|letter| El {
+                    class,
+                    ..El::plain(letter as u32, upper)
+                }));
+                continue;
+            }
+            if base == 'ſ' {
+                els.push(El {
+                    class: Class::LongS,
+                    ..El::plain('s' as u32, upper)
+                });
+                continue;
+            }
+        }
+        els.push(El::plain(prim, upper));
     }
     if opts.kurdish {
         // Kurdish treats ç, ê, î, ş and û as separate primary letters.
@@ -315,26 +603,27 @@ fn collate(a: &str, b: &str, opts: &CollateOpts) -> std::cmp::Ordering {
     let prim = if opts.numeric {
         cmp_primary_numeric(&ea, &eb)
     } else {
-        ea.iter().map(|e| e.prim).cmp(eb.iter().map(|e| e.prim))
+        ea.iter().map(El::primary).cmp(eb.iter().map(El::primary))
     };
     if prim != Ordering::Equal {
         return prim;
     }
     let sens = opts.sensitivity.as_str();
-    // Secondary (accents).
+    // Secondary (accents, and the class of expansions).
     if sens == "accent" || sens == "variant" {
-        let sec = ea.iter().map(|e| &e.marks).cmp(eb.iter().map(|e| &e.marks));
+        let sec = ea
+            .iter()
+            .map(El::secondary)
+            .cmp(eb.iter().map(El::secondary));
         if sec != Ordering::Equal {
             return sec;
         }
     }
     // Tertiary (case): lowercase first unless caseFirst is "upper".
     if sens == "case" || sens == "variant" {
-        let w = |u: bool| u != opts.upper_first;
-        let ter = ea
-            .iter()
-            .map(|e| w(e.upper))
-            .cmp(eb.iter().map(|e| w(e.upper)));
+        let variant = sens == "variant";
+        let weight = |e: &El| e.tertiary(opts.upper_first, variant);
+        let ter = ea.iter().map(weight).cmp(eb.iter().map(weight));
         if ter != Ordering::Equal {
             return ter;
         }
@@ -369,7 +658,7 @@ fn cmp_primary_numeric(a: &[El], b: &[El]) -> std::cmp::Ordering {
                         return c;
                     }
                 } else {
-                    let c = x.prim.cmp(&y.prim);
+                    let c = x.primary().cmp(&y.primary());
                     if c != Ordering::Equal {
                         return c;
                     }
