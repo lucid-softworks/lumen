@@ -43,7 +43,7 @@ function normalizeHeaderValue(value) {
 class Headers {
   constructor(init) {
     uncloneableObjects.add(this);
-    this._map = new Map(); // lower-name -> { name, value }
+    Object.defineProperty(this, "_map", { value: new Map(), writable: true, configurable: true });
     if (init === undefined) return;
     for (const entry of headerEntries(init)) {
       if (entry.length !== 2) throw new TypeError("Headers: init pair needs two items");
@@ -86,6 +86,10 @@ class Headers {
   }
   [Symbol.iterator]() {
     return this.entries();
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options, inspect) {
+    const fields = Object.fromEntries([...this._map].map(([name, entry]) => [name, entry.value]));
+    return "Headers " + inspect(fields, { ...options, depth });
   }
   _pairs() {
     return [...this].map(([k, v]) => [k, v]);

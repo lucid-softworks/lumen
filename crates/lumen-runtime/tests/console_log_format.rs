@@ -170,3 +170,19 @@ fn custom_inspect_methods_are_called_like_in_node() {
         assert.strictEqual(logged(new Proxy(target, { get: (object, key) => key === "n" ? 2 : object[key] })), "n=2");
     "#);
 }
+
+#[test]
+fn headers_hide_storage_and_display_normalized_fields() {
+    run(r#"
+        const h = new Headers({ X: "1" });
+        assert.deepStrictEqual(Object.keys(h), []);
+        assert.strictEqual(JSON.stringify(h), "{}");
+        assert.strictEqual(logged(h), "Headers { x: '1' }");
+        h.append("x", "2");
+        h.set("X-Test", "abc");
+        assert.strictEqual(util.inspect(h), "Headers { x: '1, 2', 'x-test': 'abc' }");
+        h.delete("x");
+        h.delete("x-test");
+        assert.strictEqual(logged(h), "Headers {}");
+    "#);
+}
