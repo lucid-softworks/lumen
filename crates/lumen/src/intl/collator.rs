@@ -164,7 +164,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         format!("{}-u{}", resolved.locale, ext)
     };
 
-    // The letter order also knows languages that resolve to `en` here, such as Danish, so it comes
+    // The letter order also knows languages that resolve to `en` here, such as Croatian, so it comes
     // from the requested locales.
     let letter_order = requested
         .iter()
@@ -206,23 +206,23 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
     let sa = ab(i.to_string(a))?.to_string();
     let sb = ab(i.to_string(b))?.to_string();
     let order = LetterOrder::from_name(&get("__co_letter_order"));
+    let locale = get("__co_locale");
+    let lang = locale.split('-').next().unwrap_or("");
+    let sort = get("__co_usage") == "sort";
     let opts = CollateOpts {
-        kurdish: get("__co_locale").split('-').next() == Some("ku"),
+        kurdish: lang == "ku" && sort,
+        alphabet: if sort { lang } else { "" },
+        backwards: lang == "fr" && locale.split('-').any(|p| p == "CA"),
         order,
         // Search imports Swedish standard; emoji and European ordering use their own tailoring.
         expand_thorn: order == LetterOrder::Sv
-            && (get("__co_usage") == "search"
-                || !matches!(get("__co_collation").as_str(), "emoji" | "eor")),
+            && (!sort || !matches!(get("__co_collation").as_str(), "emoji" | "eor")),
         sensitivity: get("__co_sensitivity"),
         numeric: getb("__co_numeric"),
         ignore_punct: getb("__co_ignorepunct"),
         upper_first: get("__co_casefirst") == "upper",
         // German ä/ö/ü expand to ae/oe/ue under the phonebook collation and in search usage.
-        expand_umlaut: {
-            let lang = get("__co_locale");
-            let lang = lang.split('-').next().unwrap_or("");
-            lang == "de" && (get("__co_collation") == "phonebk" || get("__co_usage") == "search")
-        },
+        expand_umlaut: lang == "de" && (get("__co_collation") == "phonebk" || !sort),
     };
     let ord = match collate(&sa, &sb, &opts) {
         std::cmp::Ordering::Less => -1.0,
@@ -232,7 +232,9 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
     Ok(Value::Num(ord))
 }
 
-struct CollateOpts {
+struct CollateOpts<'a> {
+    alphabet: &'a str,
+    backwards: bool,
     kurdish: bool,
     order: LetterOrder,
     sensitivity: String,
@@ -246,8 +248,6 @@ struct CollateOpts {
 /// Where a language sorts the Latin letters that have no canonical decomposition (ß, ł, æ, ...).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LetterOrder {
-    /// By code point, so after z.
-    Code,
     /// The CLDR root order of `special_letter`.
     Root,
     /// Root, plus the letters that Swedish, Spanish, Polish, Catalan search, or the languages with
@@ -260,8 +260,7 @@ enum LetterOrder {
 }
 
 impl LetterOrder {
-    const ALL: [LetterOrder; 7] = [
-        LetterOrder::Code,
+    const ALL: [LetterOrder; 6] = [
         LetterOrder::Root,
         LetterOrder::Sv,
         LetterOrder::Es,
@@ -270,16 +269,10 @@ impl LetterOrder {
         LetterOrder::DStroke,
     ];
 
-    /// Every language uses the root order unless its own alphabet moves one of these letters. The
-    /// Nordic languages other than Swedish have no tailoring here: they keep the code-point order,
-    /// which puts their æ and ø after z. `None` leaves the choice to the next requested locale.
     fn for_locale(tag: &str, usage: &str) -> Option<LetterOrder> {
         let mut subtags = tag.split('-');
         let language = subtags.next().unwrap_or("");
         Some(match (language, usage) {
-            ("da" | "nb" | "nn" | "no" | "is" | "fo" | "fi" | "kl" | "se" | "smn", _) => {
-                LetterOrder::Code
-            }
             ("sv", _) => LetterOrder::Sv,
             ("es", _) => LetterOrder::Es,
             ("pl", "sort") => LetterOrder::Pl,
@@ -293,7 +286,6 @@ impl LetterOrder {
 
     fn name(self) -> &'static str {
         match self {
-            LetterOrder::Code => "code",
             LetterOrder::Root => "root",
             LetterOrder::Sv => "sv",
             LetterOrder::Es => "es",
@@ -489,7 +481,70 @@ fn tailored_decomposed(order: LetterOrder, base: char, mark: u32) -> Option<(Pla
     })
 }
 
-fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
+/// Return the position and whether the following NFD code point belongs to this letter.
+fn alphabet_place(lang: &str, base: char, upper: bool, next: Option<u32>) -> Option<(Place, bool)> {
+    let next = next
+        .and_then(char::from_u32)
+        .map(|c| c.to_ascii_lowercase());
+    let nordic = matches!(lang, "da" | "nb" | "nn" | "no" | "fo" | "kl");
+    let turkic = matches!(lang, "tr" | "az");
+    let place = match (lang, base, next) {
+        // Root reserves the first three slots after z for þ, ƿ and ŉ.
+        (_, 'a', Some('a')) if nordic => accented('z', 6, PSEUDO),
+        (_, 'a', Some('\u{30a}')) if nordic || lang == "is" => after('z', 6),
+        (_, 'a', Some('\u{308}')) if nordic || lang == "is" => accented('z', 4, PSEUDO),
+        (_, 'o', Some('\u{308}')) if nordic => accented('z', 5, PSEUDO),
+        ("is", 'o', Some('\u{308}')) => after('z', 5),
+        ("fi", 'a', Some('\u{30a}')) => after('z', 4),
+        ("fi", 'a', Some('\u{308}')) => after('z', 5),
+        ("fi", 'o', Some('\u{308}')) => after('z', 6),
+        ("se" | "smn", 'a', Some('\u{30a}')) => after('z', 6),
+        ("se" | "smn", 'a', Some('\u{308}')) => after('z', 7),
+        ("se" | "smn", 'o', Some('\u{308}')) => after('z', 8),
+        ("se", 'o', Some('\u{303}')) => after('z', 9),
+        ("et", 's', Some('\u{30c}')) => after('s', 1),
+        ("et", 'z', Some('\u{30c}')) => after('s', 3),
+        ("et", 'o', Some('\u{303}')) => after('w', 1),
+        ("et", 'a', Some('\u{308}')) => after('w', 2),
+        ("et", 'o', Some('\u{308}')) => after('w', 3),
+        ("et", 'u', Some('\u{308}')) => after('w', 4),
+        ("tk", 'z', Some('\u{30c}')) => after('j', 1),
+        ("cy", 'n', Some('g')) => after('g', 1),
+        ("cs" | "sk" | "cy", 'c', Some('h')) => after(if lang == "cy" { 'c' } else { 'h' }, 1),
+        (_, 'i', Some('\u{307}')) if turkic && upper => after('i', 0),
+        _ => {
+            let single = match (lang, base) {
+                (_, 'æ') if nordic || lang == "is" => after('z', 4),
+                (_, 'ø') if nordic => after('z', 5),
+                ("is", 'ø') => accented('z', 5, STROKE),
+                ("is", 'ð') => after('d', 1),
+                ("fi", 'æ') => accented('z', 5, AE_SV),
+                ("fi", 'ø') => accented('z', 6, STROKE),
+                ("se", 'ø') | ("smn", 'æ') => after('z', 4),
+                ("se", 'æ') | ("smn", 'ø') => after('z', 5),
+                ("smn", 'þ') => after('z', 9),
+                ("smn", 'ƿ') => after('z', 10),
+                ("smn", 'ŉ') => after('z', 11),
+                ("cy", 'ǥ') => after('g', 2),
+                ("se", 'þ') => after('t', 2),
+                ("et", 'z') => after('s', 2),
+                ("lt" | "lv" | "fy", 'y') => accented('i', 0, PSEUDO),
+                ("az" | "ee", 'x') => after('h', 1),
+                ("az", 'q') => after('k', 1),
+                (_, 'ı') if turkic => after('h', 2),
+                (_, 'i') if turkic && upper => after('h', 2),
+                ("mt", 'ħ') => after('h', 1),
+                ("af", 'ŉ') => after('n', 1),
+                ("haw", 'e' | 'i' | 'o' | 'u') => after('a', base as u8),
+                _ => return None,
+            };
+            return Some((single, false));
+        }
+    };
+    Some((place, true))
+}
+
+fn elements(s: &str, opts: &CollateOpts<'_>) -> Vec<El> {
     let cps = crate::jstr::code_points(s);
     let nfd = crate::unicode_norm_impl::decompose(&cps, false);
     let mut els: Vec<El> = Vec::with_capacity(nfd.len());
@@ -499,7 +554,12 @@ fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
         k += 1;
         if crate::unicode_norm_impl::ccc(cp) != 0 {
             if let Some(last) = els.last_mut() {
-                last.marks.push(cp);
+                // The root secondary order places the ring before the diaeresis.
+                last.marks.push(match cp {
+                    0x30a => 0x308,
+                    0x308 => 0x30a,
+                    _ => cp,
+                });
                 continue;
             }
         }
@@ -521,7 +581,18 @@ fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
             els.push(El::plain('e' as u32, false));
             continue;
         }
-        if let Some(base) = lower.filter(|_| opts.order != LetterOrder::Code) {
+        if let Some(mut base) = lower {
+            if base == 'l' && nfd.get(k) == Some(&0xb7) {
+                base = 'ŀ';
+                k += 1;
+            }
+            if let Some((place, consume)) =
+                alphabet_place(opts.alphabet, base, upper, nfd.get(k).copied())
+            {
+                k += usize::from(consume);
+                els.push(El::placed(place, upper));
+                continue;
+            }
             if let Some((place, absorbs_mark)) = nfd
                 .get(k)
                 .and_then(|&mark| tailored_decomposed(opts.order, base, mark))
@@ -544,6 +615,12 @@ fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
             }
             if let Some(place) = tailored_letter(opts.order, base).or_else(|| special_letter(base))
             {
+                // The stroke and eth secondary sequences sort in reverse order in fr-CA.
+                let place = if opts.backwards && base == 'ð' {
+                    accented('d', 0, STROKE - 1)
+                } else {
+                    place
+                };
                 els.push(El::placed(place, upper));
                 continue;
             }
@@ -595,7 +672,7 @@ fn is_collation_ignorable(cp: u32) -> bool {
 
 /// A three-level (primary letters / secondary accents / tertiary case) comparison, with an
 /// optional numeric mode that compares digit runs by value at the primary level.
-fn collate(a: &str, b: &str, opts: &CollateOpts) -> std::cmp::Ordering {
+fn collate(a: &str, b: &str, opts: &CollateOpts<'_>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let ea = elements(a, opts);
     let eb = elements(b, opts);
@@ -611,10 +688,13 @@ fn collate(a: &str, b: &str, opts: &CollateOpts) -> std::cmp::Ordering {
     let sens = opts.sensitivity.as_str();
     // Secondary (accents, and the class of expansions).
     if sens == "accent" || sens == "variant" {
-        let sec = ea
-            .iter()
-            .map(El::secondary)
-            .cmp(eb.iter().map(El::secondary));
+        let left = ea.iter().map(El::secondary);
+        let right = eb.iter().map(El::secondary);
+        let sec = if opts.backwards {
+            left.rev().cmp(right.rev())
+        } else {
+            left.cmp(right)
+        };
         if sec != Ordering::Equal {
             return sec;
         }
