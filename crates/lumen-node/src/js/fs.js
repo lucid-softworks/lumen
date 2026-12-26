@@ -387,7 +387,7 @@ const nodeFs = {
     __node.rename(toPath(from), toPath(to));
   },
   copyFileSync(from, to, mode) {
-    __node.copyFile(toPath(from), toPath(to), parseCopyMode(mode));
+    __node.copyFile(openPath(from), openPath(to), parseCopyMode(mode));
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
@@ -608,7 +608,7 @@ nodeFs.rename = callbackify(nodeFs.renameSync);
 const copyFileCallback = callbackify(__node.copyFile);
 nodeFs.copyFile = function (from, to, mode, cb) {
   if (typeof mode === "function") { cb = mode; mode = undefined; }
-  return copyFileCallback(toPath(from), toPath(to), parseCopyMode(mode), cb);
+  return copyFileCallback(openPath(from), openPath(to), parseCopyMode(mode), cb);
 };
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
