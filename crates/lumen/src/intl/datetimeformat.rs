@@ -1081,6 +1081,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         _ => "iso8601".to_string(),
     };
     let greg_cal = matches!(dcal.as_str(), "" | "gregory" | "iso8601");
+    let mut adar_ii = false;
     let mut leap_month = false;
     if !greg_cal {
         let f = crate::temporal::cal_fields(&dcal, iso_date);
@@ -1097,6 +1098,8 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             leap_month = leap;
         } else if dcal == "hebrew" {
             mo = crate::temporal::hebrew_cldr_month(iso_date) as u32;
+            // CLDR slot 7 is ordinal 6 in common years and 7 in leap years.
+            adar_ii = mo == 7 && f.1 == 7;
         } else if dcal == "japanese" {
             // The Japanese calendar's year is the era year (Reiwa 32), matching Temporal.
             if let (_, Some(ey)) = crate::temporal::cal_era("japanese", iso_date) {
@@ -1338,6 +1341,10 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     let month_str = get("__dtf_month").map(|m| {
         // Hebrew months always render by name regardless of the requested width (CLDR-15510).
         if dcal == "hebrew" {
+            if adar_ii && cldr_loc == "en" {
+                month_is_named = true;
+                return "Adar II".to_string();
+            }
             if let Some(n) = crate::cldr::month_name(&cldr_loc, "hebrew", "long", mo as u8) {
                 month_is_named = true;
                 return n.to_string();
@@ -1573,6 +1580,18 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         if let Some(dd) = &day_str {
             parts.push(("day", dd.clone()));
             lit(&mut parts, "日");
+        }
+    } else if dcal == "hebrew" && cldr_loc == "en" && named_month {
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, " ");
+        }
+        if let Some(m) = &month_str {
+            parts.push(("month", m.clone()));
+        }
+        if let Some(yy) = &year_str {
+            lit(&mut parts, " ");
+            parts.push(("year", yy.clone()));
         }
     } else if named_month {
         if let Some(m) = &month_str {
