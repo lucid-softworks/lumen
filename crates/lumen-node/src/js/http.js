@@ -39,12 +39,8 @@ function copyIncomingHeaders(message, headers, joinDuplicates) {
   const fields = headers._map;
   for (const name of [...fields.keys()].sort()) {
     const { value, values } = fields.get(name);
-    message.headers[name] = values && !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
-    if (values) {
-      for (const item of values) message.rawHeaders.push(name, item);
-    } else {
-      message.rawHeaders.push(name, value);
-    }
+    message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
+    for (const item of values) message.rawHeaders.push(name, item);
   }
 }
 
@@ -65,8 +61,47 @@ class IncomingMessage extends Readable {
     this.socket = socket || { remoteAddress: undefined, remotePort: undefined, encrypted: false };
     this.connection = this.socket;
   }
+  get headersDistinct() {
+    if (this._distinct !== undefined) return this._distinct;
+    const result = Object.create(null);
+    for (let i = 0; i < this.rawHeaders.length; i += 2) {
+      const name = this.rawHeaders[i].toLowerCase();
+      (result[name] ??= []).push(this.rawHeaders[i + 1]);
+    }
+    return this._distinct = result;
+  }
+  set headersDistinct(value) { this._distinct = value; }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
   destroy(err) { this.aborted = true; return super.destroy(err); }
+}
+
+function checkHeadersMutable(message) {
+  if (message.headersSent) {
+    const err = new Error("Cannot set headers after they are sent to the client");
+    err.code = "ERR_HTTP_HEADERS_SENT";
+    throw err;
+  }
+}
+
+function setHeaders(message, fields) {
+  checkHeadersMutable(message);
+  if (!(fields instanceof Map || fields instanceof Headers)) {
+    const err = new TypeError("headers must be a Map or Headers");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  for (const [name, value] of fields) message.setHeader(name, value);
+  return message;
+}
+
+function appendHeader(message, name, value) {
+  checkHeadersMutable(message);
+  validateHeaderName(name);
+  const existing = message._headers.get(name.toLowerCase());
+  if (!existing) return message.setHeader(name, value);
+  validateHeaderValue(name, value);
+  existing.value = [].concat(existing.value, value);
+  return message;
 }
 
 class ServerResponse extends Writable {
@@ -106,15 +141,8 @@ class ServerResponse extends Writable {
   }
   hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
   removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
-  appendHeader(name, value) {
-    const key = String(name).toLowerCase();
-    const existing = this._headers.get(key);
-    if (!existing) return this.setHeader(name, value);
-    validateHeaderValue(name, value);
-    const arr = Array.isArray(existing.value) ? existing.value : [existing.value];
-    existing.value = arr.concat(value);
-    return this;
-  }
+  setHeaders(fields) { return setHeaders(this, fields); }
+  appendHeader(name, value) { return appendHeader(this, name, value); }
 
   // Node sends headers implicitly on the first body write / end when writeHead wasn't called.
   // Routing that through writeHead lets on-headers (morgan's response-time, compression, …) fire
@@ -131,7 +159,24 @@ class ServerResponse extends Writable {
     }
     if (headers) {
       if (Array.isArray(headers)) {
-        for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+        if (Array.isArray(headers[0])) {
+          const seen = new Set();
+          for (const [name, value] of headers) {
+            validateHeaderName(name);
+            const key = name.toLowerCase();
+            if (seen.has(key)) this.appendHeader(name, value);
+            else this.setHeader(name, value);
+            seen.add(key);
+          }
+        } else {
+          const seen = new Set();
+          for (let i = 0; i < headers.length; i += 2) {
+            const key = String(headers[i]).toLowerCase();
+            if (seen.has(key)) this.appendHeader(headers[i], headers[i + 1]);
+            else this.setHeader(headers[i], headers[i + 1]);
+            seen.add(key);
+          }
+        }
       } else {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
@@ -392,6 +437,9 @@ class OutgoingMessage extends Writable {
     this.sendDate = true;
     this._headers = new Map();
   }
+  setHeaders(fields) { return setHeaders(this, fields); }
+  appendHeader(name, value) { return appendHeader(this, name, value); }
+
   setHeader(name, value) { validateHeaderName(name); validateHeaderValue(name, value); this._headers.set(String(name).toLowerCase(), { name: String(name), value }); return this; }
   getHeader(name) { const h = this._headers.get(String(name).toLowerCase()); return h ? h.value : undefined; }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
@@ -591,7 +639,6 @@ class ClientRequest extends OutgoingMessage {
         signal: this._controller.signal,
         redirect: "manual",
         [Symbol.for("lumen.http.connectAddress")]: address,
-        [Symbol.for("lumen.http.headerNames")]: Array.from(this._headers.values(), h => h.name),
       });
     } catch (err) {
       this._clearTimer();

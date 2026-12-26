@@ -17,7 +17,7 @@ fn duplicate_headers_use_the_field_specific_separator() {
 
             let received;
             const server = http.createServer((req, res) => {
-                received = req.headers;
+                received = req;
                 res.end();
             });
             await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -30,8 +30,9 @@ fn duplicate_headers_use_the_field_specific_separator() {
                     c.on("close", resolve);
                     c.resume();
                 });
-                assert.strictEqual(received.cookie, "a=1; b=2");
-                assert.strictEqual(received["user-agent"], "one, two");
+                assert.strictEqual(received.headers.cookie, "a=1; b=2");
+                assert.strictEqual(received.headers["user-agent"], "one, two");
+                assert.deepStrictEqual(received.headersDistinct["user-agent"], ["one, two", "three"]);
             } finally { server.close(); }
 
             const raw = net.createServer(c => c.once("data", () => c.end(
@@ -40,14 +41,15 @@ fn duplicate_headers_use_the_field_specific_separator() {
             await new Promise(resolve => raw.listen(0, "127.0.0.1", resolve));
             try {
                 for (const joinDuplicateHeaders of [false, true]) {
-                    const headers = await new Promise((resolve, reject) => {
+                    const response = await new Promise((resolve, reject) => {
                         http.get({host: "127.0.0.1", port: raw.address().port, joinDuplicateHeaders}, res => {
-                            res.on("end", () => resolve(res.headers));
+                            res.on("end", () => resolve(res));
                             res.resume();
                         }).on("error", reject);
                     });
-                    assert.strictEqual(headers.location, joinDuplicateHeaders ? "/a,b, /c" : "/a,b");
-                    assert.strictEqual(headers["x-test"], "a, b");
+                    assert.strictEqual(response.headers.location, joinDuplicateHeaders ? "/a,b, /c" : "/a,b");
+                    assert.deepStrictEqual(response.headersDistinct.location, ["/a,b", "/c"]);
+                    assert.strictEqual(response.headers["x-test"], "a, b");
                 }
             } finally { raw.close(); }
             "#,

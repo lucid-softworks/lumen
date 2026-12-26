@@ -149,7 +149,7 @@ EventEmitter.EventEmitter = EventEmitter;
 const kCapture = Symbol("kCapture");
 EventEmitter.captureRejectionSymbol = Symbol.for("nodejs.rejection");
 EventEmitter.errorMonitor = Symbol("events.errorMonitor");
-// Legacy domain support was removed from Node; the export survives as a `false` flag.
+// Domain support enables this flag when domains are first used.
 EventEmitter.usingDomains = false;
 
 // Module-level default for captureRejections (an instance uses it when its options omit the flag).
@@ -402,24 +402,14 @@ function on(emitter, event, options = {}) {
 }
 EventEmitter.on = on;
 
-// EventEmitterAsyncResource — an EventEmitter that carries an AsyncResource so listeners run in the
-// emitter's async context. lumen has no async-context tracking, so the resource is inert, but the
-// documented surface (asyncResource/asyncId/triggerAsyncId/emitDestroy) is present and callbacks run.
-let earNextId = 1;
+// Run listeners in the context captured when the emitter was constructed.
 class EventEmitterAsyncResource extends EventEmitter {
   constructor(options = {}) {
     super(options);
     const type = (typeof options === "string" ? options : options.name) || "EventEmitterAsyncResource";
-    const id = earNextId++;
     const self = this;
-    this[kAsyncResource] = {
-      type,
-      runInAsyncScope(fn, thisArg, ...args) { return Reflect.apply(fn, thisArg, args); },
-      asyncId() { return id; },
-      triggerAsyncId() { return options.triggerAsyncId ?? 0; },
-      emitDestroy() { return this; },
-      bind(fn) { return fn; },
-    };
+    const resourceOptions = typeof options === "string" ? {} : options;
+    this[kAsyncResource] = new __asyncContext.AsyncResource(type, resourceOptions);
     this[kAsyncResource].eventEmitter = self;
   }
   emit(...args) {
