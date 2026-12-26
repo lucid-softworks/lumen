@@ -1793,12 +1793,17 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             || get("__dtf_minute").is_some()
             || get("__dtf_second").is_some();
         // PlainTime filters the style slot along with date and time-zone
-        // metadata. Its Amharic period placement must still distinguish a
-        // style preset from explicit components; clock width keeps the
-        // receiver's existing component layout.
-        let explicit_time_layout = time_style_slot.is_none()
-            && !(kind == 2 && o.borrow().props.contains("__dtf_timestyle"));
-        let period_first = locale_time.is_some() && cldr_loc == "am" && explicit_time_layout;
+        // metadata. Read the Amharic preset independently for period layout
+        // only; clock width keeps the receiver's existing component layout.
+        let period_style_slot = if kind == 2 && cldr_loc == "am" {
+            match o.borrow().props.get("__dtf_timestyle").map(|p| p.value()) {
+                Some(Value::Str(style)) => localized::style_index(&style),
+                _ => None,
+            }
+        } else {
+            time_style_slot
+        };
+        let period_first = locale_time.is_some() && cldr_loc == "am" && period_style_slot.is_none();
         if period_first {
             if let Some(ap) = ampm {
                 parts.push(("dayPeriod", ap.to_string()));
@@ -1863,14 +1868,10 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                 lit(
                     &mut parts,
                     locale_time.map_or(" ", |time| {
-                        if cldr_loc == "am" && !explicit_time_layout {
-                            " "
-                        } else {
-                            time.period_separator(
-                                time_style_slot,
-                                has_clock && get("__dtf_minute").is_some(),
-                            )
-                        }
+                        time.period_separator(
+                            period_style_slot,
+                            has_clock && get("__dtf_minute").is_some(),
+                        )
                     }),
                 );
             }
