@@ -34,9 +34,10 @@ fn arabic_duration_unit_plurals() {
         );
         same(longDf.format({years: -1, months: -2}), 'سنة وشهران');
         same(longDf.format({years: 2}), 'سنتان');
-        same(longDf.format({months: 3}), '٣ أشهر');
+        same(longDf.format({months: 3}), '3 أشهر');
+        same(new Intl.DurationFormat('ar-u-nu-arab', {style: 'long'}).format({months: 3}), '٣ أشهر');
         same(longDf.format({weeks: 2}), 'أسبوعان');
-        same(longDf.format({days: 11}), '١١ يومًا');
+        same(longDf.format({days: 11}), '11 يومًا');
         same(longDf.format({hours: 2}), 'ساعتان');
         same(longDf.format({minutes: 1}), 'دقيقة');
         same(longDf.format({seconds: 2}), 'ثانيتان');
