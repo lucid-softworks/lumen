@@ -80,8 +80,14 @@ fn subscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
         return Err(ctx.make_error("TypeError", "invalid broadcast subscription"));
     };
     let sender = ctx.op_state().get::<CompletionSender>().unwrap().clone();
+    let task = TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        None,
+        |_, _| unreachable!("updates only"),
+        "MESSAGEPORT",
+    )?;
     let tasks = ctx.host_mut::<TaskRegistry>().unwrap();
-    let task = tasks.register(callback.clone(), None, |_, _| unreachable!("updates only"));
     tasks.set_unref(task);
     let reg = registry(ctx);
     let sub = Arc::new(Subscription {
@@ -101,7 +107,10 @@ fn unsubscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     if let Some(Value::Num(id)) = args.first() {
         let task = *id as TaskId;
         if registry(ctx).subscriptions.remove(&task).is_some() {
-            ctx.host_mut::<TaskRegistry>().unwrap().take(task);
+            let entry = ctx.host_mut::<TaskRegistry>().unwrap().take(task);
+            if let Some(entry) = entry {
+                entry.scope.destroy(ctx)?;
+            }
         }
     }
     Ok(Value::Undefined)
@@ -289,7 +298,7 @@ fn op_worker_spawn_with(
         id
     };
 
-    arm_main_inbox(ctx, MainInbox { id, rx: to_main_rx });
+    arm_main_inbox(ctx, MainInbox { id, rx: to_main_rx })?;
     let o = Value::Obj(ctx.new_object());
     let _ = ctx.set_member(&o, "id", Value::Num(id as f64));
     let _ = ctx.set_member(&o, "threadId", Value::Num(thread_id as f64));
@@ -398,16 +407,14 @@ pub(crate) fn op_worker_set_ref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Res
     Ok(Value::Undefined)
 }
 
-fn arm_main_inbox(ctx: &mut Ctx, inbox: MainInbox) {
+fn arm_main_inbox(ctx: &mut Ctx, inbox: MainInbox) -> Result<(), Value> {
     let id = inbox.id;
     let (dispatch, keep_alive) = match registry(ctx).workers.get(&id) {
         Some(w) => (w.dispatch.clone(), w.keep_alive),
-        None => return, // already gone
+        None => return Ok(()), // already gone
     };
-    let reg = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry installed");
-    let task = reg.register(dispatch, None, decode_main_inbox);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_main_inbox, "MESSAGEPORT")?;
+    let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
     if !keep_alive {
         reg.set_unref(task);
     }
@@ -428,6 +435,7 @@ fn arm_main_inbox(ctx: &mut Ctx, inbox: MainInbox) {
             inbox: (!done).then_some(inbox),
         })
     });
+    Ok(())
 }
 
 fn decode_main_inbox(
@@ -438,7 +446,7 @@ fn decode_main_inbox(
         .downcast::<MainInboxResult>()
         .expect("main inbox payload");
     if let Some(inbox) = inbox {
-        arm_main_inbox(ctx, inbox);
+        arm_main_inbox(ctx, inbox)?;
     }
     match event {
         ToMain::Online => Ok(vec![Value::from_string("online".into())]),
@@ -592,7 +600,11 @@ fn run_worker(
     if !stop.load(Ordering::SeqCst) {
         // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
         // inbox unref'd, until nothing else is pending (a natural exit).
-        arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx });
+        if let Err(error) = arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx }) {
+            rt.report_uncaught(&error);
+            let _ = to_main_tx.send(ToMain::Exited(1));
+            return;
+        }
         let mut stalled = false;
         rt.run_worker_loop_until(&stop, |rt| {
             if !check_module {
@@ -654,22 +666,20 @@ struct WorkerInboxResult {
     inbox: Option<WorkerInbox>,
 }
 
-fn arm_worker_inbox(ctx: &mut Ctx, inbox: WorkerInbox) {
+fn arm_worker_inbox(ctx: &mut Ctx, inbox: WorkerInbox) -> Result<(), Value> {
     // The JS dispatcher is a stable global installed by the scope bootstrap.
     let global = ctx.global_this();
     let dispatch = match ctx.get_member(&global, "__workerDispatchMessage") {
         Ok(v) if v.is_callable() => v,
-        _ => return,
+        _ => return Ok(()),
     };
     let keep_alive = ctx
         .op_state()
         .get::<WorkerSelf>()
         .map(|w| w.keep_alive)
         .unwrap_or(true);
-    let reg = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry installed");
-    let task = reg.register(dispatch, None, decode_worker_inbox);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_worker_inbox, "MESSAGEPORT")?;
+    let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
     if !keep_alive {
         reg.set_unref(task);
     }
@@ -691,6 +701,7 @@ fn arm_worker_inbox(ctx: &mut Ctx, inbox: WorkerInbox) {
             inbox: keep.then_some(inbox),
         })
     });
+    Ok(())
 }
 
 fn decode_worker_inbox(
@@ -701,7 +712,7 @@ fn decode_worker_inbox(
         .downcast::<WorkerInboxResult>()
         .expect("worker inbox payload");
     if let Some(inbox) = inbox {
-        arm_worker_inbox(ctx, inbox);
+        arm_worker_inbox(ctx, inbox)?;
     }
     match bytes {
         Some(b) => {
@@ -856,7 +867,20 @@ const WORKER_JS: &str = r#"
       options = options && typeof options === "object" ? options : {};
       const isModule = options.type === "module";
       let path = String(scriptURL);
-      if (path.startsWith("file://")) path = path.slice(7);
+      if (path.startsWith("file://")) {
+        // Refuse encoded separators before the single decode, as fileURLToPath and the module loader do.
+        // On Windows a backslash is a separator too, so %5C must be refused as well.
+        const encodedSep = process.platform === "win32" ? /%2f|%5c/i : /%2f/i;
+        if (encodedSep.test(path.slice(7))) {
+          const e = new TypeError("File URL path must not include encoded / characters");
+          e.code = "ERR_INVALID_FILE_URL_PATH";
+          throw e;
+        }
+        path = decodeURIComponent(path.slice(7));
+        // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it as the
+        // ESM resolver does (esm.rs file_url_to_path), so the read gets `C:/x`.
+        if (process.platform === "win32" && /^\/[A-Za-z]:/.test(path)) path = path.slice(1);
+      }
       const name = options.name;
       const value = options.preload;
       const preload = value === undefined ? [] : Array.isArray(value) ? value : [value];

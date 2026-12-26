@@ -771,6 +771,26 @@ fn poll_sites(ops: &[crate::bytecode::Op], interruptible: bool) -> Vec<bool> {
     sites
 }
 
+/// Whether the loop closed by `ops[jump]` creates objects itself. Calls ask the collector on their
+/// own, so only these loops need to ask on the way back.
+fn loop_creates_objects(ops: &[crate::bytecode::Op], head: usize, jump: usize) -> bool {
+    use crate::bytecode::Op;
+    ops.get(head..jump).is_some_and(|body| {
+        body.iter().any(|op| {
+            matches!(
+                op,
+                Op::MakeObject(..)
+                    | Op::MakeArray(_)
+                    | Op::MakeConstArray(_)
+                    | Op::MakeClosure(..)
+                    | Op::MakeLoopClosure(..)
+                    | Op::MakeRegExp(..)
+                    | Op::ObjectRest(_)
+            )
+        })
+    })
+}
+
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
     target_arch = "aarch64",
@@ -2516,6 +2536,9 @@ pub fn compile(
                     a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
                     a.ldrb_imm(16, 16, 0);
                     a.cbnz(16, false, l_interrupt);
+                    if !ilayout.interruptible && loop_creates_objects(ops, *t as usize, pc) {
+                        emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+                    }
                 }
                 if (*t as usize) < pc && chunk.has_affine_loop(pc) {
                     a.mov(0, 19);

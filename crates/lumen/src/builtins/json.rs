@@ -560,7 +560,14 @@ fn serialize_json_prop(
                             _ => None,
                         })
                         .collect(),
-                    None => ordered_enum_keys(o).iter().map(|k| k.to_string()).collect(),
+                    None => {
+                        // A TypedArray's elements are not in its property map.
+                        let elements = ta_info(i, o).and_then(|info| i.ta_len(&info));
+                        (0..elements.unwrap_or(0))
+                            .map(|k| k.to_string())
+                            .chain(ordered_enum_keys(o).iter().map(|k| k.to_string()))
+                            .collect()
+                    }
                 };
                 out.push('{');
                 let start = out.len();

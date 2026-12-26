@@ -225,7 +225,7 @@ pub(crate) fn op_server_listen(
         id
     };
 
-    arm_accept(ctx, id, listener, closed, local_addr, dispatch);
+    arm_accept(ctx, id, listener, closed, local_addr, dispatch)?;
 
     Ok(ctx.make_array(vec![
         Value::Num(id as f64),
@@ -289,10 +289,7 @@ pub(crate) fn op_server_respond(
         && allows_reuse(&headers, body.len());
     let bytes = build_response(status, &status_text, &headers, &body, reusable);
 
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_write);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "WRITEWRAP")?;
     let spawn = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -456,7 +453,7 @@ fn decode_accept(
         });
 
     if let Some((listener, closed, local_addr, dispatch)) = rearm {
-        arm_accept(ctx, server_id, listener, closed, local_addr, dispatch);
+        arm_accept(ctx, server_id, listener, closed, local_addr, dispatch)?;
     }
 
     dispatch_request(ctx, server_id, accepted)
@@ -517,7 +514,7 @@ fn decode_write(
     {
         Ok(socket) => {
             if let Some((stream, tracked)) = socket {
-                arm_next_request(ctx, stream, tracked);
+                arm_next_request(ctx, stream, tracked)?;
             }
             Ok(vec![])
         }
@@ -529,22 +526,31 @@ fn decode_write(
 
 // Wait off the writer pool so idle connections cannot stall unrelated responses.
 // The listener already has a pending accept. This completion only dispatches.
-fn arm_next_request(ctx: &mut Ctx, stream: TcpStream, mut tracked: TrackedSocket) {
+fn arm_next_request(
+    ctx: &mut Ctx,
+    stream: TcpStream,
+    mut tracked: TrackedSocket,
+) -> Result<(), Value> {
     let server_id = tracked.server;
     let Some(server) = ctx
         .host_mut::<ServerRegistry>()
         .and_then(|reg| reg.servers.get(&server_id))
     else {
-        return;
+        return Ok(());
     };
     if server.closed.load(Ordering::SeqCst) {
-        return;
+        return Ok(());
     }
     let dispatch = server.dispatch.clone();
     let host = server.local_addr.to_string();
-    let tasks = ctx.host_mut::<TaskRegistry>().expect("task registry");
-    let id = tasks.register(dispatch, None, decode_next_request);
-    tasks.set_unref(id);
+    let id = TaskRegistry::register(
+        ctx,
+        dispatch,
+        None,
+        decode_next_request,
+        "HTTPINCOMINGMESSAGE",
+    )?;
+    ctx.host_mut::<TaskRegistry>().unwrap().set_unref(id);
     let spawn = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -569,6 +575,7 @@ fn arm_next_request(ctx: &mut Ctx, stream: TcpStream, mut tracked: TrackedSocket
         })();
         Box::new((server_id, accepted))
     });
+    Ok(())
 }
 
 fn decode_next_request(
@@ -598,11 +605,8 @@ fn arm_accept(
     closed: Arc<AtomicBool>,
     local_addr: SocketAddr,
     dispatch: Value,
-) {
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_accept);
+) -> Result<(), Value> {
+    let id = TaskRegistry::register(ctx, dispatch, None, decode_accept, "TCPSERVERWRAP")?;
     let server = ctx
         .host_mut::<ServerRegistry>()
         .and_then(|reg| reg.servers.get_mut(&server_id))
@@ -630,6 +634,7 @@ fn arm_accept(
             outcome: accept_one(&listener, &closed, &fallback_host, &sockets, server_id),
         })
     });
+    Ok(())
 }
 
 /// Accept and parse exactly one good request (answering malformed ones with 400 inline and

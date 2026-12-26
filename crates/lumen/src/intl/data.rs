@@ -28,6 +28,58 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     }
 }
 
+/// Whether a Spanish region follows Latin American conventions (CLDR parent locale es-419) instead
+/// of those of Spain.
+fn latin_american_spanish(region: &str) -> bool {
+    matches!(
+        region,
+        "419"
+            | "AR"
+            | "BO"
+            | "BR"
+            | "BZ"
+            | "CL"
+            | "CO"
+            | "CR"
+            | "CU"
+            | "DO"
+            | "EC"
+            | "GT"
+            | "HN"
+            | "MX"
+            | "NI"
+            | "PA"
+            | "PE"
+            | "PR"
+            | "PY"
+            | "SV"
+            | "US"
+            | "UY"
+            | "VE"
+    )
+}
+
+/// CLDR `minimumGroupingDigits`: how many digits must come before the first separator. With 2,
+/// 1234 is not grouped and 12345 is.
+pub fn minimum_grouping_digits(lang: &str, region: &str) -> usize {
+    match (lang, region) {
+        ("es", r) if !latin_american_spanish(r) => 2,
+        ("it", _) => 2,
+        ("pl", _) | ("pt", "PT") => 2,
+        _ => 1,
+    }
+}
+
+/// Whether the currency symbol follows the amount (with a NBSP) in this locale.
+pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
+    match lang {
+        "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt" => true,
+        "es" => !latin_american_spanish(region),
+        "it" => region != "CH",
+        _ => false,
+    }
+}
+
 /// The localized "NaN" symbol (most locales use "NaN"; Traditional Chinese differs).
 pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
     match (lang, region) {
@@ -36,9 +88,27 @@ pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
     }
 }
 
+/// Whether English in `region` joins lists as `en-001` does: the regions whose CLDR 48.2 parent
+/// locale is `en-001` or `en-150` (supplemental/parentLocales.json), and Canada, whose own data
+/// repeats those patterns. India differs in one pattern, so it is handled separately.
+/// See LICENSES/Unicode-3.0.txt.
+pub(super) fn is_world_english_region(region: &str) -> bool {
+    [
+        "001", "150", "AG", "AI", "AT", "AU", "BB", "BE", "BM", "BS", "BW", "BZ", "CA", "CC", "CH",
+        "CK", "CM", "CX", "CY", "CZ", "DE", "DG", "DK", "DM", "EE", "ER", "ES", "FI", "FJ", "FK",
+        "FM", "FR", "GB", "GD", "GE", "GG", "GH", "GI", "GM", "GS", "GY", "HK", "HU", "ID", "IE",
+        "IL", "IM", "IO", "IT", "JE", "JM", "KE", "KI", "KN", "KY", "LC", "LR", "LS", "LT", "LV",
+        "MG", "MO", "MS", "MT", "MU", "MV", "MW", "MY", "NA", "NF", "NG", "NL", "NO", "NR", "NU",
+        "NZ", "PG", "PK", "PL", "PN", "PT", "PW", "RO", "RW", "SB", "SC", "SD", "SE", "SG", "SH",
+        "SI", "SK", "SL", "SS", "SX", "SZ", "TC", "TK", "TO", "TT", "TV", "TZ", "UA", "UG", "VC",
+        "VG", "VU", "WS", "ZA", "ZM", "ZW",
+    ]
+    .contains(&region)
+}
+
 /// The four list patterns (two, start, middle, end) for a (language, type, style), from CLDR 48.2
-/// listPatterns.json. `lang` is a language subtag, `zh-Hant` or `pt-PT`. `{0}`/`{1}` are the
-/// placeholders.
+/// listPatterns.json. `lang` is a language subtag, `zh-Hant`, `pt-PT`, `en-001` or `en-IN`.
+/// `{0}`/`{1}` are the placeholders.
 pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
     /// Items joined by one separator throughout.
     macro_rules! every {
@@ -88,6 +158,8 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
             ("zh-Hant", "narrow") => ["{0}、{1}", "{0}、{1}", "{0}、{1}", "{0}和{1}"],
             ("zh" | "zh-Hant", _) => ["{0}和{1}", "{0}、{1}", "{0}、{1}", "{0}和{1}"],
             ("gv" | "ln", _) => COMMA,
+            ("en-001" | "en-IN", "long" | "short") => last!(" and "),
+            ("en-IN", _) => last!(", ", ", and "),
             // English, and the default for any language without list data.
             (_, "long") => last!(" and ", ", and "),
             (_, "short") => last!(" & ", ", & "),
@@ -112,6 +184,7 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
             ("th", _) => last!("หรือ", " หรือ "),
             ("ja", _) => ["{0}または{1}", "{0}、{1}", "{0}、{1}", "{0}、または{1}"],
             ("zh" | "zh-Hant", _) => ["{0}或{1}", "{0}、{1}", "{0}、{1}", "{0}或{1}"],
+            ("en-001" | "en-IN", _) => last!(" or "),
             _ => last!(" or ", ", or "),
         },
         // Unit lists.
@@ -224,6 +297,54 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
             }
         }
     }
+}
+
+/// The cardinal category of a value that was rounded first (standard, scientific or engineering notation).
+/// Where a language's zero differs from its unrounded rules, this is the CLDR rule for a rounded value:
+/// Portuguese is one for integer part 0 or 1, Hindi for integer part 0 or an exact 1, Lingala for an
+/// exact 0 or 1, and Sinhala for an exact 0 or 1 or for integer part 0 with `fraction_is_one` (the
+/// visible fraction digits read as an integer are 1: 0.1 and 0.01, not 0.10). Every other language
+/// uses `plural_cardinal`.
+pub fn plural_cardinal_rounded(
+    lang: &str,
+    i: u64,
+    has_fraction: bool,
+    fraction_is_one: bool,
+    e: i32,
+) -> &'static str {
+    match lang {
+        "pt" => {
+            if i <= 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        "hi" => {
+            if i == 0 || (i == 1 && !has_fraction) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        "si" | "ln" => {
+            if (i <= 1 && !has_fraction) || (lang == "si" && i == 0 && fraction_is_one) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        _ => plural_cardinal(lang, i, has_fraction, e),
+    }
+}
+
+/// Whether a language's cardinal rules test `v`, the count of visible fraction digits, so that a
+/// visible zero can change the category (English "1.0" is "other", not "one").
+pub fn plural_counts_zeros(lang: &str) -> bool {
+    matches!(
+        lang,
+        "en" | "de" | "nl" | "it" | "sv" | "fr" | "gv" | "pl" | "sl" | "ru" | "sr"
+    )
 }
 
 /// The line direction of a script, from the RTL column of CLDR's scriptMetadata.txt. `None` when

@@ -6,7 +6,7 @@ use crate::fasthash::FastMap;
 use crate::interpreter::{Completion as Flow, Env, Interp};
 use crate::value::Value;
 use crate::{
-    modules::{dep_map_key, module_dependency_specifiers},
+    modules::{dep_map_key, file_url_from_path, module_dependency_specifiers},
     Completion, Engine,
 };
 use std::collections::HashMap;
@@ -283,10 +283,28 @@ impl Engine {
             }
             Some(script)
         };
+        let restored_paths: Rc<std::cell::RefCell<HashMap<String, String>>> = Default::default();
+        let mut resolver_installed = false;
         while r.bool()? {
             let name = r.str()?;
             if self.interp.module_recs.contains_key(&name) {
                 return Err("duplicate AOT module".into());
+            }
+            if let Some((path, _)) = name.split_once('\0') {
+                if !resolver_installed {
+                    let prev = self.interp.module_path_resolver.take();
+                    let map = restored_paths.clone();
+                    self.interp.module_path_resolver = Some(Rc::new(move |key| {
+                        map.borrow()
+                            .get(key)
+                            .cloned()
+                            .or_else(|| prev.as_ref().and_then(|f| f(key)))
+                    }));
+                    resolver_installed = true;
+                }
+                restored_paths
+                    .borrow_mut()
+                    .insert(name.clone(), path.to_owned());
             }
             let (body, entry) = read_body(&mut r, tier)?;
             if code.is_some() {
@@ -311,6 +329,16 @@ impl Engine {
             let spec = r.str()?;
             let to = r.str()?;
             required.push(to.clone());
+            // Dynamic imports are recorded by module key, which may carry a `\0<suffix>`.
+            // The runtime asks with the encoded file:// URL of the filesystem path (see
+            // file_url_from_path), so strip any suffix before deriving the URL key.
+            let raw_from = from.split_once('\0').map_or(from.as_str(), |(p, _)| p);
+            if let Some(url) = file_url_from_path(raw_from) {
+                imports
+                    .entry(url)
+                    .or_default()
+                    .insert(spec.clone(), to.clone());
+            }
             imports.entry(from).or_default().insert(spec, to);
         }
         if r.pos != bytes.len()
@@ -334,7 +362,11 @@ impl Engine {
             let loader = self.interp.module_loader.take();
             self.interp.module_loader = Some(Rc::new(move |spec, from, attr| {
                 if attr.is_none() {
-                    let key = from.strip_prefix("file://").unwrap_or(from);
+                    let key = if from.starts_with("file://") {
+                        from.split(['?', '#']).next().unwrap_or(from)
+                    } else {
+                        from
+                    };
                     if let Some(to) = imports.get(key).and_then(|m| m.get(spec)) {
                         return Some((to.clone(), String::new()));
                     }
