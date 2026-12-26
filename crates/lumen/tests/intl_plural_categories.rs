@@ -18,6 +18,9 @@ fn plural_categories_and_ranges() {
             }
         }
         check("ru", [2,5,11,12,21,22,-23,1.1], "few many many many one few few other");
+        check("uk", [1,2,5,21,1.5], "one few many one other");
+        check("sk", [1,2,5,1.5], "one few other many");
+        check("ru", [1,2], "one few", {minimumFractionDigits:1, trailingZeroDisplay:"stripIfInteger"});
         check("he", [0.5,1,2,3], "one one two other");
         check("cs", [1,2,4,5,1.5], "one few few other many");
         check("ro", [0,1,2,19,20,101,1.5], "few one few few other few few");
@@ -34,6 +37,8 @@ fn plural_categories_and_ranges() {
         for (const [l,a,b,want] of [["en",0,1,"other"],["ru",1,2,"few"],["ro",1,2,"few"]]) {
             if (new Intl.PluralRules(l).selectRange(a,b) !== want) throw Error(l);
         }
+        const rounded = new Intl.PluralRules("ru", {maximumFractionDigits:0});
+        if (rounded.selectRange(1,1.6) !== "few") throw Error("rounded range");
         'passed'
     "#;
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
