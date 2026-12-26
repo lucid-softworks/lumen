@@ -45,7 +45,33 @@ pub fn number_format_language(lang: &str) -> bool {
 }
 
 pub fn collation_language(lang: &str) -> bool {
-    lang == "ku" || supported_language(lang)
+    matches!(
+        lang,
+        "ku" | "da"
+            | "nb"
+            | "nn"
+            | "no"
+            | "is"
+            | "fo"
+            | "fi"
+            | "kl"
+            | "se"
+            | "smn"
+            | "et"
+            | "lt"
+            | "lv"
+            | "fy"
+            | "az"
+            | "ee"
+            | "mt"
+            | "tk"
+            | "tr"
+            | "af"
+            | "haw"
+            | "cy"
+            | "cs"
+            | "sk"
+    ) || supported_language(lang)
 }
 
 /// The result of ResolveLocale: the chosen locale's base name plus the Unicode `-u-` keywords it
