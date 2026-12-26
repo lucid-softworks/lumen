@@ -14,6 +14,7 @@ fn localized_numbers_and_ranges() {
             ["ar",{"style":"unit","unit":"meter","notation":"compact"},1000,"1\u00a0ألف متر","integer,literal,compact,literal,unit"],
             ["ar-u-nu-arabext",{"notation":"scientific"},10000,"۱×۱۰^۴","integer,exponentSeparator,exponentInteger"],
             ["ckb",{"notation":"scientific"},10000,"١اس٤","integer,exponentSeparator,exponentInteger"],
+            ["sv-u-nu-arab",{"notation":"scientific"},10000,"١×۱۰^٤","integer,exponentSeparator,exponentInteger"],
             ["en-u-nu-arab",{"notation":"scientific"},10000,"١اس٤","integer,exponentSeparator,exponentInteger"],
             ["en-u-nu-arab",{},0.5,"٠٫٥","integer,decimal,fraction"],
             ["de-u-nu-arab",{},0.5,"٠٫٥","integer,decimal,fraction"],
