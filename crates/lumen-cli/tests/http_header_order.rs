@@ -27,3 +27,38 @@ server.listen(0, '127.0.0.1', () => {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(out.stdout, b"true\n", "{out:?}");
 }
+
+#[test]
+fn server_response_headers_stay_in_insertion_order() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+const net = require('node:net'), http = require('node:http');
+const server = http.createServer((req, res) => {
+  res.setHeader('Zeta', 'z');
+  res.setHeader('Alpha', 'a');
+  res.end();
+});
+const names = list => list.filter(n => n === 'zeta' || n === 'alpha').join();
+server.listen(0, '127.0.0.1', () => {
+  const port = server.address().port;
+  const socket = net.connect(port, '127.0.0.1', () =>
+    socket.write('GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'));
+  let wire = '';
+  socket.on('data', part => { wire += part; }).on('close', () => {
+    console.log(names(wire.toLowerCase().split('\r\n').map(line => line.split(':')[0])));
+    http.get('http://127.0.0.1:' + port, res => {
+      console.log(names(res.rawHeaders.filter((_, i) => i % 2 === 0)));
+      res.resume();
+      server.close();
+    });
+  });
+});
+"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"zeta,alpha\nzeta,alpha\n", "{out:?}");
+}
