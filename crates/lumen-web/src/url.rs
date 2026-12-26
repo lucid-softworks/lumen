@@ -114,6 +114,17 @@ pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Serialize the query and fragment of a file import without changing its filesystem path.
+pub fn serialize_file_url_suffix(suffix: &str) -> String {
+    let suffix = suffix
+        .trim_end_matches(|c| c <= ' ')
+        .replace(['\t', '\n', '\r'], "");
+    let (query, fragment) = suffix.split_at(suffix.find('#').unwrap_or(suffix.len()));
+    let mut out = encode_suffix(query, true, true);
+    out.push_str(&encode_suffix(fragment, false, false));
+    out
+}
+
 fn encode_suffix(input: &str, query: bool, special: bool) -> String {
     let mut out = String::new();
     for byte in input.bytes() {
@@ -132,9 +143,7 @@ fn encode_suffix(input: &str, query: bool, special: bool) -> String {
 
 fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
     // Special schemes treat backslashes as separators before the query.
-    let explicit = input
-        .split_once(':')
-        .filter(|(scheme, _)| !scheme.contains(['/', '?', '#']));
+    let explicit = split_scheme(input);
     let scheme = explicit
         .map(|(s, _)| s)
         .or_else(|| base?.split_once(':').map(|(s, _)| s))
@@ -176,25 +185,26 @@ fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
     resolve(input, base)
 }
 
+// A colon in the first path segment need not introduce a scheme. Relative references
+// must use their base scheme when interpreting backslashes.
+fn split_scheme(input: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = input.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    if bytes.next()?.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some((scheme, rest))
+    } else {
+        None
+    }
+}
+
 /// `Some(url)` when input has a scheme, `None` when it's relative.
 fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
-    let Some(colon) = input.find(':') else {
+    let Some((scheme, rest)) = split_scheme(input) else {
         return Ok(None);
     };
-    let scheme = &input[..colon];
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return Ok(None); // "a/b:c" style — not a scheme, treat as relative
-    }
     let scheme = scheme.to_ascii_lowercase();
-    let rest = &input[colon + 1..];
 
     if let Some(rest) = rest.strip_prefix("//") {
         // A special URL other than `file:` cannot have an empty host, so any further slashes
@@ -461,6 +471,25 @@ mod tests {
             assert_eq!(parse(input, base).unwrap().href(), expected);
         }
         assert!(parse("http://[::1]extra", None).is_err());
+    }
+
+    #[test]
+    fn invalid_scheme_prefix_inherits_the_base_separator_rules() {
+        let base = Some("http://example.org/foo/bar");
+        for (reference, expected) in [
+            (r":foo.com\", "http://example.org/foo/:foo.com/"),
+            (r"1x:y\z", "http://example.org/foo/1x:y/z"),
+            (r"a*:b\c?q\x#f\y", r"http://example.org/foo/a*:b/c?q\x#f\y"),
+        ] {
+            assert_eq!(parse(reference, base).unwrap().href(), expected);
+            assert!(parse(reference, None).is_err());
+        }
+        // Non-special bases and valid explicit schemes retain literal backslashes.
+        assert_eq!(
+            parse(r"1x:y\z", Some("custom://h/a/b")).unwrap().href(),
+            r"custom://h/a/1x:y\z"
+        );
+        assert_eq!(parse(r"x+1-.z:y\z", base).unwrap().href(), r"x+1-.z:y\z");
     }
 
     #[test]

@@ -26,6 +26,14 @@ fn localized_number_symbols_round_trip_through_parts() {
                 throw Error(locale + " exponent");
             if (nf.format(12000) !== "1,2" + exp + "4") throw Error(locale + " positive exponent");
         }
+        const money = new Intl.NumberFormat("sv", {
+            style: "currency", currency: "SEK", currencyDisplay: "code", notation: "compact"
+        });
+        const parts = money.formatToParts(-5);
+        if (parts.map(p => p.type).join() !== "minusSign,integer,literal,currency" ||
+            parts.map(p => p.value).join("") !== money.format(-5) ||
+            parts[0].value !== "−" || parts[3].value !== "SEK")
+            throw Error("Swedish compact currency sign and suffix");
         "passed"
     "#;
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {

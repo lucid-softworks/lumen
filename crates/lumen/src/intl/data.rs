@@ -19,13 +19,63 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
         // Polish groups with a plain no-break space (U+00A0) and applies minimumGroupingDigits=2.
         ("pl", _) => (",", "\u{00a0}", (3, 3)),
         ("ru" | "sv", _) => (",", "\u{00a0}", (3, 3)),
-        ("fr", _) | ("cs", _) | ("hu", _) | ("fi", _) => {
-            (",", "\u{202f}", (3, 3))
-        }
+        ("fr", _) | ("cs", _) | ("hu", _) | ("fi", _) => (",", "\u{202f}", (3, 3)),
         ("es", _) => (",", ".", (3, 3)),
         ("pt", _) => (",", ".", (3, 3)),
         // English, Japanese, Chinese, Korean, and the default: "." decimal, "," group, 3;3.
         _ => (".", ",", (3, 3)),
+    }
+}
+
+/// Whether a Spanish region follows Latin American conventions (CLDR parent locale es-419) instead
+/// of those of Spain.
+fn latin_american_spanish(region: &str) -> bool {
+    matches!(
+        region,
+        "419"
+            | "AR"
+            | "BO"
+            | "BR"
+            | "BZ"
+            | "CL"
+            | "CO"
+            | "CR"
+            | "CU"
+            | "DO"
+            | "EC"
+            | "GT"
+            | "HN"
+            | "MX"
+            | "NI"
+            | "PA"
+            | "PE"
+            | "PR"
+            | "PY"
+            | "SV"
+            | "US"
+            | "UY"
+            | "VE"
+    )
+}
+
+/// CLDR `minimumGroupingDigits`: how many digits must come before the first separator. With 2,
+/// 1234 is not grouped and 12345 is.
+pub fn minimum_grouping_digits(lang: &str, region: &str) -> usize {
+    match (lang, region) {
+        ("es", r) if !latin_american_spanish(r) => 2,
+        ("it", _) => 2,
+        ("pl", _) | ("pt", "PT") => 2,
+        _ => 1,
+    }
+}
+
+/// Whether the currency symbol follows the amount (with a NBSP) in this locale.
+pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
+    match lang {
+        "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt" => true,
+        "es" => !latin_american_spanish(region),
+        "it" => region != "CH",
+        _ => false,
     }
 }
 
@@ -246,6 +296,54 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
             }
         }
     }
+}
+
+/// The cardinal category of a value that was rounded first (standard, scientific or engineering notation).
+/// Where a language's zero differs from its unrounded rules, this is the CLDR rule for a rounded value:
+/// Portuguese is one for integer part 0 or 1, Hindi for integer part 0 or an exact 1, Lingala for an
+/// exact 0 or 1, and Sinhala for an exact 0 or 1 or for integer part 0 with `fraction_is_one` (the
+/// visible fraction digits read as an integer are 1: 0.1 and 0.01, not 0.10). Every other language
+/// uses `plural_cardinal`.
+pub fn plural_cardinal_rounded(
+    lang: &str,
+    i: u64,
+    has_fraction: bool,
+    fraction_is_one: bool,
+    e: i32,
+) -> &'static str {
+    match lang {
+        "pt" => {
+            if i <= 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        "hi" => {
+            if i == 0 || (i == 1 && !has_fraction) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        "si" | "ln" => {
+            if (i <= 1 && !has_fraction) || (lang == "si" && i == 0 && fraction_is_one) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        _ => plural_cardinal(lang, i, has_fraction, e),
+    }
+}
+
+/// Whether a language's cardinal rules test `v`, the count of visible fraction digits, so that a
+/// visible zero can change the category (English "1.0" is "other", not "one").
+pub fn plural_counts_zeros(lang: &str) -> bool {
+    matches!(
+        lang,
+        "en" | "de" | "nl" | "it" | "sv" | "fr" | "gv" | "pl" | "sl" | "ru" | "sr"
+    )
 }
 
 /// The line direction of a script, from the RTL column of CLDR's scriptMetadata.txt. `None` when
