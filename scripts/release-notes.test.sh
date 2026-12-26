@@ -45,15 +45,12 @@ cd "$(dirname "$0")"
 
 # Keep the shared changelog in sync when workspace members change.
 python3 - <<'PY'
-import json
-import subprocess
 import tomllib
 from pathlib import Path
 
-metadata = json.loads(subprocess.check_output(
-    ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=".."
-))
-members = {package["name"] for package in metadata["packages"]}
+workspace = tomllib.loads(Path("../Cargo.toml").read_text())["workspace"]
+# The scripts job only checks out the root manifest. Crate directories match package names.
+members = {Path(member).name for member in workspace["members"]}
 config = tomllib.loads(Path("../release-plz.toml").read_text())
 defaults = config["workspace"]
 packages = {p["name"]: p for p in config["package"]}
