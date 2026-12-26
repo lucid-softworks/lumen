@@ -535,13 +535,14 @@
 
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
+  const { getTime: dateGetTime } = Date.prototype;
   function deepEq(a, b, strict, seen) {
     if (strict ? Object.is(a, b) : a === b) return true;
     if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
       return strict ? Object.is(a, b) : a == b;
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
+    if (a instanceof Date && b instanceof Date) return dateGetTime.call(a) === dateGetTime.call(b);
     if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
     seen = seen || new Map();
     if (seen.get(a) === b) return true;

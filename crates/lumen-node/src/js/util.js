@@ -721,8 +721,8 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
   seen.set(a, b);
 
   if (tag === "Date") {
-    const ta = a.getTime();
-    const tb = b.getTime();
+    const ta = dateGetTime.call(a);
+    const tb = dateGetTime.call(b);
     return ta === tb || (Number.isNaN(ta) && Number.isNaN(tb));
   }
   if (tag === "RegExp") {
