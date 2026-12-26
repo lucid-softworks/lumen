@@ -969,6 +969,23 @@ fn range_endpoint_parts(
     }
 }
 
+/// Whether CLDR separates a month name from a year with a comma when no day is shown:
+/// abbreviated Kurdish months ("MMM, y"), and Indian English in the calendars that inherit its
+/// generic patterns ("MMMM, y G").
+fn comma_after_month(locale_tag: &str, cldr_loc: &str, calendar: &str, width: &str) -> bool {
+    match cldr_loc {
+        "ku" => width != "long",
+        "en" => {
+            locale_key(locale_tag) == "en-IN"
+                && !matches!(
+                    calendar,
+                    "" | "gregory" | "iso8601" | "japanese" | "hebrew" | "chinese" | "dangi"
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Build the typed (type, value) parts for the given epoch-ms per the stored components (en, UTC).
 /// `kind` gates which components a Temporal receiver may show (see [`dtf_ms_kind`]).
 /// Range collapse decision: (shared-prefix, shared-suffix) part counts, or None to repeat both
@@ -1533,7 +1550,11 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             parts.push(("day", dd.clone()));
         }
         if let Some(yy) = &year_str {
-            lit(&mut parts, ", ");
+            // CLDR puts the comma after the day ("MMMM d, y"); most locales have none in "MMMM y".
+            let width = get("__dtf_month").unwrap_or_default();
+            let comma =
+                day_str.is_some() || comma_after_month(&locale_tag, &cldr_loc, &dcal, &width);
+            lit(&mut parts, if comma { ", " } else { " " });
             match &year_cluster {
                 Some(c) => parts.extend(c.iter().cloned()),
                 None => parts.push(("year", yy.clone())),
