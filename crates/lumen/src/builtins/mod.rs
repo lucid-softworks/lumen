@@ -3126,7 +3126,7 @@ fn builtin_tag(i: &Interp, this: &Value) -> &'static str {
                 "Number"
             } else if matches!(b.exotic, Exotic::StrWrap(_)) {
                 "String"
-            } else if b.props.contains("__date_ms") {
+            } else if matches!(b.exotic, Exotic::Date(_)) {
                 "Date"
             } else if i.regexps.contains_key(&(Rc::as_ptr(o) as usize)) {
                 "RegExp"

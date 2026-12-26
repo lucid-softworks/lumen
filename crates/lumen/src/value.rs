@@ -840,6 +840,8 @@ pub enum Exotic {
     Array,
     BoolWrap(bool),
     NumWrap(f64),
+    /// The [[DateValue]] slot, expressed in milliseconds since the Unix epoch.
+    Date(f64),
     StrWrap(Box<crate::lstr::LStr>),
     SymWrap(Rc<SymbolData>),
     BigIntWrap(Box<crate::bigint::JsBigInt>),
