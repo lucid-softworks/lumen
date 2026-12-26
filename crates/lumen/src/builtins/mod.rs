@@ -5561,12 +5561,14 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 if n == f64::INFINITY {
                     return Ok(Value::Bool(false));
                 }
+                // Truncate before the sign check: -0.5 is 0, not an offset from the end.
+                let n = n.trunc();
                 if n == f64::NEG_INFINITY || n.is_nan() {
                     0
                 } else if n >= 0.0 {
-                    n.trunc() as i64
+                    n as i64
                 } else {
-                    (len + n.trunc() as i64).max(0)
+                    (len + n as i64).max(0)
                 }
             }
         };
