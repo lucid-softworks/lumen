@@ -186,7 +186,22 @@ enum Resolution {
     NotFound,
 }
 
+#[cfg(feature = "embed")]
+struct ImportMetaResolver(fn(&mut Interp, &str, &[Value]) -> Result<Value, Value>);
+
 impl Interp {
+    /// Install a native `import.meta.resolve` for subsequently created module metadata.
+    /// Register before loading modules. Each function retains its original module URL,
+    /// even when detached or after script changes `import.meta.url`. The host handles
+    /// argument conversion, specifier resolution and any exceptions.
+    #[cfg(feature = "embed")]
+    pub fn set_import_meta_resolver_for_host(
+        &mut self,
+        resolver: fn(&mut Self, &str, &[Value]) -> Result<Value, Value>,
+    ) {
+        self.op_state().put(ImportMetaResolver(resolver));
+    }
+
     /// Explicit export names for a host's static interop scan. Do not load
     /// dependencies or execute the module while discovering names.
     #[cfg(feature = "embed")]
@@ -759,9 +774,35 @@ impl Interp {
     /// plain paths.
     pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
-        let file_url = file_url_from_path(key);
+        let resolved_path = self
+            .module_path_resolver
+            .as_ref()
+            .and_then(|f| f(key))
+            .unwrap_or_else(|| key.to_string());
+        let file_url = file_url_from_path(&resolved_path);
         let is_path = file_url.is_some();
-        let url = file_url.unwrap_or_else(|| key.to_string());
+        let url = match file_url {
+            Some(base) => {
+                let suffix = key
+                    .strip_prefix(resolved_path.as_str())
+                    .and_then(|s| s.strip_prefix('\0'))
+                    .unwrap_or("");
+                format!("{base}{suffix}")
+            }
+            None => key.to_string(),
+        };
+        #[cfg(feature = "embed")]
+        if let Some(resolve) = self.op_state().get::<ImportMetaResolver>().map(|r| r.0) {
+            let base = url.clone();
+            let function = self.new_native_fn(
+                "resolve",
+                1,
+                Rc::new(move |ctx, _, args| resolve(ctx, &base, args)),
+            );
+            meta.borrow_mut()
+                .props
+                .insert("resolve", Property::data(function, true, true, true));
+        }
         {
             let mut b = meta.borrow_mut();
             b.props.insert(
@@ -769,14 +810,14 @@ impl Interp {
                 Property::data(Value::from_string(url), true, true, true),
             );
             if is_path {
-                b.props.insert(
-                    "filename",
-                    Property::data(Value::from_string(key.to_string()), true, true, true),
-                );
-                let dir = std::path::Path::new(key)
+                let dir = std::path::Path::new(&resolved_path)
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                b.props.insert(
+                    "filename",
+                    Property::data(Value::from_string(resolved_path), true, true, true),
+                );
                 b.props.insert(
                     "dirname",
                     Property::data(Value::from_string(dir), true, true, true),
@@ -2129,7 +2170,7 @@ fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 }
 
 /// The source text as a JS string literal (escaped).
-fn js_string_literal(text: &str) -> String {
+pub(crate) fn js_string_literal(text: &str) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('"');
     for c in text.chars() {
@@ -2422,6 +2463,7 @@ pub(crate) fn file_url_from_path(path: &str) -> Option<String> {
 }
 
 fn module_file_url(path: &str, windows: bool) -> Option<String> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(path.len() + 8);
     out.push_str("file://");
     let path = if windows && !path.starts_with('/') {
@@ -2440,19 +2482,16 @@ fn module_file_url(path: &str, windows: bool) -> Option<String> {
     } else {
         return None;
     };
-    for ch in path.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            '#' => out.push_str("%23"),
-            '?' => out.push_str("%3F"),
-            ' ' => out.push_str("%20"),
-            '\t' => out.push_str("%09"),
-            '\n' => out.push_str("%0A"),
-            '\r' => out.push_str("%0D"),
-            // On POSIX a backslash is an ordinary name character; on Windows it is a separator.
-            '\\' if windows => out.push('/'),
-            '\\' => out.push_str("%5C"),
-            c => out.push(c),
+    for &b in path.as_bytes() {
+        // On POSIX a backslash is an ordinary name character; on Windows it is a separator.
+        if b == b'\\' && windows {
+            out.push('/');
+        } else if matches!(b, b'%' | b'#' | b'?' | b'\\') || b <= 0x20 || b >= 0x7f {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        } else {
+            out.push(b as char);
         }
     }
     Some(out)
