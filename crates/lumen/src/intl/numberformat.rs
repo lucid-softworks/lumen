@@ -1430,14 +1430,26 @@ fn assemble_with_unit_pattern(
             let disp = get_str(o, "__nf_currencydisplay");
             let sym = currency_symbol_loc(lang, region, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
-            let after = crate::intl::data::currency_symbol_after(lang, region);
-            let body = if after {
-                // A code carries the space that separates it from a number after it.
+            // Scaled compact amounts use the language's compact currency placement.
+            let scaled = compact_pattern.is_some();
+            let after = match (lang, region) {
+                ("en", "CZ" | "DK" | "HU" | "NO" | "PL" | "RO" | "SE" | "UA") => {
+                    !scaled && code != "EUR"
+                }
+                ("de", "AT") => scaled,
+                _ => crate::intl::data::currency_symbol_after(lang, region),
+            };
+            // Swiss English places the sign between the non-euro symbol and digits.
+            let body = if !scaled && (lang, region) == ("en", "CH") && code != "EUR" {
+                let sep = if sign.is_empty() { "\u{a0}" } else { sign };
+                sign = "";
+                format!("{}{sep}{num}", sym.trim_end_matches(is_space))
+            } else if after {
                 let mark = if lang == "ar" { "\u{200f}" } else { "" };
-                format!("{mark}{num}\u{a0}{}", sym.trim_end_matches('\u{a0}'))
+                format!("{mark}{num}\u{a0}{}", sym.trim_end_matches(is_space))
             } else {
                 let space = if (matches!(lang, "sw" | "nl")
-                    || (lang == "de" && region == "CH")
+                    || matches!((lang, region), ("de", "CH" | "AT") | ("en", "AT"))
                     || (lang == "pt" && matches!(region, "" | "BR")))
                     && !sym.ends_with(is_space)
                 {
@@ -1447,10 +1459,16 @@ fn assemble_with_unit_pattern(
                 };
                 format!("{sym}{space}{num}")
             };
-            // Accounting wraps a negative in parentheses in symbol-before locales; symbol-after
-            // locales (de) keep the minus sign. Swahili uses its standard pattern for accounting.
-            let accounting = get_str(o, "__nf_currencysign") == "accounting";
-            if accounting && sign == minus_sign(lang) && !after && lang != "sw" {
+            let parentheses = match (lang, region) {
+                ("sw", _) | ("de", "AT") | ("en", "AT" | "CH") => false,
+                ("en", "PL" | "RO") => !scaled && code != "EUR",
+                ("en", "CZ" | "DK" | "HU" | "NO" | "SE" | "UA") => false,
+                _ => !after,
+            };
+            if sign == minus_sign(lang)
+                && parentheses
+                && get_str(o, "__nf_currencysign") == "accounting"
+            {
                 num = format!("({body})");
             } else {
                 num = format!("{sign}{body}");
@@ -1736,14 +1754,12 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
         }
         let currency = symbol.trim_end_matches(is_space);
         let mut after = Vec::new();
-        if crate::intl::data::currency_symbol_after(lang, region) {
-            if let Some(body) = rest.strip_suffix(currency) {
-                rest = body.trim_end_matches(is_space);
-                if body.len() > rest.len() {
-                    after.push(("literal", body[rest.len()..].to_string()));
-                }
-                after.push(("currency", currency.to_string()));
+        if let Some(body) = rest.strip_suffix(currency) {
+            rest = body.trim_end_matches(is_space);
+            if body.len() > rest.len() {
+                after.push(("literal", body[rest.len()..].to_string()));
             }
+            after.push(("currency", currency.to_string()));
         } else if let Some(body) = rest.strip_prefix(currency) {
             p.push(("currency", currency.to_string()));
             rest = body.trim_start_matches(is_space);
@@ -1935,9 +1951,27 @@ fn number_symbols(
     region: &str,
 ) -> (&'static str, &'static str, (usize, usize)) {
     if matches!(get_str(o, "__nf_nu").as_str(), "arab" | "arabext") {
-        ("٫", "٬", (3, 3))
-    } else {
-        crate::intl::data::number_symbols(lang, region)
+        return ("٫", "٬", (3, 3));
+    }
+    // Currency patterns may override either separator. Keep formatting and
+    // formatToParts on the same pair, including the Cape Verde dollar decimal.
+    let currency = get_str(o, "__nf_style") == "currency";
+    match (lang, region, currency) {
+        ("en", "CH" | "CZ" | "DK" | "HU" | "NO" | "PL" | "RO" | "SE" | "UA", true)
+            if get_str(o, "__nf_currency") == "EUR" =>
+        {
+            (".", ",", (3, 3))
+        }
+        ("en", "CH", _) | ("fr", "CH", true) => (".", "'", (3, 3)),
+        ("de", "AT", false) => (",", "\u{a0}", (3, 3)),
+        ("pt", "CV", true) => ("$", "\u{a0}", (3, 3)),
+        ("en", "DK" | "PL" | "RO", _) | ("en", "BE" | "DE" | "ES" | "IT" | "NL" | "SI", false) => {
+            (",", ".", (3, 3))
+        }
+        ("en", "CZ" | "HU" | "NO" | "SE" | "UA", _)
+        | ("en", "EE" | "FI" | "LT" | "LV" | "PT" | "SK", false) => (",", "\u{a0}", (3, 3)),
+        ("en", "FR", false) => (",", "\u{202f}", (3, 3)),
+        _ => crate::intl::data::number_symbols(lang, region),
     }
 }
 
@@ -2035,7 +2069,8 @@ fn decompose_parts(s: &str, suffix_type: &str, o: &Gc) -> Vec<(&'static str, Str
         }
     } else if prefix == "\u{200f}" {
         parts.push(("literal", prefix));
-    } else if !prefix.is_empty() && suffix_type == "compact" {
+    } else if !prefix.is_empty() && matches!(suffix_type, "compact" | "currency") {
+        // Currency (en-CH "CHF-1") and compact prefixes can contain a sign.
         // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
         // before the number is its own literal, and a sign placed inside the pattern (sw
         // "elfu -1") follows it.
@@ -2045,7 +2080,14 @@ fn decompose_parts(s: &str, suffix_type: &str, o: &Gc) -> Vec<(&'static str, Str
         };
         let word = body.trim_end_matches(is_space);
         if !word.is_empty() {
-            parts.push(("compact", word.to_string()));
+            parts.push((
+                if suffix_type == "compact" {
+                    "compact"
+                } else {
+                    "currency"
+                },
+                word.to_string(),
+            ));
         }
         if word.len() < body.len() {
             parts.push(("literal", body[word.len()..].to_string()));
