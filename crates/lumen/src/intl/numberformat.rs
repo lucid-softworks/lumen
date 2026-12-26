@@ -681,7 +681,7 @@ fn instance_unwrap(i: &mut Interp, this: &Value) -> Result<Gc, Value> {
     crate::intl::brand_slot_legacy(i, this, "__nf", "Intl.NumberFormat")
 }
 
-fn get_str(o: &Gc, k: &str) -> String {
+pub(super) fn get_str(o: &Gc, k: &str) -> String {
     match o.borrow().props.get(k).map(|p| p.value()) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
