@@ -655,7 +655,7 @@ fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
 }
 
 /// `rm(path, recursive, force, rmdir)` — remove a file or directory tree.
-/// With `rmdir`, only a directory can be removed and errors name that syscall.
+/// With `rmdir`, only a directory can be removed.
 fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
@@ -670,7 +670,11 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     } else {
         trimmed
     };
-    let result = std::fs::symlink_metadata(path).and_then(|metadata| {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(e) if recursive && rmdir => return Err(fs_error(ctx, "lstat", &p, &e)),
+        result => result,
+    };
+    let result = metadata.and_then(|metadata| {
         if metadata.is_dir() {
             // Reject a final dot before remove_dir_all can empty the directory
             // and only then fail to remove the dot entry.
