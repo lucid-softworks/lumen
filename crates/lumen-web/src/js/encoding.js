@@ -135,12 +135,15 @@ function structuredClone(value, options = {}) {
       throw new DOMException("value could not be cloned", "DataCloneError");
     }
     if (v === null || typeof v !== "object") return v;
-    if (uncloneableObjects.has(v)) {
+    if (__encoding.isProxy(v) || v instanceof WeakMap || v instanceof WeakSet || uncloneableObjects.has(v)) {
       throw new DOMException("Platform object cannot be cloned", "DataCloneError");
     }
     if (seen.has(v)) return seen.get(v);
-    if (v instanceof Date) return new Date(v.getTime());
-    if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+    if (v instanceof Date || v instanceof RegExp) {
+      const copy = v instanceof Date ? new Date(v.getTime()) : new RegExp(v.source, v.flags);
+      seen.set(v, copy);
+      return copy;
+    }
     if (v instanceof Promise) {
       throw new DOMException("a Promise cannot be cloned", "DataCloneError");
     }
@@ -175,6 +178,12 @@ function structuredClone(value, options = {}) {
       const e = new ctor(v.message);
       e.name = v.name;
       seen.set(v, e);
+      const cause = Object.getOwnPropertyDescriptor(v, "cause");
+      if (cause && Object.hasOwn(cause, "value")) {
+        Object.defineProperty(e, "cause", {
+          value: clone(cause.value), writable: true, configurable: true,
+        });
+      }
       return e;
     }
     if (Array.isArray(v)) {
