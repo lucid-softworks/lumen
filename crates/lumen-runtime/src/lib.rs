@@ -482,6 +482,7 @@ impl Runtime {
             .ctx()
             .member_get(&global, "process")
             .unwrap_or_else(|_| panic!("process installed"));
+        engine.ctx().op_state().put(process::NextTicks::default());
         Ok(Runtime {
             rejections: Rejections::Report,
             process,
@@ -519,10 +520,6 @@ impl Runtime {
             .ctx()
             .op_state()
             .put(MicrotaskReporter(reporter));
-        self.engine
-            .ctx()
-            .op_state()
-            .put(process::CliNextTicks::default());
     }
 
     /// The CLI's natural shutdown sequence: emit `beforeExit` (pumping the loop whenever a
@@ -554,7 +551,7 @@ impl Runtime {
                     }
                 }
                 if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
-                    self.drain_cli_ticks();
+                    self.drain_ticks();
                 }
                 if self.rejections != Rejections::Fatal && !self.engine.is_interrupted() {
                     self.engine.run_microtasks();
@@ -1030,6 +1027,12 @@ impl Runtime {
             return false;
         }
         let state = self.engine.ctx().op_state();
+        if state
+            .get::<process::NextTicks>()
+            .is_some_and(|ticks| !ticks.0.is_empty())
+        {
+            return false;
+        }
         let callbacks_queued = state
             .get::<CallbackQueue>()
             .is_some_and(|q| !q.queue.is_empty());
@@ -1219,7 +1222,7 @@ impl Runtime {
         }
         if !self.engine.is_interrupted() {
             self.engine.run_microtasks();
-            self.report_unhandled_rejections();
+            self.rejection_checkpoint();
         }
     }
 
@@ -1282,11 +1285,10 @@ impl Runtime {
     }
 
     fn rejection_checkpoint(&mut self) {
-        // Node runs nextTick before destroy immediates. Drain CLI ticks first so a
-        // callback that enables hooks cannot observe a later resource's before hook
-        // after destroy has already disabled those hooks.
-        if self.rejections == Rejections::Throw {
-            self.drain_cli_ticks();
+        // Node runs nextTick before destroy immediates. Both rejection policies use
+        // the priority queue, so drain it before delivering lifecycle destruction.
+        if self.rejections != Rejections::Fatal {
+            self.drain_ticks();
             if self.rejections == Rejections::Fatal {
                 return;
             }
@@ -1309,7 +1311,10 @@ impl Runtime {
         }
 
         match self.rejections {
-            Rejections::Report => return self.report_unhandled_rejections(),
+            Rejections::Report => {
+                self.drain_ticks();
+                return self.report_unhandled_rejections();
+            }
             Rejections::Fatal => return,
             Rejections::Throw => {}
         }
@@ -1318,7 +1323,7 @@ impl Runtime {
             if self.check_fatal_callback() {
                 return;
             }
-            self.drain_cli_ticks();
+            self.drain_ticks();
             if self.rejections == Rejections::Fatal {
                 return;
             }
@@ -1360,15 +1365,18 @@ impl Runtime {
 
     /// A tick can still attach a catch before this turn's rejection is fatal.
     /// Drain the queue without re-entering rejection reporting after every tick.
-    fn drain_cli_ticks(&mut self) {
+    fn drain_ticks(&mut self) {
         loop {
             let mut ran = false;
             while let Some((cb, args, scope)) = self
                 .engine
                 .ctx()
-                .host_mut::<process::CliNextTicks>()
+                .host_mut::<process::NextTicks>()
                 .and_then(|ticks| ticks.0.pop_front())
             {
+                if self.engine.is_interrupted() {
+                    return;
+                }
                 ran = true;
                 if let Err(e) = scope.run(self.engine.ctx(), |ctx| {
                     let result = ctx.invoke(cb.clone(), Value::Undefined, &args);

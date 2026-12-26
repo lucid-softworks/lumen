@@ -72,6 +72,47 @@ pub fn wasm_module_names(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), Str
     Ok((imports, exports))
 }
 
+const WASM_OPS: &[lumen_host::OpDecl] = ops![
+    "validate" (1) => wasm_ops::op_validate,
+    "compile" (1) => wasm_ops::op_compile,
+    "moduleExports" (1) => wasm_ops::op_module_exports,
+    "moduleImports" (1) => wasm_ops::op_module_imports,
+    "allocMemory" (2) => wasm_ops::op_alloc_memory,
+    "allocTable" (2) => wasm_ops::op_alloc_table,
+    "allocGlobal" (3) => wasm_ops::op_alloc_global,
+    "instantiate" (2) => wasm_ops::op_instantiate,
+    "call" (2) => wasm_ops::op_call,
+    "memBytes" (1) => wasm_ops::op_mem_bytes,
+    "memWrite" (3) => wasm_ops::op_mem_write,
+    "memGrow" (2) => wasm_ops::op_mem_grow,
+    "tableGet" (2) => wasm_ops::op_table_get,
+    "tableSet" (3) => wasm_ops::op_table_set,
+    "tableSize" (1) => wasm_ops::op_table_size,
+    "globalGet" (1) => wasm_ops::op_global_get,
+    "globalSet" (2) => wasm_ops::op_global_set,
+];
+
+/// Install the native WebAssembly store and its JS API without the web bootstrap.
+/// Use once per engine, instead of the full web extension which already includes it.
+/// The embedder drives promise reactions with `Engine::run_microtasks`.
+///
+/// ```
+/// let mut engine = lumen_host::Engine::new();
+/// lumen_host::install(&mut engine, &[lumen_web::wasm_extension()]);
+/// ```
+pub fn wasm_extension() -> Extension {
+    Extension {
+        namespaces: &[("__wasm", WASM_OPS)],
+        state_init: Some(|state| state.put(wasm_ops::WasmStore::default())),
+        js_init: Some(concat!(
+            "(() => { 'use strict'; const __wasm = globalThis.__wasm; delete globalThis.__wasm;\n",
+            include_str!("js/wasm.js"),
+            "\n})();"
+        )),
+        ..Extension::new("wasm")
+    }
+}
+
 pub fn extension() -> Extension {
     Extension {
         name: "web",
@@ -147,28 +188,7 @@ pub fn extension() -> Extension {
                     "gunzip" (1) => op_gunzip,
                 ],
             ),
-            (
-                "__wasm",
-                ops![
-                    "validate" (1) => wasm_ops::op_validate,
-                    "compile" (1) => wasm_ops::op_compile,
-                    "moduleExports" (1) => wasm_ops::op_module_exports,
-                    "moduleImports" (1) => wasm_ops::op_module_imports,
-                    "allocMemory" (2) => wasm_ops::op_alloc_memory,
-                    "allocTable" (2) => wasm_ops::op_alloc_table,
-                    "allocGlobal" (3) => wasm_ops::op_alloc_global,
-                    "instantiate" (2) => wasm_ops::op_instantiate,
-                    "call" (2) => wasm_ops::op_call,
-                    "memBytes" (1) => wasm_ops::op_mem_bytes,
-                    "memWrite" (3) => wasm_ops::op_mem_write,
-                    "memGrow" (2) => wasm_ops::op_mem_grow,
-                    "tableGet" (2) => wasm_ops::op_table_get,
-                    "tableSet" (3) => wasm_ops::op_table_set,
-                    "tableSize" (1) => wasm_ops::op_table_size,
-                    "globalGet" (1) => wasm_ops::op_global_get,
-                    "globalSet" (2) => wasm_ops::op_global_set,
-                ],
-            ),
+            ("__wasm", WASM_OPS),
         ],
         state_init: Some(|state: &mut OpState| {
             state.put(WebState::default());
@@ -444,8 +464,8 @@ fn op_gunzip(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
 
 // ---- fetch ----
 
-/// `(method, url, headerPairs, bodyOrUndefined, resolve, reject)`: one HTTP request on the
-/// threadpool, settled through the TaskRegistry like every async op.
+/// `(method, url, headerPairs, bodyOrUndefined, resolve, reject, address, proxy, bypass, redirect)`:
+/// run the HTTP exchange on the threadpool and settle it through the TaskRegistry.
 fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let method = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
@@ -467,6 +487,16 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
                 .map_err(|_| ctx.make_error("TypeError", "Invalid connection address"))?,
         ),
         _ => None,
+    };
+    let redirect = match args.get(9) {
+        Some(Value::Str(mode)) => match mode.as_str() {
+            "follow" => http::RedirectMode::Follow,
+            "manual" => http::RedirectMode::Manual,
+            "error" => http::RedirectMode::Error,
+            _ => return Err(ctx.make_error("TypeError", "invalid request redirect mode")),
+        },
+        None | Some(Value::Undefined) => http::RedirectMode::Follow,
+        _ => return Err(ctx.make_error("TypeError", "invalid request redirect mode")),
     };
     let body = match args.get(3) {
         None | Some(Value::Undefined) | Some(Value::Null) => None,
@@ -495,6 +525,7 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
             body.as_deref(),
             address,
             proxy,
+            redirect,
         ))
     });
     Ok(Value::Undefined)
@@ -580,6 +611,12 @@ fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     let response = match result {
         Ok(r) => r,
         Err(http::FetchError::Other(message)) => return Err(ctx.make_error("TypeError", message)),
+        Err(http::FetchError::UnexpectedRedirect) => {
+            let cause = ctx.make_error("Error", "unexpected redirect");
+            let error = ctx.make_error("TypeError", "fetch failed");
+            let _ = ctx.set_member(&error, "cause", cause);
+            return Err(error);
+        }
         Err(http::FetchError::Refused(message)) => {
             let cause = ctx.make_error("Error", message);
             let _ = ctx.set_member(&cause, "code", Value::str("ECONNREFUSED"));
@@ -593,6 +630,7 @@ fn decode_http(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     let _ = ctx.set_member(&obj, "status", Value::Num(response.status as f64));
     let _ = ctx.set_member(&obj, "statusText", Value::from_string(response.status_text));
     let _ = ctx.set_member(&obj, "url", Value::from_string(response.url));
+    let _ = ctx.set_member(&obj, "redirected", Value::Bool(response.redirected));
     let pairs: Vec<Value> = response
         .headers
         .into_iter()

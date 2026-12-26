@@ -9681,6 +9681,11 @@ fn tagged_templates() {
     assert_eq!(run("typeof String.raw"), "function");
     assert_eq!(run("String.raw`a\\nb`"), "a\\nb");
     assert_eq!(run("String.raw`${1}+${2}`"), "1+2");
+    // `raw` is converted to an object, so a string gives its characters.
+    assert_eq!(run("String.raw({ raw: 'text' }, 1, 2)"), "t1e2xt");
+    assert_eq!(run("String.raw({ raw: 5 }, 1)"), "");
+    assert_eq!(throws("String.raw({ raw: null })"), "TypeError");
+    assert_eq!(throws("String.raw({})"), "TypeError");
 }
 #[test]
 fn bigint_prop_names() {
@@ -9737,6 +9742,24 @@ fn split_limit_and_radix() {
     assert_eq!(run("'abc'.split('',2).join('|')"), "a|b");
     assert_eq!(run("'abc'.split(/(?:)/).length"), "3");
     assert_eq!(run("'a,b,c'.split(',').length"), "3");
+    // The limit is ToUint32, also for numbers that don't fit in 64 bits.
+    for separator in ["','", "/,/"] {
+        for (limit, length) in [
+            ("Number.MAX_VALUE", "0"),
+            ("2 ** 63", "0"),
+            ("2 ** 84", "0"),
+            ("-(2 ** 64)", "0"),
+            ("2 ** 63 + 2 ** 11", "3"),
+            ("2 ** 32 + 2", "2"),
+            ("-1", "3"),
+        ] {
+            assert_eq!(
+                run(&format!("'a,b,c'.split({separator}, {limit}).length")),
+                length,
+                "{separator} {limit}"
+            );
+        }
+    }
     assert_eq!(run("(255).toString(16)"), "ff");
     assert_eq!(run("(3.5).toString(2)"), "11.1");
     assert_eq!(run("(0.5).toString(2)"), "0.1");
@@ -13539,6 +13562,21 @@ fn object_freeze_seal_integrity() {
 }
 
 #[test]
+fn array_includes_truncates_from_index() {
+    // A fraction between -1 and 0 is 0, for arrays and array-likes.
+    assert_eq!(run("[1, 2, 3].includes(1, -0.5)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(1, '-0.9')"), "true");
+    assert_eq!(
+        run("Array.prototype.includes.call({ length: 2, 0: 'a' }, 'a', -0.5)"),
+        "true"
+    );
+    // Other negative fractions still count from the end.
+    assert_eq!(run("[1, 2, 3].includes(3, -1.9)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(2, -1.9)"), "false");
+    assert_eq!(run("[1, 2, 3].includes(1, 0.9)"), "true");
+}
+
+#[test]
 fn object_define_properties_spec() {
     // create/defineProperties handle symbol-keyed descriptors and ToObject(Properties).
     assert_eq!(
@@ -13548,6 +13586,16 @@ fn object_define_properties_spec() {
     // A null Properties argument throws (ToObject(null)).
     assert_eq!(throws("Object.create({}, null)"), "TypeError");
     assert_eq!(throws("Object.defineProperties({}, null)"), "TypeError");
+    // The elements of a typed array are entries too, and a number isn't a descriptor.
+    assert_eq!(throws("Object.create({}, new Uint8Array(1))"), "TypeError");
+    assert_eq!(
+        throws("Object.defineProperties({}, new BigInt64Array(1))"),
+        "TypeError"
+    );
+    assert_eq!(
+        run("var p = new Uint8Array(0); p.x = {value: 3}; Object.create({}, p).x"),
+        "3"
+    );
     // Only enumerable descriptor entries are applied.
     assert_eq!(
         run("Object.defineProperties({}, Object.defineProperty({}, 'skip', {value:{value:1}, enumerable:false})).hasOwnProperty('skip')"),
