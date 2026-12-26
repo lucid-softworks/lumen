@@ -3,44 +3,46 @@
 use lumen::{bytecode::Tier, Completion, Engine};
 
 #[test]
-fn number_format_delays_digit_conversion_until_after_rounding_options() {
+fn intl_delays_digit_conversion_until_after_rounding_options() {
     let source = r#"
-        const sentinel = new Error("read");
-        for (const digits of [
-            { roundingIncrement: 5, maximumSignificantDigits: 2 },
-            { roundingIncrement: 5, minimumFractionDigits: 0, maximumFractionDigits: 2 },
-            { minimumFractionDigits: 5, maximumFractionDigits: 2 },
-            { minimumSignificantDigits: 5, maximumSignificantDigits: 2 },
-            { maximumFractionDigits: 101 },
-            { maximumSignificantDigits: 22 },
-        ]) {
-            let caught;
-            try {
-                new Intl.NumberFormat("en", { ...digits, get trailingZeroDisplay() { throw sentinel; } });
-            } catch (e) { caught = e; }
-            if (caught !== sentinel) throw Error("wrong error priority");
-        }
-        const log = [];
-        const digit = name => ({ valueOf() { log.push(name); return 2; } });
-        new Intl.NumberFormat("en", {
-            get minimumFractionDigits() { log.push("read"); return digit("fraction"); },
-            maximumSignificantDigits: digit("significant"),
-            roundingPriority: "morePrecision",
-            get trailingZeroDisplay() { log.push("trailing"); return "auto"; }
-        });
-        if (log.join() !== "read,trailing,significant,fraction") throw Error(log.join());
-        new Intl.NumberFormat("en", {
-            maximumSignificantDigits: 3,
-            minimumFractionDigits: { valueOf() { throw Error("unused fraction"); } }
-        });
-        for (const options of [
-            { minimumIntegerDigits: 0, get minimumFractionDigits() { throw sentinel; } },
-            { maximumFractionDigits: 100.5 },
-            { maximumSignificantDigits: 22 },
-        ]) {
-            let caught;
-            try { new Intl.NumberFormat("en", options); } catch (e) { caught = e; }
-            if (!(caught instanceof RangeError)) throw Error("missing range check");
+        for (const Constructor of [Intl.NumberFormat, Intl.PluralRules]) {
+            const sentinel = new Error("read");
+            for (const digits of [
+                { roundingIncrement: 5, maximumSignificantDigits: 2 },
+                { roundingIncrement: 5, minimumFractionDigits: 0, maximumFractionDigits: 2 },
+                { minimumFractionDigits: 5, maximumFractionDigits: 2 },
+                { minimumSignificantDigits: 5, maximumSignificantDigits: 2 },
+                { maximumFractionDigits: 101 },
+                { maximumSignificantDigits: 22 },
+            ]) {
+                let caught;
+                try {
+                    new Constructor("en", { ...digits, get trailingZeroDisplay() { throw sentinel; } });
+                } catch (e) { caught = e; }
+                if (caught !== sentinel) throw Error("wrong error priority");
+            }
+            const log = [];
+            const digit = name => ({ valueOf() { log.push(name); return 2; } });
+            new Constructor("en", {
+                get minimumFractionDigits() { log.push("read"); return digit("fraction"); },
+                maximumSignificantDigits: digit("significant"),
+                roundingPriority: "morePrecision",
+                get trailingZeroDisplay() { log.push("trailing"); return "auto"; }
+            });
+            if (log.join() !== "read,trailing,significant,fraction") throw Error(log.join());
+            new Constructor("en", {
+                maximumSignificantDigits: 3,
+                minimumFractionDigits: { valueOf() { throw Error("unused fraction"); } }
+            });
+            for (const options of [
+                { minimumIntegerDigits: 0, get minimumFractionDigits() { throw sentinel; } },
+                { maximumFractionDigits: 100.5 },
+                { maximumSignificantDigits: 22 },
+            ]) {
+                let caught;
+                try { new Constructor("en", options); } catch (e) { caught = e; }
+                if (!(caught instanceof RangeError)) throw Error("missing range check");
+            }
         }
         "passed"
     "#;
