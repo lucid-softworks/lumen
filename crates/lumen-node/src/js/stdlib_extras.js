@@ -87,9 +87,17 @@
         // Length and enumerable keys are independent for sparse arrays.
         this._byte(TAG.ARRAY_PROPERTIES);
         this.writeUint32(value.length);
-        const keys = Object.keys(value);
-        this.writeUint32(keys.length);
-        for (const key of keys) { this._writeString(key); this.writeValue(value[key]); }
+        // A getter can delete a later key. Fill in the count after visiting the values.
+        const countOffset = this._bytes.length;
+        this.writeUint32(0);
+        let count = 0;
+        for (const key of Object.keys(value)) {
+          if (!Object.hasOwn(value, key)) continue;
+          this._writeString(key);
+          this.writeValue(value[key]);
+          count++;
+        }
+        for (let i = 0; i < 4; i++) this._bytes[countOffset + i] = (count >>> (8 * i)) & 0xff;
         return;
       }
       for (const type of [Number, Boolean, String, BigInt]) {

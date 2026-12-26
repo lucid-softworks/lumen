@@ -15,6 +15,14 @@ fn clone_identity_and_v8_properties() {
         const copy = round(arr);
         if (copy.tag !== "x" || copy.self !== copy || copy.length !== 4 || 2 in copy)
             throw Error("array properties");
+        const changing = [0, 1, undefined];
+        Object.defineProperty(changing, 0, {
+            get() { delete changing[1]; return 42; },
+        });
+        const [changed, tail] = round([changing, "tail"]);
+        if (changed.length !== 3 || changed[0] !== 42 || Object.hasOwn(changed, 1) ||
+            !Object.hasOwn(changed, 2) || changed[2] !== undefined || tail !== "tail")
+            throw Error("deleted array key");
         for (const item of [new Proxy({}, {}), new WeakMap(), new WeakSet()]) {
             let name;
             try { structuredClone(item); } catch (e) { name = e.name; }
