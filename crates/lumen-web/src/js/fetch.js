@@ -52,7 +52,9 @@ function headerIterator(map, kind) {
     __proto__: headerIteratorPrototype,
     next() {
       let names = sortedHeaderNames.get(map);
-      if (!names) {
+      // Size catches additions. Deletion invalidates explicitly because
+      // delete followed by append can restore the old size with new names.
+      if (!names || names.length !== map.size) {
         names = [...map.keys()].sort();
         sortedHeaderNames.set(map, names);
       }
@@ -78,7 +80,6 @@ class Headers {
     const key = normalizeHeaderName(name);
     value = normalizeHeaderValue(value);
     const existing = this._map.get(key);
-    if (!existing) sortedHeaderNames.delete(this._map);
     this._map.set(key, { name: key, value: existing ? `${existing.value}, ${value}` : value });
   }
   delete(name) {
@@ -93,9 +94,7 @@ class Headers {
   }
   set(name, value) {
     const key = normalizeHeaderName(name);
-    value = normalizeHeaderValue(value);
-    if (!this._map.has(key)) sortedHeaderNames.delete(this._map);
-    this._map.set(key, { name: key, value });
+    this._map.set(key, { name: key, value: normalizeHeaderValue(value) });
   }
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
