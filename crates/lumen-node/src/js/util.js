@@ -732,6 +732,7 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
     if (!Object.is(a.valueOf(), b.valueOf())) return false;
   }
   if (tag === "ArrayBuffer" || tag === "SharedArrayBuffer") {
+    if (a.byteLength !== b.byteLength) return false;
     if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
   }
   if (ArrayBuffer.isView(a) && tag !== "DataView") {
