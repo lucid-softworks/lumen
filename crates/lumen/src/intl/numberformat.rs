@@ -750,9 +750,14 @@ pub(super) fn format_magnitude(x: &ExactDec, negative: bool, o: &Gc) -> String {
         } else {
             int_digits.to_string()
         };
+        // FormatNumericToString: "stripIfInteger" drops the fraction of a number that rounded to an
+        // integer.
+        let strip_zeros = get_str(o, "__nf_trailingzero") == "stripIfInteger";
         s = match frac_part {
-            Some(f) => format!("{padded_int}.{f}"),
-            None => padded_int,
+            Some(f) if !(strip_zeros && f.bytes().all(|b| b == b'0')) => {
+                format!("{padded_int}.{f}")
+            }
+            _ => padded_int,
         };
     }
     s
