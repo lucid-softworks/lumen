@@ -1123,17 +1123,17 @@ impl ExactDec {
 
 /// `exact` carries a BigInt or decimal-string input whose digits must not round through f64.
 fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> String {
-    assemble_with_unit_pattern(i, o, x, exact).0
+    assemble_with_affixes(i, o, x, exact).0
 }
 
 // Keep the selected pattern with the rendered number. Re-selecting it from the raw input
 // in formatToParts can pick a different plural after compact scaling or rounding.
-fn assemble_with_unit_pattern(
+fn assemble_with_affixes(
     i: &mut Interp,
     o: &Gc,
     x: f64,
     exact: Option<ExactDec>,
-) -> (String, Option<&'static str>) {
+) -> (String, Option<&'static str>, Option<&'static str>) {
     let style = get_str(o, "__nf_style");
     // Scaling and rounding work on the decimal digits. `value` follows along for the sign and the
     // plural category: a BigInt past the f64 range is infinite there but still has finite digits.
@@ -1322,7 +1322,7 @@ fn assemble_with_unit_pattern(
     } else {
         None
     };
-    let mut num = match frac_part {
+    let mut num = match &frac_part {
         Some(f) => format!("{grouped}{dec_sep}{f}"),
         None => grouped,
     };
@@ -1421,6 +1421,21 @@ fn assemble_with_unit_pattern(
         "currency" => {
             let code = get_str(o, "__nf_currency");
             let disp = get_str(o, "__nf_currencydisplay");
+            if disp == "name" {
+                // Count visible fraction digits after rounding, including trailing zeros.
+                let one = finite
+                    && exponent.unwrap_or(0) == 0
+                    && compact.map_or(0, |(_, scale)| scale) == 0
+                    && crate::intl::data::plural_cardinal(
+                        lang,
+                        int_part.parse().unwrap_or(u64::MAX),
+                        frac_part.is_some(),
+                        0,
+                    ) == "one";
+                if let Some(name) = currency_name(lang, &code, one) {
+                    return (format!("{sign}{num} {name}"), None, Some(name));
+                }
+            }
             let sym = currency_symbol_loc(lang, region, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
             // Scaled compact amounts use the language's compact currency placement.
@@ -1488,7 +1503,25 @@ fn assemble_with_unit_pattern(
         }
     }
     let _ = i;
-    (num, unit_pattern)
+    (num, unit_pattern, None)
+}
+
+fn currency_name(lang: &str, code: &str, one: bool) -> Option<&'static str> {
+    let (singular, plural) = match (lang, code) {
+        ("en", "USD") => ("US dollar", "US dollars"),
+        ("en" | "fr", "EUR") => ("euro", "euros"),
+        ("en", "JPY") => ("Japanese yen", "Japanese yen"),
+        ("en", "KWD") => ("Kuwaiti dinar", "Kuwaiti dinars"),
+        ("en", "GBP") => ("British pound", "British pounds"),
+        ("en", "CNY") => ("Chinese yuan", "Chinese yuan"),
+        ("en", "CAD") => ("Canadian dollar", "Canadian dollars"),
+        ("en", "AUD") => ("Australian dollar", "Australian dollars"),
+        ("de", "USD") => ("US-Dollar", "US-Dollar"),
+        ("de", "EUR") => ("Euro", "Euro"),
+        ("fr", "USD") => ("dollar des États-Unis", "dollars des États-Unis"),
+        _ => return None,
+    };
+    Some(if one { singular } else { plural })
 }
 
 fn currency_symbol_loc(lang: &str, region: &str, code: &str, display: &str) -> String {
@@ -1716,13 +1749,19 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let o = instance(i, this)?;
     let IntlNumber { value: n, exact } = to_intl_number(i, x)?;
     let finite = n.is_finite() || exact.is_some();
-    let (whole, unit_pattern) = assemble_with_unit_pattern(i, &o, n, exact);
+    let (whole, unit_pattern, currency_name) = assemble_with_affixes(i, &o, n, exact);
     let nu = get_str(&o, "__nf_nu");
     let style = get_str(&o, "__nf_style");
     let locale = get_str(&o, "__nf_locale");
     let lang = locale.split('-').next().unwrap_or("en");
     let region = symbol_region(&locale);
-    let parts = if style == "currency"
+    let parts = if let Some(name) = currency_name {
+        let number = &whole[..whole.len() - name.len() - 1];
+        let mut parts = decompose_parts(number, "compact", &o);
+        parts.push(("literal", " ".to_string()));
+        parts.push(("currency", name.to_string()));
+        parts
+    } else if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
         && !whole.starts_with('(')
