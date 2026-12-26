@@ -14,8 +14,8 @@
     unref() { this._referenced = false; setRef(timerId(this), false); return this; }
     hasRef() { return this._referenced !== false; }
     [Symbol.toPrimitive]() { return timerId(this); }
-    close() { gClearTimeout(timerId(this)); return this; }
-    [Symbol.dispose]() { gClearTimeout(timerId(this)); }
+    close() { clearTimer(timerId(this)); return this; }
+    [Symbol.dispose]() { clearTimer(timerId(this)); }
   }
   class Immediate {
     ref() { setImmediateRef(this, true); return this; }
@@ -73,8 +73,6 @@
   };
   globalThis.clearTimeout = clearTimer;
   globalThis.clearInterval = clearTimer;
-  Timeout.prototype.close = function () { clearTimer(this); return this; };
-  Timeout.prototype[Symbol.dispose] = function () { clearTimer(this); };
   Immediate.prototype[Symbol.dispose] = function () { globalThis.clearImmediate(this); };
   setHooks(bindTimer, initializeTimer);
 

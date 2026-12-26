@@ -218,6 +218,24 @@ assert.equal(
     `numeric clearInterval cancellation: actual fired=${numericFired}, expected=false`,
 );
 
+for (const method of ['close', Symbol.dispose]) {
+    const fired = [];
+    const timer = setTimeout(() => fired.push('cancelled'), 1);
+    const other = setTimeout(() => fired.push('other'), 1);
+    const events = watch(timer);
+    const otherId = Number(other);
+    timer[Symbol.toPrimitive] = () => otherId;
+    timer[method]();
+    timer[method]();
+    await drainCallbacks();
+    assert.deepEqual(fired, ['other']);
+    lifecycleChecks.push({
+        label: `Timeout ${String(method)} with overridden conversion`,
+        actual: events,
+        expected: ['destroy'],
+    });
+}
+
 // Keep this case last: Node can stall subsequent timers when a Timeout is
 // cancelled in its own init hook. Use an immediate to reach the next checkpoint.
 let cancelledOnInitId;
