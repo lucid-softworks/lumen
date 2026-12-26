@@ -567,6 +567,56 @@
     throw new AssertionError({ message: typeof message === "string" ? message : "Failed", operator: "fail" });
   };
 
+  function enumerableKeys(value, strict) {
+    if (!strict) return Object.keys(value);
+    return Reflect.ownKeys(value).filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
+  }
+
+  function collectionEqual(a, b, isMap, strict, seen) {
+    if (a.size !== b.size) return false;
+    let remaining;
+    for (const key of a.keys()) {
+      // Primitive keys retain the collection's native SameValueZero lookup.
+      if (key === null || typeof key !== "object") {
+        if (!b.has(key) || (isMap && !deepEq(a.get(key), b.get(key), strict, seen))) return false;
+        continue;
+      }
+      // Equal-looking keys can have different values. Match the entire entry
+      // and consume each candidate once, even when the key identity is shared.
+      remaining ??= new Set(b.keys());
+      let matched = false;
+      for (const candidate of remaining) {
+        if (candidate === null || typeof candidate !== "object") continue;
+        if (!deepEq(key, candidate, strict, seen)) continue;
+        if (isMap && !deepEq(a.get(key), b.get(candidate), strict, seen)) continue;
+        remaining.delete(candidate);
+        matched = true;
+        break;
+      }
+      if (!matched) return false;
+    }
+    return true;
+  }
+
+  // Buffers, DataViews and boxed primitives hold their value outside their enumerable keys.
+  const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
+  const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer"]);
+  const BOXED_TAGS = new Set(["Number", "String", "Boolean", "Symbol", "BigInt"]);
+  function sameHiddenValue(a, b) {
+    const tag = tagOf(a), other = tagOf(b);
+    const left = dataViewBytes(a), right = dataViewBytes(b);
+    if (left || right || BYTE_TAGS.has(tag) || BYTE_TAGS.has(other)) {
+      if ((left === undefined) !== (right === undefined)) return false;
+      if (tag !== other || a.byteLength !== b.byteLength) return false;
+      const x = left || new Uint8Array(a), y = right || new Uint8Array(b);
+      // An own `byteLength` can hide a difference in the real lengths.
+      return bytesEqual(x, y);
+    }
+    if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
+    // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+    return (tag === "Object" && other === "Object") || Object.is(boxedValue(a), boxedValue(b));
+  }
+
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
   const { getTime: dateGetTime } = Date.prototype;
@@ -578,28 +628,36 @@
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
     if (a instanceof Date && b instanceof Date) return dateGetTime.call(a) === dateGetTime.call(b);
     if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
-    seen = seen || new Map();
-    if (seen.get(a) === b) return true;
-    seen.set(a, b);
+    // Track only active pairs. A rejected candidate must leave no matches
+    // behind, and a cycle must return to the same pair on both sides.
+    seen ??= { left: new Map(), right: new Map() };
+    if (seen.left.has(a) || seen.right.has(b)) return seen.left.get(a) === b;
+    seen.left.set(a, b);
+    seen.right.set(b, a);
+    const equal = deepObjectEq(a, b, strict, seen);
+    seen.left.delete(a);
+    seen.right.delete(b);
+    return equal;
+  }
+
+  function deepObjectEq(a, b, strict, seen) {
+    if (isNativeError(a) || isNativeError(b)) {
+      if (!sameErrorFields(a, b, (x, y) => deepEq(x, y, strict, seen))) return false;
+    }
+    if (!sameHiddenValue(a, b)) return false;
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     }
-    if (a instanceof Map && b instanceof Map) {
-      if (a.size !== b.size) return false;
-      for (const [k, v] of a) { if (!b.has(k) || !deepEq(v, b.get(k), strict, seen)) return false; }
-    }
-    if (a instanceof Set && b instanceof Set) {
-      if (a.size !== b.size) return false;
-      for (const v of a) { if (!b.has(v)) return false; }
-    }
+    if (a instanceof Map && b instanceof Map && !collectionEqual(a, b, true, strict, seen)) return false;
+    if (a instanceof Set && b instanceof Set && !collectionEqual(a, b, false, strict, seen)) return false;
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView)) {
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
     }
-    const ka = Object.keys(a), kb = Object.keys(b);
+    const ka = enumerableKeys(a, strict), kb = enumerableKeys(b, strict);
     if (ka.length !== kb.length) return false;
     for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!Object.prototype.propertyIsEnumerable.call(b, k)) return false;
       if (!deepEq(a[k], b[k], strict, seen)) return false;
     }
     return true;

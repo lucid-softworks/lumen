@@ -156,6 +156,24 @@ mod tests {
     }
 
     #[test]
+    fn custom_sections_are_bounded_and_do_not_affect_section_order() {
+        let (header, sections) = ADD.split_at(8);
+        let custom: &[u8] = &[0, 3, 1, b'x', 0xff];
+        let bytes = [header, custom, sections, custom, &[0, 1, 0]].concat();
+        let module = decode(&bytes).unwrap();
+        assert_eq!(module.exports[0].name, "add");
+
+        for invalid in [
+            &[0, 0][..],      // missing name
+            &[0, 1, 1],       // name extends into the next section
+            &[0, 2, 1, 0xff], // invalid UTF-8
+        ] {
+            assert!(!validate(&[header, invalid, sections].concat()));
+        }
+        assert!(!validate(&[header, &[0, 3, 1, b'x']].concat()));
+    }
+
+    #[test]
     fn validate_accepts_and_rejects() {
         assert!(validate(ADD));
         assert!(!validate(b"not wasm"));

@@ -44,8 +44,8 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let requested = canonicalize_locale_list(i, &arg(a, 0))?;
     let options = coerce_options(i, &arg(a, 1))?;
     read_locale_matcher(i, &options)?;
-    let numbering = get_option(i, &options, "numberingSystem", &[], None)?;
-    if let Some(nsid) = &numbering {
+    let nu_option = get_option(i, &options, "numberingSystem", &[], None)?;
+    if let Some(nsid) = &nu_option {
         if !valid_type(nsid) {
             return Err(i.make_error("RangeError", format!("invalid numberingSystem: {nsid}")));
         }
@@ -60,7 +60,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     .unwrap();
 
     let (resolved_locale, numbering) =
-        super::service::resolve_locale_nu(&requested, numbering.as_deref());
+        super::service::resolve_locale_nu(&requested, nu_option.as_deref());
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.DurationFormat")? {
         obj.borrow_mut().proto = Some(proto);
@@ -69,6 +69,11 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     set_builtin(&obj, "__df_locale", Value::from_string(resolved_locale));
     set_builtin(&obj, "__df_style", Value::from_string(base_style.clone()));
     set_builtin(&obj, "__df_nu", Value::from_string(numbering));
+    set_builtin(
+        &obj,
+        "__df_nu_option",
+        nu_option.map_or(Value::Undefined, Value::from_string),
+    );
 
     // GetDurationUnitOptions for each unit, threading `prev_style`.
     let mut prev_style: Option<String> = None;
@@ -407,7 +412,8 @@ fn partition(
     let vals = read_duration(i, dur)?;
     let locale = get_str(&o, "__df_locale");
     let base_style = get_str(&o, "__df_style");
-    let numbering = get_str(&o, "__df_nu");
+    // The user's option, not the resolved system: a default must not look like a request.
+    let nu_option = o.borrow().props.get("__df_nu_option").map(|p| p.value());
     let frac_digits = match o.borrow().props.get("__df_frac").map(|p| p.value()) {
         Some(Value::Num(n)) => Some(n as u32),
         _ => None,
@@ -476,7 +482,7 @@ fn partition(
             set_data(
                 &nf_opts,
                 "numberingSystem",
-                Value::from_string(numbering.clone()),
+                nu_option.clone().unwrap_or(Value::Undefined),
             );
             if sign_never {
                 set_data(&nf_opts, "signDisplay", Value::str("never"));

@@ -32,8 +32,8 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let options = coerce_options(i, &arg(a, 1))?;
     read_locale_matcher(i, &options)?;
     // Read order: numberingSystem, style, numeric.
-    let numbering = get_option(i, &options, "numberingSystem", &[], None)?;
-    if let Some(ns) = &numbering {
+    let nu_option = get_option(i, &options, "numberingSystem", &[], None)?;
+    if let Some(ns) = &nu_option {
         if !ns
             .split('-')
             .all(|p| p.len() >= 3 && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -51,7 +51,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     .unwrap();
     let numeric = get_option(i, &options, "numeric", &["always", "auto"], Some("always"))?.unwrap();
     let (resolved_locale, numbering) =
-        super::service::resolve_locale_nu(&requested, numbering.as_deref());
+        super::service::resolve_locale_nu(&requested, nu_option.as_deref());
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.RelativeTimeFormat")? {
@@ -62,6 +62,11 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     set_builtin(&obj, "__rtf_numeric", Value::from_string(numeric));
     set_builtin(&obj, "__rtf_style", Value::from_string(style));
     set_builtin(&obj, "__rtf_nu", Value::from_string(numbering));
+    set_builtin(
+        &obj,
+        "__rtf_nu_option",
+        nu_option.map_or(Value::Undefined, Value::from_string),
+    );
     Ok(Value::Obj(obj))
 }
 
@@ -228,12 +233,14 @@ fn format(
 
     // Format the number through NumberFormat so grouping and the numbering system apply. Polish uses
     // minimumGroupingDigits=2 ("min2" grouping): 1000 stays "1000", 123456 groups as "123 456".
-    let numbering = match o.borrow().props.get("__rtf_nu").map(|p| p.value()) {
-        Some(Value::Str(s)) => s.to_string(),
-        _ => "latn".to_string(),
-    };
+    // The user's option, not the resolved system: a default must not look like a request.
+    let nu_option = o.borrow().props.get("__rtf_nu_option").map(|p| p.value());
     let nf_opts = i.new_object();
-    set_data(&nf_opts, "numberingSystem", Value::from_string(numbering));
+    set_data(
+        &nf_opts,
+        "numberingSystem",
+        nu_option.unwrap_or(Value::Undefined),
+    );
     if lang == "pl" {
         set_data(&nf_opts, "useGrouping", Value::str("min2"));
     }
