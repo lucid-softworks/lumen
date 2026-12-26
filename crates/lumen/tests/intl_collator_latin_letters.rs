@@ -27,6 +27,24 @@ fn collator_orders_non_decomposing_latin_letters_like_node() {
         // Languages that move some of the letters.
         expect(sort("sv", "zöäæåøa"), "azåäæöø");
         expect(levels("sv", "ü", "y"), "0,1,0,1");
+        // CLDR's Swedish thorn is a th expansion with a distinct tertiary weight on the t.
+        for (const usage of ["sort", "search"]) {
+          for (const locale of ["sv", "sv-SE", "sv-FI"]) {
+            expect(levels(locale, "þ", "th", usage), "0,0,0,1");
+            expect(levels(locale, "Þ", "TH", usage), "0,0,0,1");
+            expect(levels(locale, "aþr", "aths", usage), "-1,-1,-1,-1");
+            expect(levels(locale, "éþ", "e\u0301th", usage), "0,0,0,1");
+            const words = ["þ", "TH", "tH", "Þ", "th", "Th"];
+            for (const [caseFirst, result] of [["lower", "th,tH,þ,Th,TH,Þ"], ["upper", "TH,Th,Þ,tH,th,þ"]]) {
+              expect([...words].sort(new Intl.Collator(locale, {usage, caseFirst}).compare).join(), result);
+            }
+          }
+        }
+        for (const locale of ["sv-u-co-eor", "sv-u-co-emoji"]) {
+          expect(levels(locale, "þ", "th", "sort"), "1,1,1,1");
+          expect(levels(locale, "þ", "th", "search"), "0,0,0,1");
+        }
+        expect(levels("en", "þ", "th"), "1,1,1,1");
         expect(sort("es", "oñn"), "nño");
         expect(sort("pl", "złlmżźŀ"), "lŀłmzźż");
         expect(levels("pl", "ł", "l", "search"), "0,1,0,1");
