@@ -14049,6 +14049,26 @@ fn typedarray_identity_and_names() {
 }
 
 #[test]
+fn built_in_iterator_state_is_not_reachable_from_js() {
+    let source = r#"
+        [
+            () => [1, 2, 3].values(),
+            () => new Uint8Array(3).values(),
+            () => new Map([[1, 2], [3, 4], [5, 6]]).entries(),
+            () => new Set([1, 2, 3]).values(),
+            () => 'abc'[Symbol.iterator](),
+            () => 'aaa'.matchAll(/a/g),
+        ].map((make) => {
+            const frozen = Object.freeze(make());
+            let steps = 0;
+            for (const value of frozen) if (++steps > 3) break;
+            return Reflect.ownKeys(make()).length + ':' + steps + ':' + frozen.next().done;
+        }).join()
+    "#;
+    assert_eq!(run(source), ["0:3:true"; 6].join(","));
+}
+
+#[test]
 fn array_iterator_exhaustion_and_ta_bounds() {
     // An exhausted iterator stays done even if the array grows afterwards.
     assert_eq!(
