@@ -43,6 +43,16 @@ class IncomingMessage extends Readable {
     this.socket = socket || { remoteAddress: undefined, remotePort: undefined, encrypted: false };
     this.connection = this.socket;
   }
+  get headersDistinct() {
+    if (this._distinct !== undefined) return this._distinct;
+    const result = Object.create(null);
+    for (let i = 0; i < this.rawHeaders.length; i += 2) {
+      const name = this.rawHeaders[i].toLowerCase();
+      (result[name] ??= []).push(this.rawHeaders[i + 1]);
+    }
+    return this._distinct = result;
+  }
+  set headersDistinct(value) { this._distinct = value; }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
   destroy(err) { this.aborted = true; return super.destroy(err); }
 }
@@ -58,6 +68,40 @@ function addIncomingHeader(headers, name, value) {
   if (name === "set-cookie") (headers[name] ??= []).push(value);
   else if (!Object.hasOwn(headers, name)) headers[name] = value;
   else if (!SINGLE_HEADERS.has(name)) headers[name] += (name === "cookie" ? "; " : ", ") + value;
+}
+
+function checkHeadersMutable(message) {
+  if (message.headersSent) {
+    const err = new Error("Cannot set headers after they are sent to the client");
+    err.code = "ERR_HTTP_HEADERS_SENT";
+    throw err;
+  }
+}
+
+function setHeaders(message, fields) {
+  checkHeadersMutable(message);
+  if (!(fields instanceof Map || fields instanceof Headers)) {
+    const err = new TypeError("headers must be a Map or Headers");
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+  const cookies = [];
+  for (const [name, value] of fields) {
+    if (fields instanceof Headers && name === "set-cookie") cookies.push(value);
+    else message.setHeader(name, value);
+  }
+  if (cookies.length) message.setHeader("set-cookie", cookies);
+  return message;
+}
+
+function appendHeader(message, name, value) {
+  checkHeadersMutable(message);
+  validateHeaderName(name);
+  const existing = message._headers.get(name.toLowerCase());
+  if (!existing) return message.setHeader(name, value);
+  validateHeaderValue(name, value);
+  existing.value = [].concat(existing.value, value);
+  return message;
 }
 
 class ServerResponse extends Writable {
@@ -97,15 +141,8 @@ class ServerResponse extends Writable {
   }
   hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
   removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
-  appendHeader(name, value) {
-    const key = String(name).toLowerCase();
-    const existing = this._headers.get(key);
-    if (!existing) return this.setHeader(name, value);
-    validateHeaderValue(name, value);
-    const arr = Array.isArray(existing.value) ? existing.value : [existing.value];
-    existing.value = arr.concat(value);
-    return this;
-  }
+  setHeaders(fields) { return setHeaders(this, fields); }
+  appendHeader(name, value) { return appendHeader(this, name, value); }
 
   // Node sends headers implicitly on the first body write / end when writeHead wasn't called.
   // Routing that through writeHead lets on-headers (morgan's response-time, compression, …) fire
@@ -122,14 +159,23 @@ class ServerResponse extends Writable {
     }
     if (headers) {
       if (Array.isArray(headers)) {
-        // The list replaces earlier values, but keeps each set-cookie in it. The last value wins for
-        // other repeats: the response joins them on one line, which would break a Location.
-        let cookieListed = false;
-        for (let i = 0; i < headers.length; i += 2) {
-          const isCookie = String(headers[i]).toLowerCase() === "set-cookie";
-          if (isCookie && cookieListed) this.appendHeader(headers[i], headers[i + 1]);
-          else this.setHeader(headers[i], headers[i + 1]);
-          cookieListed ||= isCookie;
+        if (Array.isArray(headers[0])) {
+          const seen = new Set();
+          for (const [name, value] of headers) {
+            validateHeaderName(name);
+            const key = name.toLowerCase();
+            if (seen.has(key)) this.appendHeader(name, value);
+            else this.setHeader(name, value);
+            seen.add(key);
+          }
+        } else {
+          const seen = new Set();
+          for (let i = 0; i < headers.length; i += 2) {
+            const key = String(headers[i]).toLowerCase();
+            if (seen.has(key)) this.appendHeader(headers[i], headers[i + 1]);
+            else this.setHeader(headers[i], headers[i + 1]);
+            seen.add(key);
+          }
         }
       } else {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
@@ -251,10 +297,14 @@ class Server extends __builtins.get("net").Server {
     const names = [...headers.keys()].sort();
     for (let i = 0; i < names.length; i++) {
       const name = names[i];
-      const { value, cookies } = headers.get(name);
-      req.headers[name] = cookies || value;
-      if (cookies) for (const cookie of cookies) req.rawHeaders.push(name, cookie);
-      else req.rawHeaders.push(name, value);
+      const field = headers.get(name);
+      if (name === "set-cookie") {
+        req.headers[name] = field.values;
+        for (const cookie of field.values) req.rawHeaders.push(name, cookie);
+      } else {
+        req.headers[name] = field.value;
+        req.rawHeaders.push(name, field.value);
+      }
     }
 
     if (info.takeUpgrade && this.listenerCount("upgrade") &&
@@ -400,6 +450,9 @@ class OutgoingMessage extends Writable {
     this.sendDate = true;
     this._headers = new Map();
   }
+  setHeaders(fields) { return setHeaders(this, fields); }
+  appendHeader(name, value) { return appendHeader(this, name, value); }
+
   setHeader(name, value) { validateHeaderName(name); validateHeaderValue(name, value); this._headers.set(String(name).toLowerCase(), { name: String(name), value }); return this; }
   getHeader(name) { const h = this._headers.get(String(name).toLowerCase()); return h ? h.value : undefined; }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
@@ -598,8 +651,8 @@ class ClientRequest extends OutgoingMessage {
         body,
         signal: this._controller.signal,
         redirect: "manual",
+        [Symbol.for("lumen.http.separateCookies")]: true,
         [Symbol.for("lumen.http.connectAddress")]: address,
-        [Symbol.for("lumen.http.headerNames")]: Array.from(this._headers.values(), h => h.name),
       });
     } catch (err) {
       this._clearTimer();

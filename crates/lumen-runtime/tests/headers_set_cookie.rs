@@ -200,11 +200,12 @@ fn requests_send_set_cookie_like_node() {
 }
 
 #[test]
-fn write_head_list_sends_one_value_for_other_repeats() {
+fn set_headers_keeps_each_cookie_and_other_repeated_fields() {
     run(r#"
         import http from "node:http";
         const server = http.createServer((request, response) => {
-          response.writeHead(201, ["Location", "/a", "location", "/b", "Content-Length", "4", "Content-Length", "4"]);
+          response.setHeaders(new Headers([["Set-Cookie", "a=1"], ["set-cookie", "b=2"]]));
+          response.writeHead(201, ["X-Test", "one", "x-test", "two"]);
           response.end("body");
         });
         await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -214,8 +215,10 @@ fn write_head_list_sends_one_value_for_other_repeats() {
             http.get({ host: "127.0.0.1", port: server.address().port },
               (message) => message.resume().on("end", () => resolve(message))).on("error", reject);
           });
-          const { location, "content-length": length } = message.headers;
-          if (location !== "/b" || length !== "4") throw Error(`${location} ${length}`);
+          const cookies = message.headersDistinct["set-cookie"];
+          if (cookies.join("|") !== "a=1|b=2" || message.headers["x-test"] !== "one, two") {
+            throw Error(JSON.stringify(message.headers));
+          }
         } finally {
           server.close();
         }
@@ -248,7 +251,7 @@ fn lumen_serve_sends_each_set_cookie_field() {
             });
             const values = (name) => [...text.matchAll(new RegExp(`^${name}: (.*)\r$`, "gim"))].map((match) => match[1]);
             const got = JSON.stringify([text.split(" ")[1], values("set-cookie"), values("x-t")]);
-            if (got !== JSON.stringify([status, ["a=1", "b=2"], ["1, 2"]])) throw Error(`${path}: ${got}`);
+            if (got !== JSON.stringify([status, ["a=1", "b=2"], status === "200" ? ["1", "2"] : ["1, 2"]])) throw Error(`${path}: ${got}`);
           }
         } finally {
           await server.shutdown();
