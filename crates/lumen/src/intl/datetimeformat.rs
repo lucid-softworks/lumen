@@ -1763,13 +1763,13 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
     }
 
-    // Time-zone name (UTC only; the display form depends on the requested style).
+    // Time-zone name in the requested style.
     if let Some(style) = get("__dtf_tzname") {
         let tz = match o.borrow().props.get("__dtf_tz").map(|p| p.value()) {
             Some(Value::Str(s)) => s.to_string(),
             _ => "UTC".to_string(),
         };
-        let name = tz_display_name(&tz, &style, epoch_sec);
+        let name = tz_display_name(&tz, &style, epoch_sec, &locale_tag);
         if !parts.is_empty() {
             lit(&mut parts, " ");
         }
@@ -1867,12 +1867,44 @@ fn day_period_word(h: u32, width: &str) -> &'static str {
     }
 }
 
+/// CLDR 48 localized GMT (OOOO): pad hours and minutes, keeping historical sub-minute offsets.
+/// The formatter localizes ASCII digits to the selected numbering system when emitting parts.
+fn long_offset_name(locale: &str, offset: i32) -> String {
+    let mut subtags = locale.split('-');
+    let (prefix, minus, sep) = match (subtags.next(), subtags.next()) {
+        (Some("ar"), _) => ("غرينتش", '-', ':'),
+        (Some("ckb"), _) => ("گرینیچ ", '-', ':'),
+        (Some("en"), Some("Dsrt")) => ("𐐘𐐣𐐓 ", '-', ':'),
+        (Some("en"), Some("Shaw")) => ("·𐑜𐑥𐑑", '-', ':'),
+        (Some("fr"), _) => ("UTC", '−', ':'),
+        (Some("si"), _) => ("ග්‍රිමවේ", '-', '.'),
+        (Some("sl"), _) => ("GMT ", '-', '.'),
+        (Some("sv"), _) => ("GMT", '−', ':'),
+        _ => ("GMT", '-', ':'),
+    };
+    let sign = if offset < 0 { minus } else { '+' };
+    let value = offset.unsigned_abs();
+    let (h, m, s) = (value / 3600, value / 60 % 60, value % 60);
+    if s == 0 {
+        format!("{prefix}{sign}{h:02}{sep}{m:02}")
+    } else {
+        format!("{prefix}{sign}{h:02}{sep}{m:02}{sep}{s:02}")
+    }
+}
+
 /// The display name of `tz` under a `timeZoneName` style, for a date at `epoch_sec`.
-fn tz_display_name(tz: &str, style: &str, epoch_sec: i64) -> String {
+fn tz_display_name(tz: &str, style: &str, epoch_sec: i64, locale: &str) -> String {
+    if style == "longOffset" {
+        let offset = if tz.starts_with(['+', '-']) {
+            (tz_offset_ms(tz) / 1000.0) as i32
+        } else {
+            crate::tz::offset_at(tz, epoch_sec).unwrap_or(0)
+        };
+        return long_offset_name(locale, offset);
+    }
     if tz == "UTC" {
         return match style {
             "long" | "longGeneric" => "Coordinated Universal Time",
-            "longOffset" => "GMT",
             _ => "UTC", // short, shortOffset, shortGeneric
         }
         .to_string();
