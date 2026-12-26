@@ -52,6 +52,7 @@ fn does_not_throw_rejects_invalid_expected() {
             const rejected = (expected) => assert.doesNotReject(Promise.reject(thrown), expected).then(() => null, (e) => e);
             invalid(await rejected(new Error()), "an instance of Error");
             invalid(await rejected({ constructor: 1 }), "[Object]");
+            invalid(await rejected({ constructor: { name: "" } }), "[Object]");
 
             // `expected` is only checked once something throws.
             assert.doesNotThrow(() => {}, new Error());

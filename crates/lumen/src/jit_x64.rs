@@ -2756,7 +2756,10 @@ fn emit_code(
                 a.rel32(stub);
                 a.jcc(0x82, unwind);
             }
-            Op::New(argc, _) => {
+            // H_NEW packs the argument count into the upper 16 bits. Larger
+            // instruction indices use H_EXEC below, which reads both operands
+            // from the opcode at the full-width index.
+            Op::New(argc, _) if pc <= u16::MAX as usize => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
             }
             Op::GetElem | Op::GetElemLocal(_) | Op::GetMethodElem => {

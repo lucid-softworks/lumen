@@ -1812,50 +1812,37 @@ fn object_define_properties(
     who: &str,
 ) -> Result<(), Value> {
     let props = Value::Obj(to_object_arg(i, props_arg, who)?);
-    let keys: Vec<String> = if let Some((t, h)) = proxy_pair(i, &props) {
-        let mut ks = Vec::new();
-        for k in proxy_own_keys(i, &t, &h)? {
-            ks.push(ab(i.to_property_key(&k))?);
-        }
-        ks
-    } else {
-        props
-            .as_obj()
-            .unwrap()
-            .borrow()
-            .props
-            .ordered_keys()
-            .iter()
-            .filter(|k| !Interp::is_private_key(k))
-            .map(|k| k.to_string())
-            .collect()
-    };
     // Convert each enumerable own key's descriptor as it is read, so a later getter can't change an
     // earlier one. All of this precedes any define.
     let mut descs: Vec<(String, PartialDesc)> = Vec::new();
-    for key in keys {
-        let enumerable = if let Some((t, h)) = proxy_pair(i, &props) {
+    if let Some((t, h)) = proxy_pair(i, &props) {
+        let mut keys = Vec::new();
+        for k in proxy_own_keys(i, &t, &h)? {
+            keys.push(ab(i.to_property_key(&k))?);
+        }
+        for key in keys {
             let d = proxy_gopd_value(i, &t, &h, &key)?;
-            match &d {
-                Value::Obj(_) => {
-                    let e = ab(i.get_member(&d, "enumerable"))?;
-                    i.to_boolean(&e)
-                }
-                _ => false,
+            if !matches!(d, Value::Obj(_)) {
+                continue;
             }
-        } else {
-            props
-                .as_obj()
-                .unwrap()
-                .borrow()
-                .props
-                .get(&key)
-                .map(|p| p.enumerable())
-                .unwrap_or(false)
-        };
-        if enumerable {
-            let desc_obj = ab(i.get_member(&props, &key))?;
-            descs.push((key, ab(build_partial(i, &desc_obj))?));
+            let enumerable = ab(i.get_member(&d, "enumerable"))?;
+            if i.to_boolean(&enumerable) {
+                let desc_obj = ab(i.get_member(&props, &key))?;
+                descs.push((key, ab(build_partial(i, &desc_obj))?));
+            }
+        }
+    } else {
+        // This includes the elements of a typed array, which aren't in its property map.
+        let source = props.as_obj().unwrap();
+        let ta = ta_info(i, source);
+        for key in untrapped_own_keys(i, source, ta.as_ref()) {
+            if Interp::is_private_key(&key) {
+                continue;
+            }
+            if let Some(desc_obj) = ab(enumerable_own_value(i, &props, source, ta.as_ref(), &key))?
+            {
+                descs.push((key.to_string(), ab(build_partial(i, &desc_obj))?));
+            }
         }
     }
     for (key, desc) in &descs {
@@ -5561,12 +5548,14 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 if n == f64::INFINITY {
                     return Ok(Value::Bool(false));
                 }
+                // Truncate before the sign check: -0.5 is 0, not an offset from the end.
+                let n = n.trunc();
                 if n == f64::NEG_INFINITY || n.is_nan() {
                     0
                 } else if n >= 0.0 {
-                    n.trunc() as i64
+                    n as i64
                 } else {
-                    (len + n.trunc() as i64).max(0)
+                    (len + n as i64).max(0)
                 }
             }
         };
@@ -9358,7 +9347,7 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
         Value::Undefined => u32::MAX as usize,
         v => {
             let n = ab(i.to_number(&v))?;
-            (if n.is_finite() { n as i64 as u32 } else { 0 }) as usize
+            to_uint32(n) as usize
         }
     };
     let is_live_regexp =
@@ -10009,9 +9998,9 @@ fn install_string(it: &mut Interp) {
     it.def_method(&ctor, "raw", 1, |i, _this, args| {
         let template = arg(args, 0);
         let raw = ab(i.get_member(&template, "raw"))?;
-        let raw_obj =
-            this_obj(&raw).ok_or_else(|| i.make_error("TypeError", "raw is not an object"))?;
+        let raw_obj = to_object_arg(i, raw, "String.raw")?;
         let len = ab(i.to_length(&raw_obj))?;
+        let raw = Value::Obj(raw_obj);
         let mut out = String::new();
         for k in 0..len {
             let seg = ab(i.get_member(&raw, &k.to_string()))?;

@@ -75,7 +75,7 @@ pub(crate) fn default_then(i: &Interp, item: &Value) -> bool {
 pub(crate) fn resolved_then_prototype(i: &Interp, ctor: &Value) -> Option<Gc> {
     let [original, resolve, prototype, then, species] = &i.promise_intrinsics;
     let ctor = ctor.as_obj()?;
-    if Rc::as_ptr(ctor) != original.as_ptr() || i.multi_realm() {
+    if i.promise_hooks.is_some() || Rc::as_ptr(ctor) != original.as_ptr() || i.multi_realm() {
         return None;
     }
     let proto = prototype.upgrade()?;
@@ -108,7 +108,9 @@ pub(crate) fn resolved_then_prototype(i: &Interp, ctor: &Value) -> Option<Gc> {
 /// No method or species lookup on a fresh intrinsic promise may run JS.
 #[cfg(lumen_jit)]
 pub(crate) fn can_collect_mapped(i: &Interp, ctor: &Value, all: &Value) -> bool {
-    intrinsic(i, all, "%PromiseAll%") && resolved_then_prototype(i, ctor).is_some()
+    i.promise_hooks.is_none()
+        && intrinsic(i, all, "%PromiseAll%")
+        && resolved_then_prototype(i, ctor).is_some()
 }
 
 /// start_loop has proved the original Array values/next protocol. If every
@@ -163,12 +165,13 @@ fn collect_fulfilled(i: &mut Interp, array: &Value, result: &Value) -> Option<()
         // The result array is private until the final job resolves the
         // aggregate, including the observable lookup of Array.prototype.then.
         let last = (index + 1 == len).then(|| result.as_obj().unwrap().clone());
-        i.microtasks.push_back(Job {
+        let job = Job {
             handler: JobHandler::Collect(last),
             result: output.clone(),
             value,
             fulfilled: true,
-        });
+        };
+        i.microtasks.push_back(job.in_context(&i.async_context));
     }
     Some(())
 }
@@ -199,7 +202,10 @@ fn perform_then(
     if intrinsic(i, &c, "%PromiseCtor%") {
         return Ok(i.promise_then(&this, on_f, on_r));
     }
-    let (result, res_f, rej_f) = new_promise_capability_full(i, &c)?;
+    let previous_parent = std::mem::replace(&mut i.promise_init_parent, this.clone());
+    let capability = new_promise_capability_full(i, &c);
+    i.promise_init_parent = previous_parent;
+    let (result, res_f, rej_f) = capability?;
     if i.is_promise_value(&result) {
         i.promise_then_into(&this, on_f, on_r, result.clone());
     } else {
@@ -252,7 +258,7 @@ pub(super) fn install_promise(it: &mut Interp) {
         ab(i.call(then, this.clone(), &[then_finally, catch_finally]))
     });
 
-    let ctor = it.make_native("Promise", 1, |i, _t, a| {
+    let ctor = it.make_native("Promise", 1, |i, this, a| {
         if !i.constructing {
             return Err(i.make_error("TypeError", "Promise constructor requires 'new'"));
         }
@@ -260,7 +266,19 @@ pub(super) fn install_promise(it: &mut Interp) {
         if !executor.is_callable() {
             return Err(i.make_error("TypeError", "Promise resolver is not a function"));
         }
-        let promise = i.new_promise();
+        let parent = std::mem::take(&mut i.promise_init_parent);
+        // A native super() call already has the subclass instance. Initialize that identity
+        // before running hooks or the executor so neither observes a temporary promise.
+        let promise = if let Value::Obj(object) = this {
+            object.borrow_mut().exotic = Exotic::Promise(Box::default());
+            Value::Obj(object)
+        } else {
+            Value::Obj(Object::new_with_parts(
+                i.extra_protos.get("Promise").cloned(),
+                Props::with_capacity(0),
+                Exotic::Promise(Box::default()),
+            ))
+        };
         // OrdinaryCreateFromConstructor: newTarget's prototype (its getter may throw).
         if let (Value::Obj(p), nt @ Value::Obj(_)) = (&promise, &i.new_target.clone()) {
             match ab(i.get_member(nt, "prototype"))? {
@@ -271,6 +289,9 @@ pub(super) fn install_promise(it: &mut Interp) {
                     }
                 }
             }
+        }
+        if i.promise_hooks.is_some() {
+            i.run_promise_hook(crate::interpreter::PromiseHook::Init, &promise, &parent);
         }
         let (res, rej) = i.make_resolver_pair(&promise);
         if let Err(Abrupt::Throw(e)) = i.call(executor, Value::Undefined, &[res, rej.clone()]) {
@@ -341,7 +362,9 @@ pub(super) fn install_promise(it: &mut Interp) {
                 return Ok(result);
             }
         };
-        let native = intrinsic(i, &t, "%PromiseCtor%");
+        // Promise hooks observe the promise each `then` call derives, which the native
+        // subscriptions below skip.
+        let native = intrinsic(i, &t, "%PromiseCtor%") && i.promise_hooks.is_none();
         let native_resolve = native && intrinsic(i, &promise_resolve, "%PromiseResolve%");
         if native_resolve
             && matches!(slots[0], Value::Num(_))
