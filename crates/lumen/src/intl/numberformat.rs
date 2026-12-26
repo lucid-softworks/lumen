@@ -418,8 +418,9 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
 /// The CLDR default fraction-digit count for a currency (ISO 4217 minor units).
 fn currency_fraction_digits(code: &str) -> u32 {
     match code {
-        "JPY" | "KRW" | "CLP" | "ISK" | "HUF" | "VND" | "TWD" | "UGX" | "XOF" | "XAF" | "XPF"
-        | "PYG" | "RWF" | "DJF" | "GNF" | "KMF" | "VUV" | "AFN" => 0,
+        "JPY" | "KRW" | "CLP" | "ISK" | "HUF" | "VND" | "BIF" | "UYI" | "UGX" | "XOF" | "XAF"
+        | "XPF" | "PYG" | "RWF" | "DJF" | "GNF" | "KMF" | "VUV" | "AFN" => 0,
+        "CLF" | "UYW" => 4,
         "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         _ => 2,
     }
@@ -680,7 +681,7 @@ fn instance_unwrap(i: &mut Interp, this: &Value) -> Result<Gc, Value> {
     crate::intl::brand_slot_legacy(i, this, "__nf", "Intl.NumberFormat")
 }
 
-fn get_str(o: &Gc, k: &str) -> String {
+pub(super) fn get_str(o: &Gc, k: &str) -> String {
     match o.borrow().props.get(k).map(|p| p.value()) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
@@ -1380,7 +1381,7 @@ fn assemble_with_unit_pattern(
         "currency" => {
             let code = get_str(o, "__nf_currency");
             let disp = get_str(o, "__nf_currencydisplay");
-            let sym = currency_symbol_loc(lang, &code, &disp);
+            let sym = currency_symbol_loc(lang, region, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
             // Scaled compact amounts use the language's compact currency placement.
             let scaled = compact_pattern.is_some();
@@ -1399,7 +1400,9 @@ fn assemble_with_unit_pattern(
             } else if after {
                 format!("{num}\u{a0}{}", sym.trim_end_matches(is_space))
             } else {
-                let space = if (lang == "sw" || matches!((lang, region), ("de" | "en", "AT")))
+                let space = if (matches!(lang, "sw" | "nl")
+                    || matches!((lang, region), ("de", "CH" | "AT") | ("en", "AT"))
+                    || (lang == "pt" && matches!(region, "" | "BR")))
                     && !sym.ends_with(is_space)
                 {
                     "\u{a0}"
@@ -1445,14 +1448,18 @@ fn assemble_with_unit_pattern(
     (num, unit_pattern)
 }
 
-/// The locale-aware currency symbol. For USD the default "symbol" form is "$" in en/de but "US$"
-/// elsewhere; "narrowSymbol" is always the plain "$".
-fn currency_symbol_loc(lang: &str, code: &str, display: &str) -> String {
-    if code == "USD" && (display == "symbol" || display.is_empty()) {
-        return if matches!(lang, "en" | "de" | "ja") {
-            "$"
-        } else {
-            "US$"
+fn currency_symbol_loc(lang: &str, region: &str, code: &str, display: &str) -> String {
+    if display == "symbol" || display.is_empty() {
+        return match (lang, region, code) {
+            ("en", "GB" | "SG", "USD") => "US$",
+            ("en" | "de" | "ja", _, "USD") => "$",
+            (_, _, "USD") => "US$",
+            ("en", "SG", "SGD") => "$",
+            ("zh", "" | "CN", "CNY") => "¥",
+            ("en" | "ko", _, "KRW") => "₩",
+            ("en", _, "HKD") => "HK$",
+            ("de", "CH", "EUR") => "EUR",
+            _ => return currency_symbol(code, display),
         }
         .to_string();
     }
@@ -1671,15 +1678,19 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let (dec, grp) = loc_seps(&o);
     let style = get_str(&o, "__nf_style");
     let locale = get_str(&o, "__nf_locale");
-    let (lang, _) = number_locale(&locale);
+    let (lang, region) = number_locale(&locale);
     let parts = if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
         && !whole.starts_with('(')
     {
         // Separate the currency before parsing the compact affixes, which can hold a sign.
-        let code = get_str(&o, "__nf_currency");
-        let symbol = currency_symbol_loc(lang, &code, &get_str(&o, "__nf_currencydisplay"));
+        let symbol = currency_symbol_loc(
+            lang,
+            region,
+            &get_str(&o, "__nf_currency"),
+            &get_str(&o, "__nf_currencydisplay"),
+        );
         let mut p = Vec::new();
         let mut rest = whole.as_str();
         if let Some(unsigned) = rest.strip_prefix(['-', '+']) {
@@ -1711,21 +1722,24 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     } else if style == "unit" && (finite || lang == "sw") {
         // Rebuild the unit affixes around the number using the CLDR pattern.
         if let Some(pat) = unit_pattern {
-            let (pre, post) = pat.split_once("{0}").unwrap_or(("", ""));
-            let num_only = whole
-                .strip_prefix(pre)
-                .and_then(|s| s.strip_suffix(post))
-                .unwrap_or(&whole);
-            let mut p = unit_affix_parts(pre, true);
-            // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
-            let affix = if get_str(&o, "__nf_notation") == "compact" {
-                "compact"
+            if let Some((pre, post)) = pat.split_once("{0}") {
+                let num_only = whole
+                    .strip_prefix(pre)
+                    .and_then(|s| s.strip_suffix(post))
+                    .unwrap_or(&whole);
+                let mut p = unit_affix_parts(pre, true);
+                // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
+                let affix = if get_str(&o, "__nf_notation") == "compact" {
+                    "compact"
+                } else {
+                    "literal"
+                };
+                p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
+                p.extend(unit_affix_parts(post, false));
+                p
             } else {
-                "literal"
-            };
-            p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
-            p.extend(unit_affix_parts(post, false));
-            p
+                vec![("unit", whole.clone())]
+            }
         } else {
             decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
         }
@@ -1870,7 +1884,7 @@ fn number_symbols(
         {
             (".", ",", (3, 3))
         }
-        ("en", "CH", _) | ("fr", "CH", true) => (".", "'", (3, 3)),
+        ("en", "CH", _) | ("de" | "fr", "CH", true) => (".", "'", (3, 3)),
         ("fr", "CH", false) => (",", "'", (3, 3)),
         ("de", "AT", false) | ("pt", "CV", false) => (",", "\u{a0}", (3, 3)),
         ("pt", "CV", true) => ("$", "\u{a0}", (3, 3)),
