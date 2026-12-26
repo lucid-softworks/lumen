@@ -54,7 +54,15 @@ class Headers {
     const key = normalizeHeaderName(name);
     value = normalizeHeaderValue(value);
     const existing = this._map.get(key);
-    this._map.set(key, { name: key, value: existing ? `${existing.value}, ${value}` : value });
+    if (existing) {
+      // Keep field boundaries for node:http. A comma can be part of one value.
+      const values = existing.values ?? [existing.value];
+      values.push(value);
+      const separator = key === "cookie" ? "; " : ", ";
+      this._map.set(key, { name: key, value: existing.value + separator + value, values });
+    } else {
+      this._map.set(key, { name: key, value });
+    }
   }
   delete(name) {
     this._map.delete(normalizeHeaderName(name));
