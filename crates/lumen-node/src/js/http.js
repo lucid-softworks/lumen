@@ -37,8 +37,7 @@ const singleHeaders = new Set([
 
 function copyIncomingHeaders(message, headers, joinDuplicates) {
   const fields = headers._map;
-  for (const name of [...fields.keys()].sort()) {
-    const { value, values } = fields.get(name);
+  for (const [name, { value, values }] of fields) {
     if (name === "set-cookie") message.headers[name] = [...values];
     else message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
     for (const item of values) message.rawHeaders.push(name, item);
