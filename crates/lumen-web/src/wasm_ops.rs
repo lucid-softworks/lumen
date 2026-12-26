@@ -88,8 +88,8 @@ struct CtxHost<'a> {
     error: Option<Value>,
 }
 
-impl Host for CtxHost<'_> {
-    fn call_host(
+impl CtxHost<'_> {
+    fn invoke_import(
         &mut self,
         id: usize,
         args: &[Val],
@@ -122,6 +122,24 @@ impl Host for CtxHost<'_> {
                 Ok(out)
             }
         }
+    }
+}
+
+impl Host for CtxHost<'_> {
+    fn call_host(
+        &mut self,
+        store: &mut Store,
+        id: usize,
+        args: &[Val],
+        results: &[ValType],
+    ) -> Result<Vec<Val>, String> {
+        // JS imports can inspect tables or call back into this same instance.
+        // Return the live store to the realm for the duration of the callback.
+        let state = realm_store(self.ctx);
+        std::mem::swap(store, &mut state.borrow_mut().store);
+        let result = self.invoke_import(id, args, results);
+        std::mem::swap(store, &mut state.borrow_mut().store);
+        result
     }
 
     fn is_interrupted(&self) -> bool {

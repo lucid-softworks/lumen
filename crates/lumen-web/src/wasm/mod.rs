@@ -54,6 +54,7 @@ mod tests {
     impl Host for NoHost {
         fn call_host(
             &mut self,
+            _store: &mut Store,
             _id: usize,
             _a: &[Val],
             _r: &[parse::ValType],
@@ -123,6 +124,40 @@ mod tests {
         assert_eq!(r[0].i64(), 120);
         let r = call(&mut store, inst, "fac", vec![Val::I64(10)]);
         assert_eq!(r[0].i64(), 3628800);
+    }
+
+    #[test]
+    fn branch_after_if_targets_the_enclosing_block_from_either_arm() {
+        // (func (export "f") (param i32) (result i32)
+        //   block
+        //     local.get 0 if (result i32) i32.const 7 else i32.const 9 end
+        //     local.set 0 br 0 unreachable
+        //   end local.get 0)
+        let bytes = [
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f, // (i32) -> i32
+            3, 2, 1, 0, 7, 5, 1, 1, b'f', 0, 0, 10, 24, 1, 22,
+            0, // code, one function, no extra locals
+            0x02, 0x40, 0x20, 0, 0x04, 0x7f, 0x41, 7, 0x05, 0x41, 9, 0x0b, 0x21, 0, 0x0c, 0, 0x00,
+            0x0b, 0x20, 0, 0x0b,
+        ];
+        let (mut store, inst) = instance_of(&bytes);
+        for (condition, expected) in [(1, 7), (0, 9)] {
+            let result = call(&mut store, inst, "f", vec![Val::I32(condition)]);
+            assert_eq!(result[0].i32(), expected);
+        }
+    }
+
+    #[test]
+    fn missing_branch_result_traps_instead_of_panicking() {
+        let bytes = [
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 0x60, 0, 1, 0x7f, // () -> i32
+            3, 2, 1, 0, 7, 5, 1, 1, b'f', 0, 0, 10, 9, 1, 7, 0, 0x02, 0x7f, 0x0c, 0, 0x0b,
+            0x0b, // block (result i32) br 0 end end
+        ];
+        let (mut store, inst) = instance_of(&bytes);
+        let (_, addr) = store.export_addr(inst, "f").unwrap();
+        let error = store.invoke(addr, vec![], &mut NoHost, 0).unwrap_err();
+        assert_eq!(error, "wasm: stack underflow on branch");
     }
 
     #[test]
