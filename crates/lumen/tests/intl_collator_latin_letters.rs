@@ -55,6 +55,18 @@ fn collator_orders_non_decomposing_latin_letters_like_node() {
         // The first locale with a known order decides.
         expect(sort(["xx", "sv"], "zöa"), "azö");
 
+        // These Extended-B letters have primary weights, even after an ASCII prefix with a suffix.
+        for (const usage of ["sort", "search"]) {
+          for (const [before, after] of [
+            ["fzz", "ƒ"], ["ƒ", "g"], ["gzz", "ǥ"], ["ǥ", "h"],
+            ["yzz", "ȝ"], ["ȝ", "z"], ["þzz", "ƿ"], ["ƿzz", "ŉ"]
+          ]) expect(levels("en", before, after, usage), "-1,-1,-1,-1");
+          for (const [lower, upper] of [["ƒ", "Ƒ"], ["ǥ", "Ǥ"], ["ȝ", "Ȝ"], ["ƿ", "Ƿ"]])
+            expect(levels("en", lower, upper, usage), "0,0,-1,-1");
+          expect(sort("sv", "öäåŉƿz", usage), "zƿŉåäö");
+        }
+        expect(sort("pl", "ŉƿþżźz"), "zźżþƿŉ");
+
         const words = ["a", "ae", "Æ", "ß", "ss", "ſ", "s", "ø", "o", "ö", "ł", "l", "ŀ", "ñ", "nz", "ı", "ĳ", "ij", "þ", "z", "å", "đ"];
         for (const locale of ["en", "sv", "es", "pl", "hr", "da"]) {
           for (const sensitivity of ["base", "accent", "case", "variant"]) {
