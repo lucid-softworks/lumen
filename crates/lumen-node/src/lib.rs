@@ -24,6 +24,7 @@ use std::path::Path;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
+mod async_context;
 mod buffer;
 mod bunhash;
 mod child;
@@ -61,6 +62,7 @@ pub fn extension() -> Extension {
         name: "node",
         globals: &[],
         namespaces: &[
+            ("__asyncContextOps", async_context::OPS),
             (
                 "__node",
                 ops![
@@ -402,10 +404,13 @@ fn op_read_bytes_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value,
     if !state.has::<ReadBufferPrototype>() {
         state.put(ReadBufferPrototype(proto.clone()));
     }
-    let id = state
-        .get_mut::<lumen_host::TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(callback.clone(), Some(callback.clone()), decode_file_read);
+    let id = lumen_host::TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        Some(callback.clone()),
+        decode_file_read,
+        "FSREQCALLBACK",
+    )?;
     spawn_handle(ctx).spawn_blocking(id, move || {
         Box::new(read_file_bytes(&path).map_err(|error| (path, error)))
     });

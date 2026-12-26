@@ -27,6 +27,10 @@ const JS_FILES: &[GlueFile] = &[
         wrap: false,
     },
     GlueFile {
+        name: "async_context.js",
+        wrap: false,
+    },
+    GlueFile {
         name: "buffer.js",
         wrap: false,
     },

@@ -8,7 +8,8 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use lumen_host::{
-    ops, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState, TaskRegistry, Value,
+    ops, AsyncScope, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState,
+    TaskRegistry, Value,
 };
 
 use crate::console::{write_output, OutputCounts};
@@ -382,10 +383,7 @@ fn op_read_stdin(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
             ))
         }
     };
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs task registry")
-        .register(resolve, Some(reject), decode_stdin_read);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_stdin_read, "PIPEWRAP")?;
     let sender = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -607,7 +605,7 @@ fn op_exit(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
 
 /// Drain nested ticks together before checking unhandled rejections.
 #[derive(Default)]
-pub(crate) struct NextTicks(pub(crate) VecDeque<(Value, Vec<Value>)>);
+pub(crate) struct NextTicks(pub(crate) VecDeque<(Value, Vec<Value>, AsyncScope)>);
 
 fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let callback = match args.first() {
@@ -615,10 +613,11 @@ fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         _ => return Err(ctx.make_error("TypeError", "process.nextTick expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
+    let scope = AsyncScope::context_only(ctx);
     if let Some(ticks) = ctx.host_mut::<NextTicks>() {
-        ticks.0.push_back((callback, extra));
+        ticks.0.push_back((callback, extra, scope));
     } else {
-        CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+        CallbackQueue::enqueue(ctx, callback, extra);
     }
     Ok(Value::Undefined)
 }

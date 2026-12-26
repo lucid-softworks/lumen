@@ -337,14 +337,7 @@
     throw new Error(`node:v8 ${what} is not supported in lumen`);
   };
 
-  // Until the engine exposes lifecycle events, registration must fail explicitly.
-  const promiseHooks = {
-    createHook: notSupported("promiseHooks.createHook"),
-    onInit: notSupported("promiseHooks.onInit"),
-    onBefore: notSupported("promiseHooks.onBefore"),
-    onAfter: notSupported("promiseHooks.onAfter"),
-    onSettled: notSupported("promiseHooks.onSettled"),
-  };
+  const promiseHooks = __asyncContext.promiseHooks;
 
   // startupSnapshot: we never build a V8 startup snapshot, so callbacks are inert and
   // isBuildingSnapshot is always false — the honest state for a non-snapshotting process.
@@ -667,7 +660,6 @@ __builtins.set("sys", __builtins.get("util"));
   // Plain data slots (all settable, matching Node).
   proc.exitCode = undefined;
   proc.debugPort = 9229;
-  proc.domain = null;
   proc.moduleLoadList = [];
   proc.config = { target_defaults: {}, variables: {} };
   proc.sourceMapsEnabled = false;

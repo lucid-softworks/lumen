@@ -49,6 +49,19 @@ pub use sse::testing as sse_testing;
 mod wasm;
 mod wasm_ops;
 
+fn op_capture_context(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(ctx.capture_async_context())
+}
+
+fn op_run_in_context(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let context = args.first().cloned().unwrap_or(Value::Undefined);
+    let callback = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let previous = ctx.exchange_async_context(context);
+    let outcome = ctx.invoke(callback, Value::Undefined, &[]);
+    ctx.exchange_async_context(previous);
+    outcome
+}
+
 /// Names needed to link a binary module into the host's ESM graph.
 pub fn wasm_module_names(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), String> {
     let module = wasm::decode(bytes)?;
@@ -105,6 +118,13 @@ pub fn extension() -> Extension {
         name: "web",
         globals: &[],
         namespaces: &[
+            (
+                "__webAsyncContext",
+                ops![
+                    "capture" (0) => op_capture_context,
+                    "run" (2) => op_run_in_context,
+                ],
+            ),
             (
                 "__perf",
                 ops!["now" (0) => op_perf_now, "timeOrigin" (0) => op_time_origin],
@@ -491,10 +511,7 @@ fn op_http_request(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         }
         _ => return Err(ctx.make_error("TypeError", "__http.request expects (resolve, reject)")),
     };
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_http);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_http, "HTTPCLIENTREQUEST")?;
     let spawn = ctx
         .op_state()
         .get::<SpawnHandle>()
@@ -555,11 +572,13 @@ fn body_reader(ctx: &Ctx, body: http::ResponseBody) -> Value {
                 // Cancellation drops this reader without scheduling I/O.
                 return Ok(Value::Undefined);
             };
-            let id = ctx.host_mut::<TaskRegistry>().unwrap().register(
+            let id = TaskRegistry::register(
+                ctx,
                 resolve.clone(),
                 Some(reject.clone()),
                 decode_chunk,
-            );
+                "HTTPCLIENTREQUEST",
+            )?;
             ctx.op_state()
                 .get::<SpawnHandle>()
                 .unwrap()
