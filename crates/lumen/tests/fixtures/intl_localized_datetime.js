@@ -174,6 +174,11 @@ for (const style of ["short", "medium", "long", "full"]) {
 }
 eq(dtf("am", { timeStyle: "medium", hour12: false }).format(plainTime), "15:04:00", "PlainTime 24-hour override");
 eq(plainTime.toLocaleString("am"), "ከሰዓት 3:04:00", "PlainTime default layout unchanged");
+const earlyTime = Temporal.PlainTime.from("03:04:05");
+eq(dtf("ka", { timeStyle: "short", hour12: true }).format(earlyTime), "3:04 AM", "PlainTime Georgian hour width");
+for (const style of ["long", "full"]) {
+  eq(dtf("uz", { timeStyle: style }).format(earlyTime), "03:04:05", "PlainTime Uzbek hour width " + style);
+}
 // Explicit components use the explicit-field layout, not the timeStyle pattern.
 eq(dtf("am", { hour: "numeric", minute: "numeric" }).format(t), "ከሰዓት 3:04", "Amharic Date explicit-field control");
 

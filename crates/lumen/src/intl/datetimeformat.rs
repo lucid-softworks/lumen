@@ -1134,10 +1134,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
         match kind {
             1 => !matches!(slot, "hour" | "minute" | "second" | "dayperiod" | "fracsec"), // Date
-            2 => matches!(
-                slot,
-                "hour" | "minute" | "second" | "dayperiod" | "fracsec" | "timestyle"
-            ), // Time
+            2 => matches!(slot, "hour" | "minute" | "second" | "dayperiod" | "fracsec"),  // Time
             4 => matches!(slot, "year" | "month" | "era"), // YearMonth
             5 => matches!(slot, "month" | "day"),          // MonthDay
             _ => true,
@@ -1795,7 +1792,13 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             || get("__dtf_hour").is_some()
             || get("__dtf_minute").is_some()
             || get("__dtf_second").is_some();
-        let period_first = locale_time.is_some() && cldr_loc == "am" && time_style_slot.is_none();
+        // PlainTime filters the style slot along with date and time-zone
+        // metadata. Its Amharic period placement must still distinguish a
+        // style preset from explicit components; clock width keeps the
+        // receiver's existing component layout.
+        let explicit_time_layout = time_style_slot.is_none()
+            && !(kind == 2 && o.borrow().props.contains("__dtf_timestyle"));
+        let period_first = locale_time.is_some() && cldr_loc == "am" && explicit_time_layout;
         if period_first {
             if let Some(ap) = ampm {
                 parts.push(("dayPeriod", ap.to_string()));
