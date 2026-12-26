@@ -7,6 +7,7 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     match (lang, region) {
         ("en", "IN") | ("hi", _) | ("bn", "IN") | ("ta", "IN") => (".", ",", (3, 2)),
         ("ku", _)
+        | ("sr", _)
         | ("de", _)
         | ("es", "ES")
         | ("it", _)
