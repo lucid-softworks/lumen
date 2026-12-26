@@ -323,7 +323,26 @@ pub(super) fn date_parts(
     style: Option<usize>,
     date: &DateFields,
     fields: &Components<'_>,
+    date_only_range: bool,
 ) -> Option<Vec<Part>> {
+    // The named month/year interval layouts are not always the corresponding
+    // single-date skeleton. CLDR yMMM/yMMMM for ku has no month/year affixes;
+    // GyMMM for Portuguese has no "de" between the month and year.
+    if date_only_range
+        && fields.year.is_some()
+        && fields.month.is_some_and(|month| month_width(month) >= 3)
+        && fields.day.is_none()
+        && fields.weekday.is_none()
+    {
+        let pattern = match (data.key, fields.era.is_some()) {
+            ("ku", false) => Some("MMM y"),
+            ("pt" | "pt-PT", true) => Some("MMM y G"),
+            _ => None,
+        };
+        if let Some(pattern) = pattern {
+            return render(pattern, data, date, Some(fields));
+        }
+    }
     if let Some(style) = style {
         if fields.year.is_some() && fields.month.is_some() && fields.day.is_some() {
             let pattern = data.date_styles[style];

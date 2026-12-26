@@ -114,6 +114,42 @@ eq(dtf("ca", ym("long", "short")).format(earlier), "març del 43 aC", "Catalan p
 eq(dtf("ku", ym("short", "short")).format(earlier), "BM adr 43", "Kurdish prior era");
 eq(dtf("ckb-u-nu-latn", ym("long")).format(t), "2022 ئازار", "numbering system override");
 
+// Distinct month/year endpoints use interval morphology, not the single-date affixes.
+// Node 24.18.1 and 26.15.0 agree on these cases.
+for (const [locale, month, era, startMonth, endMonth, expected, yearLiteral] of [
+  ["ku", "long", undefined, "adar", "nîsan", "adar\u2009–\u2009nîsan 2022", " "],
+  ["ku", "short", undefined, "adr", "nsn", "adr\u2009–\u2009nsn 2022", " "],
+  ["ku", "narrow", undefined, "A", "N", "A\u2009–\u2009N 2022", " "],
+  ["pt", "long", "short", "março", "abril", "março\u2009–\u2009abril 2022 d.C.", " "],
+  ["pt-PT", "short", "short", "mar.", "abr.", "mar.\u2009–\u2009abr. 2022 d.C.", " "],
+  ["pt", "long", undefined, "março", "abril", "março\u2009–\u2009abril de 2022", " de "],
+]) {
+  const f = dtf(locale, ym(month, era));
+  const parts = [
+    ["month", startMonth, "startRange"], ["literal", "\u2009–\u2009", "shared"],
+    ["month", endMonth, "endRange"], ["literal", yearLiteral, "shared"],
+    ["year", "2022", "shared"]
+  ];
+  if (era !== undefined) parts.push(["literal", " ", "shared"], ["era", "d.C.", "shared"]);
+  eq(f.formatRange(t, april), expected, locale + " month/year interval");
+  eq(f.formatRangeToParts(t, april).map(p => [p.type, p.value, p.source]), parts,
+    locale + " month/year interval parts");
+  eq(f.formatRange(t, Date.UTC(2022, 2, 20)), f.format(t), locale + " collapsed month/year");
+  eq(f.formatRangeToParts(t, Date.UTC(2022, 2, 20)).map(p => [p.type, p.value, p.source]),
+    f.formatToParts(t).map(p => [p.type, p.value, "shared"]), locale + " collapsed parts");
+}
+eq(dtf("ku", ym("long")).formatRange(t, Date.UTC(2023, 3, 5)),
+  "adar 2022\u2009–\u2009nîsan 2023", "Kurdish different years");
+const kuClock = dtf("ku", { ...ym("long"), hour: "numeric" });
+const kuClockParts = kuClock.formatRangeToParts(t, Date.UTC(2022, 3, 5, 16));
+for (const [source, month] of [["startRange", "adar"], ["endRange", "nîsan"]]) {
+  const datePhrase = kuClockParts.filter(p => p.source === source).slice(0, 4);
+  eq(datePhrase.map(p => [p.type, p.value]), [
+    ["month", month], ["literal", "a "], ["year", "2022"], ["literal", "an"]
+  ], "Kurdish date/time interval keeps date phrase");
+}
+
+
 const ckbRange = dtf("ckb", ym("long"));
 const end = Date.UTC(2023, 2, 5);
 eq(ckbRange.formatRange(t, end), "٢٠٢٢ ئازار\u2009–\u2009٢٠٢٣ ئازار", "distinct Kurdish range digits");

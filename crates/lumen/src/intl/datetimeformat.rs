@@ -1201,6 +1201,20 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     let locale_time = locale_data.and_then(|data| data.time.as_ref());
     let date_style = get("__dtf_datestyle");
     let style_slot = date_style.as_deref().and_then(localized::style_index);
+    // A date-time interval may repeat the complete single-date phrase. Only
+    // date-only intervals use the separate month/year morphology.
+    let date_only_range = layout == RangeLayout::Range
+        && [
+            "__dtf_hour",
+            "__dtf_minute",
+            "__dtf_second",
+            "__dtf_dayperiod",
+            "__dtf_tzname",
+            "__dtf_timestyle",
+        ]
+        .iter()
+        .all(|field| get(field).is_none())
+        && !o.borrow().props.contains("__dtf_fracsec");
     let localized_date = locale_data.filter(|_| greg_cal).and_then(|data| {
         localized::date_parts(
             data,
@@ -1219,6 +1233,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                 month: get("__dtf_month").as_deref(),
                 day: get("__dtf_day").as_deref(),
             },
+            date_only_range,
         )
     });
     let legacy = |field| localized_date.is_none().then(|| get(field)).flatten();
