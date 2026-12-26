@@ -969,6 +969,23 @@ fn range_endpoint_parts(
     }
 }
 
+/// Whether CLDR separates a month name from a year with a comma when no day is shown:
+/// abbreviated Kurdish months ("MMM, y"), and Indian English in the calendars that inherit its
+/// generic patterns ("MMMM, y G").
+fn comma_after_month(locale_tag: &str, cldr_loc: &str, calendar: &str, width: &str) -> bool {
+    match cldr_loc {
+        "ku" => width != "long",
+        "en" => {
+            locale_key(locale_tag) == "en-IN"
+                && !matches!(
+                    calendar,
+                    "" | "gregory" | "iso8601" | "japanese" | "hebrew" | "chinese" | "dangi"
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Build the typed (type, value) parts for the given epoch-ms per the stored components (en, UTC).
 /// `kind` gates which components a Temporal receiver may show (see [`dtf_ms_kind`]).
 /// Range collapse decision: (shared-prefix, shared-suffix) part counts, or None to repeat both
@@ -1064,6 +1081,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         _ => "iso8601".to_string(),
     };
     let greg_cal = matches!(dcal.as_str(), "" | "gregory" | "iso8601");
+    let mut adar_ii = false;
     let mut leap_month = false;
     if !greg_cal {
         let f = crate::temporal::cal_fields(&dcal, iso_date);
@@ -1080,6 +1098,8 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             leap_month = leap;
         } else if dcal == "hebrew" {
             mo = crate::temporal::hebrew_cldr_month(iso_date) as u32;
+            // CLDR slot 7 is ordinal 6 in common years and 7 in leap years.
+            adar_ii = mo == 7 && f.1 == 7;
         } else if dcal == "japanese" {
             // The Japanese calendar's year is the era year (Reiwa 32), matching Temporal.
             if let (_, Some(ey)) = crate::temporal::cal_era("japanese", iso_date) {
@@ -1142,6 +1162,20 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     let ja_locale = cldr_loc == "ja";
     let weekday_name = get("__dtf_weekday").map(|w| {
         let names = match (cldr_loc.as_str(), w.as_str()) {
+            ("de", "long") => [
+                "Sonntag",
+                "Montag",
+                "Dienstag",
+                "Mittwoch",
+                "Donnerstag",
+                "Freitag",
+                "Samstag",
+            ],
+            ("de", "short") if get("__dtf_day").is_some() => {
+                ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."]
+            }
+            ("de", "short") => ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
+            ("de", "narrow") => ["S", "M", "D", "M", "D", "F", "S"],
             ("en", "narrow") => ["S", "M", "T", "W", "T", "F", "S"],
             ("ku", "long") => [
                 "yekşem",
@@ -1293,7 +1327,16 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     } else {
         None
     };
-    if !ja_locale && style_parts.is_none() {
+    // In US English a weekday follows a partial date, before the year
+    // for a day without a month. Full month-day patterns keep their prefix.
+    let partial_weekday = weekday_name.filter(|_| {
+        greg_cal
+            && cldr_loc == "en"
+            && matches!(region_of(&locale_tag), "" | "US")
+            && style_slot.is_none()
+            && (get("__dtf_day").is_none() || get("__dtf_month").is_none())
+    });
+    if !ja_locale && style_parts.is_none() && partial_weekday.is_none() {
         if let Some(name) = weekday_name {
             parts.push(("weekday", name.to_string()));
             if ["__dtf_day", "__dtf_month", "__dtf_year"]
@@ -1312,6 +1355,10 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     let month_str = get("__dtf_month").map(|m| {
         // Hebrew months always render by name regardless of the requested width (CLDR-15510).
         if dcal == "hebrew" {
+            if adar_ii && cldr_loc == "en" {
+                month_is_named = true;
+                return "Adar II".to_string();
+            }
             if let Some(n) = crate::cldr::month_name(&cldr_loc, "hebrew", "long", mo as u8) {
                 month_is_named = true;
                 return n.to_string();
@@ -1477,38 +1524,34 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     };
     let mut era_emitted = false;
 
-    // A PlainTime (kind 2), or a fully-defaulted formatter over a PlainDateTime (kind 3), shows the
-    // natural h:m:s even without explicit time components (the PlainDateTime format defaults to all).
-    let dtf_defaulted = o.borrow().props.contains("__dtf_defaults");
-    let has_frac = o.borrow().props.contains("__dtf_fracsec");
-    let day_period = get("__dtf_dayperiod");
-    let time_defaulted = (kind == 2 || ((kind == 3 || kind == 6) && dtf_defaulted))
-        && get("__dtf_hour").is_none()
-        && get("__dtf_minute").is_none()
-        && get("__dtf_second").is_none()
-        && day_period.is_none()
-        && !has_frac;
-    let have_time = time_defaulted
-        || day_period.is_some()
-        || has_frac
-        || get("__dtf_hour").is_some()
-        || get("__dtf_minute").is_some()
-        || get("__dtf_second").is_some();
-    let english_date = greg_cal && cldr_loc == "en" && have_date;
-    let date_join = if english_date
-        && (matches!(date_style.as_deref(), Some("long" | "full"))
-            || get("__dtf_month").as_deref() == Some("long"))
-    {
-        " at "
-    } else {
-        ", "
-    };
-    let zone_only = !have_time && get("__dtf_tzname").is_some();
-
     // Long Gregorian dates in Chinese and Japanese use a numeric month
     // with field suffixes, not the standalone CLDR month name.
     if let Some(pp) = &style_parts {
         parts.extend(pp.iter().cloned());
+    } else if let Some(weekday) = partial_weekday {
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, " ");
+            parts.push(("weekday", weekday.to_string()));
+            if let Some(yy) = &year_str {
+                lit(&mut parts, " ");
+                parts.push(("year", yy.clone()));
+            }
+        } else {
+            if let Some(month) = &month_str {
+                parts.push(("month", month.clone()));
+            }
+            if let Some(yy) = &year_str {
+                if month_str.is_some() {
+                    lit(&mut parts, if named_month { " " } else { "/" });
+                }
+                parts.push(("year", yy.clone()));
+            }
+            if have_date {
+                lit(&mut parts, " ");
+            }
+            parts.push(("weekday", weekday.to_string()));
+        }
     } else if greg_cal
         && matches!(cldr_loc.as_str(), "zh-Hans" | "zh-Hant" | "ja")
         && get("__dtf_month").as_deref() == Some("long")
@@ -1552,6 +1595,20 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             parts.push(("day", dd.clone()));
             lit(&mut parts, "日");
         }
+    } else if named_month
+        && ((greg_cal && cldr_loc == "de") || (dcal == "hebrew" && cldr_loc == "en"))
+    {
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, if cldr_loc == "de" { ". " } else { " " });
+        }
+        if let Some(m) = &month_str {
+            parts.push(("month", m.clone()));
+        }
+        if let Some(yy) = &year_str {
+            lit(&mut parts, " ");
+            parts.push(("year", yy.clone()));
+        }
     } else if named_month {
         if let Some(m) = &month_str {
             parts.push(("month", m.clone()));
@@ -1561,8 +1618,11 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             parts.push(("day", dd.clone()));
         }
         if let Some(yy) = &year_str {
-            let month_year = english_date && day_str.is_none() && (have_time || zone_only);
-            lit(&mut parts, if month_year { " " } else { ", " });
+            // CLDR puts the comma after the day ("MMMM d, y"); most locales have none in "MMMM y".
+            let width = get("__dtf_month").unwrap_or_default();
+            let comma =
+                day_str.is_some() || comma_after_month(&locale_tag, &cldr_loc, &dcal, &width);
+            lit(&mut parts, if comma { ", " } else { " " });
             match &year_cluster {
                 Some(c) => parts.extend(c.iter().cloned()),
                 None => parts.push(("year", yy.clone())),
@@ -1654,6 +1714,32 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
     }
 
+    // A PlainTime (kind 2), or a fully-defaulted formatter over a PlainDateTime (kind 3), shows the
+    // natural h:m:s even without explicit time components (the PlainDateTime format defaults to all).
+    let dtf_defaulted = o.borrow().props.contains("__dtf_defaults");
+    let has_frac = o.borrow().props.contains("__dtf_fracsec");
+    let day_period = get("__dtf_dayperiod");
+    let time_defaulted = (kind == 2 || ((kind == 3 || kind == 6) && dtf_defaulted))
+        && get("__dtf_hour").is_none()
+        && get("__dtf_minute").is_none()
+        && get("__dtf_second").is_none()
+        && day_period.is_none()
+        && !has_frac;
+    let have_time = time_defaulted
+        || day_period.is_some()
+        || has_frac
+        || get("__dtf_hour").is_some()
+        || get("__dtf_minute").is_some()
+        || get("__dtf_second").is_some();
+    let english_date = greg_cal && cldr_loc == "en" && have_date;
+    let date_join = if english_date
+        && (matches!(date_style.as_deref(), Some("long" | "full"))
+            || get("__dtf_month").as_deref() == Some("long"))
+    {
+        " at "
+    } else {
+        ", "
+    };
     if have_time {
         if have_date {
             lit(&mut parts, date_join);
@@ -1775,22 +1861,17 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
     }
 
-    // Time-zone name (UTC only; the display form depends on the requested style).
+    // Time-zone name in the requested style.
     if let Some(style) = get("__dtf_tzname") {
         let tz = match o.borrow().props.get("__dtf_tz").map(|p| p.value()) {
             Some(Value::Str(s)) => s.to_string(),
             _ => "UTC".to_string(),
         };
-        let name = tz_display_name(&tz, &style, epoch_sec);
-        if !parts.is_empty() {
-            lit(
-                &mut parts,
-                if english_date && zone_only {
-                    date_join
-                } else {
-                    " "
-                },
-            );
+        let name = tz_display_name(&tz, &style, epoch_sec, &locale_tag);
+        if english_date && !have_time {
+            lit(&mut parts, date_join);
+        } else if !parts.is_empty() {
+            lit(&mut parts, " ");
         }
         parts.push(("timeZoneName", name));
     }
@@ -1886,12 +1967,44 @@ fn day_period_word(h: u32, width: &str) -> &'static str {
     }
 }
 
+/// CLDR 48 localized GMT (OOOO): pad hours and minutes, keeping historical sub-minute offsets.
+/// The formatter localizes ASCII digits to the selected numbering system when emitting parts.
+fn long_offset_name(locale: &str, offset: i32) -> String {
+    let mut subtags = locale.split('-');
+    let (prefix, minus, sep) = match (subtags.next(), subtags.next()) {
+        (Some("ar"), _) => ("غرينتش", '-', ':'),
+        (Some("ckb"), _) => ("گرینیچ ", '-', ':'),
+        (Some("en"), Some("Dsrt")) => ("𐐘𐐣𐐓 ", '-', ':'),
+        (Some("en"), Some("Shaw")) => ("·𐑜𐑥𐑑", '-', ':'),
+        (Some("fr"), _) => ("UTC", '−', ':'),
+        (Some("si"), _) => ("ග්‍රිමවේ", '-', '.'),
+        (Some("sl"), _) => ("GMT ", '-', '.'),
+        (Some("sv"), _) => ("GMT", '−', ':'),
+        _ => ("GMT", '-', ':'),
+    };
+    let sign = if offset < 0 { minus } else { '+' };
+    let value = offset.unsigned_abs();
+    let (h, m, s) = (value / 3600, value / 60 % 60, value % 60);
+    if s == 0 {
+        format!("{prefix}{sign}{h:02}{sep}{m:02}")
+    } else {
+        format!("{prefix}{sign}{h:02}{sep}{m:02}{sep}{s:02}")
+    }
+}
+
 /// The display name of `tz` under a `timeZoneName` style, for a date at `epoch_sec`.
-fn tz_display_name(tz: &str, style: &str, epoch_sec: i64) -> String {
+fn tz_display_name(tz: &str, style: &str, epoch_sec: i64, locale: &str) -> String {
+    if style == "longOffset" {
+        let offset = if tz.starts_with(['+', '-']) {
+            (tz_offset_ms(tz) / 1000.0) as i32
+        } else {
+            crate::tz::offset_at(tz, epoch_sec).unwrap_or(0)
+        };
+        return long_offset_name(locale, offset);
+    }
     if tz == "UTC" {
         return match style {
             "long" | "longGeneric" => "Coordinated Universal Time",
-            "longOffset" => "GMT",
             _ => "UTC", // short, shortOffset, shortGeneric
         }
         .to_string();
@@ -1910,6 +2023,26 @@ fn tz_display_name(tz: &str, style: &str, epoch_sec: i64) -> String {
         } else {
             format!("GMT{sign}{h}:{m:02}")
         };
+    }
+    // Zones that share a transition table can have distinct CLDR display names.
+    // Keep the requested location for the label and use the table for its offset.
+    if style == "long" {
+        let name = match tz {
+            "Asia/Singapore" | "Singapore" => Some("Singapore Standard Time"),
+            "Asia/Kuala_Lumpur" => Some("Malaysia Time"),
+            "Asia/Seoul" | "ROK" => Some("Korean Standard Time"),
+            "Europe/London" | "GB" | "GB-Eire" | "Europe/Belfast" => {
+                if crate::tz::offset_at(tz, epoch_sec) == Some(3600) {
+                    Some("British Summer Time")
+                } else {
+                    Some("Greenwich Mean Time")
+                }
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            return name.to_string();
+        }
     }
     // Named zones: the short styles render the GMT offset at that date; the long styles use the CLDR
     // standard-time metazone name where known, else the canonical identifier.

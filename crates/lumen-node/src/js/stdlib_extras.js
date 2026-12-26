@@ -337,14 +337,7 @@
     throw new Error(`node:v8 ${what} is not supported in lumen`);
   };
 
-  // Until the engine exposes lifecycle events, registration must fail explicitly.
-  const promiseHooks = {
-    createHook: notSupported("promiseHooks.createHook"),
-    onInit: notSupported("promiseHooks.onInit"),
-    onBefore: notSupported("promiseHooks.onBefore"),
-    onAfter: notSupported("promiseHooks.onAfter"),
-    onSettled: notSupported("promiseHooks.onSettled"),
-  };
+  const promiseHooks = __asyncContext.promiseHooks;
 
   // startupSnapshot: we never build a V8 startup snapshot, so callbacks are inert and
   // isBuildingSnapshot is always false — the honest state for a non-snapshotting process.
@@ -474,6 +467,7 @@ __builtins.set("sys", __builtins.get("util"));
 // all work).
 {
   const { EventEmitter } = __builtins.get("events");
+  const { StringDecoder } = __builtins.get("string_decoder");
   const kKeypressWired = Symbol("readline.keypressWired");
 
   class Interface extends EventEmitter {
@@ -483,15 +477,25 @@ __builtins.set("sys", __builtins.get("util"));
       this.input = opts.input;
       this.output = opts.output;
       this._buf = "";
+      this._decoder = new StringDecoder("utf8");
       this._closed = false;
+      this._ended = false;
       if (this.input && typeof this.input.on === "function") {
         this.input.on("data", (chunk) => this._onData(chunk));
-        this.input.on("end", () => this.close());
+        this.input.on("end", () => {
+          // The last line may have no newline after it.
+          const line = this._buf;
+          this._buf = "";
+          this._ended = true;
+          if (line && !this._closed) this.emit("line", line.replace(/\r$/, ""));
+          this.close();
+        });
       }
     }
 
     _onData(chunk) {
-      this._buf += chunk.toString();
+      // A chunk can end inside a multi-byte character.
+      this._buf += typeof chunk === "string" ? chunk : this._decoder.write(chunk);
       let idx;
       while ((idx = this._buf.indexOf("\n")) >= 0) {
         const line = this._buf.slice(0, idx).replace(/\r$/, "");
@@ -502,7 +506,8 @@ __builtins.set("sys", __builtins.get("util"));
 
     question(query, callback) {
       if (this.output && typeof this.output.write === "function") this.output.write(query);
-      this.once("line", callback);
+      // Like Node, a last line without a newline is only a "line" event, not an answer.
+      this.once("line", (line) => { if (!this._ended) callback(line); });
     }
 
     close() {
@@ -542,7 +547,11 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const createInterface = (options) => new Interface(options);
-  const questionPromise = (rl) => (query) => new Promise((resolve) => rl.question(query, resolve));
+  class PromiseInterface extends Interface {
+    question(query) {
+      return new Promise((resolve) => super.question(query, resolve));
+    }
+  }
 
   // emitKeypressEvents(stream) — turn a stream's incoming data into 'keypress' events. lumen has no
   // TTY key decoding, so this emits one keypress per character with a best-effort key descriptor,
@@ -592,12 +601,8 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const promisesModule = {
-    createInterface: (options) => {
-      const rl = new Interface(options);
-      rl.question = questionPromise(rl);
-      return rl;
-    },
-    Interface,
+    createInterface: (options) => new PromiseInterface(options),
+    Interface: PromiseInterface,
     Readline,
   };
 
@@ -655,7 +660,6 @@ __builtins.set("sys", __builtins.get("util"));
   // Plain data slots (all settable, matching Node).
   proc.exitCode = undefined;
   proc.debugPort = 9229;
-  proc.domain = null;
   proc.moduleLoadList = [];
   proc.config = { target_defaults: {}, variables: {} };
   proc.sourceMapsEnabled = false;
