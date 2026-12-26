@@ -758,7 +758,7 @@ fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn force_clone(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::fs::File;
     use std::io::{Error, ErrorKind};
     use std::os::fd::AsRawFd;
@@ -798,14 +798,59 @@ fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> {
+fn force_clone(_from: &Path, _to: &Path, _exclusive: bool) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "macos")]
+fn try_clone_exclusive(source: &std::fs::File, to: &Path) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fclonefileat(src: i32, dir: i32, dst: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    const AT_FDCWD: i32 = -2;
+    let dest = std::ffi::CString::new(to.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: the source fd and NUL-terminated destination remain live for the call.
+    if unsafe { fclonefileat(source.as_raw_fd(), AT_FDCWD, dest.as_ptr(), 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(18 | 45 | 102) => Ok(false), // EXDEV, ENOTSUP, EOPNOTSUPP
+        _ => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_with_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fcopyfile(src: i32, dst: i32, state: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    const COPYFILE_ALL: u32 = 0xf; // ACL, stat, extended attributes and data
+
+    // SAFETY: both descriptors are live and null requests an internal copy state.
+    if unsafe {
+        fcopyfile(
+            source.as_raw_fd(),
+            target.as_raw_fd(),
+            std::ptr::null_mut(),
+            COPYFILE_ALL,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Copy between two handles that are each opened once, as Node does. Renaming or replacing either
 /// path during the copy cannot redirect the write.
 #[cfg(unix)]
-fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn copy_handles(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::fs::File;
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -813,6 +858,12 @@ fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
     let eisdir = || Error::from_raw_os_error(21);
     let mut source = File::open(from)?;
     let metadata = source.metadata()?;
+    // fclonefileat refuses existing destinations but can recursively clone directories.
+    // Check the same descriptor we pass to the kernel.
+    #[cfg(target_os = "macos")]
+    if exclusive && metadata.is_file() && try_clone_exclusive(&source, to)? {
+        return Ok(());
+    }
     // An exclusive copy reports an existing destination first.
     if metadata.is_dir() && !exclusive {
         return Err(eisdir());
@@ -849,6 +900,10 @@ fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
         }
         // Pipes and devices have no size and may have no end. Node copies nothing from them.
         if metadata.is_file() {
+            #[cfg(target_os = "macos")]
+            if exclusive {
+                return copy_with_metadata(&source, &dest);
+            }
             std::io::copy(&mut source, &mut dest)?;
         }
         Ok(())
@@ -862,16 +917,16 @@ fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     copy_handles(from, to, exclusive)
 }
 
 #[cfg(target_vendor = "apple")]
-fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    // Cloning and extended attributes need the system copy. It would empty a file copied onto
-    // itself, and an exclusive copy must create the destination first, so those use the handles.
+    // Avoid emptying a file copied onto itself. Exclusive copies need control over
+    // destination creation even when cloning fails.
     if let (false, Ok(source)) = (exclusive, std::fs::metadata(from)) {
         let same =
             std::fs::metadata(to).is_ok_and(|d| (d.dev(), d.ino()) == (source.dev(), source.ino()));
@@ -882,19 +937,79 @@ fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
     copy_handles(from, to, exclusive)
 }
 
+/// Compare open handles so hard links and alternate path spellings are covered.
 #[cfg(windows)]
-fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn same_windows_file(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(PartialEq)]
+    struct FileId {
+        volume: u64,
+        id: [u8; 16],
+    }
+    fn identity(file: &std::fs::File) -> std::io::Result<FileId> {
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: *mut std::ffi::c_void,
+                class: i32,
+                data: *mut FileId,
+                size: u32,
+            ) -> i32;
+        }
+        const FILE_ID_INFO: i32 = 18;
+        let mut data = FileId {
+            volume: 0,
+            id: [0; 16],
+        };
+        // SAFETY: the handle is live and data has the FILE_ID_INFO layout and size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO,
+                &mut data,
+                std::mem::size_of::<FileId>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(data)
+    }
+    let mut options = std::fs::File::options();
+    options.access_mode(0);
+    let a = options.open(from)?;
+    let b = options.open(to)?;
+    Ok(a.metadata()?.is_file() && identity(&a)? == identity(&b)?)
+}
+
+#[cfg(windows)]
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     if !exclusive {
-        return std::fs::copy(from, to).map(|_| ());
+        // CopyFileW can report ERROR_SHARING_VIOLATION for the same file.
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        return match std::fs::copy(from, to) {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && same_windows_file(from, to).unwrap_or(false) =>
+            {
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        };
     }
     extern "system" {
         fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;
     }
-    if from.contains('\0') || to.contains('\0') {
+    use std::os::windows::ffi::OsStrExt;
+    let mut from: Vec<u16> = from.as_os_str().encode_wide().collect();
+    let mut to: Vec<u16> = to.as_os_str().encode_wide().collect();
+    if from.contains(&0) || to.contains(&0) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let from: Vec<u16> = from.encode_utf16().chain([0]).collect();
-    let to: Vec<u16> = to.encode_utf16().chain([0]).collect();
+    from.push(0);
+    to.push(0);
     // SAFETY: both buffers are NUL-terminated and outlive the call.
     if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
         return Err(std::io::Error::last_os_error());
@@ -904,20 +1019,23 @@ fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
 
 /// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let from = arg_path(ctx, args)?;
-    let to = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let from = lumen_fs::path_arg(ctx, args, 0)?;
+    let to = lumen_fs::path_arg(ctx, args, 1)?;
     let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
-    if mode & 4 != 0 {
-        return force_clone(&from, &to, mode & 1 != 0)
-            .map(|()| Value::Undefined)
-            .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
-    }
-    match copy_file(&from, &to, mode & 1 != 0) {
-        Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e)),
-    }
+    let result = if mode & 4 != 0 {
+        force_clone(&from, &to, mode & 1 != 0)
+    } else {
+        copy_file(&from, &to, mode & 1 != 0)
+    };
+    result.map(|()| Value::Undefined).map_err(|e| {
+        fs_error_with_dest(
+            ctx,
+            "copyfile",
+            &from.to_string_lossy(),
+            Some(&to.to_string_lossy()),
+            &e,
+        )
+    })
 }
 
 /// `readdirTypes(path)` — directory entries as `[name, kind]` pairs for `withFileTypes`.

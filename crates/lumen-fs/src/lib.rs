@@ -207,16 +207,18 @@ impl FsHandle {
     }
 }
 
-fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+/// Decode a path argument without replacing non-UTF-8 bytes in Unix buffer views.
+pub fn path_arg(ctx: &mut Ctx, args: &[Value], index: usize) -> Result<std::path::PathBuf, Value> {
     #[cfg(unix)]
-    let path = if let Some(bytes) = args.first().and_then(|v| ctx.typed_array_bytes(v)) {
+    if let Some(bytes) = args.get(index).and_then(|v| ctx.typed_array_bytes(v)) {
         use std::os::unix::ffi::OsStringExt;
-        std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes))
-    } else {
-        std::path::PathBuf::from(arg_string(ctx, args, 0)?)
-    };
-    #[cfg(not(unix))]
-    let path = std::path::PathBuf::from(arg_string(ctx, args, 0)?);
+        return Ok(std::ffi::OsString::from_vec(bytes).into());
+    }
+    Ok(arg_string(ctx, args, index)?.into())
+}
+
+fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let path = path_arg(ctx, args, 0)?;
     let mode = match args.get(1) {
         None | Some(Value::Undefined) => "r".to_string(),
         Some(v) => ctx.coerce_string(v)?.to_string(),
