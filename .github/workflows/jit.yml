@@ -6,21 +6,23 @@ on:
     branches: [main]
     paths:
       - 'crates/lumen/**'
+      - '!crates/lumen/CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'rust-toolchain*'
       - '.github/workflows/jit.yml'
-      - '.github/actions/rust-cache/**'
+      - 'scripts/ci-test.py'
   pull_request:
     paths:
       - 'crates/lumen/**'
+      - '!crates/lumen/CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'rust-toolchain*'
       - '.github/workflows/jit.yml'
-      - '.github/actions/rust-cache/**'
+      - 'scripts/ci-test.py'
 
 permissions:
   contents: read
@@ -48,28 +50,21 @@ jobs:
           - windows-11-arm
     # The ARM64 pool provisions a disposable macOS VM per job.
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
-      # x64 benefits from faster runtime helpers; ARM tests are already quick,
-      # so avoid the larger cold-build cost of optimizing the ARM JIT backend.
-      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ (matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'lucid-macos-arm64') && '0' || '1' }}
-      # Split code generation into smaller units without cross-unit LTO work.
+      # A fresh checkout builds only the engine and its test harnesses.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
       CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
       CARGO_PROFILE_TEST_LTO: 'off'
-      # Retain backtraces without storing full variable/type debug information.
-      CARGO_PROFILE_TEST_DEBUG: '1'
       CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
       CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
-      # Wait for MSVC hashes instead of letting the first executables bypass caching.
-      KACHE_NATIVE_RUNTIME_WARMUP: '0'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Cache Rust compilations
-        id: rust-cache
-        if: matrix.os != 'windows-11-arm'
-        uses: ./.github/actions/rust-cache
         with:
-          variant: jit
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Download V8 benchmark test fixtures
         shell: bash
         env:
@@ -82,12 +77,10 @@ jobs:
               --output "v8-v7/${fixture}"
           done
       - name: Compile and run tests
-        run: cargo test -p lumen
-      - name: Save Rust compilations
-        if: steps.rust-cache.outputs.save-key != ''
-        continue-on-error: true
-        timeout-minutes: 5
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ env.KACHE_CACHE_DIR }}
-          key: ${{ steps.rust-cache.outputs.save-key }}
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/ci-test.py jit
+          else
+            python3 scripts/ci-test.py jit
+          fi

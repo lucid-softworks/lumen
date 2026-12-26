@@ -81,3 +81,17 @@ if node "$dir/pgo/prepare-training.mjs" 2>missing.log; then
 fi
 grep -q 'Missing engine workloads: SORT_OPS' missing.log
 printf 'PASS: PGO training accepts new workloads and detects missing ones\n'
+
+# Both halves of the CI build must independently reject wrong output.
+echo '{"entries":["engine.js"]}' >fixtures/training-manifest.json
+echo 'console.log("expected")' >fixtures/training/engine.js
+node "$dir/pgo/train.mjs" --control-only "$(command -v node)"
+node "$dir/pgo/train.mjs" "$(command -v node)" --profile-only
+node -e 'if (require("./fixtures/training-results.json").results.length !== 3) process.exit(1)'
+printf '#!/usr/bin/env bash\necho wrong\n' >"$tmp/bin/wrong"
+chmod +x "$tmp/bin/wrong"
+if node "$dir/pgo/train.mjs" --control-only "$tmp/bin/wrong" 2>control.log; then exit 1; fi
+grep -q 'baseline mismatch' control.log
+if node "$dir/pgo/train.mjs" "$tmp/bin/wrong" --profile-only 2>profile.log; then exit 1; fi
+grep -q 'instrumented output mismatch' profile.log
+printf 'PASS: independent control and profile validation\n'

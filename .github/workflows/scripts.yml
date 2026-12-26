@@ -4,9 +4,9 @@ name: Scripts
 on:
   push:
     branches: [main]
-    paths: ['scripts/**', '.github/workflows/scripts.yml']
+    paths: ['scripts/**', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
   pull_request:
-    paths: ['scripts/**', '.github/workflows/scripts.yml']
+    paths: ['scripts/**', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
 
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
         github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
           sparse-checkout: |

@@ -17,7 +17,10 @@ fi
 # Train the actual CLI defaults. Keep the package build portable across x86-64 CPUs.
 unset LUMEN_TIER LUMEN_TIER_THRESHOLD
 pgo_flags='-Ctarget-cpu=native'
+mode=both
 case ${1:-} in
+  # The release matrix checks both binaries independently against Node.
+  --ci-control|--ci-profile) mode=${1#--ci-}; pgo_flags=''; shift ;;
   --portable) pgo_flags=''; shift ;;
   --local-tooling) shift ;; # Original spelling, now the default.
   -*) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -55,13 +58,19 @@ printf 'features=default\ntier=default\nflags=%q\n' "$pgo_flags" > "$pgo_directo
 rustc -vV > "$pgo_directory/rustc.txt"
 "$pgo_profdata" --version > "$pgo_directory/llvm-profdata.txt"
 node scripts/pgo/prepare-training.mjs
-printf 'Building unprofiled control in %s\n' "$pgo_directory"
-CARGO_ENCODED_RUSTFLAGS="$pgo_flags" \
-  cargo build --locked --release --target="$pgo_target" -p lumen-cli > "$pgo_directory/control-build.log" 2>&1 || {
-  cat "$pgo_directory/control-build.log" >&2
-  exit 1
-}
-cp "$CARGO_TARGET_DIR/$pgo_target/release/lumen-cli" "$pgo_directory/lumen-baseline"
+if [[ $mode != profile ]]; then
+  printf 'Building unprofiled control in %s\n' "$pgo_directory"
+  CARGO_ENCODED_RUSTFLAGS="$pgo_flags" \
+    cargo build --locked --release --target="$pgo_target" -p lumen-cli > "$pgo_directory/control-build.log" 2>&1 || {
+    cat "$pgo_directory/control-build.log" >&2
+    exit 1
+  }
+  cp "$CARGO_TARGET_DIR/$pgo_target/release/lumen-cli" "$pgo_directory/lumen-baseline"
+  if [[ $mode == control ]]; then
+    node scripts/pgo/train.mjs --control-only "$pgo_directory/lumen-baseline"
+    exit 0
+  fi
+fi
 if [[ -n "$pgo_flags" ]]; then
   pgo_flags+=$'\x1f'
 fi
@@ -72,7 +81,9 @@ CARGO_ENCODED_RUSTFLAGS="${pgo_flags}-Cprofile-generate=$pgo_directory/raw" \
   exit 1
 }
 cp "$CARGO_TARGET_DIR/$pgo_target/release/lumen-cli" "$pgo_directory/lumen-instrumented"
-node scripts/pgo/train.mjs "$pgo_directory/lumen-instrumented" "$pgo_directory/lumen-baseline"
+control="$pgo_directory/lumen-baseline"
+if [[ $mode == profile ]]; then control=--profile-only; fi
+node scripts/pgo/train.mjs "$pgo_directory/lumen-instrumented" "$control"
 "$pgo_profdata" merge -o "$pgo_directory/merged.profdata" "$pgo_directory/raw"
 "$pgo_profdata" show "$pgo_directory/merged.profdata" > "$pgo_directory/profile-summary.txt"
 printf 'Building profile-optimized CLI\n'
@@ -87,4 +98,5 @@ import assert from 'node:assert/strict';
 assert(!/profile data may be out of date|profile.*mismatch|no profile data available|function control flow change|LLVM Profile Error/i.test(fs.readFileSync(process.argv[2],'utf8')),'PGO profile mismatch; inspect use-build.log');
 JS
 cp "$CARGO_TARGET_DIR/$pgo_target/release/lumen-cli" "$pgo_directory/lumen-cli"
-printf 'Profiled CLI: %s\nControl CLI: %s\n' "$pgo_directory/lumen-cli" "$pgo_directory/lumen-baseline"
+printf 'Profiled CLI: %s\n' "$pgo_directory/lumen-cli"
+if [[ $mode == both ]]; then printf 'Control CLI: %s\n' "$control"; fi
