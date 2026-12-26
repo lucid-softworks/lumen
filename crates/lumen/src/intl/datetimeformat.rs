@@ -1863,10 +1863,14 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                 lit(
                     &mut parts,
                     locale_time.map_or(" ", |time| {
-                        time.period_separator(
-                            time_style_slot,
-                            has_clock && get("__dtf_minute").is_some(),
-                        )
+                        if cldr_loc == "am" && !explicit_time_layout {
+                            " "
+                        } else {
+                            time.period_separator(
+                                time_style_slot,
+                                has_clock && get("__dtf_minute").is_some(),
+                            )
+                        }
                     }),
                 );
             }
