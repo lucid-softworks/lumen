@@ -151,7 +151,13 @@ class ServerResponse extends Writable {
             seen.add(key);
           }
         } else {
-          for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+          const seen = new Set();
+          for (let i = 0; i < headers.length; i += 2) {
+            const key = String(headers[i]).toLowerCase();
+            if (seen.has(key)) this.appendHeader(headers[i], headers[i + 1]);
+            else this.setHeader(headers[i], headers[i + 1]);
+            seen.add(key);
+          }
         }
       } else {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
