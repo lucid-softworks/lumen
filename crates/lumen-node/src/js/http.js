@@ -169,7 +169,9 @@ class ServerResponse extends Writable {
   _write(chunk, encoding, cb) {
     this._implicitHeader();
     if (chunk != null && chunk.length !== 0) {
-      this._chunks.push(chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), encoding || "utf8"));
+      const borrowed = chunk instanceof Uint8Array;
+      if (!this._chunks.length) this._ownsFirstChunk = !borrowed;
+      this._chunks.push(borrowed ? chunk : Buffer.from(String(chunk), encoding || "utf8"));
     }
     cb();
   }
@@ -179,7 +181,7 @@ class ServerResponse extends Writable {
     // Snapshot caller-owned bytes before finish listeners can mutate them.
     // A single write needs no iterator, length pass or concatenation.
     const body = this._chunks.length === 1
-      ? Buffer.from(this._chunks[0])
+      ? (this._ownsFirstChunk ? this._chunks[0] : Buffer.from(this._chunks[0]))
       : Buffer.concat(this._chunks);
     // Hand the collected response to the Lumen.serve bridge.
     this._output = {
