@@ -158,6 +158,25 @@ eq(describe(dtf("ca", { timeStyle: "short", hour12: true })), [
 eq(dtf("am", { hour: "numeric", minute: "numeric", hour12: false }).format(t), "15:04", "Amharic hour-cycle override");
 eq(dtf("sq", { timeStyle: "short" }).resolvedOptions().hourCycle, "h12", "Albanian hour-cycle default");
 
+// PlainTime retains the timeStyle pattern after removing date and zone fields.
+const plainTime = Temporal.PlainTime.from("15:04:00");
+for (const style of ["short", "medium", "long", "full"]) {
+  const f = dtf("am", { timeStyle: style });
+  const clock = style === "short" ? "3:04" : "3:04:00";
+  const expected = clock + " ከሰዓት";
+  const parts = [["hour", "3"], ["literal", ":"], ["minute", "04"]];
+  if (style !== "short") parts.push(["literal", ":"], ["second", "00"]);
+  parts.push(["literal", " "], ["dayPeriod", "ከሰዓት"]);
+  eq(f.format(plainTime), expected, "Amharic PlainTime " + style);
+  eq(describe(f, plainTime), parts, "Amharic PlainTime parts " + style);
+  eq(f.formatRange(plainTime, plainTime), expected, "Amharic PlainTime equal range " + style);
+  eq(plainTime.toLocaleString("am", { timeStyle: style }), expected, "Amharic PlainTime method " + style);
+}
+eq(dtf("am", { timeStyle: "medium", hour12: false }).format(plainTime), "15:04:00", "PlainTime 24-hour override");
+eq(plainTime.toLocaleString("am"), "ከሰዓት 3:04:00", "PlainTime default layout unchanged");
+// Explicit components use the explicit-field layout, not the timeStyle pattern.
+eq(dtf("am", { hour: "numeric", minute: "numeric" }).format(t), "ከሰዓት 3:04", "Amharic Date explicit-field control");
+
 const dst = dtf("ca", { dateStyle: "long", timeStyle: "short", timeZone: "America/New_York" });
 eq(dst.format(Date.UTC(2024,2,10,6,59)), "10 de març del 2024, a les 1:59", "localized wall time before DST");
 eq(dst.format(Date.UTC(2024,2,10,7,0)), "10 de març del 2024, a les 3:00", "localized wall time after DST");

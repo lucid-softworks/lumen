@@ -1134,7 +1134,10 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
         match kind {
             1 => !matches!(slot, "hour" | "minute" | "second" | "dayperiod" | "fracsec"), // Date
-            2 => matches!(slot, "hour" | "minute" | "second" | "dayperiod" | "fracsec"),  // Time
+            2 => matches!(
+                slot,
+                "hour" | "minute" | "second" | "dayperiod" | "fracsec" | "timestyle"
+            ), // Time
             4 => matches!(slot, "year" | "month" | "era"), // YearMonth
             5 => matches!(slot, "month" | "day"),          // MonthDay
             _ => true,
