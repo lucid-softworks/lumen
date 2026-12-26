@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19](https://github.com/lucid-softworks/lumen/compare/v0.1.18...v0.1.19) - 2026-12-26
+
+### Fixed
+
+- *(web)* share live WebAssembly memory with JavaScript imports ([#1363](https://github.com/lucid-softworks/lumen/pull/1363))
+
 ## [0.1.18](https://github.com/lucid-softworks/lumen/compare/v0.1.17...v0.1.18) - 2026-12-26
 
 ### Fixed
