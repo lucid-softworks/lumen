@@ -1,19 +1,24 @@
-//! `Intl.PluralRules` (a subset: default digit options, cardinal + a coarse ordinal).
+//! `Intl.PluralRules`.
 
+use super::numberformat::{get_num, get_str, round_fraction_dec, round_significant_dec, ExactDec};
 use super::service::{
-    brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
-    resolve_locale,
+    brand_slot, get_option, install_matching_locales, instance_proto, read_locale_matcher,
+    resolve_matching, supported_language,
 };
 use super::{
     ab, arg, canonicalize_locale_list, data, get_options_object as coerce_options, make_service,
 };
 use crate::eval::Hint;
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Value};
+use crate::value::{set_builtin, set_data, Gc, Value};
+
+fn supports_plural(lang: &str) -> bool {
+    supported_language(lang) || matches!(lang, "he" | "cs" | "ro" | "cy" | "sk" | "uk")
+}
 
 pub fn install(it: &mut Interp, ns: &crate::value::Gc) {
     let (ctor, proto) = make_service(it, ns, "PluralRules", 0, construct);
-    install_supported_locales(it, &ctor);
+    install_matching_locales(it, &ctor, supports_plural);
     it.def_method(&proto, "select", 1, |i, this, a| {
         select(i, &this, &arg(a, 0))
     });
@@ -107,19 +112,20 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         &["auto", "morePrecision", "lessPrecision"],
         Some("auto"),
     )?;
-    let _tzd = get_option(
+    let trailing = get_option(
         i,
         &options,
         "trailingZeroDisplay",
         &["auto", "stripIfInteger"],
         Some("auto"),
     )?;
-    let resolved = resolve_locale(i, &requested, &[]);
+    let resolved = resolve_matching(&requested, &[], supports_plural);
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.PluralRules")? {
         obj.borrow_mut().proto = Some(proto);
     }
+    set_builtin(&obj, "__pr_trailing", Value::from_string(trailing.unwrap()));
     set_builtin(&obj, "__pr", Value::Bool(true));
     set_builtin(&obj, "__pr_locale", Value::from_string(resolved.locale));
     set_builtin(&obj, "__pr_type", Value::from_string(kind));
@@ -179,91 +185,185 @@ fn read_digits_opt(
 
 /// The operands of a plural rule for one input value.
 struct Operands {
-    /// The integer part. A BigInt too large for `u64` keeps its last 18 digits and stays large,
-    /// which is all the rules look at.
     int: u64,
-    has_fraction: bool,
-    /// The largest multiple of three not above the decimal exponent, used by compact notation.
+    // Last two visible fraction digits, including any padding (Serbian f mod 100).
+    fraction: Option<u64>,
+    integral: bool,
     exponent: i32,
 }
 
-/// ToIntlMathematicalValue, reduced to plural operands. NaN is `Err(true)` and an infinity is
-/// `Err(false)`.
-fn operands(i: &mut Interp, value: &Value) -> Result<Result<Operands, bool>, Value> {
+fn operands(i: &mut Interp, o: &Gc, value: &Value) -> Result<Result<Operands, bool>, Value> {
     let primitive = ab(i.to_primitive(value, Hint::Number))?;
-    if let Value::BigInt(b) = &primitive {
+    let (digits, negative) = if let Value::BigInt(b) = &primitive {
         let text = b.to_string_radix(10);
-        let digits = text.trim_start_matches('-');
-        let int = digits.parse().unwrap_or_else(|_| {
-            const TAIL: usize = 18;
-            10u64.pow(TAIL as u32) + digits[digits.len() - TAIL..].parse::<u64>().unwrap_or(0)
-        });
-        return Ok(Ok(Operands {
-            int,
-            has_fraction: false,
-            exponent: (digits.len() as i32 - 1) / 3 * 3,
-        }));
-    }
-    let x = ab(i.to_number(&primitive))?.abs();
-    if !x.is_finite() {
-        return Ok(Err(x.is_nan()));
-    }
-    let mut exponent = 0;
-    let mut scaled = x;
-    while scaled >= 1000.0 {
-        scaled /= 1000.0;
-        exponent += 3;
-    }
+        (
+            ExactDec {
+                int: text.trim_start_matches('-').to_string(),
+                frac: String::new(),
+            },
+            text.starts_with('-'),
+        )
+    } else {
+        let x = ab(i.to_number(&primitive))?;
+        if !x.is_finite() {
+            return Ok(Err(x.is_nan()));
+        }
+        (ExactDec::from_f64(x.abs()), x.is_sign_negative())
+    };
+    let mode = get_str(o, "__pr_roundingmode");
+    let rounded = if let Some(max) = get_num(o, "__pr_maxsig") {
+        round_significant_dec(
+            &digits,
+            negative,
+            max,
+            get_num(o, "__pr_minsig").unwrap_or(1),
+            &mode,
+        )
+    } else {
+        round_fraction_dec(
+            &digits,
+            negative,
+            get_num(o, "__pr_minfrac").unwrap_or(0),
+            get_num(o, "__pr_maxfrac").unwrap_or(3),
+            1,
+            &mode,
+        )
+    };
+    let (whole, frac) = rounded.split_once('.').unwrap_or((&rounded, ""));
+    // Preserve the digits used by modulo rules without turning a large BigInt into a small number.
+    let int = whole
+        .parse()
+        .unwrap_or_else(|_| 10u64.pow(18) + whole[whole.len() - 18..].parse::<u64>().unwrap_or(0));
+    let integral = frac.bytes().all(|b| b == b'0');
+    let fraction = if integral && get_str(o, "__pr_trailing") == "stripIfInteger" {
+        None
+    } else {
+        frac[frac.len().saturating_sub(2)..].parse().ok()
+    };
     Ok(Ok(Operands {
-        int: x.trunc() as u64,
-        has_fraction: x.fract() != 0.0,
-        exponent,
+        int,
+        fraction,
+        integral,
+        exponent: (whole.len() as i32 - 1) / 3 * 3,
     }))
+}
+
+fn category(o: &Gc, x: &Operands) -> &'static str {
+    let locale = get_str(o, "__pr_locale");
+    let lang = locale.split('-').next().unwrap_or("en");
+    let n = x.int;
+    let visible = x.fraction.is_some();
+    let e = if get_str(o, "__pr_notation") == "compact" {
+        x.exponent
+    } else {
+        0
+    };
+    if lang == "en" && get_str(o, "__pr_type") == "ordinal" {
+        if !x.integral || matches!(n % 100, 11..=13) {
+            return "other";
+        }
+        return match n % 10 {
+            1 => "one",
+            2 => "two",
+            3 => "few",
+            _ => "other",
+        };
+    }
+    match lang {
+        "ru" | "uk" if visible => "other",
+        "ru" | "uk" | "sr" => {
+            let k = x.fraction.unwrap_or(n);
+            match (k % 10, k % 100) {
+                (1, 11) | (2..=4, 12..=14) => {
+                    if lang == "sr" {
+                        "other"
+                    } else {
+                        "many"
+                    }
+                }
+                (1, _) => "one",
+                (2..=4, _) => "few",
+                _ if lang == "sr" => "other",
+                _ => "many",
+            }
+        }
+        "he" => match (n, visible) {
+            (1, false) | (0, true) => "one",
+            (2, false) => "two",
+            _ => "other",
+        },
+        "cs" | "sk" if visible => "many",
+        "cs" | "sk" => match n {
+            1 => "one",
+            2..=4 => "few",
+            _ => "other",
+        },
+        "ro" if n == 1 && !visible => "one",
+        "ro" if visible || n == 0 || matches!(n % 100, 1..=19) => "few",
+        "ro" => "other",
+        "cy" | "ar" if !x.integral => "other",
+        "cy" => match n {
+            0 => "zero",
+            1 => "one",
+            2 => "two",
+            3 => "few",
+            6 => "many",
+            _ => "other",
+        },
+        "ar" => match n {
+            0 => "zero",
+            1 => "one",
+            2 => "two",
+            _ => match n % 100 {
+                3..=10 => "few",
+                11..=99 => "many",
+                _ => "other",
+            },
+        },
+        "it" | "es" | "pt" => {
+            let one = match lang {
+                "pt" if !locale.split('-').any(|part| part == "PT") => n <= 1,
+                "es" => n == 1 && x.integral,
+                _ => n == 1 && !visible,
+            };
+            if one {
+                "one"
+            } else if e >= 6 || (e == 0 && n != 0 && n.is_multiple_of(1_000_000) && !visible) {
+                "many"
+            } else {
+                "other"
+            }
+        }
+        _ => data::plural_cardinal(lang, n, visible, e),
+    }
 }
 
 fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__pr")?;
-    let locale = match o.borrow().props.get("__pr_locale").map(|p| p.value()) {
-        Some(Value::Str(s)) => s.to_string(),
-        _ => "en".to_string(),
-    };
-    let x = operands(i, n)?;
-    let compact = matches!(
-        o.borrow().props.get("__pr_notation").map(|p| p.value()),
-        Some(Value::Str(s)) if &*s == "compact"
-    );
-    let lang = locale.split('-').next().unwrap_or("en");
-    let cat = match x {
-        Ok(x) => {
-            let e = if compact { x.exponent } else { 0 };
-            data::plural_cardinal(lang, x.int, x.has_fraction, e)
-        }
-        Err(_) => "other",
-    };
-    Ok(Value::str(cat))
+    let x = operands(i, &o, n)?;
+    Ok(Value::str(x.as_ref().map_or("other", |v| category(&o, v))))
 }
 
 /// PluralRules.prototype.selectRange: both endpoints are required and must be numbers (NaN throws
-/// RangeError). We resolve the category of the end value (CLDR range rules collapse to the end
-/// category for the locales we ship).
+/// RangeError). Apply language-specific range exceptions after selecting both endpoints.
 fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__pr")?;
     if matches!(start, Value::Undefined) || matches!(end, Value::Undefined) {
         return Err(i.make_error("TypeError", "selectRange requires two numbers"));
     }
-    let x = operands(i, start)?;
-    let y = operands(i, end)?;
+    let x = operands(i, &o, start)?;
+    let y = operands(i, &o, end)?;
     if matches!(x, Err(true)) || matches!(y, Err(true)) {
         return Err(i.make_error("RangeError", "selectRange arguments must not be NaN"));
     }
-    let locale = match o.borrow().props.get("__pr_locale").map(|p| p.value()) {
-        Some(Value::Str(s)) => s.to_string(),
-        _ => "en".to_string(),
-    };
-    let lang = locale.split('-').next().unwrap_or("en");
-    let cat = match y {
-        Ok(y) => data::plural_cardinal(lang, y.int, y.has_fraction, 0),
-        Err(_) => "other",
+    let start_cat = x.as_ref().map_or("other", |v| category(&o, v));
+    let end_cat = y.as_ref().map_or("other", |v| category(&o, v));
+    let locale = get_str(&o, "__pr_locale");
+    let cat = match (locale.split('-').next().unwrap_or("en"), start_cat, end_cat) {
+        ("en", _, _) => "other",
+        ("ro", "few", "one") => "few",
+        ("ro", _, "one") => "other",
+        _ => end_cat,
     };
     Ok(Value::str(cat))
 }
@@ -298,10 +398,15 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         _ => "en".to_string(),
     };
     let lang = locale.split('-').next().unwrap_or("en").to_string();
-    let cats: Vec<Value> = data::plural_categories(&lang)
-        .iter()
-        .map(|s| Value::str(*s))
-        .collect();
+    let categories: &[&str] = match lang.as_str() {
+        "en" if get_str(&o, "__pr_type") == "ordinal" => &["one", "two", "few", "other"],
+        "he" => &["one", "two", "other"],
+        "ro" | "sr" => &["one", "few", "other"],
+        "cy" => &["zero", "one", "two", "few", "many", "other"],
+        "it" | "es" | "pt" => &["one", "many", "other"],
+        _ => data::plural_categories(&lang),
+    };
+    let cats: Vec<Value> = categories.iter().map(|s| Value::str(*s)).collect();
     // pluralCategories precedes roundingMode in the resolvedOptions key order.
     set_data(&res, "pluralCategories", i.make_array(cats));
     set_data(&res, "roundingMode", get("__pr_roundingmode"));

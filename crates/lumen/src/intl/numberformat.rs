@@ -661,13 +661,13 @@ fn instance_unwrap(i: &mut Interp, this: &Value) -> Result<Gc, Value> {
     crate::intl::brand_slot_legacy(i, this, "__nf", "Intl.NumberFormat")
 }
 
-fn get_str(o: &Gc, k: &str) -> String {
+pub(super) fn get_str(o: &Gc, k: &str) -> String {
     match o.borrow().props.get(k).map(|p| p.value()) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     }
 }
-fn get_num(o: &Gc, k: &str) -> Option<u32> {
+pub(super) fn get_num(o: &Gc, k: &str) -> Option<u32> {
     match o.borrow().props.get(k).map(|p| p.value()) {
         Some(Value::Num(n)) => Some(n as u32),
         _ => None,
@@ -861,7 +861,7 @@ pub(super) fn relative_time_digits(n: f64) -> String {
 
 /// Round `x` to at most `max_frac` fraction digits, snapping to `increment`, per `mode`; pad to
 /// `min_frac`.
-fn round_fraction_dec(
+pub(super) fn round_fraction_dec(
     x: &ExactDec,
     negative: bool,
     min_frac: u32,
@@ -935,7 +935,7 @@ fn round_priority(
 }
 
 /// Round `x` to `max_sig` significant digits (per `mode`), keeping at least `min_sig`.
-fn round_significant_dec(
+pub(super) fn round_significant_dec(
     x: &ExactDec,
     negative: bool,
     max_sig: u32,
@@ -995,7 +995,7 @@ fn group_integer(int_part: &str, grouping: &Value, sep: &str, sizes: (usize, usi
 /// The integer and fraction digits of an unsigned decimal value. A BigInt or a plain decimal
 /// string input keeps all of its digits here instead of rounding through f64.
 #[derive(Clone)]
-struct ExactDec {
+pub(super) struct ExactDec {
     pub int: String,
     pub frac: String,
 }
@@ -1028,7 +1028,7 @@ impl ExactDec {
 
     /// The digits of a finite `|x|` as Number::toString prints them. Rounding is performed on this
     /// decimal expansion (not the binary f64) so `1.015` rounds like the source `1.015`.
-    fn from_f64(x: f64) -> ExactDec {
+    pub(super) fn from_f64(x: f64) -> ExactDec {
         let text = Interp::format_number(x.abs());
         let (mantissa, exponent) = text.split_once('e').unwrap_or((&text, "0"));
         let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
