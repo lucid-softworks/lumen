@@ -40,6 +40,19 @@ async function options(copy, variant, src, dest, file) {
       assert.equal(read(dest), "old");
     }
   }
+  let pairFilterCalls = 0;
+  await rejectsCopy(
+    () => copy(src, dest, {
+      dereference: true,
+      verbatimSymlinks: true,
+      filter() { pairFilterCalls++; return true; },
+    }),
+    "ERR_INCOMPATIBLE_OPTION_PAIR"
+  );
+  assert.equal(pairFilterCalls, 0);
+  assert.equal(read(src), "new");
+  assert.equal(read(dest), "old");
+
   for (const filter of [null, "true", false, 0]) {
     await rejectsCopy(() => copy(src, dest, { filter }), "ERR_INVALID_ARG_TYPE");
     assert.equal(read(src), "new");

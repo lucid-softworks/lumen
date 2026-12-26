@@ -716,6 +716,11 @@ function cpOptions(options) {
   }
   if (!Number.isInteger(mode)) throw outOfRange("mode", "an integer", mode);
   if (mode < 0 || mode > 7) throw outOfRange("mode", ">= 0 && <= 7", mode);
+  if (result.dereference && result.verbatimSymlinks) {
+    throw Object.assign(new TypeError(
+      'Option "dereference" cannot be used in combination with option "verbatimSymlinks"'
+    ), { code: "ERR_INCOMPATIBLE_OPTION_PAIR" });
+  }
   result.mode = mode;
   return result;
 }
