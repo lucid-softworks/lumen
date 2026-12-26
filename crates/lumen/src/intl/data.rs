@@ -7,6 +7,7 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     match (lang, region) {
         ("en", "IN") | ("hi", _) | ("bn", "IN") | ("ta", "IN") => (".", ",", (3, 2)),
         ("ku", _)
+        | ("sr", _)
         | ("de", _)
         | ("es", "ES")
         | ("it", _)
@@ -73,7 +74,9 @@ pub fn minimum_grouping_digits(lang: &str, region: &str) -> usize {
 /// Whether the currency symbol follows the amount (with a NBSP) in this locale.
 pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
     match lang {
-        "ar" | "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt" => true,
+        "de" => region != "CH",
+        "pt" => !matches!(region, "" | "BR"),
+        "ar" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "sr" => true,
         "es" => !latin_american_spanish(region),
         "it" => region != "CH",
         _ => false,
