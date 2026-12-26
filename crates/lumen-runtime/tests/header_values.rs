@@ -94,7 +94,7 @@ fn writehead_list_replaces_a_queued_header_on_the_wire() {
         // An open server keeps the runtime alive, which would turn a failure into a hang.
         try {
           const text = await exchange(server.address().port);
-          if (!/\r\nx-test: one\r\nx-test: two\r\n/.test(text) || /old/.test(text)) {
+          if (!/\r\nX-Test: one\r\nX-Test: two\r\n/.test(text) || /old/.test(text)) {
             throw Error(JSON.stringify(text));
           }
         } finally {

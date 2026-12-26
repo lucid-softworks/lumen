@@ -164,7 +164,10 @@ class Headers {
   }
   // One pair per value, in name order: a server response sends each repeated header as its own line.
   _wirePairs() {
-    return [...this._map.keys()].sort().flatMap((k) => this._map.get(k).values.map((v) => [k, v]));
+    return [...this._map.keys()].sort().flatMap((key) => {
+      const { name, values } = this._map.get(key);
+      return values.map(value => [name, value]);
+    });
   }
 }
 
