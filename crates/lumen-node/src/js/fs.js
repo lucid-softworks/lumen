@@ -685,11 +685,15 @@ nodeFs.writev = function (fd, buffers, position, cb) {
 // ---- cp / cpSync (recursive copy) ----
 const pathMod = () => __builtins.get("path");
 
-function copyEntry(src, dest, o) {
+function copyEntry(src, dest, o, asyncCopy = false) {
   const p = pathMod();
   const srcStat = o.dereference ? nodeFs.statSync(src) : nodeFs.lstatSync(src);
   if (srcStat.isDirectory()) {
-    if (!o.recursive) throw fsError("EISDIR", "cp", src, "recursive option not set for a directory");
+    if (!o.recursive) {
+      const error = fsError("ERR_FS_EISDIR", "cp", src, "recursive option not set for a directory");
+      if (asyncCopy) error.errno = 21;
+      throw error;
+    }
     nodeFs.mkdirSync(dest, { recursive: true });
     return __fs_native.readdirSync(toPath(src));
   }
@@ -700,7 +704,9 @@ function copyEntry(src, dest, o) {
   const existing = (copyLink || noOverwrite) && nodeFs.lstatSync(dest, {throwIfNoEntry:false});
   if (noOverwrite && existing) {
     if (o.errorOnExist) {
-      throw fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
+      const error = fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
+      error.errno = 17;
+      throw error;
     }
     return;
   }
@@ -729,11 +735,10 @@ function cpSyncImpl(src, dest, o = {}) {
 async function cpPromise(src, dest, options) {
   checkCpMode(options);
   const o = options || {};
-  if (!o.filter) return nodeFs.cpSync(src, dest, o);
   src = toPath(src);
   dest = toPath(dest);
-  if (!await o.filter(src, dest)) return;
-  const entries = copyEntry(src, dest, o);
+  if (o.filter && !await o.filter(src, dest)) return;
+  const entries = copyEntry(src, dest, o, true);
   if (!entries) return;
   const p = pathMod();
   for (const entry of entries) await cpPromise(p.join(src, entry), p.join(dest, entry), o);
