@@ -64,6 +64,9 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
     it.def_method(&host, "detachArrayBuffer", 1, |i, _t, args| {
         if let Value::Obj(o) = arg(args, 0) {
             let p = Rc::as_ptr(&o) as usize;
+            if i.array_buffers.is_host_owned(p) {
+                return Err(i.make_error("TypeError", "cannot detach a host ArrayBuffer"));
+            }
             // Truly detach: drop the backing store (so views see it as detached) and zero the views.
             i.array_buffers.remove(&p);
             let views: Vec<usize> = i

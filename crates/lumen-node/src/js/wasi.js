@@ -81,9 +81,7 @@
     _withMemory(callback) {
       if (!this.memory) return ERRNO_FAULT;
       try {
-        const result = callback();
-        if (this.memory._syncToStore) this.memory._syncToStore();
-        return result;
+        return callback();
       } catch (_) { return ERRNO_FAULT; }
     }
     _writeU32(pointer, value) { this._view().setUint32(pointer >>> 0, value >>> 0, true); }
