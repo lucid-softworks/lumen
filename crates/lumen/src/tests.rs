@@ -3,6 +3,9 @@
 
 use crate::{Completion, Engine};
 
+mod async_context;
+mod promise_hooks;
+
 fn run(src: &str) -> String {
     match Engine::new().eval(src, false).expect("parse") {
         Completion::Value(v) => v,
@@ -1616,6 +1619,12 @@ fn missing_methods_batch2() {
     assert_eq!(run("Uint8Array.from('123').join(',')"), "1,2,3");
     assert_eq!(run("escape('a b+')"), "a%20b+");
     assert_eq!(run("unescape('a%20b%75')"), "a bu");
+    // Characters that aren't escaped stay as they are, outside the BMP too.
+    assert_eq!(run(r"unescape('😀%41') === '😀A'"), "true");
+    assert_eq!(run(r"unescape('a\ud83db%41') === 'a\ud83dbA'"), "true");
+    assert_eq!(run(r"unescape('\ud83d%uDE00') === '😀'"), "true");
+    // Only hex digits form an escape, not a sign.
+    assert_eq!(run("unescape('%+1%u+123%u12%4')"), "%+1%u+123%u12%4");
     assert_eq!(run("'a'.localeCompare('b')"), "-1");
     assert_eq!(run("(255).toLocaleString()"), "255");
 }

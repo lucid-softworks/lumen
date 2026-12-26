@@ -156,13 +156,15 @@ fn install_reads(engine: &mut Engine) {
         let [_, _, resolve, reject] = args else {
             return result_value(ctx, read_file(&path, binary));
         };
-        let id = ctx.host_mut::<TaskRegistry>().unwrap().register(
+        let id = TaskRegistry::register(
+            ctx,
             resolve.clone(),
             Some(reject.clone()),
             |ctx, payload| {
                 result_value(ctx, *payload.downcast::<ReadResult>().unwrap()).map(|v| vec![v])
             },
-        );
+            "FSREQCALLBACK",
+        )?;
         let sender = ctx.op_state().get::<CompletionSender>().unwrap().clone();
         sender.run_blocking(id, move || Box::new(read_file(&path, binary)));
         Ok(Value::Undefined)

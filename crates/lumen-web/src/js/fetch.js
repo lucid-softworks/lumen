@@ -76,9 +76,11 @@ class Headers {
     value = normalizeHeaderValue(value);
     const key = name.toLowerCase();
     const existing = this._map.get(key);
+    const values = existing ? [...existing.values, value] : [value];
     this._map.set(key, {
       name: existing ? existing.name : name,
-      value: existing ? `${existing.value}, ${value}` : value,
+      value: values.join(", "),
+      values,
     });
   }
   delete(name) {
@@ -94,7 +96,8 @@ class Headers {
   set(name, value) {
     name = String(name);
     validateHeaderNameString(name);
-    this._map.set(name.toLowerCase(), { name, value: normalizeHeaderValue(value) });
+    value = normalizeHeaderValue(value);
+    this._map.set(name.toLowerCase(), { name, value, values: [value] });
   }
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
@@ -115,6 +118,10 @@ class Headers {
   }
   _pairs() {
     return [...this].map(([k, v]) => [k, v]);
+  }
+  // One pair per value, in name order: a server response sends each repeated header as its own line.
+  _wirePairs() {
+    return [...this._map.keys()].sort().flatMap((k) => this._map.get(k).values.map((v) => [k, v]));
   }
 }
 

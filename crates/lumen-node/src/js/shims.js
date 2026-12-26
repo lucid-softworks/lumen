@@ -366,6 +366,9 @@
 // (parseurl, serve-static) calls on request targets like "/path?query" (origin-form, no host).
 {
   const querystring = __builtins.get("querystring");
+  // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
+  // mapping step that matters in practice.
+  const punycode = __builtins.get("punycode");
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
     const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
@@ -385,7 +388,7 @@
       let host = rest.slice(0, hostEnd);
       rest = rest.slice(hostEnd);
       const at = host.lastIndexOf("@");
-      if (at >= 0) { url.auth = host.slice(0, at); host = host.slice(at + 1); }
+      if (at >= 0) { url.auth = decodeURIComponent(host.slice(0, at)); host = host.slice(at + 1); }
       // A colon in a bracketed IPv6 hostname is not a port separator.
       const bracketed = host.startsWith("[");
       const endBracket = bracketed ? host.indexOf("]") : -1;
@@ -412,18 +415,52 @@
     return url;
   }
 
-  function format(urlObj) {
+  const invalidArgType = (message) => Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+  const slashedProtocol = /^(?:https?|ftp|gopher|file|wss?):$/;
+
+  function formatURL(urlObj, options) {
+    if (!options) return urlObj.href;
+    if (typeof options !== "object" || Array.isArray(options)) throw invalidArgType('The "options" argument must be of type object.');
+    const { fragment, search, auth, unicode } = options;
+    const url = new URL(urlObj.href);
+    if (fragment != null && !fragment) url.hash = "";
+    if (search != null && !search) url.search = "";
+    const { href, hostname } = url;
+    if (!hostname) return href;
+    const start = url.protocol.length + 2;
+    const hostStart = url.username || url.password ? href.indexOf("@") + 1 : start;
+    return href.slice(0, auth != null && !auth ? start : hostStart)
+      + (unicode ? punycode.toUnicode(hostname) : hostname)
+      + href.slice(hostStart + hostname.length);
+  }
+
+  function format(urlObj, options) {
     if (typeof urlObj === "string") return urlObj;
-    if (urlObj instanceof URL) return urlObj.href;
-    let out = "";
-    if (urlObj.protocol) out += urlObj.protocol + (urlObj.slashes || urlObj.host ? "//" : "");
-    if (urlObj.auth) out += urlObj.auth + "@";
-    if (urlObj.host) out += urlObj.host;
-    else if (urlObj.hostname) out += urlObj.hostname + (urlObj.port ? ":" + urlObj.port : "");
-    out += urlObj.pathname || "";
-    out += urlObj.search || (urlObj.query && typeof urlObj.query === "object" ? "?" + querystring.stringify(urlObj.query) : "") || "";
-    out += urlObj.hash || "";
-    return out;
+    if (typeof urlObj !== "object" || urlObj === null) throw invalidArgType('The "urlObject" argument must be one of type object or string.');
+    if (urlObj instanceof URL) return formatURL(urlObj, options);
+    let protocol = String(urlObj.protocol || "");
+    if (protocol && !protocol.endsWith(":")) protocol += ":";
+    let host = "";
+    if (urlObj.host) host = String(urlObj.host);
+    else if (urlObj.hostname) {
+      host = String(urlObj.hostname);
+      if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+      if (urlObj.port) host += ":" + urlObj.port;
+    }
+    if (host && urlObj.auth) host = encodeURIComponent(urlObj.auth).replace(/%3A/g, ":") + "@" + host;
+    let pathname = String(urlObj.pathname || "").replace(/[?#]/g, encodeURIComponent);
+    if (urlObj.slashes || slashedProtocol.test(protocol)) {
+      if (urlObj.slashes || host) {
+        if (pathname && !pathname.startsWith("/")) pathname = "/" + pathname;
+        host = "//" + host;
+      } else if (protocol === "file:") host = "//";
+    }
+    const query = urlObj.query !== null && typeof urlObj.query === "object" ? querystring.stringify(urlObj.query) : "";
+    let search = String(urlObj.search || (query && "?" + query)).replace(/#/g, "%23");
+    if (search && !search.startsWith("?")) search = "?" + search;
+    let hash = String(urlObj.hash || "");
+    if (hash && !hash.startsWith("#")) hash = "#" + hash;
+    return protocol + host + pathname + search + hash;
   }
 
   const resolve = (from, to) => new URL(to, new URL(from, "http://localhost")).href;
@@ -451,9 +488,6 @@
     return options;
   }
 
-  // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
-  // mapping step that matters in practice.
-  const punycode = __builtins.get("punycode");
   // Read at call time: the process data properties are installed after this shim runs.
   const isWinPlatform = () => typeof process !== "undefined" && process !== null && process.platform === "win32";
 
@@ -792,126 +826,6 @@ __builtins.set("tty", {
   WriteStream: function () { throw new Error("node:tty streams are not supported"); },
 });
 
-// ---- node:async_hooks -------------------------------------------------------------------------
-// Track explicit synchronous resource scopes, including nested and bound calls.
-{
-  let nextId = 1;
-  // Copy on write so a captured scope can be re-entered independently.
-  let stores = new Map();
-  let enablePropagation;
-  function withStores(next, fn, ...args) {
-    const previous = stores;
-    stores = next;
-    try { return fn(...args); }
-    finally { stores = previous; }
-  }
-  const initHooks = new Set();
-  function createHook(callbacks) {
-    const init = callbacks.init;
-    if (init !== undefined && typeof init !== "function") throw new TypeError("init must be a function");
-    return {
-      init,
-      enable() { if (init) initHooks.add(this); updateTimerInit(); return this; },
-      disable() { initHooks.delete(this); updateTimerInit(); return this; },
-    };
-  }
-  function notifyInit(id, type, trigger, resource) {
-    for (const hook of [...initHooks]) hook.init(id, type, trigger, resource);
-  }
-  function updateTimerInit() {
-    notifyTimerInit = initHooks.size
-      ? handle => notifyInit(nextId++, "Timeout", current?._id ?? 0, handle)
-      : undefined;
-    refreshTimerHooks();
-  }
-  function bindContext(fn) {
-    if (typeof fn !== "function") return fn;
-    const captured = stores;
-    return function (...args) {
-      return withStores(captured, Reflect.apply, fn, this, args);
-    };
-  }
-  enablePropagation = () => {
-    if (bindTimerContext) return;
-    // Capture at registration, even for promises settled from another scope.
-    const then = Promise.prototype.then;
-    Promise.prototype.then = function thenWithContext(fulfilled, rejected) {
-      return Reflect.apply(then, this, [bindContext(fulfilled), bindContext(rejected)]);
-    };
-    bindTimerContext = bindContext;
-    refreshTimerHooks();
-  };
-  const root = {};
-  let current = null;
-  class AsyncResource {
-    constructor(type, options = {}) {
-      this.type = type;
-      this._id = nextId++;
-      this._trigger = typeof options === "number" ? options : (options.triggerAsyncId ?? current?._id ?? 0);
-      if (initHooks.size) notifyInit(this._id, type, this._trigger, this);
-    }
-    runInAsyncScope(fn, thisArg, ...args) {
-      const previous = current;
-      current = this;
-      try { return Reflect.apply(fn, thisArg, args); }
-      finally { current = previous; }
-    }
-    bind(fn, thisArg) {
-      const resource = this;
-      return function (...args) {
-        return resource.runInAsyncScope(fn, thisArg === undefined ? this : thisArg, ...args);
-      };
-    }
-    emitDestroy() { return this; }
-    asyncId() { return this._id; }
-    triggerAsyncId() { return this._trigger; }
-    static bind(fn, type, thisArg) { return new AsyncResource(type || fn.name).bind(fn, thisArg); }
-  }
-  __builtins.set("async_hooks", {
-    AsyncResource,
-    // Node's async_wrap provider table (v22). The ids are static names, not live counters, so
-    // exposing the real list keeps feature-detecting consumers working.
-    asyncWrapProviders: Object.freeze({
-      NONE: 0, DIRHANDLE: 1, DNSCHANNEL: 2, ELDHISTOGRAM: 3, FILEHANDLE: 4, FILEHANDLECLOSEREQ: 5,
-      BLOBREADER: 6, FSEVENTWRAP: 7, FSREQCALLBACK: 8, FSREQPROMISE: 9, GETADDRINFOREQWRAP: 10,
-      GETNAMEINFOREQWRAP: 11, HEAPSNAPSHOT: 12, HTTP2SESSION: 13, HTTP2STREAM: 14, HTTP2PING: 15,
-      HTTP2SETTINGS: 16, HTTPINCOMINGMESSAGE: 17, HTTPCLIENTREQUEST: 18, JSSTREAM: 19, JSUDPWRAP: 20,
-      MESSAGEPORT: 21, PIPECONNECTWRAP: 22, PIPESERVERWRAP: 23, PIPEWRAP: 24, PROCESSWRAP: 25,
-      PROMISE: 26, QUERYWRAP: 27, QUIC_ENDPOINT: 28, QUIC_LOGSTREAM: 29, QUIC_PACKET: 30,
-      QUIC_SESSION: 31, QUIC_STREAM: 32, QUIC_UDP: 33, SHUTDOWNWRAP: 34, SIGNALWRAP: 35,
-      STATWATCHER: 36, STREAMPIPE: 37, TCPCONNECTWRAP: 38, TCPSERVERWRAP: 39, TCPWRAP: 40,
-      TTYWRAP: 41, UDPSENDWRAP: 42, UDPWRAP: 43, SIGINTWATCHDOG: 44, WORKER: 45,
-      WORKERHEAPSNAPSHOT: 46, WORKERHEAPSTATISTICS: 47, WRITEWRAP: 48, ZLIB: 49,
-      CHECKPRIMEREQUEST: 50, PBKDF2REQUEST: 51, KEYPAIRGENREQUEST: 52, KEYGENREQUEST: 53,
-      KEYEXPORTREQUEST: 54, CIPHERREQUEST: 55, DERIVEBITSREQUEST: 56, HASHREQUEST: 57,
-      RANDOMBYTESREQUEST: 58, RANDOMPRIMEREQUEST: 59, SCRYPTREQUEST: 60, SIGNREQUEST: 61,
-      TLSWRAP: 62, VERIFYREQUEST: 63,
-    }),
-    executionAsyncId: () => current?._id ?? 0,
-    triggerAsyncId: () => current?._trigger ?? 0,
-    executionAsyncResource: () => current || root,
-    createHook,
-    AsyncLocalStorage: class AsyncLocalStorage {
-      constructor() { enablePropagation?.(); this._key = Symbol(); }
-      static snapshot() {
-        const captured = stores;
-        return (fn, ...args) => withStores(captured, fn, ...args);
-      }
-      run(store, cb, ...args) {
-        return withStores(new Map(stores).set(this._key, store), cb, ...args);
-      }
-      getStore() { return stores.get(this._key); }
-      enterWith(store) { stores = new Map(stores).set(this._key, store); }
-      exit(cb, ...args) { return this.run(undefined, cb, ...args); }
-      disable() {
-        stores = new Map(stores);
-        stores.delete(this._key);
-        // Invalidate values in previously captured scopes too.
-        this._key = Symbol();
-      }
-    },
-  });
-}
 
 // ---- node:zlib --------------------------------------------------------------------------------
 // Real gzip/deflate/Brotli/Zstd/crc32 over shared native codec ops: sync, async-callback, and

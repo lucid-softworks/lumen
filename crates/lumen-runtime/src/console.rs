@@ -71,7 +71,7 @@ pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) {
     if broken {
         if let Some(handler) = ctx.host_mut::<OutputErrorHandler>() {
             let cb = handler.0.clone();
-            CallbackQueue::enqueue(ctx.op_state(), cb, vec![Value::Bool(to_err)]);
+            CallbackQueue::enqueue(ctx, cb, vec![Value::Bool(to_err)]);
         }
     }
     ctx.host_mut::<OutputCounts>().unwrap().0[usize::from(to_err)] += written as u64;
