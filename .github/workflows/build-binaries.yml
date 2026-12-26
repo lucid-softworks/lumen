@@ -1,0 +1,94 @@
+name: Build release binaries
+
+on:
+  workflow_call:
+    inputs:
+      nightly:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  binary:
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        binary: [lumen, lumen-cli]
+        platform:
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: ''}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: ''}
+          - {os: macos-latest, target: aarch64-apple-darwin, ext: ''}
+          - {os: windows-latest, target: x86_64-pc-windows-msvc, ext: '.exe'}
+    name: ${{ matrix.binary }} (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      ASSET: ${{ matrix.binary }}-${{ matrix.platform.target }}
+      BINARY: ${{ matrix.binary }}
+      EXT: ${{ matrix.platform.ext }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Cache Rust compilations
+        # The shell has no default external dependencies to restore.
+        if: matrix.binary == 'lumen-cli'
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          variant: release-${{ matrix.binary }}
+      - name: Set the nightly version suffix
+        if: inputs.nightly
+        run: echo "LUMEN_VERSION_SUFFIX=-nightly (${GITHUB_SHA:0:7})" >> "$GITHUB_ENV"
+      - if: matrix.platform.os == 'ubuntu-latest'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build unprofiled release binary
+        if: matrix.platform.os != 'ubuntu-latest' || matrix.binary == 'lumen'
+        run: |
+          cargo build --locked --release -p "$BINARY" --bin "$BINARY"
+          cp "target/release/$BINARY$EXT" "$ASSET$EXT"
+      # Both jobs must match Node before publication. The shell job has
+      # room for the control while the CLI job instruments, trains and links.
+      - name: Validate the portable control CLI
+        if: matrix.platform.os == 'ubuntu-latest' && matrix.binary == 'lumen'
+        run: |
+          rustup component add llvm-tools-preview
+          bash scripts/build-profiled-cli.sh --ci-control
+      - name: Build portable profile-optimized runtime
+        if: matrix.platform.os == 'ubuntu-latest' && matrix.binary == 'lumen-cli'
+        run: |
+          rustup component add llvm-tools-preview
+          bash scripts/build-profiled-cli.sh --ci-profile
+          cp target/profiled-cli/lumen-cli "$ASSET"
+      - name: Package and smoke-test the Windows runtime ZIP
+        if: runner.os == 'Windows' && matrix.binary == 'lumen-cli'
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/package-windows-cli.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}${{ env.EXT }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Windows' && matrix.binary == 'lumen-cli'
+        with:
+          name: ${{ env.ASSET }}-bundle
+          path: ${{ env.ASSET }}.zip
+          if-no-files-found: error
+      - name: Save Rust compilations
+        if: steps.rust-cache.outputs.save-key != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ env.KACHE_CACHE_DIR }}
+          key: ${{ steps.rust-cache.outputs.save-key }}
