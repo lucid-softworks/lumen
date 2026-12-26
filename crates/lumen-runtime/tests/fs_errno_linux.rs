@@ -25,9 +25,17 @@ fn filesystem_errors_preserve_errno() {
         if (clone) check(clone, "ENOTSUP", -95);
         fs.copyFileSync(file, dest);
         check(sync(() => fs.cpSync(file,dest,{force:false,errorOnExist:true})), "ERR_FS_CP_EEXIST",17);
-        check(sync(() => fs.cpSync(dir,dest)), "ERR_FS_EISDIR", undefined);
-        check(await fs.promises.cp(dir,dest).catch(e => e), "ERR_FS_EISDIR",21);
-        check(await new Promise(resolve => fs.cp(dir,dest,resolve)), "ERR_FS_EISDIR",21);
+        // Node checks directory identity and entry type before the recursive option.
+        const sourceDir = dir + "/source-dir", absent = dir + "/absent";
+        fs.mkdirSync(sourceDir);
+        check(sync(() => fs.cpSync(sourceDir,absent)), "ERR_FS_EISDIR", undefined);
+        check(await fs.promises.cp(sourceDir,absent).catch(e => e), "ERR_FS_EISDIR",21);
+        check(await new Promise(resolve => fs.cp(sourceDir,absent,resolve)), "ERR_FS_EISDIR",21);
+        check(sync(() => fs.cpSync(sourceDir,dest)), "ERR_FS_CP_DIR_TO_NON_DIR", undefined);
+        check(await fs.promises.cp(sourceDir,dest).catch(e => e), "ERR_FS_CP_DIR_TO_NON_DIR",21);
+        check(await new Promise(resolve => fs.cp(sourceDir,dest,resolve)), "ERR_FS_CP_DIR_TO_NON_DIR",21);
+        check(sync(() => fs.cpSync(sourceDir,sourceDir + "/child")), "ERR_FS_CP_EINVAL", undefined);
+        check(await fs.promises.cp(sourceDir,sourceDir + "/child").catch(e => e), "ERR_FS_CP_EINVAL",22);
     "#.replace("BASE", &dir.to_string_lossy());
     let mut runtime = lumen_runtime::Runtime::new();
     let result = runtime.eval_module(&source, "fs_errno_linux.mjs");

@@ -97,12 +97,6 @@ function parseCopyMode(mode) {
   return mode | 0;
 }
 
-// cp takes the same flags but rejects fractions, and checks them before doing anything else.
-function checkCpMode(options) {
-  const mode = options?.mode;
-  if (parseCopyMode(mode) !== (mode ?? 0)) throw outOfRange("mode", "an integer", mode);
-}
-
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
     `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
@@ -387,7 +381,7 @@ const nodeFs = {
     __node.rename(toPath(from), toPath(to));
   },
   copyFileSync(from, to, mode) {
-    __node.copyFile(toPath(from), toPath(to), parseCopyMode(mode));
+    __node.copyFile(openPath(from), openPath(to), parseCopyMode(mode));
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
@@ -608,7 +602,7 @@ nodeFs.rename = callbackify(nodeFs.renameSync);
 const copyFileCallback = callbackify(__node.copyFile);
 nodeFs.copyFile = function (from, to, mode, cb) {
   if (typeof mode === "function") { cb = mode; mode = undefined; }
-  return copyFileCallback(toPath(from), toPath(to), parseCopyMode(mode), cb);
+  return copyFileCallback(openPath(from), openPath(to), parseCopyMode(mode), cb);
 };
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
@@ -718,74 +712,195 @@ nodeFs.writev = function (fd, buffers, position, cb) {
 // ---- cp / cpSync (recursive copy) ----
 const pathMod = () => __builtins.get("path");
 
-function copyEntry(src, dest, o, asyncCopy = false) {
-  const p = pathMod();
-  const srcStat = o.dereference ? nodeFs.statSync(src) : nodeFs.lstatSync(src);
-  if (srcStat.isDirectory()) {
-    if (!o.recursive) {
-      const error = fsError("ERR_FS_EISDIR", "cp", src, "recursive option not set for a directory");
-      if (asyncCopy) error.errno = 21;
-      throw error;
-    }
-    nodeFs.mkdirSync(dest, { recursive: true });
-    return __fs_native.readdirSync(toPath(src));
+function cpOptions(options) {
+  if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+    throw Object.assign(new TypeError('The "options" argument must be of type object'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
   }
-  // Check the directory entry itself, including dangling links, before
-  // unlinking a destination or writing through it.
-  const copyLink = srcStat.isSymbolicLink() && !o.dereference;
-  const noOverwrite = o.force === false || (o.errorOnExist && !o.force);
-  const existing = (copyLink || noOverwrite) && nodeFs.lstatSync(dest, {throwIfNoEntry:false});
-  if (noOverwrite && existing) {
-    if (o.errorOnExist) {
-      const error = fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
-      error.errno = 17;
-      throw error;
+  // Omitted options take Node's defaults; an explicitly undefined boolean
+  // option is invalid. Snapshot own enumerable properties before validating
+  // or calling a filter, including getters that may mutate the input.
+  const result = {
+    dereference: false, errorOnExist: false, force: true,
+    preserveTimestamps: false, recursive: false, verbatimSymlinks: false,
+    ...options,
+  };
+  for (const key of ["dereference", "errorOnExist", "force", "preserveTimestamps",
+                     "recursive", "verbatimSymlinks"]) {
+    if (typeof result[key] !== "boolean") {
+      throw Object.assign(new TypeError(`The "options.${key}" property must be of type boolean`), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
     }
+  }
+  if (result.filter !== undefined && typeof result.filter !== "function") {
+    throw Object.assign(new TypeError('The "options.filter" property must be of type function'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  // Validate before unlinking an existing destination. copyFile flags accept
+  // null/undefined as mode zero, but cp never accepts a fractional bitmask.
+  const mode = result.mode ?? 0;
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  if (!Number.isInteger(mode)) throw outOfRange("mode", "an integer", mode);
+  if (mode < 0 || mode > 7) throw outOfRange("mode", ">= 0 && <= 7", mode);
+  if (result.dereference && result.verbatimSymlinks) {
+    throw Object.assign(new TypeError(
+      'Option "dereference" cannot be used in combination with option "verbatimSymlinks"'
+    ), { code: "ERR_INCOMPATIBLE_OPTION_PAIR" });
+  }
+  result.mode = mode;
+  return result;
+}
+
+function cpError(asyncCopy, code, errno, path, message) {
+  // Node constructs these errors in different layers for synchronous and async
+  // copies; only EEXIST exposes the system-error fields in both.
+  if (asyncCopy || code === "ERR_FS_CP_EEXIST") {
+    return Object.assign(fsError(code, "cp", path, message), { errno });
+  }
+  return Object.assign(new Error(message), { code });
+}
+
+const optionalCpStat = { bigint: true, throwIfNoEntry: false };
+const sameCpEntry = (a, b) => a !== undefined && b !== undefined && a.ino !== 0n &&
+  a.dev === b.dev && a.ino === b.ino;
+
+function cpReferent(path) {
+  // The optional identity comparison should not make a symlink uncopyable
+  // when only its target cannot be opened.
+  try { return nodeFs.statSync(path, optionalCpStat); }
+  catch { return undefined; }
+}
+
+function copyEntry(src, dest, o, asyncCopy) {
+  const p = pathMod();
+  const stat = o.dereference ? nodeFs.statSync : nodeFs.lstatSync;
+  const srcIdentity = stat(src, { bigint: true });
+  const destIdentity = stat(dest, optionalCpStat);
+  const directory = srcIdentity.isDirectory();
+  const copyLink = srcIdentity.isSymbolicLink() && !o.dereference;
+  const same = () => cpError(asyncCopy, "ERR_FS_CP_EINVAL", 22, dest, "src and dest cannot be the same");
+  const sameName = src === dest || (process.platform === "win32" && p.relative(src, dest) === "");
+  if (sameName || sameCpEntry(srcIdentity, destIdentity)) throw same();
+  // Node's synchronous path also compares referents. The async path can replace
+  // a destination symlink to the source, but it cannot replace the very file
+  // needed by a source link.
+  if (!o.dereference && destIdentity && (copyLink || destIdentity.isSymbolicLink())) {
+    const srcTarget = copyLink ? cpReferent(src) : srcIdentity;
+    const destTarget = destIdentity.isSymbolicLink() ? cpReferent(dest) : destIdentity;
+    if (sameCpEntry(srcTarget, destTarget)) {
+      if (!asyncCopy) throw same();
+      if (copyLink && !destIdentity.isSymbolicLink()) {
+        const target = p.resolve(p.dirname(src), nodeFs.readlinkSync(src));
+        throw Object.assign(fsError("EEXIST", "symlink", target, "file already exists"), {
+          errno: -17,
+          dest,
+        });
+      }
+    }
+  }
+  if (destIdentity && directory !== destIdentity.isDirectory()) {
+    throw directory
+      ? cpError(asyncCopy, "ERR_FS_CP_DIR_TO_NON_DIR", 21, dest, "cannot overwrite non-directory with directory")
+      : cpError(asyncCopy, "ERR_FS_CP_NON_DIR_TO_DIR", 20, dest, "cannot overwrite directory with non-directory");
+  }
+  const alreadyExists = () => cpError(asyncCopy, "ERR_FS_CP_EEXIST", 17, dest, "destination already exists");
+  const parent = p.dirname(dest);
+  if (directory) {
+    // Prevent recursive self-copies, including an alias of the source directory.
+    // Walk existing ancestors even when intermediate directories are missing.
+    const relative = p.relative(src, dest);
+    let insideSource = relative === "" ||
+      (relative !== ".." && !relative.startsWith(".." + p.sep) && !p.isAbsolute(relative));
+    for (let ancestor = p.resolve(parent); !insideSource;) {
+      insideSource = sameCpEntry(srcIdentity, nodeFs.statSync(ancestor, optionalCpStat));
+      const next = p.dirname(ancestor);
+      if (next === ancestor) break;
+      ancestor = next;
+    }
+    if (insideSource) {
+      throw cpError(asyncCopy, "ERR_FS_CP_EINVAL", 22, dest, "cannot copy a directory inside itself");
+    }
+    if (!o.recursive) throw cpError(asyncCopy, "ERR_FS_EISDIR", 21, src, "recursive option not set for a directory");
+    if (destIdentity && !o.force && o.errorOnExist) throw alreadyExists();
+    nodeFs.mkdirSync(dest, { recursive: true });
+    return __fs_native.readdirSync(src);
+  }
+
+  // A pipe or socket must not reach the unlink step. Stats exposes POSIX mode
+  // bits even though its convenience methods don't yet recognize special files.
+  const srcType = Number(srcIdentity.mode) & 0o170000;
+  if (srcType === 0o010000 || srcType === 0o140000) {
+    const fifo = srcType === 0o010000;
+    throw cpError(asyncCopy, fifo ? "ERR_FS_CP_FIFO_PIPE" : "ERR_FS_CP_SOCKET", 22,
+                  dest, fifo ? "cannot copy a FIFO pipe" : "cannot copy a socket file");
+  }
+  if (!o.force && destIdentity) {
+    if (o.errorOnExist) throw alreadyExists();
     return;
   }
   if (copyLink) {
+    // Keep existing link-copy semantics; the data copy rules below apply to a
+    // regular file or a dereferenced source.
     const target = nodeFs.readlinkSync(src);
-    if (existing) nodeFs.unlinkSync(dest);
+    if (destIdentity) nodeFs.unlinkSync(dest);
     nodeFs.symlinkSync(target, dest);
     return;
   }
-  const parent = p.dirname(toPath(dest));
-  if (parent && parent !== ".") { try { nodeFs.mkdirSync(parent, { recursive: true }); } catch {} }
-  // `force` decides whether cp may replace a file, so COPYFILE_EXCL must not veto it.
-  nodeFs.copyFileSync(src, dest, noOverwrite ? o.mode : o.mode & ~1);
-  if (o.preserveTimestamps) {
-    // Use the snapshot taken before reading the source can change its atime.
+  if (parent !== ".") nodeFs.mkdirSync(parent, { recursive: true });
+  // With force, replace the directory entry, not the data behind a link or
+  // the inode of a read-only file. Windows Stats do not identify hard links;
+  // retain the old behavior there until we can safely compare file identities.
+  const srcStat = o.preserveTimestamps ? nodeFs.statSync(src) : undefined;
+  if (destIdentity && process.platform !== "win32") nodeFs.unlinkSync(dest);
+  // A dangling link is a missing referent with dereference:true. In that
+  // mode copyFile follows the link, just as it did before.
+  // Until Windows can compare file identities, it still copies into an existing
+  // file directly. Only that path needs to mask COPYFILE_EXCL on forced copies.
+  const mode = destIdentity && process.platform === "win32"
+    ? o.mode & ~nodeFs.constants.COPYFILE_EXCL : o.mode;
+  nodeFs.copyFileSync(src, dest, mode);
+  if (srcStat) {
     nodeFs.utimesSync(dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
   }
 }
-function cpSyncImpl(src, dest, o = {}) {
+function cpSyncImpl(src, dest, o) {
   if (o.filter && !o.filter(src, dest)) return;
-  const entries = copyEntry(src, dest, o);
+  const entries = copyEntry(src, dest, o, false);
   if (!entries) return;
   const p = pathMod();
   for (const entry of entries) cpSyncImpl(p.join(src, entry), p.join(dest, entry), o);
 }
-async function cpPromise(src, dest, options) {
-  checkCpMode(options);
-  const o = options || {};
-  src = toPath(src);
-  dest = toPath(dest);
+async function cpAsyncImpl(src, dest, o) {
   if (o.filter && !await o.filter(src, dest)) return;
   const entries = copyEntry(src, dest, o, true);
   if (!entries) return;
   const p = pathMod();
-  for (const entry of entries) await cpPromise(p.join(src, entry), p.join(dest, entry), o);
+  for (const entry of entries) await cpAsyncImpl(p.join(src, entry), p.join(dest, entry), o);
+}
+async function cpPromise(src, dest, options) {
+  return cpAsyncImpl(toPath(src), toPath(dest), cpOptions(options));
 }
 nodeFs.cpSync = function (src, dest, options) {
-  checkCpMode(options);
-  cpSyncImpl(toPath(src), toPath(dest), options || {});
+  const o = cpOptions(options);
+  cpSyncImpl(toPath(src), toPath(dest), o);
 };
 nodeFs.cp = function (src, dest, options, cb) {
-  if (typeof options === "function") { cb = options; options = {}; }
+  if (typeof options === "function") { cb = options; options = undefined; }
   assertCallback(cb);
-  checkCpMode(options);
+  const o = cpOptions(options);
+  // Convert paths before scheduling the copy, so a malformed file URL throws
+  // to the caller instead of escaping the asynchronous callback.
+  src = toPath(src);
+  dest = toPath(dest);
   process.nextTick(() => {
-    cpPromise(src, dest, options).then(() => cb(null), cb);
+    cpAsyncImpl(src, dest, o).then(() => cb(null), cb);
   });
 };
 
