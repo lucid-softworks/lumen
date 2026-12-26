@@ -553,12 +553,18 @@ class ClientRequest extends OutgoingMessage {
       ? this._opts.createConnection({ ...this._opts, host: address, port: this.port })
       : __builtins.get("net").connect(this.port, address);
     this.socket = this.connection = this._upgradeSocket = socket;
-    const fail = error => this.destroy(error);
+    let receive;
+    const detach = () => {
+      if (receive) socket.removeListener("data", receive);
+      socket.removeListener("end", ended);
+      socket.removeListener("error", fail);
+    };
+    const fail = error => { detach(); this.destroy(error); };
     const ended = () => fail(new Error("Socket closed before upgrade"));
     socket.once("error", fail);
     socket.once("end", ended);
     let bytes = Buffer.alloc(0);
-    const receive = chunk => {
+    receive = chunk => {
       bytes = Buffer.concat([bytes, chunk]);
       const header = bytes.subarray(0, 16388).toString("latin1");
       const end = header.indexOf("\r\n\r\n");
@@ -571,17 +577,26 @@ class ClientRequest extends OutgoingMessage {
       const res = new IncomingMessage(socket);
       res.statusCode = Number(status[1]);
       res.statusMessage = status[2].trim();
+      let hasContentLength = false;
       for (const line of lines) {
         const colon = line.indexOf(":");
         if (colon < 1) return fail(new Error("Invalid HTTP header"));
         const name = line.slice(0, colon), value = line.slice(colon + 1).trim();
+        const lower = name.toLowerCase();
+        if (lower === "content-length") {
+          if (hasContentLength) {
+            return fail(Object.assign(new Error("Parse Error: Duplicate Content-Length"), {
+              code: "HPE_UNEXPECTED_CONTENT_LENGTH",
+              reason: "Duplicate Content-Length",
+            }));
+          }
+          hasContentLength = true;
+        }
         res.rawHeaders.push(name, value);
-        addUpgradeHeader(res.headers, name.toLowerCase(), value, this._opts.joinDuplicateHeaders);
+        addUpgradeHeader(res.headers, lower, value, this._opts.joinDuplicateHeaders);
       }
       this._clearTimer();
-      socket.removeListener("data", receive);
-      socket.removeListener("end", ended);
-      socket.removeListener("error", fail);
+      detach();
       this._upgradeSocket = null;
       const head = bytes.subarray(end + 4);
       if (res.statusCode === 101) {
