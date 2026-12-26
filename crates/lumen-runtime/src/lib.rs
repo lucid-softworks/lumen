@@ -30,6 +30,8 @@ use lumen_host::{
 #[cfg(test)]
 use lumen_host::install;
 
+mod bundle;
+pub use bundle::bundle;
 mod console;
 mod esm;
 pub use esm::file_is_esm;
@@ -697,7 +699,14 @@ impl Runtime {
         path: &str,
         esm: bool,
     ) -> Result<(String, Option<Vec<u8>>), String> {
-        let (key, source) = self.prepare_build(path, esm)?;
+        // Unscoped TS entries with imports cannot use the CommonJS wrapper.
+        // Lower those graphs and TSX to a script before the same native backend.
+        let prepared = self.prepare_build(path, esm);
+        if path.ends_with(".tsx") || (!esm && path.ends_with(".ts") && prepared.is_err()) {
+            let source = bundle(&[path.to_owned()])?;
+            return self.engine.native_source(path, &source, false);
+        }
+        let (key, source) = prepared?;
         self.engine.native_source(&key, &source, esm)
     }
 

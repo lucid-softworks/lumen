@@ -2170,7 +2170,7 @@ fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 }
 
 /// The source text as a JS string literal (escaped).
-fn js_string_literal(text: &str) -> String {
+pub(crate) fn js_string_literal(text: &str) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('"');
     for c in text.chars() {

@@ -909,3 +909,513 @@ fn native_indexed_calls_handle_misses_without_replaying_effects() {
         "9 9\n21\n17\n17 2\n17\n17 6\n9 8\ns10411243\n42 9 11\nstop 9",
     );
 }
+
+impl Fixture {
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn sources(&self, files: &[(&str, &str)]) {
+        fs::create_dir(self.0.join("src")).unwrap();
+        for (name, source) in files {
+            fs::write(self.0.join("src").join(name), source).unwrap();
+        }
+    }
+}
+
+#[test]
+fn build_multiple_entries_share_a_dependency_and_preserve_order() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "a.ts",
+            r#"import {n as first} from './shared'
+            const __lumen: number = first + 1;
+            console.log("import './missing'", __lumen)"#,
+        ),
+        (
+            "b.jsx",
+            r#"import * as other from './shared.ts';
+            const React = {createElement: (tag, props, child) => tag + child};
+            console.log(<p>{other.n}</p>);"#,
+        ),
+        (
+            "shared.ts",
+            "console.log('once'); export const n: number = 41;",
+        ),
+    ]);
+    let output = dir.cli(&["build", "src/a.ts", "src/b.jsx"]);
+    assert!(output.status.success(), "{output:?}");
+    let js = String::from_utf8(output.stdout).unwrap();
+    assert!(!js.contains(": number") && !js.contains("<p>"));
+    fs::write(dir.0.join("app.js"), js).unwrap();
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["app.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8(run.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+            .trim(),
+        "once\nimport './missing' 42\np41"
+    );
+}
+
+#[test]
+fn build_reexports_lazy_import_and_top_level_await() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mts",
+            r#"import inc, { n } from "./re.js";
+            console.log(inc(n));
+            const later = await import("./lazy.js");
+            console.log(later.default);"#,
+        ),
+        (
+            "re.js",
+            "export {default} from './math.ts'; export * from './math.ts';",
+        ),
+        (
+            "math.ts",
+            "export default function inc(x: number): number { return x+1 } export const n = 41",
+        ),
+        ("lazy.js", "console.log('lazy'); export default 'done'"),
+    ]);
+    let build = dir.cli(&["build", "src/main.mts", "--outfile=app.js"]);
+    assert!(
+        build.status.success() && build.stdout.is_empty(),
+        "{build:?}"
+    );
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["app.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8(run.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+            .trim(),
+        "42\nlazy\ndone"
+    );
+}
+
+#[test]
+fn compile_typescript_and_commonjs_without_package_or_sources() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.ts",
+            r#"#!/usr/bin/env lumen
+            import type { Unused } from './absent';
+            import { basename } from "node:path";
+            import get from "./dep.cjs";
+            interface Result { n: number }
+            const result: Result = get();
+            console.log(basename(import.meta.filename), result.n, process.argv[2]);"#,
+        ),
+        ("dep.cjs", "module.exports = () => require('./data.json');"),
+        ("data.json", r#"{"n":42}"#),
+    ]);
+    let build = dir.cli(&["compile", "src/main.ts", "-o", "run.exe"]);
+    assert!(
+        build.status.success() && build.stdout.is_empty(),
+        "{build:?}"
+    );
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = Command::new(dir.0.join("run.exe"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8(run.stdout).unwrap().trim(),
+        "main.ts 42 --help"
+    );
+}
+
+#[test]
+fn bundle_diagnostics_keep_output_intact() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        ("a.ts", "import './missing';"),
+        ("b.js", "throw new Error('do not run');"),
+    ]);
+    for args in [
+        &["build", "src/a.ts", "-o", "out"][..],
+        &["compile", "src/a.ts", "-o", "out"],
+        &["compile", "src/b.js", "src/a.ts", "-o", "out"],
+        &["build", "src/b.js", "--native", "-o", "out"],
+        &[
+            "build",
+            "src/b.js",
+            "--target=x86_64-unknown-linux-gnu",
+            "-o",
+            "out",
+        ],
+        &["compile"],
+        &["build"],
+    ] {
+        let result = dir.cli(args);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {result:?}");
+        assert!(result.stdout.is_empty() && !dir.0.join("out").exists());
+    }
+    fs::write(dir.0.join("out"), "keep").unwrap();
+    for cmd in ["compile", "build"] {
+        assert!(!dir.cli(&[cmd, "src/b.js", "-o", "out"]).status.success());
+        assert_eq!(fs::read_to_string(dir.0.join("out")).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn bundle_commonjs_cycles_and_escaped_paths() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.js",
+            r#"exports["n"] = 40;
+            const data = require("./dep'λ");
+            console.log(data === require("./dep'λ.ts"), data.n, require.main === module);"#,
+        ),
+        (
+            "dep'λ.ts",
+            r#"const main = require('./main');
+            const inc = (n: number): number => n + 2;
+            module.exports = {n: inc(main.n)};"#,
+        ),
+    ]);
+    let build = dir.cli(&["build", "src/main.js", "-o", "result.cjs"]);
+    assert!(build.status.success(), "{build:?}");
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["result.cjs"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8(run.stdout).unwrap().trim(),
+        "true 42 true"
+    );
+}
+
+#[test]
+fn compile_defaults_to_entry_stem_and_does_not_evaluate_jsx() {
+    let dir = Fixture::new();
+    dir.sources(&[(
+        "app.tsx",
+        r#"const React = {createElement: (tag, props, child) => child};
+            const value: number = 42;
+            console.log(<p>{value}</p>);"#,
+    )]);
+    let build = dir.cli(&["compile", "src/app.tsx"]);
+    assert!(
+        build.status.success() && build.stdout.is_empty(),
+        "{build:?}"
+    );
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = Command::new(dir.0.join(format!("app{}", std::env::consts::EXE_SUFFIX)))
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), "42");
+}
+
+#[test]
+fn bundle_erases_declarations_without_changing_runtime_expressions() {
+    let dir = Fixture::new();
+    dir.sources(&[(
+        "main.ts",
+        r#"export interface Options { nested: { n: number } }
+            type Count = number;
+            const value: Options = { nested: {n: 42} };
+            const ops = {get: (x: Options): Count => x.nested.n};
+            const literal = "const x: number = 0";
+            const identity = true ? (value) : x => x;
+            console.log(ops.get(identity), literal, /import\('fake'\)/.test("import('fake')"));"#,
+    )]);
+    let result = dir.cli(&["build", "src/main.ts", "-o", "out.js"]);
+    assert!(result.status.success(), "{result:?}");
+    let out = dir.cli(&["out.js"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "42 const x: number = 0 true"
+    );
+}
+
+#[test]
+fn failed_compile_preserves_an_existing_file_and_a_dangling_symlink() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        ("a.js", "console.log(42);"),
+        ("bad.ts", "const invalid: number = ;"),
+    ]);
+    for cmd in ["build", "compile"] {
+        assert!(!dir.cli(&[cmd, "src/bad.ts", "-o", "out"]).status.success());
+        assert!(!dir.0.join("out").exists());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", dir.0.join("out")).unwrap();
+        for cmd in ["build", "compile"] {
+            assert!(!dir.cli(&[cmd, "src/a.js", "-o", "out"]).status.success());
+            assert!(dir.0.join("out").is_symlink());
+            assert!(!dir.0.join("missing").exists());
+        }
+    }
+}
+
+#[test]
+fn failed_dynamic_import_reuses_the_original_error() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            r#"
+            globalThis.runs = 0;
+            let first;
+            try { await import("./bad.mjs"); } catch (e) { first = e; }
+            try { await import("./bad.mjs"); } catch (e) {
+                console.log(e.message, first === e, globalThis.runs);
+            }
+        "#,
+        ),
+        ("bad.mjs", "globalThis.runs++; throw new Error('boom');"),
+    ]);
+    for args in [
+        &["build", "src/main.mjs", "-o", "bundle.js"][..],
+        &["build", "--compile", "src/main.mjs", "-o", "app.exe"],
+        &["compile", "src/main.mjs", "-o", "native.exe"],
+    ] {
+        let result = dir.cli(args);
+        assert!(result.status.success(), "{result:?}");
+    }
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    for run in [
+        dir.cli(&["bundle.js"]),
+        Command::new(dir.0.join("app.exe")).output().unwrap(),
+        Command::new(dir.0.join("native.exe")).output().unwrap(),
+    ] {
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "boom true 1");
+    }
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
+fn compile_matches_explicit_native_after_source_removal() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            r#"
+            import { n, bump } from "./counter.mjs";
+            export function get() { return n; }
+            bump();
+            const late = await import("./late.mjs");
+            console.log(n, late.default, process.argv[2]);
+        "#,
+        ),
+        (
+            "counter.mjs",
+            r#"import { get } from "./main.mjs";
+            export let n = 41;
+            export function bump() { n = get() + 1; }"#,
+        ),
+        ("late.mjs", "export default 'lazy';"),
+    ]);
+    for args in [
+        &["compile", "src/main.mjs", "-o", "short.exe"][..],
+        &[
+            "build",
+            "--compile",
+            "--native",
+            "src/main.mjs",
+            "-o",
+            "explicit.exe",
+        ],
+    ] {
+        let result = dir.cli(args);
+        assert!(result.status.success(), "{result:?}");
+        assert!(!dir.cli(args).status.success());
+    }
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    for name in ["short.exe", "explicit.exe"] {
+        let run = Command::new(dir.0.join(name))
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "42 lazy --help"
+        );
+    }
+}
+
+#[test]
+fn compile_help_and_target_options_describe_native_mode() {
+    let dir = Fixture::new();
+    let help = dir.cli(&["compile", "--help"]);
+    assert!(help.status.success());
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(usage.contains("build --compile --native") && usage.contains("Cargo"));
+    for flags in [&["--target=bogus"][..], &["--native", "--target", "bogus"]] {
+        let mut args = vec!["compile", "missing.mjs"];
+        args.extend_from_slice(flags);
+        let result = dir.cli(&args);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unsupported target"));
+    }
+}
+
+#[test]
+fn bundle_omits_conflicting_stars_and_preserves_explicit_and_shared_bindings() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        ("a.mjs", "export const x = 1; export const onlyA = 42;"),
+        ("b.mjs", "export const x = 2;"),
+        (
+            "barrel.mjs",
+            "export * from './a.mjs'; export * from './b.mjs';",
+        ),
+        (
+            "reverse.mjs",
+            "export * from './b.mjs'; export * from './a.mjs';",
+        ),
+        (
+            "explicit.mjs",
+            "export * from './b.mjs'; export * from './a.mjs'; export {x} from './a.mjs';",
+        ),
+        ("left.mjs", "export * from './a.mjs';"),
+        ("right.mjs", "export {x} from './a.mjs';"),
+        (
+            "diamond.mjs",
+            "export * from './left.mjs'; export * from './right.mjs';",
+        ),
+        ("aliases.mjs", "const x = 1; export {x as y, x as z};"),
+        ("via-y.mjs", "export {y as x} from './aliases.mjs';"),
+        ("via-z.mjs", "export {z as x} from './aliases.mjs';"),
+        (
+            "aliased-diamond.mjs",
+            "export * from './via-y.mjs'; export * from './via-z.mjs';",
+        ),
+        (
+            "named.mjs",
+            "import {x} from './barrel.mjs'; console.log(x);",
+        ),
+        (
+            "main.mjs",
+            r#"
+            import * as ns from "./barrel.mjs";
+            import * as reverse from "./reverse.mjs";
+            import {x} from "./explicit.mjs";
+            import {x as shared} from "./diamond.mjs";
+            import {x as aliased} from "./aliased-diamond.mjs";
+            console.log(Object.hasOwn(ns, "x"), Object.hasOwn(reverse, "x"), ns.onlyA, x, shared, aliased);
+            try { await import("./named.mjs"); } catch (e) { console.log(e.name); }
+        "#,
+        ),
+    ]);
+    for (entry, output) in [("src/main.mjs", "bundle.js"), ("src/named.mjs", "named.js")] {
+        let build = dir.cli(&["build", entry, "-o", output]);
+        assert!(build.status.success(), "{build:?}");
+    }
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["bundle.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout)
+            .replace("\r\n", "\n")
+            .trim(),
+        "false false 42 1 1 1\nSyntaxError"
+    );
+    let named = dir.cli(&["named.js"]);
+    assert!(!named.status.success(), "{named:?}");
+    assert!(
+        String::from_utf8_lossy(&named.stderr).contains("SyntaxError"),
+        "{named:?}"
+    );
+}
+
+#[test]
+fn bundle_checks_named_reexports_before_running_the_entry() {
+    for (source, valid) in [
+        ("export const y = 1;", false),
+        (
+            "export * from './left.mjs'; export * from './right.mjs';",
+            false,
+        ),
+        ("export const x = undefined;", true),
+    ] {
+        let dir = Fixture::new();
+        dir.sources(&[
+            ("left.mjs", "export const x = 1;"),
+            ("right.mjs", "export const x = 2;"),
+            ("a.mjs", source),
+            ("barrel.mjs", "export { x } from './a.mjs';"),
+            (
+                "main.mjs",
+                "import { x } from './barrel.mjs'; console.log('entry'); console.log(x);",
+            ),
+        ]);
+        let build = dir.cli(&["build", "src/main.mjs", "-o", "bundle.js"]);
+        assert!(build.status.success(), "{build:?}");
+        fs::remove_dir_all(dir.0.join("src")).unwrap();
+        let run = dir.cli(&["bundle.js"]);
+        assert_eq!(run.status.success(), valid, "{run:?}");
+        if valid {
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout)
+                    .replace("\r\n", "\n")
+                    .trim(),
+                "entry\nundefined"
+            );
+        } else {
+            assert!(
+                String::from_utf8_lossy(&run.stderr).contains("SyntaxError"),
+                "{run:?}"
+            );
+            assert!(run.stdout.is_empty(), "{run:?}");
+        }
+    }
+}
+
+#[test]
+fn bundle_allows_named_reexports_through_a_cycle() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            "import * as barrel from './barrel.mjs'; export const x = 42; console.log(barrel.x);",
+        ),
+        ("barrel.mjs", "export { x } from './main.mjs';"),
+    ]);
+    let build = dir.cli(&["build", "src/main.mjs", "-o", "bundle.js"]);
+    assert!(build.status.success(), "{build:?}");
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["bundle.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+}
+
+#[test]
+fn bundle_rebuilds_statement_ranges_when_undefined_is_a_binding() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.mjs",
+            "import { result } from './dep.mjs'; console.log(result);",
+        ),
+        (
+            "dep.mjs",
+            "const undefined = 42; export const result = undefined;",
+        ),
+    ]);
+    let build = dir.cli(&["build", "src/main.mjs", "-o", "bundle.js"]);
+    assert!(build.status.success(), "{build:?}");
+    fs::remove_dir_all(dir.0.join("src")).unwrap();
+    let run = dir.cli(&["bundle.js"]);
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+}
