@@ -565,6 +565,8 @@ function callbackify(syncFn) {
 
 const readFileCallback = callbackify(nodeFs.readFileSync);
 nodeFs.readFile = function (...args) {
+  // Like Node, reject a bad path before returning, whichever read path is taken below.
+  if (typeof args[0] !== "number" && typeof args[args.length - 1] === "function") toPath(args[0]);
   // Ordinary path reads use the pool. Keep descriptor position, caller-owned
   // buffers and intercepted low-level bindings on their existing paths.
   if (fsBinding.open === defaultFsOpen && typeof args[0] === "string" &&
@@ -625,7 +627,7 @@ const lchmodCallback = callbackify((path, mode) => __node.lchmod(path, mode));
 nodeFs.chmod = (path, mode, cb) => chmodCallback(toPath(path), parseRequiredMode(mode), cb);
 nodeFs.fchmod = (fd, mode, cb) => fchmodCallback(fd, parseRequiredMode(mode), cb);
 nodeFs.lchmod = (path, mode, cb) => {
-  if (typeof cb !== "function") throw new TypeError("callback is not a function");
+  assertCallback(cb);
   const parsedMode = parseRequiredMode(mode);
   return lchmodCallback(toPath(path), parsedMode, cb);
 };

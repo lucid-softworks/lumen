@@ -26,6 +26,7 @@ fn fs_rejects_a_missing_callback_and_an_invalid_path() {
                 () => fs.cp("a", "b"),
                 () => fs.glob("*"),
                 () => fs.opendir("."),
+                () => fs.lchmod("a", 0o644),
             ].map(code).join(" "));
             console.log([
                 () => fs.copyFileSync("a", undefined),
@@ -45,7 +46,7 @@ fn fs_rejects_a_missing_callback_and_an_invalid_path() {
         .unwrap();
     fs::remove_dir_all(root).unwrap();
     assert!(output.status.success(), "{output:?}");
-    let missing = ["ERR_INVALID_ARG_TYPE"; 12].join(" ");
+    let missing = ["ERR_INVALID_ARG_TYPE"; 13].join(" ");
     let invalid = [
         ["ERR_INVALID_ARG_TYPE"; 4].join(" "),
         ["ERR_INVALID_ARG_VALUE"; 3].join(" "),
@@ -62,5 +63,45 @@ fn fs_rejects_a_missing_callback_and_an_invalid_path() {
             "data a",
             "ERR_INVALID_ARG_TYPE",
         ]
+    );
+}
+
+#[test]
+fn fs_read_file_validates_the_path_before_returning() {
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            const fs = require("node:fs");
+            const code = (f) => { try { f(); return "ok"; } catch (e) { return e.code; } };
+            const cb = () => console.log("unexpected callback");
+            console.log([
+                () => fs.readFile("a\0b", cb),
+                () => fs.readFile("a\0b", null, cb),
+                () => fs.readFile("a\0b", undefined, cb),
+                () => fs.readFile("a\0b", "utf8", cb),
+                () => fs.readFile("file:///a%00b", cb),
+                () => fs.readFile(null, cb),
+            ].map(code).join(" "));
+            const missing = (error) => console.log(error.code);
+            console.log([
+                () => fs.readFile("lumen-missing-file", missing),
+                () => fs.readFile("lumen-missing-file", null, missing),
+            ].map(code).join(" "));
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let invalid = [
+        ["ERR_INVALID_ARG_VALUE"; 5].join(" "),
+        "ERR_INVALID_ARG_TYPE".into(),
+    ]
+    .join(" ");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [invalid.as_str(), "ok ok", "ENOENT", "ENOENT"]
     );
 }
