@@ -159,25 +159,27 @@ eq(dtf("am", { hour: "numeric", minute: "numeric", hour12: false }).format(t), "
 eq(dtf("sq", { timeStyle: "short" }).resolvedOptions().hourCycle, "h12", "Albanian hour-cycle default");
 
 // PlainTime retains the timeStyle pattern after removing date and zone fields.
-const plainTime = Temporal.PlainTime.from("15:04:00");
-for (const style of ["short", "medium", "long", "full"]) {
-  const f = dtf("am", { timeStyle: style });
-  const clock = style === "short" ? "3:04" : "3:04:00";
-  const expected = clock + " ከሰዓት";
-  const parts = [["hour", "3"], ["literal", ":"], ["minute", "04"]];
-  if (style !== "short") parts.push(["literal", ":"], ["second", "00"]);
-  parts.push(["literal", " "], ["dayPeriod", "ከሰዓት"]);
-  eq(f.format(plainTime), expected, "Amharic PlainTime " + style);
-  eq(describe(f, plainTime), parts, "Amharic PlainTime parts " + style);
-  eq(f.formatRange(plainTime, plainTime), expected, "Amharic PlainTime equal range " + style);
-  eq(plainTime.toLocaleString("am", { timeStyle: style }), expected, "Amharic PlainTime method " + style);
-}
-eq(dtf("am", { timeStyle: "medium", hour12: false }).format(plainTime), "15:04:00", "PlainTime 24-hour override");
-eq(plainTime.toLocaleString("am"), "ከሰዓት 3:04:00", "PlainTime default layout unchanged");
-const earlyTime = Temporal.PlainTime.from("03:04:05");
-eq(dtf("ka", { timeStyle: "short", hour12: true }).format(earlyTime), "3:04 AM", "PlainTime Georgian hour width");
-for (const style of ["long", "full"]) {
-  eq(dtf("uz", { timeStyle: style }).format(earlyTime), "03:04:05", "PlainTime Uzbek hour width " + style);
+if (typeof Temporal !== "undefined") {
+  const plainTime = Temporal.PlainTime.from("15:04:00");
+  for (const style of ["short", "medium", "long", "full"]) {
+    const f = dtf("am", { timeStyle: style });
+    const clock = style === "short" ? "3:04" : "3:04:00";
+    const expected = clock + " ከሰዓት";
+    const parts = [["hour", "3"], ["literal", ":"], ["minute", "04"]];
+    if (style !== "short") parts.push(["literal", ":"], ["second", "00"]);
+    parts.push(["literal", " "], ["dayPeriod", "ከሰዓት"]);
+    eq(f.format(plainTime), expected, "Amharic PlainTime " + style);
+    eq(describe(f, plainTime), parts, "Amharic PlainTime parts " + style);
+    eq(f.formatRange(plainTime, plainTime), expected, "Amharic PlainTime equal range " + style);
+    eq(plainTime.toLocaleString("am", { timeStyle: style }), expected, "Amharic PlainTime method " + style);
+  }
+  eq(dtf("am", { timeStyle: "medium", hour12: false }).format(plainTime), "15:04:00", "PlainTime 24-hour override");
+  eq(plainTime.toLocaleString("am"), "ከሰዓት 3:04:00", "PlainTime default layout unchanged");
+  const earlyTime = Temporal.PlainTime.from("03:04:05");
+  eq(dtf("ka", { timeStyle: "short", hour12: true }).format(earlyTime), "3:04 AM", "PlainTime Georgian hour width");
+  for (const style of ["long", "full"]) {
+    eq(dtf("uz", { timeStyle: style }).format(earlyTime), "03:04:05", "PlainTime Uzbek hour width " + style);
+  }
 }
 // Explicit components use the explicit-field layout, not the timeStyle pattern.
 eq(dtf("am", { hour: "numeric", minute: "numeric" }).format(t), "ከሰዓት 3:04", "Amharic Date explicit-field control");
@@ -245,6 +247,85 @@ for (const [locale, timeStyle, hour12, expected, parts] of [
     eq(f.format(isoTime), expected, locale + " ISO style " + timeStyle + " " + hour12);
     eq(describe(f, isoTime), parts, locale + " ISO parts " + timeStyle + " " + hour12);
     eq(f.formatRange(isoTime, isoTime), expected, locale + " ISO equal range " + timeStyle);
+  }
+}
+
+// Non-Gregorian clock layouts (Node 24.24.0, ICU 78.3); group identical calendar rows.
+for (const [locale, timeStyle, hour12, calendars, expected, parts] of [
+  ["am","short",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["am","short",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04 ጥዋት",[["hour","3"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","ጥዋት"]]],
+  ["am","short",true,["chinese","dangi"],"03:04 ጥዋት",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","ጥዋት"]]],
+  ["am","medium",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["am","medium",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 ጥዋት",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"]]],
+  ["am","medium",true,["chinese","dangi"],"03:04:05 ጥዋት",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"]]],
+  ["am","long",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["am","long",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 ጥዋት UTC",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"],["literal"," "],["timeZoneName","UTC"]]],
+  ["am","long",true,["chinese","dangi"],"03:04:05 ጥዋት UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"],["literal"," "],["timeZoneName","UTC"]]],
+  ["am","full",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 የተቀነባበረ ሁለገብ ሰዓት",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","የተቀነባበረ ሁለገብ ሰዓት"]]],
+  ["am","full",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 ጥዋት የተቀነባበረ ሁለገብ ሰዓት",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"],["literal"," "],["timeZoneName","የተቀነባበረ ሁለገብ ሰዓት"]]],
+  ["am","full",true,["chinese","dangi"],"03:04:05 ጥዋት የተቀነባበረ ሁለገብ ሰዓት",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"],["literal"," "],["timeZoneName","የተቀነባበረ ሁለገብ ሰዓት"]]],
+  ["ca","short",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04",[["hour","3"],["literal",":"],["minute","04"]]],
+  ["ca","short",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04 a. m.",[["hour","3"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","a. m."]]],
+  ["ca","short",true,["chinese","dangi"],"3:04 a. m.",[["hour","3"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","a. m."]]],
+  ["ca","medium",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["ca","medium",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 a. m.",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."]]],
+  ["ca","medium",true,["chinese","dangi"],"3:04:05 a. m.",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."]]],
+  ["ca","long",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 UTC",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["ca","long",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 a. m. UTC",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."],["literal"," "],["timeZoneName","UTC"]]],
+  ["ca","long",true,["chinese","dangi"],"3:04:05 a. m. UTC",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."],["literal"," "],["timeZoneName","UTC"]]],
+  ["ca","full",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 (Temps universal coordinat)",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["timeZoneName","Temps universal coordinat"],["literal",")"]]],
+  ["ca","full",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 a. m. Temps universal coordinat",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."],["literal"," "],["timeZoneName","Temps universal coordinat"]]],
+  ["ca","full",true,["chinese","dangi"],"3:04:05 a. m. Temps universal coordinat",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."],["literal"," "],["timeZoneName","Temps universal coordinat"]]],
+  ["ka","short",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["ka","short",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04 AM",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","AM"]]],
+  ["ka","medium",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["ka","medium",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 AM",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","AM"]]],
+  ["ka","long",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["ka","long",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 AM UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","AM"],["literal"," "],["timeZoneName","UTC"]]],
+  ["ka","full",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 მსოფლიო კოორდინირებული დრო",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","მსოფლიო კოორდინირებული დრო"]]],
+  ["ka","full",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 AM მსოფლიო კოორდინირებული დრო",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","AM"],["literal"," "],["timeZoneName","მსოფლიო კოორდინირებული დრო"]]],
+  ["sq","short",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["sq","short",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04 p.d.",[["hour","3"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","p.d."]]],
+  ["sq","short",true,["chinese","dangi"],"03:04 p.d.",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","p.d."]]],
+  ["sq","medium",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["sq","medium",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 p.d.",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."]]],
+  ["sq","medium",true,["chinese","dangi"],"03:04:05 p.d.",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."]]],
+  ["sq","long",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["sq","long",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 p.d., UTC",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."],["literal",", "],["timeZoneName","UTC"]]],
+  ["sq","long",true,["chinese","dangi"],"03:04:05 p.d. UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."],["literal"," "],["timeZoneName","UTC"]]],
+  ["sq","full",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 Ora universale e koordinuar",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","Ora universale e koordinuar"]]],
+  ["sq","full",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 p.d., Ora universale e koordinuar",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."],["literal",", "],["timeZoneName","Ora universale e koordinuar"]]],
+  ["sq","full",true,["chinese","dangi"],"03:04:05 p.d. Ora universale e koordinuar",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."],["literal"," "],["timeZoneName","Ora universale e koordinuar"]]],
+  ["uz","short",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["uz","short",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04 (TO)",[["hour","03"],["literal",":"],["minute","04"],["literal"," ("],["dayPeriod","TO"],["literal",")"]]],
+  ["uz","short",true,["chinese","dangi"],"03:04 TO",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","TO"]]],
+  ["uz","medium",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["uz","medium",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 (TO)",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["dayPeriod","TO"],["literal",")"]]],
+  ["uz","medium",true,["chinese","dangi"],"03:04:05 TO",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","TO"]]],
+  ["uz","long",false,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 (UTC)",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["timeZoneName","UTC"],["literal",")"]]],
+  ["uz","long",false,["chinese","dangi"],"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz","long",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 (TO) UTC",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["dayPeriod","TO"],["literal",") "],["timeZoneName","UTC"]]],
+  ["uz","long",true,["chinese","dangi"],"03:04:05 TO UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","TO"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz","full",false,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 (Koordinatali universal vaqt)",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["timeZoneName","Koordinatali universal vaqt"],["literal",")"]]],
+  ["uz","full",false,["chinese","dangi"],"03:04:05 Koordinatali universal vaqt",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","Koordinatali universal vaqt"]]],
+  ["uz","full",true,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"3:04:05 (TO) Koordinatali universal vaqt",[["hour","3"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["dayPeriod","TO"],["literal",") "],["timeZoneName","Koordinatali universal vaqt"]]],
+  ["uz","full",true,["chinese","dangi"],"03:04:05 TO Koordinatali universal vaqt",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","TO"],["literal"," "],["timeZoneName","Koordinatali universal vaqt"]]],
+  ["uz-Cyrl","short",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["uz-Cyrl","short",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04 ТО",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","ТО"]]],
+  ["uz-Cyrl","medium",false,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["uz-Cyrl","medium",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 ТО",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ТО"]]],
+  ["uz-Cyrl","long",false,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 (UTC)",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["timeZoneName","UTC"],["literal",")"]]],
+  ["uz-Cyrl","long",false,["chinese","dangi"],"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz-Cyrl","long",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 ТО UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ТО"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz-Cyrl","full",false,["buddhist","coptic","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 (GMT+00:00)",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," ("],["timeZoneName","GMT+00:00"],["literal",")"]]],
+  ["uz-Cyrl","full",false,["chinese","dangi"],"03:04:05 GMT+00:00",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","GMT+00:00"]]],
+  ["uz-Cyrl","full",true,["buddhist","chinese","coptic","dangi","ethioaa","ethiopic","hebrew","indian","islamic-civil","islamic-tbla","islamic-umalqura","japanese","persian","roc"],"03:04:05 ТО GMT+00:00",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ТО"],["literal"," "],["timeZoneName","GMT+00:00"]]],
+]) {
+  for (const calendar of calendars) {
+    const f = dtf(locale, { calendar, timeStyle, hour12 });
+    const context = locale + " " + calendar + " " + timeStyle + " " + hour12;
+    eq(f.format(isoTime), expected, context);
+    eq(describe(f, isoTime), parts, context + " parts");
   }
 }
 

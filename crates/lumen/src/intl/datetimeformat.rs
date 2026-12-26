@@ -1720,6 +1720,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         || get("__dtf_hour").is_some()
         || get("__dtf_minute").is_some()
         || get("__dtf_second").is_some();
+    let mut style_uses12 = false;
     if have_time {
         if have_date || (locale_time.is_some() && !parts.is_empty()) {
             let join = locale_time.map_or(", ", |time| {
@@ -1746,6 +1747,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                     _ => cldr_loc == "en",
                 },
             };
+        style_uses12 = use12;
         // Map the 0..23 hour into the display range of the resolved cycle: h11 [0,11], h12 [1,12],
         // h23 [0,23], h24 [1,24].
         let disp_h = match cycle.as_deref() {
@@ -1817,9 +1819,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             // A 24-hour cycle (h23/h24) renders 2-digit even for a numeric hour (CLDR "HH"); a
             // 12-hour cycle uses 1-digit unless "2-digit" was explicitly requested.
             let pad = get("__dtf_hour").as_deref() == Some("2-digit")
-                || locale_time.map_or(!use12, |time| {
-                    time.pad_hour(time_style_slot, use12, dcal == "iso8601")
-                });
+                || locale_time.map_or(!use12, |time| time.pad_hour(time_style_slot, use12, &dcal));
             parts.push((
                 "hour",
                 if pad {
@@ -1873,12 +1873,21 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                         time.period_separator(
                             period_style_slot,
                             has_clock && get("__dtf_minute").is_some(),
-                            dcal == "iso8601" && time_style_slot.is_some(),
+                            if time_style_slot.is_some() {
+                                &dcal
+                            } else {
+                                "gregory"
+                            },
                         )
                     }),
                 );
             }
             parts.push(("dayPeriod", ap.to_string()));
+            if time_style_slot.is_some()
+                && locale_time.is_some_and(|time| time.parenthesized_period(&dcal))
+            {
+                lit(&mut parts, ")");
+            }
         }
     }
 
@@ -1890,23 +1899,33 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         };
         let loc_style = locale_time
             .zip(time_style_slot)
-            .map(|(time, slot)| time.style_pattern(slot, dcal == "iso8601"));
+            .map(|(time, slot)| time.style_pattern(slot, &dcal, style_uses12));
         let parenthesized = loc_style.is_some_and(|pattern| pattern.ends_with(')'));
         let name = localized::utc_name(&locale_tag, &tz, &style)
             .map_or_else(|| tz_display_name(&tz, &style, epoch_sec), str::to_owned);
         if !parts.is_empty() {
-            lit(
-                &mut parts,
-                if parenthesized {
-                    " ("
-                } else if loc_style.is_some_and(|pattern| pattern.contains(", z"))
-                    || (dcal != "iso8601" && cldr_loc == "sq" && time_style_slot == Some(3))
-                {
-                    ", "
-                } else {
-                    " "
-                },
-            );
+            if time_style_slot.is_some()
+                && style_uses12
+                && locale_time.is_some_and(|time| time.parenthesized_period(&dcal))
+            {
+                // The closing period parenthesis and following separator form one literal.
+                if let Some(("literal", value)) = parts.last_mut() {
+                    value.push(' ');
+                }
+            } else {
+                lit(
+                    &mut parts,
+                    if parenthesized {
+                        " ("
+                    } else if loc_style.is_some_and(|pattern| pattern.contains(", z"))
+                        || (dcal == "gregory" && cldr_loc == "sq" && time_style_slot == Some(3))
+                    {
+                        ", "
+                    } else {
+                        " "
+                    },
+                );
+            }
         }
         parts.push(("timeZoneName", name));
         if parenthesized {

@@ -109,6 +109,7 @@ def emit_locale(locale, calendar, out):
         # ICU falls back to a localized GMT offset with minutes for that width.
         utc_long = utc.get("long", {}).get("standard", "GMT+00:00")
         out.append("        time: Some(TimeData {")
+        out.append(f"            locale: {rust_string(locale)},")
         out.append(f"            join: {array(style_join(calendar, s) for s in STYLES)},")
         out.append(f"            styles: {array(time_formats[s] for s in STYLES)},")
         out.append(f"            periods: {array((periods['am'], periods['pm']))},")

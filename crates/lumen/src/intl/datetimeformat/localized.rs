@@ -19,6 +19,7 @@ pub(super) struct LocaleData {
 }
 
 pub(super) struct TimeData {
+    locale: &'static str,
     pub(super) join: [&'static str; 4],
     pub(super) styles: [&'static str; 4],
     pub(super) periods: [&'static str; 2],
@@ -393,40 +394,76 @@ pub(super) fn month_falls_back_to_numeric(data: &LocaleData, fields: &Components
 }
 
 impl TimeData {
-    // ICU's ISO calendar uses a padded clock and a plain zone delimiter,
-    // independent of the locale's Gregorian time-style widths and punctuation.
-    // The locale still supplies hour-cycle preference and localized period/zone names.
-    pub(super) fn style_pattern(&self, style: usize, iso: bool) -> &'static str {
-        if iso {
-            ["HH:mm", "HH:mm:ss", "HH:mm:ss z", "HH:mm:ss zzzz"][style]
-        } else {
-            self.styles[style]
+    // These CLDR clock layouts differ from Gregorian for ISO and lunisolar calendars.
+    // Keep locale hour-cycle defaults independent of the selected layout.
+    pub(super) fn style_pattern(&self, style: usize, calendar: &str, use12: bool) -> &'static str {
+        let lunisolar = matches!(calendar, "chinese" | "dangi");
+        if calendar == "iso8601" || (lunisolar && self.locale != "ca") {
+            return ["HH:mm", "HH:mm:ss", "HH:mm:ss z", "HH:mm:ss zzzz"][style];
         }
+        // Catalan's 12-hour full style drops the zone parentheses.
+        if style == 3 && use12 && self.locale == "ca" {
+            return "H:mm:ss zzzz";
+        }
+        // Non-Gregorian Albanian 24-hour styles do not use a comma.
+        if !matches!(calendar, "" | "gregory") && !use12 && self.locale == "sq" {
+            return ["HH:mm", "HH:mm:ss", "HH:mm:ss z", "HH:mm:ss zzzz"][style];
+        }
+        // The generic-calendar 12-hour Uzbek style encloses the period rather than the zone.
+        if !matches!(calendar, "" | "gregory") && use12 && matches!(self.locale, "uz" | "uz-Cyrl") {
+            return [
+                self.styles[0],
+                self.styles[1],
+                if self.locale == "uz" {
+                    "H:mm:ss z"
+                } else {
+                    "HH:mm:ss z"
+                },
+                if self.locale == "uz" {
+                    "H:mm:ss zzzz"
+                } else {
+                    "HH:mm:ss zzzz"
+                },
+            ][style];
+        }
+        self.styles[style]
     }
 
     pub(super) fn uses_hour12(&self) -> bool {
         self.styles[0].starts_with('h')
     }
 
-    pub(super) fn pad_hour(&self, style: Option<usize>, use12: bool, iso: bool) -> bool {
+    pub(super) fn pad_hour(&self, style: Option<usize>, use12: bool, calendar: &str) -> bool {
         if let Some(style) = style {
-            self.style_pattern(style, iso).starts_with("HH")
-                || self.style_pattern(style, iso).starts_with("hh")
+            self.style_pattern(style, calendar, use12).starts_with("HH")
+                || self.style_pattern(style, calendar, use12).starts_with("hh")
                 || (!use12 && self.uses_hour12())
         } else {
             !use12 && self.styles[0].starts_with("HH") || (!use12 && self.uses_hour12())
         }
     }
 
+    pub(super) fn parenthesized_period(&self, calendar: &str) -> bool {
+        !matches!(calendar, "" | "gregory" | "iso8601" | "chinese" | "dangi") && self.locale == "uz"
+    }
+
     pub(super) fn period_separator(
         &self,
         style: Option<usize>,
         has_minute: bool,
-        iso: bool,
+        calendar: &str,
     ) -> &'static str {
         if let Some(style) = style {
-            let pattern = self.style_pattern(style, iso);
-            if iso
+            if matches!(calendar, "chinese" | "dangi") {
+                return " ";
+            }
+            if !matches!(calendar, "" | "gregory" | "iso8601")
+                && matches!(self.locale, "uz" | "uz-Cyrl")
+            {
+                return if self.locale == "uz" { " (" } else { " " };
+            }
+            let pattern = self.styles[style];
+            if calendar == "iso8601"
                 || pattern.contains("\u{202f}a")
                 || !self.uses_hour12() && !self.periods[0].eq("AM")
             {

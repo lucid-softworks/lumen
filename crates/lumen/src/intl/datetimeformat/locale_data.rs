@@ -55,6 +55,7 @@ pub(super) static LOCALES: &[LocaleData] = &[
         ]),
         eras: [["ዓ/ዓ", "ዓ/ም"], ["ዓመተ ዓለም", "ዓመተ ምሕረት"], ["ዓ/ዓ", "ዓ/ም"]],
         time: Some(TimeData {
+            locale: "am",
             join: [" ", " ", " ", " "],
             styles: ["h:mm a", "h:mm:ss a", "h:mm:ss a z", "h:mm:ss a zzzz"],
             periods: ["ጥዋት", "ከሰዓት"],
@@ -116,6 +117,7 @@ pub(super) static LOCALES: &[LocaleData] = &[
         ]),
         eras: [["aC", "dC"], ["abans de Crist", "després de Crist"], ["aC", "dC"]],
         time: Some(TimeData {
+            locale: "ca",
             join: [" ", ", ", ", a les ", ", a les "],
             styles: ["H:mm", "H:mm:ss", "H:mm:ss z", "H:mm:ss (zzzz)"],
             periods: ["a. m.", "p. m."],
@@ -236,6 +238,7 @@ pub(super) static LOCALES: &[LocaleData] = &[
         ]),
         eras: [["ძვ. წ.", "ახ. წ."], ["ძველი წელთაღრიცხვით", "ახალი წელთაღრიცხვით"], ["ძვ. წ.", "ახ. წ."]],
         time: Some(TimeData {
+            locale: "ka",
             join: [", ", ", ", ", ", ", "],
             styles: ["HH:mm", "HH:mm:ss", "HH:mm:ss z", "HH:mm:ss zzzz"],
             periods: ["AM", "PM"],
@@ -377,6 +380,7 @@ pub(super) static LOCALES: &[LocaleData] = &[
         ]),
         eras: [["p.K.", "mb.K."], ["para Krishtit", "mbas Krishtit"], ["p.K.", "mb.K."]],
         time: Some(TimeData {
+            locale: "sq",
             join: [", ", ", ", " në ", " në "],
             styles: ["h:mm a", "h:mm:ss a", "h:mm:ss a, z", "h:mm:ss a, zzzz"],
             periods: ["p.d.", "m.d."],
@@ -432,6 +436,7 @@ pub(super) static LOCALES: &[LocaleData] = &[
         ]),
         eras: [["m.a.", "milodiy"], ["miloddan avvalgi", "milodiy"], ["m.a.", "milodiy"]],
         time: Some(TimeData {
+            locale: "uz",
             join: [", ", ", ", ", ", ", "],
             styles: ["HH:mm", "HH:mm:ss", "H:mm:ss (z)", "H:mm:ss (zzzz)"],
             periods: ["TO", "TK"],
@@ -487,6 +492,7 @@ pub(super) static LOCALES: &[LocaleData] = &[
         ]),
         eras: [["м.а.", "милодий"], ["милоддан аввалги", "милодий"], ["м.а.", "милодий"]],
         time: Some(TimeData {
+            locale: "uz-Cyrl",
             join: [" ", " ", " ", " "],
             styles: ["HH:mm", "HH:mm:ss", "HH:mm:ss (z)", "HH:mm:ss (zzzz)"],
             periods: ["ТО", "ТК"],
