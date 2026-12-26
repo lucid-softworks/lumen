@@ -60,3 +60,86 @@ fn standalone_wasm_preserves_host_globals_and_isolates_stores() {
         "3,65536"
     );
 }
+
+#[test]
+fn child_realms_install_independently_and_preserve_instances() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    // Import env.f and re-export it as f. All three realms allocate address zero.
+    let setup = r#"
+        var original = WebAssembly;
+        var bytes = Uint8Array.of(
+            0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127,
+            2,9,1,3,101,110,118,1,102,0,0, 7,5,1,1,102,0,0
+        );
+        var instance = new WebAssembly.Instance(new WebAssembly.Module(bytes),
+            {env:{f:()=>answer}});
+        var g = new WebAssembly.Global({value:'i32',mutable:true},answer);
+    "#;
+    eval(
+        &mut engine,
+        "var answer = 42; var a = $262.createRealm(), b = $262.createRealm()",
+    );
+    eval(&mut engine, setup);
+    for (name, answer) in [("a", 7), ("b", 9)] {
+        assert_eq!(
+            eval(
+                &mut engine,
+                &format!("{name}.evalScript('typeof WebAssembly')")
+            ),
+            "undefined"
+        );
+        // Browser enters a child by giving a fresh native callback that realm's
+        // Function.prototype before invoking it.
+        engine.define_global("installWasm", 0, |ctx, _, _| {
+            lumen_web::install_wasm_in_realm(ctx)?;
+            Ok(lumen_host::Value::Undefined)
+        });
+        let init = format!(
+            r#"
+            Reflect.setPrototypeOf(installWasm, {name}.global.Function.prototype);
+            {name}.global.__wasm = 123;
+            installWasm();
+            {name}.evalScript(`var answer = {answer}; {setup}`);
+            installWasm();
+            {name}.evalScript(`
+                original === WebAssembly && __wasm === 123 && typeof fetch === "undefined"
+                && g._addr === 0 && instance.exports.f() === answer
+            `)
+        "#
+        );
+        assert_eq!(eval(&mut engine, &init), "true");
+    }
+    engine.ctx().collect_garbage_for_host();
+    let check = r#"
+        a.evalScript('g.value = 8');
+        [
+            a.global.WebAssembly !== b.global.WebAssembly,
+            a.global.WebAssembly.Module !== WebAssembly.Module,
+            instance.exports.f(), g.value,
+            a.evalScript('instance.exports.f()'), a.evalScript('g.value'),
+            b.evalScript('instance.exports.f()'), b.evalScript('g.value')
+        ].join()
+    "#;
+    assert_eq!(eval(&mut engine, check), "true,true,42,42,7,8,9,9");
+}
+
+#[test]
+fn current_context_needs_no_engine_extension_or_global_eval() {
+    let mut engine = Engine::new();
+    eval(
+        &mut engine,
+        "globalThis.eval = undefined; globalThis.__wasm = 17",
+    );
+    assert!(lumen_web::install_wasm_in_realm(engine.ctx()).is_ok());
+    eval(
+        &mut engine,
+        r#"
+        var ready = false;
+        WebAssembly.instantiate(Uint8Array.of(0,97,115,109,1,0,0,0))
+            .then(({instance}) => { ready = instance instanceof WebAssembly.Instance; });
+    "#,
+    );
+    engine.run_microtasks();
+    assert_eq!(eval(&mut engine, "ready && __wasm === 17"), "true");
+}
