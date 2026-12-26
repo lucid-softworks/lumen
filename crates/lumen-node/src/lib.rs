@@ -743,7 +743,7 @@ fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn force_clone(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::fs::File;
     use std::io::{Error, ErrorKind};
     use std::os::fd::AsRawFd;
@@ -783,26 +783,29 @@ fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> {
+fn force_clone(_from: &Path, _to: &Path, _exclusive: bool) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let from = arg_path(ctx, args)?;
-    let to = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let from = lumen_fs::path_arg(ctx, args, 0)?;
+    let to = lumen_fs::path_arg(ctx, args, 1)?;
     let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
-    if mode & 4 != 0 {
-        return force_clone(&from, &to, mode & 1 != 0)
-            .map(|()| Value::Undefined)
-            .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
-    }
-    match std::fs::copy(&from, &to) {
-        Ok(_) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e)),
-    }
+    let result = if mode & 4 != 0 {
+        force_clone(&from, &to, mode & 1 != 0)
+    } else {
+        std::fs::copy(&from, &to).map(|_| ())
+    };
+    result.map(|()| Value::Undefined).map_err(|e| {
+        fs_error_with_dest(
+            ctx,
+            "copyfile",
+            &from.to_string_lossy(),
+            Some(&to.to_string_lossy()),
+            &e,
+        )
+    })
 }
 
 /// `readdirTypes(path)` — directory entries as `[name, kind]` pairs for `withFileTypes`.

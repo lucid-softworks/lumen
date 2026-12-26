@@ -346,7 +346,7 @@ const nodeFs = {
     __node.rename(toPath(from), toPath(to));
   },
   copyFileSync(from, to, mode = 0) {
-    __node.copyFile(toPath(from), toPath(to), mode);
+    __node.copyFile(openPath(from), openPath(to), mode);
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
