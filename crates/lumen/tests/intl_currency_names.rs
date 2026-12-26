@@ -8,6 +8,8 @@ fn currency_names_follow_displayed_digits() {
         for (const [locale, currency, value, expected, options] of [
             ["en", "USD", 5, "5.00 US dollars"],
             ["en", "USD", 1, "1.00 US dollars"],
+            ["en", "USD", 1, "1 US dollar", {trailingZeroDisplay:"stripIfInteger"}],
+            ["en", "USD", 1000, "1K US dollars", {notation:"compact"}],
             ["en", "USD", -1.2, "-1 US dollar", {maximumFractionDigits:0}],
             ["en", "EUR", 1234.5, "1,234.50 euros"],
             ["en", "JPY", 1, "1 Japanese yen"],
