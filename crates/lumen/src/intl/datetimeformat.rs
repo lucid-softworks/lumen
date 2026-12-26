@@ -1892,6 +1892,26 @@ fn tz_display_name(tz: &str, style: &str, epoch_sec: i64) -> String {
             format!("GMT{sign}{h}:{m:02}")
         };
     }
+    // Zones that share a transition table can have distinct CLDR display names.
+    // Keep the requested location for the label and use the table for its offset.
+    if style == "long" {
+        let name = match tz {
+            "Asia/Singapore" | "Singapore" => Some("Singapore Standard Time"),
+            "Asia/Kuala_Lumpur" => Some("Malaysia Time"),
+            "Asia/Seoul" | "ROK" => Some("Korean Standard Time"),
+            "Europe/London" | "GB" | "GB-Eire" | "Europe/Belfast" => {
+                if crate::tz::offset_at(tz, epoch_sec) == Some(3600) {
+                    Some("British Summer Time")
+                } else {
+                    Some("Greenwich Mean Time")
+                }
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            return name.to_string();
+        }
+    }
     // Named zones: the short styles render the GMT offset at that date; the long styles use the CLDR
     // standard-time metazone name where known, else the canonical identifier.
     let canon = crate::tz::canonicalize(tz).unwrap_or(tz).to_string();
