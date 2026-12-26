@@ -1058,8 +1058,8 @@ impl Drop for Object {
         // Drain all recursive ownership edges through one shared queue without holding a borrow across drop.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
             || matches!(&self.exotic, Exotic::Proxy(_))
-            || matches!(&self.exotic, Exotic::ArrayIterator(state)
-                if matches!(&state.target, Value::Obj(target) if Rc::strong_count(target) == 1))
+            // A property can hold the target as well, so its count doesn't tell who drops it last.
+            || matches!(&self.exotic, Exotic::ArrayIterator(state) if matches!(state.target, Value::Obj(_)))
         {
             drain(
                 &state.dropping,

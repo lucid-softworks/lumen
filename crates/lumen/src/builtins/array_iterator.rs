@@ -207,7 +207,10 @@ mod tests {
             r#"
             var chain=[];for(var n=0;n<100000;n++)chain=values.call(chain);
             $262.gc();assert(chain.next().done);chain=null;
-            var target=[1],it=target.values();target.push(it);it=target=null;$262.gc();
+            // An ordinary property can hold the target too.
+            chain=[];for(n=0;n<100000;n++){var it=values.call(chain);it.extra=chain;chain=it;}
+            it=chain=null;$262.gc();
+            var target=[1];it=target.values();target.push(it);it=target=null;$262.gc();
         "#,
         );
     }
