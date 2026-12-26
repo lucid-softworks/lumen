@@ -171,3 +171,115 @@ fn imports_can_call_through_a_live_table_and_recover_from_exceptions() {
     "#;
     assert_eq!(eval(&mut engine, script), "true");
 }
+
+// g writes 7 at zero, calls env.f, then returns the byte at zero.
+const IMPORT_MEMORY_PROBE: &str = r#"
+    const bytes = Uint8Array.of(
+        0,97,115,109,1,0,0,0, 1,8,2,96,0,0,96,0,1,127,
+        2,9,1,3,101,110,118,1,102,0,0, 3,2,1,1, 5,3,1,0,1,
+        7,9,2,1,109,2,0,1,103,0,1,
+        10,18,1,16,0, 65,0,65,7,58,0,0, 16,0, 65,0,45,0,0,11
+    );
+    const {m,g} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env:{f}}).exports;
+    const buffer = m.buffer;
+    const view = new Uint8Array(buffer);
+"#;
+
+#[test]
+fn wasm_and_import_share_an_existing_memory_view() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    eval(
+        &mut engine,
+        "let seen; function f() { seen = view[0]; view[0] = 9; }",
+    );
+    eval(&mut engine, IMPORT_MEMORY_PROBE);
+    assert_eq!(
+        eval(
+            &mut engine,
+            "const result = g(); [seen, result, view[0]].join()"
+        ),
+        "7,9,9"
+    );
+    assert_eq!(eval(&mut engine, "buffer === m.buffer"), "true");
+}
+
+#[test]
+fn nested_imports_and_throws_preserve_the_live_allocation() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    eval(
+        &mut engine,
+        r#"
+        let nested = false;
+        function f() {
+            if (nested) { view[0] = 11; return; }
+            nested = true;
+            const value = g();
+            new DataView(m.buffer).setUint8(0, value + 1);
+            throw Error("stop");
+        }
+    "#,
+    );
+    eval(&mut engine, IMPORT_MEMORY_PROBE);
+    engine.ctx().collect_garbage_for_host();
+    assert_eq!(
+        eval(
+            &mut engine,
+            r#"
+        let message;
+        try { g(); } catch (err) { message = err.message; }
+        [message, view[0], g(), buffer === m.buffer].join()
+    "#
+        ),
+        "stop,12,11,true"
+    );
+}
+
+#[test]
+fn wasm_memory_growth_replaces_only_on_success_and_prevents_transfer() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    let script = r#"
+        const memory = new WebAssembly.Memory({initial:1, maximum:2});
+        const original = memory.buffer;
+        const view = new Uint8Array(original);
+        view[0] = 37;
+        let blocked = false;
+        try { original.transfer(); } catch (err) { blocked = err instanceof TypeError; }
+        memory.grow(0);
+        const next = memory.buffer;
+        memory.grow(1);
+        const finalBuffer = memory.buffer;
+        let failed = false;
+        try { memory.grow(1); } catch (err) { failed = err instanceof RangeError; }
+        blocked && failed && original.byteLength === 0 && view.length === 0 &&
+            next.byteLength === 0 && memory.buffer === finalBuffer &&
+            finalBuffer.byteLength === 131072 && new Uint8Array(finalBuffer)[0] === 37
+    "#;
+    assert_eq!(eval(&mut engine, script), "true");
+}
+
+#[test]
+fn imported_memory_sees_data_segments_and_wasm_growth() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    let script = r#"
+        const memory = new WebAssembly.Memory({initial:1});
+        const first = new Uint8Array(memory.buffer);
+        first[0] = 23;
+        // Import env.m, initialize byte one, and export g() = memory.grow(1).
+        const bytes = Uint8Array.of(
+            0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127,
+            2,10,1,3,101,110,118,1,109,2,0,1, 3,2,1,0,
+            7,5,1,1,103,0,0, 10,8,1,6,0,65,1,64,0,11,
+            11,7,1,0,65,1,11,1,45
+        );
+        const {g} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {env:{m:memory}}).exports;
+        const before = first[1];
+        const previous = g();
+        const second = new Uint8Array(memory.buffer);
+        [before, previous, first.length, second.length, second[0], second[1]].join()
+    "#;
+    assert_eq!(eval(&mut engine, script), "45,1,0,131072,23,45");
+}

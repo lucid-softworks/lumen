@@ -99,6 +99,8 @@ pub struct TableEntity {
 }
 
 pub struct MemEntity {
+    /// Even grow(0) replaces the JS buffer on success.
+    pub grown: bool,
     pub bytes: Vec<u8>,
     pub max: Option<u32>,
 }
@@ -627,12 +629,14 @@ impl Store {
         if new_pages > 65536 {
             return -1;
         }
+        mem.grown = true;
         mem.bytes.resize(new_pages as usize * PAGE_SIZE, 0);
         old_pages as i32
     }
 
     pub fn alloc_memory(&mut self, min_pages: usize, max: Option<u32>) -> usize {
         self.memories.push(MemEntity {
+            grown: false,
             bytes: vec![0u8; min_pages * PAGE_SIZE],
             max,
         });

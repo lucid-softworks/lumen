@@ -144,6 +144,8 @@ impl std::ops::Index<&usize> for Views {
 #[derive(Default)]
 pub(crate) struct Buffers {
     storage: FastMap<usize, Vec<u8>>,
+    // A live host allocation cannot be transferred or detached by script.
+    host_owned: FastMap<usize, usize>,
     pub(crate) length_getter: std::rc::Weak<std::cell::RefCell<crate::value::Object>>,
     #[cfg(target_arch = "x86_64")]
     pub(crate) views: Option<Box<[View; SLOTS]>>,
@@ -171,6 +173,30 @@ impl Buffers {
     }
 
     pub(crate) fn remove(&mut self, key: &usize) -> Option<Vec<u8>> {
+        self.host_owned.remove(key);
+        self.take_storage(key)
+    }
+
+    pub(crate) fn is_host_owned(&self, key: usize) -> bool {
+        self.host_owned.contains_key(&key)
+    }
+
+    pub(crate) fn mark_host_owned(&mut self, key: usize) {
+        self.host_owned.insert(key, self.storage[&key].len());
+    }
+
+    pub(crate) fn restore_host(&mut self, key: usize, len: usize, replace: bool) -> bool {
+        if self.storage.contains_key(&key) {
+            return false;
+        }
+        if !replace && self.host_owned.get(&key) == Some(&len) {
+            return true;
+        }
+        self.host_owned.remove(&key);
+        false
+    }
+
+    pub(crate) fn take_storage(&mut self, key: &usize) -> Option<Vec<u8>> {
         let bytes = self.storage.remove(key)?;
         self.invalidate();
         Some(bytes)

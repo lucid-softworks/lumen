@@ -32,14 +32,42 @@ fn realm_store(ctx: &mut Ctx) -> Rc<RefCell<WasmStore>> {
     })
 }
 
-fn callbacks(ctx: &mut Ctx) -> Value {
+fn realm_registry(ctx: &mut Ctx, key: &'static str) -> Value {
     let global = ctx.global_this();
-    const KEY: &str = "lumen.web.wasm.callbacks";
-    ctx.realm_value_for_host(&global, KEY).unwrap_or_else(|| {
-        let imports = ctx.new_object_with_proto(&Value::Null);
-        ctx.set_realm_value_for_host(&global, KEY, imports.clone());
-        imports
+    ctx.realm_value_for_host(&global, key).unwrap_or_else(|| {
+        let registry = ctx.new_object_with_proto(&Value::Null);
+        ctx.set_realm_value_for_host(&global, key, registry.clone());
+        registry
     })
+}
+
+// Only the active side owns the allocation. A private null-prototype registry
+// roots published buffers across GC without retaining JS values in WasmStore.
+const BUFFERS: &str = "lumen.web.wasm.buffers";
+
+fn enter_wasm(ctx: &mut Ctx, store: &mut Store) {
+    let buffers = realm_registry(ctx, BUFFERS);
+    for (addr, memory) in store.memories.iter_mut().enumerate() {
+        if let Ok(buffer) = ctx.member_get_index(&buffers, addr) {
+            if let Some(bytes) = ctx.take_host_buffer(&buffer) {
+                memory.bytes = bytes;
+            }
+        }
+    }
+}
+
+fn enter_js(ctx: &mut Ctx, store: &mut Store) {
+    let buffers = realm_registry(ctx, BUFFERS);
+    for (addr, memory) in store.memories.iter_mut().enumerate() {
+        let Ok(old @ Value::Obj(_)) = ctx.member_get_index(&buffers, addr) else {
+            continue;
+        };
+        let grown = std::mem::take(&mut memory.grown);
+        let buffer = ctx.publish_host_buffer(&old, std::mem::take(&mut memory.bytes), grown);
+        if grown {
+            let _ = ctx.member_set(&buffers, &addr.to_string(), buffer);
+        }
+    }
 }
 
 // ---- value conversion -------------------------------------------------------------------------
@@ -136,9 +164,11 @@ impl Host for CtxHost<'_> {
         // JS imports can inspect tables or call back into this same instance.
         // Return the live store to the realm for the duration of the callback.
         let state = realm_store(self.ctx);
+        enter_js(self.ctx, store);
         std::mem::swap(store, &mut state.borrow_mut().store);
         let result = self.invoke_import(id, args, results);
         std::mem::swap(store, &mut state.borrow_mut().store);
+        enter_wasm(self.ctx, store);
         result
     }
 
@@ -151,7 +181,8 @@ impl Host for CtxHost<'_> {
 fn run_func(ctx: &mut Ctx, func_addr: usize, args: Vec<Val>) -> Result<Vec<Val>, Value> {
     let state = realm_store(ctx);
     let mut store = std::mem::take(&mut state.borrow_mut().store);
-    let host_funcs = callbacks(ctx);
+    let host_funcs = realm_registry(ctx, "lumen.web.wasm.callbacks");
+    enter_wasm(ctx, &mut store);
     let (result, host_err) = {
         let mut host = CtxHost {
             ctx: &mut *ctx,
@@ -161,6 +192,7 @@ fn run_func(ctx: &mut Ctx, func_addr: usize, args: Vec<Val>) -> Result<Vec<Val>,
         let r = store.invoke(func_addr, args, &mut host, 0);
         (r, host.error)
     };
+    enter_js(ctx, &mut store);
     state.borrow_mut().store = store;
     result.map_err(|msg| {
         host_err.unwrap_or_else(|| ctx.make_error("Error", format!("RuntimeError: {msg}")))
@@ -316,7 +348,7 @@ pub(crate) fn op_instantiate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Va
     }
 
     // Build Imports + register host callbacks, then link.
-    let host_funcs = callbacks(ctx);
+    let host_funcs = realm_registry(ctx, "lumen.web.wasm.callbacks");
     let inst_result = {
         let state = realm_store(ctx);
         let mut ws = state.borrow_mut();
@@ -334,7 +366,11 @@ pub(crate) fn op_instantiate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Va
                 Parsed::Global(addr) => imports.global_addrs.push(addr),
             }
         }
-        ws.store.instantiate(Rc::clone(&module), imports)
+        // Data segments may write into an already published imported memory.
+        enter_wasm(ctx, &mut ws.store);
+        let result = ws.store.instantiate(Rc::clone(&module), imports);
+        enter_js(ctx, &mut ws.store);
+        result
     };
     let inst_idx = inst_result.map_err(|e| ctx.make_error("Error", format!("LinkError: {e}")))?;
 
@@ -414,34 +450,24 @@ pub(crate) fn op_call(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Va
 
 // ---- memory / table / global accessors (by store address) -------------------------------------
 
-pub(crate) fn op_mem_bytes(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
+pub(crate) fn op_mem_buffer(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let addr = num(a, 0) as usize;
-    let bytes = realm_store(ctx)
-        .borrow()
-        .store
-        .memories
-        .get(addr)
-        .map(|m| m.bytes.clone())
-        .ok_or_else(|| ctx.make_error("Error", "wasm: bad memory address"))?;
-    ctx.make_uint8array(&bytes)
-}
-
-pub(crate) fn op_mem_write(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    let addr = num(a, 0) as usize;
-    let offset = num(a, 1) as usize;
-    let bytes = ctx
-        .typed_array_bytes(a.get(2).unwrap_or(&Value::Undefined))
-        .ok_or_else(|| ctx.make_error("TypeError", "memWrite expects bytes"))?;
+    let buffers = realm_registry(ctx, BUFFERS);
+    let old = ctx.member_get_index(&buffers, addr)?;
+    if !matches!(old, Value::Undefined) {
+        return Ok(old);
+    }
     let state = realm_store(ctx);
     let mut ws = state.borrow_mut();
-    match ws.store.memories.get_mut(addr) {
-        Some(m) if offset + bytes.len() <= m.bytes.len() => {
-            m.bytes[offset..offset + bytes.len()].copy_from_slice(&bytes);
-            Ok(Value::Undefined)
-        }
-        Some(_) => Err(ctx.make_error("RangeError", "memWrite out of bounds")),
-        None => Err(ctx.make_error("Error", "wasm: bad memory address")),
-    }
+    let memory = ws
+        .store
+        .memories
+        .get_mut(addr)
+        .ok_or_else(|| ctx.make_error("Error", "wasm: bad memory address"))?;
+    memory.grown = false;
+    let buffer = ctx.publish_host_buffer(&old, std::mem::take(&mut memory.bytes), false);
+    ctx.member_set(&buffers, &addr.to_string(), buffer.clone())?;
+    Ok(buffer)
 }
 
 pub(crate) fn op_mem_grow(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
@@ -452,7 +478,10 @@ pub(crate) fn op_mem_grow(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value
     if addr >= ws.store.memories.len() {
         return Err(ctx.make_error("Error", "wasm: bad memory address"));
     }
-    Ok(Value::Num(ws.store.mem_grow(addr, delta) as f64))
+    enter_wasm(ctx, &mut ws.store);
+    let previous = ws.store.mem_grow(addr, delta);
+    enter_js(ctx, &mut ws.store);
+    Ok(Value::Num(previous as f64))
 }
 
 pub(crate) fn op_table_get(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
