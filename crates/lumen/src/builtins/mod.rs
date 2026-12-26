@@ -1812,50 +1812,37 @@ fn object_define_properties(
     who: &str,
 ) -> Result<(), Value> {
     let props = Value::Obj(to_object_arg(i, props_arg, who)?);
-    let keys: Vec<String> = if let Some((t, h)) = proxy_pair(i, &props) {
-        let mut ks = Vec::new();
-        for k in proxy_own_keys(i, &t, &h)? {
-            ks.push(ab(i.to_property_key(&k))?);
-        }
-        ks
-    } else {
-        props
-            .as_obj()
-            .unwrap()
-            .borrow()
-            .props
-            .ordered_keys()
-            .iter()
-            .filter(|k| !Interp::is_private_key(k))
-            .map(|k| k.to_string())
-            .collect()
-    };
     // Convert each enumerable own key's descriptor as it is read, so a later getter can't change an
     // earlier one. All of this precedes any define.
     let mut descs: Vec<(String, PartialDesc)> = Vec::new();
-    for key in keys {
-        let enumerable = if let Some((t, h)) = proxy_pair(i, &props) {
+    if let Some((t, h)) = proxy_pair(i, &props) {
+        let mut keys = Vec::new();
+        for k in proxy_own_keys(i, &t, &h)? {
+            keys.push(ab(i.to_property_key(&k))?);
+        }
+        for key in keys {
             let d = proxy_gopd_value(i, &t, &h, &key)?;
-            match &d {
-                Value::Obj(_) => {
-                    let e = ab(i.get_member(&d, "enumerable"))?;
-                    i.to_boolean(&e)
-                }
-                _ => false,
+            if !matches!(d, Value::Obj(_)) {
+                continue;
             }
-        } else {
-            props
-                .as_obj()
-                .unwrap()
-                .borrow()
-                .props
-                .get(&key)
-                .map(|p| p.enumerable())
-                .unwrap_or(false)
-        };
-        if enumerable {
-            let desc_obj = ab(i.get_member(&props, &key))?;
-            descs.push((key, ab(build_partial(i, &desc_obj))?));
+            let enumerable = ab(i.get_member(&d, "enumerable"))?;
+            if i.to_boolean(&enumerable) {
+                let desc_obj = ab(i.get_member(&props, &key))?;
+                descs.push((key, ab(build_partial(i, &desc_obj))?));
+            }
+        }
+    } else {
+        // This includes the elements of a typed array, which aren't in its property map.
+        let source = props.as_obj().unwrap();
+        let ta = ta_info(i, source);
+        for key in untrapped_own_keys(i, source, ta.as_ref()) {
+            if Interp::is_private_key(&key) {
+                continue;
+            }
+            if let Some(desc_obj) = ab(enumerable_own_value(i, &props, source, ta.as_ref(), &key))?
+            {
+                descs.push((key.to_string(), ab(build_partial(i, &desc_obj))?));
+            }
         }
     }
     for (key, desc) in &descs {

@@ -13545,6 +13545,16 @@ fn object_define_properties_spec() {
     // A null Properties argument throws (ToObject(null)).
     assert_eq!(throws("Object.create({}, null)"), "TypeError");
     assert_eq!(throws("Object.defineProperties({}, null)"), "TypeError");
+    // The elements of a typed array are entries too, and a number isn't a descriptor.
+    assert_eq!(throws("Object.create({}, new Uint8Array(1))"), "TypeError");
+    assert_eq!(
+        throws("Object.defineProperties({}, new BigInt64Array(1))"),
+        "TypeError"
+    );
+    assert_eq!(
+        run("var p = new Uint8Array(0); p.x = {value: 3}; Object.create({}, p).x"),
+        "3"
+    );
     // Only enumerable descriptor entries are applied.
     assert_eq!(
         run("Object.defineProperties({}, Object.defineProperty({}, 'skip', {value:{value:1}, enumerable:false})).hasOwnProperty('skip')"),
