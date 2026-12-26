@@ -109,7 +109,11 @@ class ServerResponse extends Writable {
     }
     if (headers) {
       if (Array.isArray(headers)) {
-        for (let i = 0; i < headers.length; i += 2) this.setHeader(headers[i], headers[i + 1]);
+        for (let i = 0; i < headers.length; i += 2) {
+          // A repeated name adds a value, as Node does, instead of replacing the earlier one.
+          const prev = this.getHeader(headers[i]);
+          this.setHeader(headers[i], prev === undefined ? headers[i + 1] : [].concat(prev, headers[i + 1]));
+        }
       } else {
         for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
       }
