@@ -41,3 +41,43 @@ fn headers_accept_iterables_of_pairs() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn headers_iterators_follow_the_current_sorted_list() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import assert from "node:assert";
+            const h = new Headers({ a: "1", b: "2", c: "3" });
+            const entries = h.entries();
+            assert.strictEqual(Object.prototype.toString.call(entries), "[object Headers Iterator]");
+            assert.deepStrictEqual(h.keys().map(k => k.toUpperCase()).toArray(), ["A", "B", "C"]);
+            assert.deepStrictEqual(entries.next().value, ["a", "1"]);
+            h.delete("b");
+            assert.deepStrictEqual(entries.next().value, ["c", "3"]);
+            h.append("d", "4");
+            assert.deepStrictEqual(entries.next().value, ["d", "4"]);
+            assert.strictEqual(entries.next().done, true);
+            h.append("e", "5");
+            assert.deepStrictEqual(entries.next().value, ["e", "5"]);
+
+            const keys = h.keys(), values = h.values();
+            assert.strictEqual(keys.next().value, "a");
+            assert.strictEqual(values.next().value, "1");
+            h.delete("d");
+            h.set("b", "new");
+            h.set("c", "updated");
+            assert.deepStrictEqual([...keys], ["b", "c", "e"]);
+            assert.deepStrictEqual([...values], ["new", "updated", "5"]);
+            const seen = [];
+            h.forEach((value, name) => {
+                seen.push(name);
+                if (name === "a") h.delete("a");
+                if (name === "c") h.append("z", "last");
+            });
+            assert.deepStrictEqual(seen, ["a", "c", "e", "z"]);
+            "#,
+            "headers_iteration.mjs",
+        )
+        .unwrap();
+}
