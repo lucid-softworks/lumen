@@ -61,13 +61,18 @@ pub(crate) fn install(engine: &mut Engine) {
     install_reads(engine);
 }
 
-type ReadResult = Result<String, &'static str>;
+enum FileContents {
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+type ReadResult = Result<FileContents, &'static str>;
 
 fn allowed(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
 }
 
-fn read_text(path: &Path) -> ReadResult {
+fn read_file(path: &Path, binary: bool) -> ReadResult {
     let roots = &OPTIONS.get().unwrap().read;
     if roots.is_empty() {
         return Err("NotCapable");
@@ -110,16 +115,23 @@ fn read_text(path: &Path) -> ReadResult {
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(map_error)?;
-    Ok(
-        String::from_utf8_lossy(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
-            .into_owned(),
-    )
+    if binary {
+        return Ok(FileContents::Bytes(bytes));
+    }
+    // Decode here so an asynchronous text read does this work on its blocking worker.
+    if bytes.starts_with(b"\xEF\xBB\xBF") {
+        bytes.drain(..3);
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    Ok(FileContents::Text(text))
 }
 
 fn result_value(ctx: &mut Ctx, result: ReadResult) -> Result<Value, Value> {
-    result
-        .map(Value::from_string)
-        .map_err(|kind| ctx.make_error("Error", kind))
+    match result.map_err(|kind| ctx.make_error("Error", kind))? {
+        FileContents::Bytes(bytes) => ctx.make_uint8array(&bytes),
+        FileContents::Text(text) => Ok(Value::from_string(text)),
+    }
 }
 
 fn install_reads(engine: &mut Engine) {
@@ -135,13 +147,14 @@ fn install_reads(engine: &mut Engine) {
             .map(Value::from_string)
             .unwrap_or(Value::Undefined))
     });
-    engine.define_global("__denoRead", 3, |ctx, _, args| {
+    engine.define_global("__denoRead", 4, |ctx, _, args| {
         let Some(Value::Str(path)) = args.first() else {
             return Err(ctx.make_error("TypeError", "Expected path"));
         };
         let path = PathBuf::from(path.as_str());
-        let [_, resolve, reject] = args else {
-            return result_value(ctx, read_text(&path));
+        let binary = matches!(args.get(1), Some(Value::Bool(true)));
+        let [_, _, resolve, reject] = args else {
+            return result_value(ctx, read_file(&path, binary));
         };
         let id = ctx.host_mut::<TaskRegistry>().unwrap().register(
             resolve.clone(),
@@ -151,7 +164,7 @@ fn install_reads(engine: &mut Engine) {
             },
         );
         let sender = ctx.op_state().get::<CompletionSender>().unwrap().clone();
-        sender.run_blocking(id, move || Box::new(read_text(&path)));
+        sender.run_blocking(id, move || Box::new(read_file(&path, binary)));
         Ok(Value::Undefined)
     });
     engine
