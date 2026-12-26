@@ -9678,6 +9678,11 @@ fn tagged_templates() {
     assert_eq!(run("typeof String.raw"), "function");
     assert_eq!(run("String.raw`a\\nb`"), "a\\nb");
     assert_eq!(run("String.raw`${1}+${2}`"), "1+2");
+    // `raw` is converted to an object, so a string gives its characters.
+    assert_eq!(run("String.raw({ raw: 'text' }, 1, 2)"), "t1e2xt");
+    assert_eq!(run("String.raw({ raw: 5 }, 1)"), "");
+    assert_eq!(throws("String.raw({ raw: null })"), "TypeError");
+    assert_eq!(throws("String.raw({})"), "TypeError");
 }
 #[test]
 fn bigint_prop_names() {
