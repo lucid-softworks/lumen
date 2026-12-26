@@ -420,13 +420,52 @@ fn literal_imports_in_a_spaced_entry_name_stay_embedded() {
                 console.log("start");
                 const a = await import("./late.mjs");
                 const b = await import("./late.mjs");
-                console.log(a === b, await a.load());
+                const lit = await import("./my%20app.mjs");
+                console.log(a === b, await a.load(), lit.kind, await lit.load());
                 try { await import("./optional.mjs"); } catch { console.log("caught"); }
+            "#),
+            ("my%20app.mjs",r#"
+                export const kind = "literal-percent";
+                export const load = async () => (await import("./other.mjs")).default;
             "#),
             ("late.mjs",r#"console.log("late"); export const load = async () => (await import("./leaf.mjs")).default;"#),
             ("leaf.mjs","export default 42;"),
+            ("other.mjs","export default 99;"),
         ],
-        "start\nlate\ntrue 42\ncaught",
+        "start\nlate\ntrue 42 literal-percent 99\ncaught",
+    );
+}
+
+#[test]
+fn query_bearing_import_preserves_metadata_without_sources() {
+    Fixture::new().run_without_sources(
+        "app.mjs",
+        &[
+            (
+                "app.mjs",
+                r#"
+                const a = await import("./mod.mjs?v=1");
+                const b = await import("./mod.mjs?v=1");
+                console.log(
+                    a === b,
+                    new URL(a.url).search,
+                    a.filename.endsWith("mod.mjs"),
+                    !a.filename.includes("\0"),
+                    await a.load(),
+                );
+                "#,
+            ),
+            (
+                "mod.mjs",
+                r#"
+                export const url = import.meta.url;
+                export const filename = import.meta.filename;
+                export const load = async () => (await import("./helper.mjs")).default;
+                "#,
+            ),
+            ("helper.mjs", "export default 7;"),
+        ],
+        "true ?v=1 true true 7",
     );
 }
 
