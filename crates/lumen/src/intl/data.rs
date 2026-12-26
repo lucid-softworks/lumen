@@ -72,7 +72,9 @@ pub fn minimum_grouping_digits(lang: &str, region: &str) -> usize {
 /// Whether the currency symbol follows the amount (with a NBSP) in this locale.
 pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
     match lang {
-        "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt" => true,
+        "de" => region != "CH",
+        "pt" => !matches!(region, "" | "BR"),
+        "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "sr" => true,
         "es" => !latin_american_spanish(region),
         "it" => region != "CH",
         _ => false,

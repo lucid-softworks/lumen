@@ -26,6 +26,24 @@ const STATUS_CODES = {
 
 const METHODS = ["ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD", "LINK", "LOCK", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL", "MOVE", "NOTIFY", "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH", "PURGE", "PUT", "REBIND", "REPORT", "SEARCH", "SOURCE", "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK", "UNLOCK", "UNSUBSCRIBE"];
 
+// Node keeps the first occurrence of these fields unless explicitly asked
+// to join duplicates. Fetch still exposes its combined field value.
+const singleHeaders = new Set([
+  "age", "authorization", "content-length", "content-type", "etag", "expires",
+  "from", "host", "if-modified-since", "if-unmodified-since", "last-modified",
+  "location", "max-forwards", "proxy-authorization", "referer", "retry-after",
+  "server", "user-agent",
+]);
+
+function copyIncomingHeaders(message, headers, joinDuplicates) {
+  const fields = headers._map;
+  for (const name of [...fields.keys()].sort()) {
+    const { value, values } = fields.get(name);
+    message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
+    for (const item of values) message.rawHeaders.push(name, item);
+  }
+}
+
 class IncomingMessage extends Readable {
   constructor(socket) {
     super();
@@ -214,6 +232,7 @@ class Server extends __builtins.get("net").Server {
     if (typeof opts === "function") { handler = opts; opts = {}; }
     super(opts);
     if (handler) this.on("request", handler);
+    this._joinDuplicateHeaders = opts?.joinDuplicateHeaders === true;
     this._lumen = null;
     this.listening = false;
   }
@@ -273,16 +292,7 @@ class Server extends __builtins.get("net").Server {
     const u = new URL(request.url);
     // IncomingMessage exposes the request target, not the public URL.search getter.
     req.url = u.pathname + u._c.query;
-    // The bridge owns this fresh Request. Copy its normalized headers in
-    // Headers.entries() order without a generator and pair array per header.
-    const headers = request.headers._map;
-    const names = [...headers.keys()].sort();
-    for (let i = 0; i < names.length; i++) {
-      const name = names[i];
-      const value = headers.get(name).value;
-      req.headers[name] = value;
-      req.rawHeaders.push(name, value);
-    }
+    copyIncomingHeaders(req, request.headers, this._joinDuplicateHeaders);
 
     if (info.takeUpgrade && this.listenerCount("upgrade") &&
         /(?:^|,)\s*upgrade\s*(?:,|$)/i.test(req.headers.connection || "")) {
@@ -643,10 +653,8 @@ class ClientRequest extends OutgoingMessage {
     res.statusMessage = fetchRes.statusText || STATUS_CODES[fetchRes.status] || "";
     res.url = url;
     res.method = this.method;
-    for (const [k, v] of fetchRes.headers) {
-      res.headers[k] = res.headers[k] !== undefined ? res.headers[k] + ", " + v : v;
-      res.rawHeaders.push(k, v);
-    }
+    copyIncomingHeaders(res, fetchRes.headers, this._opts.joinDuplicateHeaders);
+
     this.res = res;
     res.req = this;
     this.emit("response", res);
