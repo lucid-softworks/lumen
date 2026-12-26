@@ -2,8 +2,7 @@
 
 use lumen::{bytecode::Tier, Completion, Engine};
 
-/// Expected parts are Node's, except the default-Arabic lines, where Node uses Latin digits. A
-/// no-break space shows as `_`, a narrow no-break space as `~`.
+/// A no-break space shows as `_`, a narrow no-break space as `~`.
 #[test]
 fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
     let source = r#"
@@ -29,7 +28,7 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
         // Compact percent types the sign as a unit, as Node does, and the words as compact parts.
         check('en', compactPercent, 5, 'integer:500|unit:%');
         check('en', compactPercent, 12345, 'integer:1|decimal:.|fraction:2|compact:M|unit:%');
-        // Lumen's space before the sign is U+00A0 and Node's is U+0020, so only the types and the join are checked.
+        // The German compact percent uses a regular space before the sign.
         const deCompact = new Intl.NumberFormat('de', compactPercent);
         const deParts = deCompact.formatToParts(12345);
         const deTypes = deParts.map(p => p.type).join();
@@ -45,22 +44,16 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
         check('en', { style: 'currency', currency: 'EUR', notation: 'compact' }, 12345,
             'currency:€|integer:12|compact:K');
 
-        // Default Arabic: lumen resolves ar and ar-AE to arab digits, but without an explicit request
-        // the separators stay Latin, and so do the digits of formatRange().
+        // Default Arabic uses Latin digits throughout.
         for (const locale of ['ar', 'ar-AE']) {
             const plain = new Intl.NumberFormat(locale);
             const sci = new Intl.NumberFormat(locale, scientific);
-            if (plain.format(0.5) !== '\u0660.\u0665') failures.push(locale + ' 0.5 ' + plain.format(0.5));
-            if (plain.format(12345) !== '\u0661\u0662,\u0663\u0664\u0665') failures.push(locale + ' 12345');
-            if (sci.format(12345) !== '\u0661.\u0662\u0663\u0665E\u0664') failures.push(locale + ' sci ' + sci.format(12345));
+            if (plain.format(0.5) !== '0.5') failures.push(locale + ' 0.5 ' + plain.format(0.5));
+            if (plain.format(12345) !== '12,345') failures.push(locale + ' 12345');
+            if (sci.format(12345) !== '1.235E4') failures.push(locale + ' sci ' + sci.format(12345));
             if (plain.formatRange(0.5, 5) !== '0.5\u20135') failures.push(locale + ' range ' + plain.formatRange(0.5, 5));
             if (sci.formatRange(999999, 1000001) !== '~1E6') failures.push(locale + ' range sci');
-            // The parts keep Latin exponent digits while format() uses Arabic ones, so the join is
-            // not checked for these two lines.
-            const parts = sci.formatToParts(12345).map(p => p.type + ':' + p.value).join('|');
-            if (parts !== 'integer:\u0661|decimal:.|fraction:\u0662\u0663\u0665|exponentSeparator:E|exponentInteger:4') {
-                failures.push(locale + ' parts ' + parts);
-            }
+            check(locale, scientific, 12345, 'integer:1|decimal:.|fraction:235|exponentSeparator:E|exponentInteger:4');
         }
 
         // Swedish ×10^ contains digits that must round-trip through both parts APIs.
@@ -135,8 +128,7 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
             ['ar', arab, '\u066b'], ['ar-u-nu-arab', {}, '\u066b'], ['ar-u-nu-arab', ignored, '\u066b'],
         ]) {
             const outputs = [relative(locale, options), duration(locale, options)];
-            const expected = [`\u0642\u0628\u0644 \u0661${decimal}\u0665 \u0633\u0627\u0639\u0629`,
-                `\u0660:\u0660\u0660:\u0660\u0661${decimal}\u0665\u0660`];
+            const expected = decimal === '.' ? ['قبل 1.5 ساعة', '0:00:01.50'] : ['قبل ١٫٥ ساعة', '٠:٠٠:٠١٫٥٠'];
             outputs.forEach((got, k) => {
                 if (got !== expected[k]) failures.push(got + ' should be ' + expected[k]);
             });
