@@ -867,11 +867,23 @@ pub enum Exotic {
     /// Named state of native built-ins, inaccessible to JavaScript property operations.
     BuiltinSlots(Box<Props>),
     Proxy(Box<ProxySlots>),
-    /// Internal slots of an iterator helper or an `Iterator.from` wrapper.
+    /// Internal slots of an iterator helper, an `Iterator.from` wrapper, or a built-in iterator
+    /// other than an Array Iterator.
     IteratorHelper(Box<Props>),
+    ArrayIterator(Box<ArrayIterator>),
     // These slots deliberately contribute no strong heap edges to cycle collection.
     WeakRefObject(std::rc::Weak<RefCell<Object>>),
     WeakRefSymbol(std::rc::Weak<SymbolData>),
+}
+
+/// Internal slots of an Array Iterator.
+#[derive(Clone)]
+pub struct ArrayIterator {
+    /// Undefined once the iterator is exhausted.
+    pub(crate) target: Value,
+    pub(crate) index: usize,
+    /// 0 = values, 1 = keys, 2 = [key, value] entries.
+    pub(crate) kind: u8,
 }
 
 pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
@@ -949,6 +961,20 @@ impl Object {
     pub(crate) fn helper_slots(&self) -> Option<&Props> {
         match &self.exotic {
             Exotic::IteratorHelper(slots) => Some(slots),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn array_iterator(&self) -> Option<&ArrayIterator> {
+        match &self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn array_iterator_mut(&mut self) -> Option<&mut ArrayIterator> {
+        match &mut self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
             _ => None,
         }
     }
@@ -1075,10 +1101,11 @@ impl Drop for Object {
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
-        // An abandoned pending chain or proxy chain can own its entire tail.
         // Drain all recursive ownership edges through one shared queue without holding a borrow across drop.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
             || matches!(&self.exotic, Exotic::Proxy(_) | Exotic::DataView(_))
+            // A property can hold the target as well, so its count doesn't tell who drops it last.
+            || matches!(&self.exotic, Exotic::ArrayIterator(state) if matches!(state.target, Value::Obj(_)))
         {
             drain(
                 &state.dropping,

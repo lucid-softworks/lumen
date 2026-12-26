@@ -172,7 +172,7 @@ fn upgrade_replies_keep_repeated_headers() {
     let body = r#"
         const server = await listen((request) => `HTTP/1.1 ${request.includes("/yes") ? "101 Switching Protocols" : "401 Unauthorized"}\r\n` +
           "Connection: Upgrade\r\nUpgrade: test\r\nSet-Cookie: a=1\r\nX-T: 1\r\nset-cookie: b=2\r\nx-t: 2\r\nConstructor: c\r\n" +
-          "Location: /a\r\nLocation: /b\r\nContent-Length: 0\r\ncontent-length: 0\r\n\r\n");
+          "Location: /a\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n");
         try {
           for (const [path, expected] of [["/yes", "upgrade"], ["/no", "response"]]) {
             const [event, message] = await new Promise((resolve, reject) => {
@@ -184,6 +184,44 @@ fn upgrade_replies_keep_repeated_headers() {
             const { "set-cookie": cookies, "x-t": repeated, constructor, location, "content-length": length } = message.headers;
             const got = JSON.stringify([event, cookies, repeated, constructor, location, length]);
             if (got !== JSON.stringify([expected, ["a=1", "b=2"], "1, 2", "c", "/a", "0"])) throw Error(`${path}: ${got}`);
+          }
+        } finally {
+          server.close();
+        }
+    "#;
+    run(&format!("{RAW_SERVER}{body}"));
+}
+
+#[test]
+fn upgrade_replies_reject_duplicate_content_length() {
+    let body = r#"
+        const cases = {
+          "/same": ["101 Switching Protocols", "Content-Length: 0\r\nContent-Length: 0\r\n", false],
+          "/diff": ["101 Switching Protocols", "Content-Length: 0\r\ncontent-length: 5\r\n", false],
+          "/join": ["101 Switching Protocols", "Content-Length: 0\r\nContent-Length: 0\r\n", true],
+          "/non101": ["401 Unauthorized", "Content-Length: 0\r\ncontent-length: 0\r\n", false],
+        };
+        const server = await listen((request) => {
+          const path = request.split(" ")[1];
+          const [status, cl] = cases[path];
+          return `HTTP/1.1 ${status}\r\nConnection: Upgrade\r\nUpgrade: test\r\n${cl}\r\n`;
+        });
+        try {
+          for (const [path, [, , joinDuplicateHeaders]] of Object.entries(cases)) {
+            const got = await new Promise((resolve) => {
+              http.get({
+                host: "127.0.0.1",
+                port: server.address().port,
+                path,
+                joinDuplicateHeaders,
+                headers: { Connection: "Upgrade", Upgrade: "test" },
+              })
+                .on("error", (err) => resolve(["error", err.code, err.reason]))
+                .on("upgrade", (_res, socket) => { socket.destroy(); resolve(["upgrade"]); })
+                .on("response", (res) => { res.resume().on("end", () => resolve(["response"])); });
+            });
+            const expected = ["error", "HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length"];
+            if (JSON.stringify(got) !== JSON.stringify(expected)) throw Error(`${path}: ${JSON.stringify(got)}`);
           }
         } finally {
           server.close();
