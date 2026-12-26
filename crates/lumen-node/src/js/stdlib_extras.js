@@ -17,6 +17,7 @@
     UNDEFINED: 0, NULL: 1, TRUE: 2, FALSE: 3, NUMBER: 4, STRING: 5, BIGINT: 6,
     ARRAY: 7, OBJECT: 8, MAP: 9, SET: 10, DATE: 11, REGEXP: 12,
     ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16, DOM_EXCEPTION: 17,
+    BOXED: 18, ARRAY_PROPERTIES: 19,
   };
   // Ordered so an index survives round-trips; BUFFER is handled separately (it is Uint8Array too).
   const VIEW_CTORS = [
@@ -83,10 +84,27 @@
         return this._writeString(value.name);
       }
       if (Array.isArray(value)) {
-        this._byte(TAG.ARRAY);
+        // Length and enumerable keys are independent for sparse arrays.
+        this._byte(TAG.ARRAY_PROPERTIES);
         this.writeUint32(value.length);
-        for (let i = 0; i < value.length; i++) this.writeValue(value[i]);
+        // A getter can delete a later key. Fill in the count after visiting the values.
+        const countOffset = this._bytes.length;
+        this.writeUint32(0);
+        let count = 0;
+        for (const key of Object.keys(value)) {
+          if (!Object.hasOwn(value, key)) continue;
+          this._writeString(key);
+          this.writeValue(value[key]);
+          count++;
+        }
+        for (let i = 0; i < 4; i++) this._bytes[countOffset + i] = (count >>> (8 * i)) & 0xff;
         return;
+      }
+      for (const type of [Number, Boolean, String, BigInt]) {
+        if (value instanceof type) {
+          this._byte(TAG.BOXED);
+          return this.writeValue(type.prototype.valueOf.call(value));
+        }
       }
       if (value instanceof Date) { this._byte(TAG.DATE); return this.writeDouble(value.getTime()); }
       if (value instanceof RegExp) {
@@ -187,6 +205,22 @@
           const error = new DOMException(this._readString(), this._readString());
           this._objs.push(error);
           return error;
+        }
+        case TAG.BOXED: {
+          const wrapper = Object(this.readValue());
+          this._objs.push(wrapper);
+          return wrapper;
+        }
+        case TAG.ARRAY_PROPERTIES: {
+          const arr = new Array(this.readUint32());
+          this._objs.push(arr);
+          const count = this.readUint32();
+          for (let i = 0; i < count; i++) {
+            Object.defineProperty(arr, this._readString(), {
+              value: this.readValue(), enumerable: true, configurable: true, writable: true,
+            });
+          }
+          return arr;
         }
         case TAG.ARRAY: {
           const n = this.readUint32();
@@ -469,6 +503,7 @@ __builtins.set("sys", __builtins.get("util"));
   const { EventEmitter } = __builtins.get("events");
   const { StringDecoder } = __builtins.get("string_decoder");
   const kKeypressWired = Symbol("readline.keypressWired");
+  const kLineEnding = /\r\n|[\r\n\u2028\u2029]/;
 
   class Interface extends EventEmitter {
     constructor(options) {
@@ -478,6 +513,7 @@ __builtins.set("sys", __builtins.get("util"));
       this.output = opts.output;
       this._buf = "";
       this._decoder = new StringDecoder("utf8");
+      this._lastWasCR = false;
       this._closed = false;
       this._ended = false;
       if (this.input && typeof this.input.on === "function") {
@@ -487,7 +523,7 @@ __builtins.set("sys", __builtins.get("util"));
           const line = this._buf;
           this._buf = "";
           this._ended = true;
-          if (line && !this._closed) this.emit("line", line.replace(/\r$/, ""));
+          if (line && !this._closed) this.emit("line", line);
           this.close();
         });
       }
@@ -495,11 +531,16 @@ __builtins.set("sys", __builtins.get("util"));
 
     _onData(chunk) {
       // A chunk can end inside a multi-byte character.
-      this._buf += typeof chunk === "string" ? chunk : this._decoder.write(chunk);
-      let idx;
-      while ((idx = this._buf.indexOf("\n")) >= 0) {
-        const line = this._buf.slice(0, idx).replace(/\r$/, "");
-        this._buf = this._buf.slice(idx + 1);
+      let text = typeof chunk === "string" ? chunk : this._decoder.write(chunk);
+      if (!text) return;
+      // Emit a CR immediately, then skip the LF if CRLF spans chunks.
+      if (this._lastWasCR && text.startsWith("\n")) text = text.slice(1);
+      this._lastWasCR = text.endsWith("\r");
+      this._buf += text;
+      let match;
+      while ((match = kLineEnding.exec(this._buf))) {
+        const line = this._buf.slice(0, match.index);
+        this._buf = this._buf.slice(match.index + match[0].length);
         this.emit("line", line);
       }
     }

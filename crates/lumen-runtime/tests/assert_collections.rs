@@ -28,6 +28,9 @@ fn assert_matches_collection_objects_once_in_any_order() {
             assert.notDeepStrictEqual(new Map([[{ [tag]: 1 }, 0]]), new Map([[{}, 0]]));
             const hidden = Object.defineProperty(key(), tag, { value: 1 });
             assert.deepStrictEqual(new Set([hidden]), new Set([key()]));
+            assert.notDeepStrictEqual(new Set([new Error("a")]), new Set([new Error("b")]));
+            const box = n => Object.defineProperty(Object(n), "valueOf", { value: () => 0 });
+            assert.notDeepStrictEqual(new Map([[box(1), 0]]), new Map([[box(2), 0]]));
             assert.notDeepStrictEqual(new Set([new Number(1)]), new Set([new Number(2)]));
             assert.notDeepStrictEqual(new Set([new ArrayBuffer(1)]), new Set([new ArrayBuffer(2)]));
             const date = ms => Object.defineProperty(new Date(ms), "getTime", { value: () => 0 });

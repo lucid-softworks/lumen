@@ -36,8 +36,9 @@ function formatContainer(open, items, close, options, depth) {
 }
 
 function propertyLabel(object, key, options) {
-  if (typeof key === "symbol") return `[${key.toString()}]`;
-  if (options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key)) return `[${key}]`;
+  const hidden = options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key);
+  if (typeof key === "symbol") return hidden ? `[${key.toString()}]` : key.toString();
+  if (hidden) return `[${key}]`;
   return /^[A-Za-z_$][\w$]*$/.test(key) ? key : quoteString(key);
 }
 
@@ -217,7 +218,10 @@ function formatValue(value, options, seen, depth) {
   if (seen.has(value)) return "[Circular *1]";
   const truncated = options.depth !== null && depth > options.depth;
   const nullProto = Object.getPrototypeOf(value) === null;
-  if (truncated && !nullProto) return Array.isArray(value) ? "[Array]" : "[Object]";
+  if (truncated && !nullProto) {
+    if (Array.isArray(value)) return "[Array]";
+    return `[${constructorName(value) || "Object"}]`;
+  }
   seen.add(value);
   try {
     const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);
@@ -702,12 +706,6 @@ function ownEnumerableKeys(obj) {
   return keys;
 }
 
-function bytesEqual(a, b) {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
 function deepStrictEqual(a, b, seen, skipPrototype) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
@@ -719,7 +717,16 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
   const prior = seen.get(a);
   if (prior !== undefined) return prior === b;
   seen.set(a, b);
+  const equal = sameContents(a, b, tag, seen, skipPrototype);
+  // Only cycles need the pair. An object shared within `a` may match separate copies in `b`.
+  seen.delete(a);
+  return equal;
+}
 
+function sameContents(a, b, tag, seen, skipPrototype) {
+  if (isNativeError(a) || isNativeError(b)) {
+    if (!sameErrorFields(a, b, (x, y) => deepStrictEqual(x, y, seen, skipPrototype))) return false;
+  }
   if (tag === "Date") {
     const ta = dateGetTime.call(a);
     const tb = dateGetTime.call(b);
@@ -728,21 +735,19 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
   if (tag === "RegExp") {
     if (a.source !== b.source || a.flags !== b.flags) return false;
   }
-  if (BOXED_TAGS.has(tag)) {
-    if (!Object.is(a.valueOf(), b.valueOf())) return false;
-  }
+  // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+  if (tag !== "Object" && !Object.is(boxedValue(a), boxedValue(b))) return false;
   if (tag === "ArrayBuffer" || tag === "SharedArrayBuffer") {
     if (a.byteLength !== b.byteLength) return false;
     if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
   }
-  if (ArrayBuffer.isView(a) && tag !== "DataView") {
+  const left = dataViewBytes(a), right = dataViewBytes(b);
+  if (left || right) {
+    if (!left || !right || a.byteLength !== b.byteLength || !bytesEqual(left, right)) return false;
+  } else if (ArrayBuffer.isView(a)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
       if (!deepStrictEqual(a[i], b[i], seen, skipPrototype)) return false;
-    }
-  } else if (tag === "DataView") {
-    if (!bytesEqual(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), new Uint8Array(b.buffer, b.byteOffset, b.byteLength))) {
-      return false;
     }
   }
   if (tag === "Map") {

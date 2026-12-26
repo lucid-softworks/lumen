@@ -7,6 +7,7 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     match (lang, region) {
         ("en", "IN") | ("hi", _) | ("bn", "IN") | ("ta", "IN") => (".", ",", (3, 2)),
         ("ku", _)
+        | ("sr", _)
         | ("de", _)
         | ("es", "ES")
         | ("it", _)
@@ -73,7 +74,9 @@ pub fn minimum_grouping_digits(lang: &str, region: &str) -> usize {
 /// Whether the currency symbol follows the amount (with a NBSP) in this locale.
 pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
     match lang {
-        "de" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "pt" => true,
+        "de" => region != "CH",
+        "pt" => !matches!(region, "" | "BR"),
+        "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "sr" => true,
         "es" => !latin_american_spanish(region),
         "it" => region != "CH",
         _ => false,
@@ -234,6 +237,25 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
                 "one"
             } else {
                 "other"
+            }
+        }
+        // Arabic (ar): zero/one/two on 0/1/2; few on n % 100 in 3..=10; many on n % 100 in 11..=99;
+        // fractions and other integers are other.
+        "ar" => {
+            if has_fraction {
+                "other"
+            } else if i == 0 {
+                "zero"
+            } else if i == 1 {
+                "one"
+            } else if i == 2 {
+                "two"
+            } else {
+                match i % 100 {
+                    3..=10 => "few",
+                    11..=99 => "many",
+                    _ => "other",
+                }
             }
         }
         // French: one iff i = 0,1; many when e=0 and i is a non-zero whole 10^6 multiple, or e∉0..5.
