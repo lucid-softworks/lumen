@@ -380,14 +380,12 @@ fn op_read_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 }
 
 fn read_error(ctx: &mut Ctx, path: &str, e: std::io::Error) -> Value {
-    let err = ctx.make_error("Error", format!("cannot read '{path}': {e}"));
-    let code = match e.kind() {
-        std::io::ErrorKind::NotFound => "ENOENT",
-        std::io::ErrorKind::PermissionDenied => "EACCES",
-        _ => "EIO",
+    let op = if e.kind() == std::io::ErrorKind::IsADirectory {
+        "read"
+    } else {
+        "open"
     };
-    let _ = ctx.set_member(&err, "code", Value::str(code));
-    err
+    fs_error(ctx, op, path, &e)
 }
 
 struct ReadBufferPrototype(Value);
@@ -589,10 +587,18 @@ fn fs_error_with_dest(
         std::io::ErrorKind::AlreadyExists => "EEXIST",
         std::io::ErrorKind::Unsupported => "ENOTSUP",
         std::io::ErrorKind::CrossesDevices => "EXDEV",
+        std::io::ErrorKind::StorageFull => "ENOSPC",
+        std::io::ErrorKind::IsADirectory => "EISDIR",
+        std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
         _ => match e.raw_os_error() {
-            Some(20) => "ENOTDIR",
-            Some(21) => "EISDIR",
-            Some(39) | Some(66) => "ENOTEMPTY",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(36) => "ENAMETOOLONG",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(40) => "ELOOP",
+            #[cfg(target_vendor = "apple")]
+            Some(63) => "ENAMETOOLONG",
+            #[cfg(target_vendor = "apple")]
+            Some(62) => "ELOOP",
             _ => "EIO",
         },
     };
@@ -771,7 +777,7 @@ fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
             let _ = std::fs::remove_file(to);
         }
         return Err(match error.raw_os_error() {
-            Some(25 | 95) => ErrorKind::Unsupported.into(),
+            Some(25) => Error::from_raw_os_error(95),
             _ => error,
         });
     }
