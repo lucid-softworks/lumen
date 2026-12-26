@@ -7939,13 +7939,16 @@ fn regex_validation() {
 }
 #[test]
 fn poison_pill() {
-    // Function.prototype.caller/arguments: the getter reflects the call stack for an ordinary
-    // sloppy function (null while inactive — legacy web compat) and throws for strict ones; the
-    // setter always throws.
+    // A sloppy function owns read-only caller/arguments properties that reflect the call stack
+    // (null while inactive). Strict functions reach the Function.prototype accessors, which throw.
     assert_eq!(run("function f(){}; String(f.caller)"), "null");
     assert_eq!(run("function f(){}; String(f.arguments)"), "null");
     assert_eq!(
-        throws("function f(){}; 'use strict'; f.caller = 1"),
+        run("function f(){}; f.caller = 1; String(f.caller)"),
+        "null"
+    );
+    assert_eq!(
+        throws("function f(){}; (function(){ 'use strict'; f.caller = 1 })()"),
         "TypeError"
     );
     assert_eq!(
@@ -18374,7 +18377,7 @@ fn restricted_caller_arguments_shared_accessor() {
         ),
         "true"
     );
-    // ...but reading it through an ordinary sloppy function reflects the stack (inactive: null),
+    // ...but a sloppy function's own property reflects the stack (inactive: null),
     assert_eq!(run("function f() {} String(f.caller)"), "null");
     // while strict functions and Function.prototype itself throw.
     assert_eq!(
@@ -20606,7 +20609,7 @@ fn closure_fields_survive_collection_and_prototype_materialization() {
         )
         .unwrap();
     assert!(matches!(result, Completion::Value(v) if
-        v == "length,name,prototype,id,label,active/item99/99/98//true/true/106"));
+        v == "length,name,arguments,caller,prototype,id,label,active/item99/99/98//true/true/106"));
 }
 
 #[test]
@@ -20645,7 +20648,7 @@ fn ordinary_function_properties_survive_collection_and_redefinition() {
     };
     assert_eq!(
         value,
-        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,prototype"
+        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,arguments,caller,prototype"
     );
 }
 

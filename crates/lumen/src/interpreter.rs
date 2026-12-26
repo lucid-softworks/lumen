@@ -3116,6 +3116,14 @@ impl Interp {
                     }
                     map
                 };
+                static ACTIVATION: Props = {
+                    let mut map = BASE.with(Clone::clone);
+                    for key in [fn_key(4), fn_key(5)] {
+                        map.insert(key, Property::activation());
+                    }
+                    map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
+                    map
+                };
                 static WITH_PROTOTYPE: Props = {
                     let mut map = BASE.with(Clone::clone);
                     map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
@@ -3127,7 +3135,9 @@ impl Interp {
                     map
                 };
             }
-            let mut p = if has_prototype {
+            let mut p = if func.has_activation_properties() {
+                ACTIVATION.with(Clone::clone)
+            } else if has_prototype {
                 WITH_PROTOTYPE.with(Clone::clone)
             } else {
                 BASE.with(Clone::clone)
@@ -3243,9 +3253,15 @@ impl Interp {
                     .set_value(Value::Obj(obj.clone()));
             }
             let proto = Object::new_with_parts(proto_parent, props, Exotic::None);
+            // `prototype` ends the template, after `arguments` and `caller` if present.
+            let prototype_slot = if func.has_activation_properties() {
+                4
+            } else {
+                2
+            };
             obj.borrow_mut()
                 .props
-                .entry_at_mut(2)
+                .entry_at_mut(prototype_slot)
                 .expect("prototype slot")
                 .1
                 .set_value(Value::Obj(proto));
@@ -4435,73 +4451,8 @@ impl Interp {
                     value,
                 };
                 if p.accessor {
-                    // Legacy `fn.caller` / `fn.arguments`: reading the poisoned
-                    // %Function.prototype% accessor through an ordinary sloppy function
-                    // yields undefined instead of throwing.
-                    if matches!(key, "caller" | "arguments")
-                        && self.is_throw_type_error(&p.get)
-                        && !Rc::ptr_eq(
-                            &obj,
-                            match receiver {
-                                Value::Obj(r) => r,
-                                _ => &obj,
-                            },
-                        )
-                    {
-                        if let Value::Obj(r) = receiver {
-                            let plain = match &r.borrow().call {
-                                Callable::User(user) => {
-                                    !user.func.is_strict
-                                        && !user.func.is_arrow
-                                        && !user.func.is_generator
-                                        && !user.func.is_async
-                                        && !user.func.is_method
-                                }
-                                _ => false,
-                            };
-                            if plain {
-                                // Legacy SpiderMonkey reflection: the youngest activation's
-                                // arguments object / calling function (null when inactive; a
-                                // strict caller is censored to null). Eval runs inline, so eval
-                                // frames are naturally skipped.
-                                let rptr = Rc::as_ptr(r) as usize;
-                                let frames = self.reflected_frames();
-                                let top = frames.iter().rposition(|fr| fr.fn_ptr == rptr);
-                                return Ok(match (key, top) {
-                                    (_, None) => Value::Null,
-                                    ("arguments", Some(k)) => {
-                                        let Some(k) = frames[k].physical else {
-                                            return Ok(Value::Null);
-                                        };
-                                        // The activation skipped building its arguments object
-                                        // (the body never names it) — conjure it now.
-                                        let lazy = match self.fn_frames[k].extra.as_deref() {
-                                            Some(x) if matches!(x.args_obj, Value::Null) => {
-                                                x.lazy.clone()
-                                            }
-                                            _ => None,
-                                        };
-                                        if let Some((func, args, scope)) = lazy {
-                                            let ao =
-                                                self.make_arguments_object(&func, &args, &scope, r);
-                                            if let Some(x) = self.fn_frames[k].extra.as_deref_mut()
-                                            {
-                                                x.args_obj = Value::Obj(ao);
-                                            }
-                                        }
-                                        match self.fn_frames[k].extra.as_deref() {
-                                            Some(x) => x.args_obj.clone(),
-                                            None => Value::Null,
-                                        }
-                                    }
-                                    (_, Some(k)) => match frames[..k].last() {
-                                        None => Value::Null,
-                                        Some(fr) if fr.strict => Value::Null,
-                                        Some(fr) => Value::Obj(fr.callee()),
-                                    },
-                                });
-                            }
-                        }
+                    if let Some(value) = self.activation_property(&obj, key) {
+                        return Ok(value);
                     }
                     return match p.get {
                         Some(getter) => self.call(getter, receiver.clone(), &[]),
@@ -4534,14 +4485,6 @@ impl Interp {
     pub(crate) fn is_htmldda(&self, v: &Value) -> bool {
         match v {
             Value::Obj(o) => self.htmldda.iter().any(|d| Rc::ptr_eq(o, d)),
-            _ => false,
-        }
-    }
-
-    /// Whether `getter` is the %ThrowTypeError% intrinsic.
-    fn is_throw_type_error(&self, getter: &Option<Value>) -> bool {
-        match (getter, self.extra_protos.get("%ThrowTypeError%")) {
-            (Some(Value::Obj(g)), Some(tte)) => Rc::ptr_eq(g, tte),
             _ => false,
         }
     }
@@ -4688,7 +4631,7 @@ impl Interp {
                     if self.proxies.contains_key(&(Rc::as_ptr(&o) as usize)) {
                         return self.set_member_recv(&Value::Obj(o), key, value, receiver);
                     }
-                    let prop = o.borrow().props.get(key).cloned();
+                    let prop = self.own_property(&o, key);
                     if let Some(p) = prop {
                         if p.accessor() {
                             return match p.setter().cloned() {
@@ -4866,7 +4809,7 @@ impl Interp {
                     }
                 }
             }
-            let prop = o.borrow().props.get(key).cloned();
+            let prop = self.own_property(&o, key);
             if let Some(p) = prop {
                 if p.accessor() {
                     return match p.setter().cloned() {
@@ -9641,7 +9584,7 @@ impl Interp {
         result: &Value,
     ) -> Result<(), Abrupt> {
         let prop = match target {
-            Value::Obj(t) => t.borrow().props.get(key).cloned(),
+            Value::Obj(t) => self.own_property(t, key),
             _ => None,
         };
         if let Some(p) = prop {
@@ -9672,7 +9615,7 @@ impl Interp {
         value: &Value,
     ) -> Result<(), Abrupt> {
         let prop = match target {
-            Value::Obj(t) => t.borrow().props.get(key).cloned(),
+            Value::Obj(t) => self.own_property(t, key),
             _ => None,
         };
         if let Some(p) = prop {
