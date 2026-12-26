@@ -59,6 +59,47 @@ pub fn wasm_module_names(bytes: &[u8]) -> Result<(Vec<String>, Vec<String>), Str
     Ok((imports, exports))
 }
 
+const WASM_OPS: &[lumen_host::OpDecl] = ops![
+    "validate" (1) => wasm_ops::op_validate,
+    "compile" (1) => wasm_ops::op_compile,
+    "moduleExports" (1) => wasm_ops::op_module_exports,
+    "moduleImports" (1) => wasm_ops::op_module_imports,
+    "allocMemory" (2) => wasm_ops::op_alloc_memory,
+    "allocTable" (2) => wasm_ops::op_alloc_table,
+    "allocGlobal" (3) => wasm_ops::op_alloc_global,
+    "instantiate" (2) => wasm_ops::op_instantiate,
+    "call" (2) => wasm_ops::op_call,
+    "memBytes" (1) => wasm_ops::op_mem_bytes,
+    "memWrite" (3) => wasm_ops::op_mem_write,
+    "memGrow" (2) => wasm_ops::op_mem_grow,
+    "tableGet" (2) => wasm_ops::op_table_get,
+    "tableSet" (3) => wasm_ops::op_table_set,
+    "tableSize" (1) => wasm_ops::op_table_size,
+    "globalGet" (1) => wasm_ops::op_global_get,
+    "globalSet" (2) => wasm_ops::op_global_set,
+];
+
+/// Install the native WebAssembly store and its JS API without the web bootstrap.
+/// Use once per engine, instead of the full web extension which already includes it.
+/// The embedder drives promise reactions with `Engine::run_microtasks`.
+///
+/// ```
+/// let mut engine = lumen_host::Engine::new();
+/// lumen_host::install(&mut engine, &[lumen_web::wasm_extension()]);
+/// ```
+pub fn wasm_extension() -> Extension {
+    Extension {
+        namespaces: &[("__wasm", WASM_OPS)],
+        state_init: Some(|state| state.put(wasm_ops::WasmStore::default())),
+        js_init: Some(concat!(
+            "(() => { 'use strict'; const __wasm = globalThis.__wasm; delete globalThis.__wasm;\n",
+            include_str!("js/wasm.js"),
+            "\n})();"
+        )),
+        ..Extension::new("wasm")
+    }
+}
+
 pub fn extension() -> Extension {
     Extension {
         name: "web",
@@ -127,28 +168,7 @@ pub fn extension() -> Extension {
                     "gunzip" (1) => op_gunzip,
                 ],
             ),
-            (
-                "__wasm",
-                ops![
-                    "validate" (1) => wasm_ops::op_validate,
-                    "compile" (1) => wasm_ops::op_compile,
-                    "moduleExports" (1) => wasm_ops::op_module_exports,
-                    "moduleImports" (1) => wasm_ops::op_module_imports,
-                    "allocMemory" (2) => wasm_ops::op_alloc_memory,
-                    "allocTable" (2) => wasm_ops::op_alloc_table,
-                    "allocGlobal" (3) => wasm_ops::op_alloc_global,
-                    "instantiate" (2) => wasm_ops::op_instantiate,
-                    "call" (2) => wasm_ops::op_call,
-                    "memBytes" (1) => wasm_ops::op_mem_bytes,
-                    "memWrite" (3) => wasm_ops::op_mem_write,
-                    "memGrow" (2) => wasm_ops::op_mem_grow,
-                    "tableGet" (2) => wasm_ops::op_table_get,
-                    "tableSet" (3) => wasm_ops::op_table_set,
-                    "tableSize" (1) => wasm_ops::op_table_size,
-                    "globalGet" (1) => wasm_ops::op_global_get,
-                    "globalSet" (2) => wasm_ops::op_global_set,
-                ],
-            ),
+            ("__wasm", WASM_OPS),
         ],
         state_init: Some(|state: &mut OpState| {
             state.put(WebState::default());
