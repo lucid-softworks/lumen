@@ -27,6 +27,19 @@ function __isHttpResponse(response) {
     && response.status >= 100 && response.status <= 599;
 }
 
+// Runs when request.signal is first read. The client can already be gone by then.
+function __watchDisconnect(conn) {
+  if (__http_server.watch(conn.connId, () => __abortRequest(conn))) __abortRequest(conn);
+}
+
+function __abortRequest(conn) {
+  const { request } = conn;
+  if (!request || conn.upgraded) return;
+  // Create an unread signal here, so that a later first read finds it aborted.
+  const signal = requestSignals.get(request) ?? createRequestSignal(request);
+  signal._doAbort(new DOMException("The connection was closed.", "AbortError"));
+}
+
 // The single native accept callback for every server. `connId < 0` signals the listener stopped.
 async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   const entry = __servers.get(serverId);
@@ -114,10 +127,10 @@ async function __handleRequest(entry, conn, method, url, headerPairs, bodyBytes,
   }
   const headerPairsOut = response.headers._wirePairs();
   // Resolve/reject settle when the socket write finishes; a write failure means the client hung
-  // up, which is not actionable here.
+  // up before it got the whole response.
   await new Promise((resolve, reject) => {
     __http_server.respond(connId, response.status, response.statusText, headerPairsOut, bodyOut, resolve, reject);
-  }).catch(() => {});
+  }).catch(() => __abortRequest(conn));
 }
 
 // Lumen.upgradeWebSocket(request[, { protocol, headers }]) — hand a Lumen.serve connection over
@@ -245,8 +258,12 @@ function serve(a, b) {
     shutdown,
     closeAllConnections() {
       __http_server.closeConnections(serverId);
-      for (const conn of entry.active) conn.request = null;
+      const closed = [...entry.active];
       entry.active.clear();
+      for (const conn of closed) {
+        __abortRequest(conn);
+        conn.request = null;
+      }
       if (entry.stopped) entry.resolveFinished();
     },
     ref() { __http_server.setRef(serverId, true); },
