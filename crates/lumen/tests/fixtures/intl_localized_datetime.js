@@ -186,4 +186,66 @@ const dst = dtf("ca", { dateStyle: "long", timeStyle: "short", timeZone: "Americ
 eq(dst.format(Date.UTC(2024,2,10,6,59)), "10 de març del 2024, a les 1:59", "localized wall time before DST");
 eq(dst.format(Date.UTC(2024,2,10,7,0)), "10 de març del 2024, a les 3:00", "localized wall time after DST");
 eq(dtf("ka-u-nu-arab", { dateStyle: "full" }).format(t), "შაბათი, ٠٥ მარტი, ٢٠٢٢", "script-independent numbering");
+// ISO presets are not Gregorian presets: check width, zone punctuation and parts.
+const isoTime = Date.UTC(2022, 2, 5, 3, 4, 5);
+for (const [locale, timeStyle, hour12, expected, parts] of [
+  ["am","short",false,"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["am","short",true,"03:04 ጥዋት",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","ጥዋት"]]],
+  ["am","medium",false,"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["am","medium",true,"03:04:05 ጥዋት",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"]]],
+  ["am","long",false,"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["am","long",true,"03:04:05 ጥዋት UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"],["literal"," "],["timeZoneName","UTC"]]],
+  ["am","full",false,"03:04:05 የተቀነባበረ ሁለገብ ሰዓት",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","የተቀነባበረ ሁለገብ ሰዓት"]]],
+  ["am","full",true,"03:04:05 ጥዋት የተቀነባበረ ሁለገብ ሰዓት",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ጥዋት"],["literal"," "],["timeZoneName","የተቀነባበረ ሁለገብ ሰዓት"]]],
+  ["ca","short",false,"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["ca","short",true,"03:04 a. m.",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","a. m."]]],
+  ["ca","medium",false,"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["ca","medium",true,"03:04:05 a. m.",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."]]],
+  ["ca","long",false,"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["ca","long",true,"03:04:05 a. m. UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."],["literal"," "],["timeZoneName","UTC"]]],
+  ["ca","full",false,"03:04:05 Temps universal coordinat",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","Temps universal coordinat"]]],
+  ["ca","full",true,"03:04:05 a. m. Temps universal coordinat",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","a. m."],["literal"," "],["timeZoneName","Temps universal coordinat"]]],
+  ["ka","short",false,"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["ka","short",true,"03:04 AM",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","AM"]]],
+  ["ka","medium",false,"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["ka","medium",true,"03:04:05 AM",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","AM"]]],
+  ["ka","long",false,"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["ka","long",true,"03:04:05 AM UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","AM"],["literal"," "],["timeZoneName","UTC"]]],
+  ["ka","full",false,"03:04:05 მსოფლიო კოორდინირებული დრო",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","მსოფლიო კოორდინირებული დრო"]]],
+  ["ka","full",true,"03:04:05 AM მსოფლიო კოორდინირებული დრო",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","AM"],["literal"," "],["timeZoneName","მსოფლიო კოორდინირებული დრო"]]],
+  ["sq","short",false,"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["sq","short",true,"03:04 p.d.",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","p.d."]]],
+  ["sq","medium",false,"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["sq","medium",true,"03:04:05 p.d.",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."]]],
+  ["sq","long",false,"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["sq","long",true,"03:04:05 p.d. UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."],["literal"," "],["timeZoneName","UTC"]]],
+  ["sq","full",false,"03:04:05 Ora universale e koordinuar",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","Ora universale e koordinuar"]]],
+  ["sq","full",true,"03:04:05 p.d. Ora universale e koordinuar",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","p.d."],["literal"," "],["timeZoneName","Ora universale e koordinuar"]]],
+  ["uz","short",false,"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["uz","short",true,"03:04 TO",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","TO"]]],
+  ["uz","medium",false,"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["uz","medium",true,"03:04:05 TO",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","TO"]]],
+  ["uz","long",false,"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz","long",true,"03:04:05 TO UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","TO"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz","full",false,"03:04:05 Koordinatali universal vaqt",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","Koordinatali universal vaqt"]]],
+  ["uz","full",true,"03:04:05 TO Koordinatali universal vaqt",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","TO"],["literal"," "],["timeZoneName","Koordinatali universal vaqt"]]],
+  ["uz-Cyrl","short",false,"03:04",[["hour","03"],["literal",":"],["minute","04"]]],
+  ["uz-Cyrl","short",true,"03:04 ТО",[["hour","03"],["literal",":"],["minute","04"],["literal"," "],["dayPeriod","ТО"]]],
+  ["uz-Cyrl","medium",false,"03:04:05",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"]]],
+  ["uz-Cyrl","medium",true,"03:04:05 ТО",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ТО"]]],
+  ["uz-Cyrl","long",false,"03:04:05 UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz-Cyrl","long",true,"03:04:05 ТО UTC",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ТО"],["literal"," "],["timeZoneName","UTC"]]],
+  ["uz-Cyrl","full",false,"03:04:05 GMT+00:00",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["timeZoneName","GMT+00:00"]]],
+  ["uz-Cyrl","full",true,"03:04:05 ТО GMT+00:00",[["hour","03"],["literal",":"],["minute","04"],["literal",":"],["second","05"],["literal"," "],["dayPeriod","ТО"],["literal"," "],["timeZoneName","GMT+00:00"]]],
+]) {
+  for (const f of [
+    dtf(locale, { calendar: "iso8601", timeStyle, hour12 }),
+    dtf(locale + "-u-ca-iso8601", { timeStyle, hour12 }),
+  ]) {
+    eq(f.format(isoTime), expected, locale + " ISO style " + timeStyle + " " + hour12);
+    eq(describe(f, isoTime), parts, locale + " ISO parts " + timeStyle + " " + hour12);
+    eq(f.formatRange(isoTime, isoTime), expected, locale + " ISO equal range " + timeStyle);
+  }
+}
+
 "passed";

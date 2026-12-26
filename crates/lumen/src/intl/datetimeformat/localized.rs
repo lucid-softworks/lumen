@@ -393,24 +393,43 @@ pub(super) fn month_falls_back_to_numeric(data: &LocaleData, fields: &Components
 }
 
 impl TimeData {
+    // ICU's ISO calendar uses a padded clock and a plain zone delimiter,
+    // independent of the locale's Gregorian time-style widths and punctuation.
+    // The locale still supplies hour-cycle preference and localized period/zone names.
+    pub(super) fn style_pattern(&self, style: usize, iso: bool) -> &'static str {
+        if iso {
+            ["HH:mm", "HH:mm:ss", "HH:mm:ss z", "HH:mm:ss zzzz"][style]
+        } else {
+            self.styles[style]
+        }
+    }
+
     pub(super) fn uses_hour12(&self) -> bool {
         self.styles[0].starts_with('h')
     }
 
-    pub(super) fn pad_hour(&self, style: Option<usize>, use12: bool) -> bool {
+    pub(super) fn pad_hour(&self, style: Option<usize>, use12: bool, iso: bool) -> bool {
         if let Some(style) = style {
-            self.styles[style].starts_with("HH")
-                || self.styles[style].starts_with("hh")
+            self.style_pattern(style, iso).starts_with("HH")
+                || self.style_pattern(style, iso).starts_with("hh")
                 || (!use12 && self.uses_hour12())
         } else {
             !use12 && self.styles[0].starts_with("HH") || (!use12 && self.uses_hour12())
         }
     }
 
-    pub(super) fn period_separator(&self, style: Option<usize>, has_minute: bool) -> &'static str {
+    pub(super) fn period_separator(
+        &self,
+        style: Option<usize>,
+        has_minute: bool,
+        iso: bool,
+    ) -> &'static str {
         if let Some(style) = style {
-            let pattern = self.styles[style];
-            if pattern.contains("\u{202f}a") || !self.uses_hour12() && !self.periods[0].eq("AM") {
+            let pattern = self.style_pattern(style, iso);
+            if iso
+                || pattern.contains("\u{202f}a")
+                || !self.uses_hour12() && !self.periods[0].eq("AM")
+            {
                 return "\u{202f}";
             }
         } else if !has_minute || !self.periods[0].eq("AM") {

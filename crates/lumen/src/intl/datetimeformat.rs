@@ -1817,7 +1817,9 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             // A 24-hour cycle (h23/h24) renders 2-digit even for a numeric hour (CLDR "HH"); a
             // 12-hour cycle uses 1-digit unless "2-digit" was explicitly requested.
             let pad = get("__dtf_hour").as_deref() == Some("2-digit")
-                || locale_time.map_or(!use12, |time| time.pad_hour(time_style_slot, use12));
+                || locale_time.map_or(!use12, |time| {
+                    time.pad_hour(time_style_slot, use12, dcal == "iso8601")
+                });
             parts.push((
                 "hour",
                 if pad {
@@ -1871,6 +1873,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                         time.period_separator(
                             period_style_slot,
                             has_clock && get("__dtf_minute").is_some(),
+                            dcal == "iso8601" && time_style_slot.is_some(),
                         )
                     }),
                 );
@@ -1887,7 +1890,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         };
         let loc_style = locale_time
             .zip(time_style_slot)
-            .map(|(time, slot)| time.styles[slot]);
+            .map(|(time, slot)| time.style_pattern(slot, dcal == "iso8601"));
         let parenthesized = loc_style.is_some_and(|pattern| pattern.ends_with(')'));
         let name = localized::utc_name(&locale_tag, &tz, &style)
             .map_or_else(|| tz_display_name(&tz, &style, epoch_sec), str::to_owned);
@@ -1897,7 +1900,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                 if parenthesized {
                     " ("
                 } else if loc_style.is_some_and(|pattern| pattern.contains(", z"))
-                    || (cldr_loc == "sq" && time_style_slot == Some(3))
+                    || (dcal != "iso8601" && cldr_loc == "sq" && time_style_slot == Some(3))
                 {
                     ", "
                 } else {
