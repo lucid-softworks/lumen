@@ -4289,3 +4289,30 @@ fn runtime_drop_releases_the_realm_and_codec_helpers() {
     };
     assert!(global.upgrade().is_none(), "runtime kept its global alive");
 }
+
+#[test]
+fn nested_ticks_share_cli_priority() {
+    for cli in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        if cli {
+            rt.throw_unhandled_rejections();
+        }
+        eval_ok(
+            &mut rt,
+            r#"
+            process.nextTick(() => {
+                console.log("first");
+                Promise.resolve().then(() => console.log("promise"));
+                queueMicrotask(() => console.log("microtask"));
+                process.nextTick(() => console.log("nested"));
+            });
+            process.nextTick(() => console.log("second"));
+        "#,
+        );
+        assert_eq!(
+            out.lines(),
+            ["first", "second", "nested", "promise", "microtask"]
+        );
+        assert!(err.lines().is_empty());
+    }
+}
