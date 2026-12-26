@@ -352,13 +352,16 @@ const __asyncContext = (() => {
         error.code = "ERR_INVALID_ASYNC_ID";
         throw error;
       }
-      const resource = options[managedResourceKey] || this;
+      const managed = options[managedResourceKey];
+      const resource = managed ? managed.resource : this;
       this.#context = ops.capture();
       this.#info = { id: ++nextId, trigger, resource };
       if (hasDestroyHook() && !options.requireManualDestroy) {
         trackedDestroy.add(this.#info.id);
         ops.trackResource(this, this.#info.id);
       }
+      // Register host state before exposing the handle to reentrant init hooks.
+      if (managed) managed.initialize(this);
       emit("init", this.#info.id, type, trigger, resource);
     }
 
@@ -678,9 +681,9 @@ const __asyncContext = (() => {
   __builtins.set("async_hooks", exports);
   return {
     AsyncResource,
-    managedResource: (type, resource) => new AsyncResource(type, {
+    managedResource: (type, resource, initialize) => new AsyncResource(type, {
       requireManualDestroy: true,
-      [managedResourceKey]: resource,
+      [managedResourceKey]: { resource, initialize },
     }),
     invokeCallback,
     setDomainErrorHandler(callback) { domainErrorHandler = callback; },

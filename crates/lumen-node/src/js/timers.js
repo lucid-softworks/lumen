@@ -51,13 +51,14 @@
   }
 
   function initializeTimer(handle, callback, repeat, type) {
-    const state = {
-      handle, repeat, type, destroyed: false,
-      resource: __asyncContext.managedResource(type, handle),
-    };
-    callback[timerState] = state;
-    if (type === "Timeout") activeTimers.set(timerId(handle), state);
-    else activeImmediates.set(handle, state);
+    // An init hook can cancel the already-scheduled native timer. Publish its
+    // resource before dispatch so cancellation removes the state and queues destroy.
+    __asyncContext.managedResource(type, handle, (resource) => {
+      const state = { handle, repeat, type, destroyed: false, resource };
+      callback[timerState] = state;
+      if (type === "Timeout") activeTimers.set(timerId(handle), state);
+      else activeImmediates.set(handle, state);
+    });
   }
 
   const rawClearImmediate = clearImmediate;

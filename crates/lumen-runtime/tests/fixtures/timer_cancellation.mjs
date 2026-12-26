@@ -218,6 +218,35 @@ assert.equal(
     `numeric clearInterval cancellation: actual fired=${numericFired}, expected=false`,
 );
 
+// Keep this case last: Node can stall subsequent timers when a Timeout is
+// cancelled in its own init hook. Use an immediate to reach the next checkpoint.
+let cancelledOnInitId;
+const cancelledOnInitEvents = [];
+const cancelOnInit = createHook({
+    init(id, type, trigger, resource) {
+        if (type !== 'Timeout' || cancelledOnInitId !== undefined) return;
+        cancelledOnInitId = id;
+        watched.set(id, cancelledOnInitEvents);
+        clearTimeout(resource);
+    },
+}).enable();
+
+let firedOnInit = false;
+setTimeout(() => {
+    firedOnInit = true;
+    throw new Error('Timeout cancelled during init should not fire');
+}, 1);
+cancelOnInit.disable();
+
+assert.notEqual(cancelledOnInitId, undefined, 'Timeout cancelled during init must have an ID');
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(firedOnInit, false, 'Timeout cancelled during init must not fire');
+lifecycleChecks.push({
+    label: 'Timeout cancelled during init',
+    actual: cancelledOnInitEvents,
+    expected: ['destroy'],
+});
+
 // The embedder calls this after a subsequent runtime checkpoint. Node calls it at idle.
 // A fixed number of timer callbacks does not guarantee deferred destruction has run.
 globalThis.verifyTimerLifecycle = () => {
