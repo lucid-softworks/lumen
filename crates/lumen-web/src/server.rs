@@ -37,6 +37,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 << 10;
 /// Request-body cap, matching the client's response cap in `http.rs`.
 const MAX_BODY: u64 = 32 << 20;
+/// How often sockets with an observed `request.signal` are checked for a client disconnect.
+const DISCONNECT_POLL: Duration = Duration::from_millis(50);
 
 /// Live servers, keyed by the id handed to JS. Lives in `OpState`; the accept decoder reads it
 /// to re-arm and the `close` op flips the `closed` flag. JS values (`dispatch`) are `!Send` and
@@ -56,6 +58,10 @@ pub(crate) struct ServerRegistry {
 struct LiveSockets {
     next: u64,
     by_server: HashMap<u64, HashMap<u64, TcpStream>>,
+    /// Socket id -> (server id, abort callback) while its request is unanswered.
+    watched: HashMap<u64, (u64, TaskId)>,
+    /// Whether the thread that polls `watched` is running.
+    watching: bool,
 }
 
 struct TrackedSocket {
@@ -100,6 +106,7 @@ impl TrackedSocket {
 impl Drop for TrackedSocket {
     fn drop(&mut self) {
         let mut set = self.sockets.lock().expect("socket registry poisoned");
+        set.watched.remove(&self.id);
         if let Some(streams) = set.by_server.get_mut(&self.server) {
             streams.remove(&self.id);
             if streams.is_empty() {
@@ -279,11 +286,7 @@ pub(crate) fn op_server_respond(
         ));
     };
 
-    let tracked = ctx
-        .host_mut::<ServerRegistry>()
-        .expect("server registry")
-        .dispatched
-        .remove(&conn_id);
+    let tracked = take_dispatched(ctx, conn_id)?;
     let reusable = tracked.as_ref().is_some_and(|t| t.pending.is_some())
         && status >= 200
         && allows_reuse(&headers, body.len());
@@ -382,10 +385,8 @@ pub(crate) fn op_server_close_connections(
         .iter()
         .filter_map(|(&rid, socket)| (socket.server == server).then_some(rid))
         .collect();
-    for rid in &resources {
-        reg.dispatched.remove(rid);
-    }
     for rid in resources {
+        take_dispatched(ctx, rid)?;
         ctx.resource_table().close(rid);
     }
     Ok(Value::Undefined)
@@ -398,12 +399,172 @@ pub(crate) fn op_server_detach(
     args: &[Value],
 ) -> Result<Value, Value> {
     if let Some(Value::Num(id)) = args.first() {
-        ctx.host_mut::<ServerRegistry>()
-            .expect("server registry")
-            .dispatched
-            .remove(&(*id as u32));
+        take_dispatched(ctx, *id as u32)?;
     }
     Ok(Value::Undefined)
+}
+
+/// Stop tracking an unanswered request, which also releases its disconnect callback.
+fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Result<Option<TrackedSocket>, Value> {
+    let Some(tracked) = ctx
+        .host_mut::<ServerRegistry>()
+        .expect("server registry")
+        .dispatched
+        .remove(&conn_id)
+    else {
+        return Ok(None);
+    };
+    let watch = tracked
+        .sockets
+        .lock()
+        .expect("socket registry poisoned")
+        .watched
+        .remove(&tracked.id);
+    if let Some((_, task)) = watch {
+        cancel_watch(ctx, task)?;
+    }
+    Ok(Some(tracked))
+}
+
+fn cancel_watch(ctx: &mut Ctx, task: TaskId) -> Result<(), Value> {
+    if let Some(entry) = ctx
+        .host_mut::<TaskRegistry>()
+        .expect("task registry")
+        .take(task)
+    {
+        entry.scope.destroy(ctx)?;
+    }
+    Ok(())
+}
+
+/// `__http_server.watch(connId, onDisconnect)`. Calls back once if the client disconnects before
+/// the request is answered. Returns true, without a callback, if it is already gone.
+pub(crate) fn op_server_watch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Num(conn_id), callback, ..] = args else {
+        return Ok(Value::Bool(false));
+    };
+    // Registration can run JS async hooks. Look up the connection afterwards, outside the lock.
+    let task = TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        None,
+        |_, _| Ok(vec![]),
+        "HTTPINCOMINGMESSAGE",
+    )?;
+    let Some((server, id, sockets)) = ctx
+        .host_mut::<ServerRegistry>()
+        .and_then(|reg| reg.dispatched.get(&(*conn_id as u32)))
+        .map(|s| (s.server, s.id, Arc::clone(&s.sockets)))
+    else {
+        cancel_watch(ctx, task)?;
+        return Ok(Value::Bool(false));
+    };
+    let mut live = sockets.lock().expect("socket registry poisoned");
+    if live.disconnected(server, id) {
+        drop(live);
+        cancel_watch(ctx, task)?;
+        return Ok(Value::Bool(true));
+    }
+
+    live.watched.insert(id, (server, task));
+    if !live.watching {
+        live.watching = true;
+        let done = ctx
+            .op_state()
+            .get::<CompletionSender>()
+            .expect("completion sender")
+            .clone();
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || watch_disconnects(&sockets, &done));
+    }
+    Ok(Value::Bool(false))
+}
+
+/// One thread serves every watched socket in the realm and exits once none are left.
+fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
+    loop {
+        std::thread::sleep(DISCONNECT_POLL);
+        let mut live = sockets.lock().expect("socket registry poisoned");
+        let gone: Vec<u64> = live
+            .watched
+            .iter()
+            .filter_map(|(&id, &(server, _))| live.disconnected(server, id).then_some(id))
+            .collect();
+        for id in gone {
+            if let Some((_, task)) = live.watched.remove(&id) {
+                done.post(task, true, |ctx, callback| {
+                    ctx.invoke(callback, Value::Undefined, &[]).map(|_| ())
+                });
+            }
+        }
+        if live.watched.is_empty() {
+            live.watching = false;
+            return;
+        }
+    }
+}
+
+impl LiveSockets {
+    fn disconnected(&self, server: u64, id: u64) -> bool {
+        self.by_server
+            .get(&server)
+            .and_then(|streams| streams.get(&id))
+            .is_some_and(peer_disconnected)
+    }
+}
+
+/// Whether the peer closed or reset the connection. Reads nothing, so pipelined requests stay
+/// queued and do not hide the close.
+fn peer_disconnected(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsRawSocket;
+    #[cfg(unix)]
+    type Handle = i32;
+    #[cfg(windows)]
+    type Handle = usize;
+    #[repr(C)]
+    struct PollFd {
+        fd: Handle,
+        events: i16,
+        returned: i16,
+    }
+    #[cfg(windows)]
+    #[link(name = "ws2_32")]
+    extern "system" {
+        #[link_name = "WSAPoll"]
+        fn poll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+    }
+    #[cfg(target_vendor = "apple")]
+    type PollCount = u32;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    type PollCount = std::os::raw::c_ulong;
+    #[cfg(unix)]
+    extern "C" {
+        fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
+    }
+    // Linux reports a peer's FIN as POLLRDHUP, on request. macOS adds POLLHUP to a requested
+    // POLLIN. Windows always reports POLLHUP. Each keeps doing so while data is queued.
+    #[cfg(target_os = "linux")]
+    let (events, closed) = (0x2000, 0x2000 | 0x8 | 0x10);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let (events, closed) = (0x1, 0x8 | 0x10);
+    #[cfg(windows)]
+    let (events, closed) = (0, 0x1 | 0x2);
+    #[cfg(unix)]
+    let fd = stream.as_raw_fd();
+    #[cfg(windows)]
+    let fd = stream.as_raw_socket() as Handle;
+    let mut entry = PollFd {
+        fd,
+        events,
+        returned: 0,
+    };
+    // SAFETY: The socket is live, the count matches the single entry, and a zero timeout
+    // returns at once.
+    let ready = unsafe { poll(&mut entry, 1, 0) };
+    ready > 0 && entry.returned & closed != 0
 }
 
 /// `__http_server.version()` -> the runtime version string (backs `Lumen.version`).

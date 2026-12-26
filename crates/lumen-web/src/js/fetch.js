@@ -134,6 +134,13 @@ const kRequestCache = Symbol("requestCache");
 const kCredentials = Symbol("requestCredentials");
 const kNetwork = Symbol("networkBody");
 const kIntegrity = Symbol("integrity");
+const requestSignals = new WeakMap();
+
+function createRequestSignal(request) {
+  const signal = new AbortSignal(kSignalCreate);
+  requestSignals.set(request, signal);
+  return signal;
+}
 
 // Clones share the read promise at their current position. A branch only
 // retains chunks that it has not passed yet. Observing closed can also start a read.
@@ -530,9 +537,7 @@ class Request {
     ) {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
-    this.signal = abortSignals.has(sourceSignal)
-      ? followAbortSignal(sourceSignal)
-      : new AbortSignal(kSignalCreate);
+    if (abortSignals.has(sourceSignal)) requestSignals.set(this, followAbortSignal(sourceSignal));
     this[kConsumed] = false;
     const source = input instanceof Request ? input : init instanceof Request ? init : null;
     const conn = source && serverConnections.get(source);
@@ -544,6 +549,16 @@ class Request {
   get duplex() {
     if (!(this instanceof Request)) throw new TypeError("Invalid Request receiver");
     return "half";
+  }
+  // Without a source the signal is created on first read, because most served requests never use it.
+  get signal() {
+    if (!requestRedirects.has(this)) throw new TypeError("Invalid Request receiver");
+    const existing = requestSignals.get(this);
+    if (existing) return existing;
+    const signal = createRequestSignal(this);
+    const conn = serverConnections.get(this);
+    if (conn?.request === this) __watchDisconnect(conn);
+    return signal;
   }
   get integrity() { return this[kIntegrity]; }
   get redirect() {
@@ -577,6 +592,7 @@ class Request {
 }
 Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 Object.defineProperty(Request.prototype, "redirect", { enumerable: true });
+Object.defineProperty(Request.prototype, "signal", { enumerable: true });
 bodyMixin(Request.prototype);
 
 class Response {
