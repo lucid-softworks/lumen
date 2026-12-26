@@ -1003,13 +1003,35 @@ fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
         fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;
     }
     use std::os::windows::ffi::OsStrExt;
-    let mut from: Vec<u16> = from.as_os_str().encode_wide().collect();
-    let mut to: Vec<u16> = to.as_os_str().encode_wide().collect();
-    if from.contains(&0) || to.contains(&0) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+    fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut raw: Vec<_> = path.as_os_str().encode_wide().collect();
+        if raw.is_empty() || raw.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        raw.push(0);
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.starts_with(br"\\?\") || bytes.starts_with(br"\\.\") {
+            return Ok(raw);
+        }
+        // Extended paths must be absolute and have no relative components.
+        let absolute = std::path::absolute(path)?;
+        let wide: Vec<_> = absolute.as_os_str().encode_wide().collect();
+        if wide.len() < 260 && raw.len() <= 260 {
+            return Ok(raw);
+        }
+        let (prefix, tail) = if wide.starts_with(&[92, 92]) {
+            (r"\\?\UNC\", &wide[2..])
+        } else {
+            (r"\\?\", &wide[..])
+        };
+        Ok(prefix
+            .encode_utf16()
+            .chain(tail.iter().copied())
+            .chain([0])
+            .collect())
     }
-    from.push(0);
-    to.push(0);
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
     // SAFETY: both buffers are NUL-terminated and outlive the call.
     if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
         return Err(std::io::Error::last_os_error());
