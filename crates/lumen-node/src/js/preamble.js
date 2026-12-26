@@ -106,6 +106,46 @@ Object.defineProperty(Error.prototype, "stack", {
   },
 });
 
+// Errors keep these fields off their enumerable keys, so deep equality has to ask for them.
+// The stack is left out because it can differ between otherwise equal errors.
+function sameErrorFields(a, b, equal) {
+  if (!isNativeError(a) || !isNativeError(b)) return false;
+  for (const key of ["message", "name", "cause", "errors"]) {
+    if ((key === "cause" || key === "errors") && Object.hasOwn(a, key) !== Object.hasOwn(b, key)) return false;
+    if (!equal(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function bytesEqual(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+// A shadowed property must not change which bytes belong to a DataView.
+const viewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get;
+const viewOffset = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get;
+const viewLength = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get;
+function dataViewBytes(value) {
+  if (!ArrayBuffer.isView(value)) return;
+  let buffer;
+  try { buffer = viewBuffer.call(value); } catch { return; } // Typed array.
+  return new Uint8Array(buffer, viewOffset.call(value), viewLength.call(value));
+}
+
+// Captured now so that neither an object's own `valueOf` nor a later prototype change is used.
+const boxedValueReaders = [Number, String, Boolean, Symbol, BigInt].map((type) => type.prototype.valueOf);
+
+// The primitive inside a boxed value. Undefined for anything else, including an object that only
+// claims a boxed tag through Symbol.toStringTag: every reader throws on those.
+function boxedValue(v) {
+  for (const read of boxedValueReaders) {
+    try { return read.call(v); } catch { /* Not this kind of box. */ }
+  }
+  return undefined;
+}
+
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
 

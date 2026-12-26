@@ -164,9 +164,47 @@ fn copy_exclusive_long() {
         try { fs.copyFileSync(src,path,excl); } catch(e) { code = e.code; }
         if (code !== "EEXIST" || fs.readFileSync(path,"utf8") !== "data") throw Error("overwrite");
     "#
-    .replace("BASE", &dir.to_string_lossy().replace('\\', "/"));
+    .replace(
+        "BASE",
+        &dir.to_string_lossy()
+            .replace('\\', "/")
+            .replace('"', "\\\""),
+    );
     let mut runtime = Runtime::new();
     let result = runtime.eval_module(&source, "copy_exclusive_long.mjs");
+    std::fs::remove_dir_all(dir).unwrap();
+    result.unwrap();
+}
+
+#[test]
+fn copy_file_preserves_same_file_and_hard_links() {
+    let dir = std::env::temp_dir().join(format!("lumen-copy-same-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = r#"
+        import fs from "node:fs";
+        const root = "BASE", src = root + "/file", dst = root + "/link";
+        fs.writeFileSync(src, "data");
+        fs.copyFileSync(src, src);
+        fs.linkSync(src, dst);
+        await fs.promises.copyFile(src, dst);
+        let code;
+        try { fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL); }
+        catch (e) { code = e.code; }
+        if (code !== "EEXIST") throw Error("exclusive copy: " + code);
+        if (fs.readFileSync(src, "utf8") !== "data") throw Error("source changed");
+        const other = root + "/other";
+        fs.writeFileSync(other, "other");
+        fs.copyFileSync(src, other);
+        if (fs.readFileSync(other, "utf8") !== "data") throw Error("different files");
+    "#
+    .replace(
+        "BASE",
+        &dir.to_string_lossy()
+            .replace('\\', "/")
+            .replace('"', "\\\""),
+    );
+    let mut runtime = Runtime::new();
+    let result = runtime.eval_module(&source, "copy_same.mjs");
     std::fs::remove_dir_all(dir).unwrap();
     result.unwrap();
 }

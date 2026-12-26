@@ -30,7 +30,7 @@ BASE_URL = (
 # Locales carried by the engine, in table order.
 LOCALES = [
     "en", "en-IN", "de", "fr", "es", "it", "pt", "nl",
-    "ja", "ko", "zh-Hant", "zh-Hans", "ru", "ar", "pl", "sw",
+    "ja", "ko", "zh-Hant", "zh-Hans", "ru", "ar", "pl", "sw", "da", "tr",
 ]
 
 STYLES = ["long", "short", "narrow"]

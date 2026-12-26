@@ -130,19 +130,19 @@ fn assert_error_matching() {
             });
             assert.throws(() => { throw { name: "Error", message: "x" }; }, new Error("x"));
 
-            // doesNotThrow shares matchError
+            // doesNotThrow accepts error constructors, not instances.
             const original = new TypeError("x");
             let rethrown;
             try {
-              assert.doesNotThrow(() => { throw original; }, new TypeError("z"));
+              assert.doesNotThrow(() => { throw original; }, RangeError);
             } catch (e) {
               rethrown = e;
             }
             if (rethrown !== original) {
               throw new Error(`Expected doesNotThrow to rethrow original error, got ${rethrown}`);
             }
-            expectAssertionError("doesNotThrow matching Error instance", () => {
-              assert.doesNotThrow(() => { throw new TypeError("x"); }, new TypeError("x"));
+            expectAssertionError("doesNotThrow matching error constructor", () => {
+              assert.doesNotThrow(() => { throw new TypeError("x"); }, TypeError);
             });
 
             // rejects shares matchError

@@ -567,6 +567,25 @@
     throw new AssertionError({ message: typeof message === "string" ? message : "Failed", operator: "fail" });
   };
 
+  // Buffers, DataViews and boxed primitives hold their value outside their enumerable keys.
+  const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
+  const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer"]);
+  const BOXED_TAGS = new Set(["Number", "String", "Boolean", "Symbol", "BigInt"]);
+  function sameHiddenValue(a, b) {
+    const tag = tagOf(a), other = tagOf(b);
+    const left = dataViewBytes(a), right = dataViewBytes(b);
+    if (left || right || BYTE_TAGS.has(tag) || BYTE_TAGS.has(other)) {
+      if ((left === undefined) !== (right === undefined)) return false;
+      if (tag !== other || a.byteLength !== b.byteLength) return false;
+      const x = left || new Uint8Array(a), y = right || new Uint8Array(b);
+      // An own `byteLength` can hide a difference in the real lengths.
+      return bytesEqual(x, y);
+    }
+    if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
+    // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+    return (tag === "Object" && other === "Object") || Object.is(boxedValue(a), boxedValue(b));
+  }
+
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
   const { getTime: dateGetTime } = Date.prototype;
@@ -581,6 +600,10 @@
     seen = seen || new Map();
     if (seen.get(a) === b) return true;
     seen.set(a, b);
+    if (isNativeError(a) || isNativeError(b)) {
+      if (!sameErrorFields(a, b, (x, y) => deepEq(x, y, strict, seen))) return false;
+    }
+    if (!sameHiddenValue(a, b)) return false;
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     }
@@ -689,6 +712,19 @@
     return deepEq(actual, expected, true);
   }
 
+  // doesNotThrow/doesNotReject accept only a constructor, a validation function or a RegExp.
+  function matchUnwantedError(err, expected) {
+    if (!expected) return true;
+    if (typeof expected === "function" || expected instanceof RegExp) return matchError(err, expected);
+    const received = typeof expected === "bigint" ? `type bigint (${expected}n)`
+      : typeof expected !== "object" ? `type ${typeof expected} (${String(expected)})`
+      : expected.constructor?.name ? `an instance of ${expected.constructor.name}`
+      : __builtins.get("util").inspect(expected, { depth: -1 });
+    const error = new TypeError(`The "expected" argument must be of type function or an instance of RegExp. Received ${received}`);
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+
   function throws(fn, expected, message) {
     if (typeof expected === "string") { message = expected; expected = undefined; }
     let err, thrown = false;
@@ -701,7 +737,7 @@
   function doesNotThrow(fn, expected, message) {
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { fn(); } catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted exception.${message ? " " + message : ""}`, actual: e, operator: "doesNotThrow" }));
       }
       throw e;
@@ -721,7 +757,7 @@
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn); }
     catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted rejection.${message ? " " + message : ""}`, actual: e, operator: "doesNotReject" }));
       }
       throw e;
