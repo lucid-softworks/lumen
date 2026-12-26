@@ -31,6 +31,17 @@ fn headers_accept_iterables_of_pairs() {
         check(iterations === 1, "iterator getter read more than once");
         check(headers.get("x-task") === "one, two" && !headers.has("ignored"), "iterable pairs");
         check(new Headers(headers).get("x-task") === "one, two", "Headers copy");
+
+        let entryReads = 0;
+        Object.defineProperty(headers, "entries", {
+            get() {
+                entryReads++;
+                return function* () { yield ["X-Override", "entry"]; };
+            },
+        });
+        const copy = new Headers(headers);
+        check(entryReads === 1, "entries getter read more than once");
+        check(copy.get("x-override") === "entry" && !copy.has("x-task"), "custom entries copy");
         check(new Headers({ "X-Task": "record" }).get("x-task") === "record", "record fallback");
         for (const invalid of [null, "xy", ["xy"], [["x"]], [["x", "y", "z"]], [{0: "x", 1: "y", length: 2}]]) {
             check(rejects(invalid), "expected TypeError: " + JSON.stringify(invalid));

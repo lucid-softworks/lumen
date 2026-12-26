@@ -2,7 +2,7 @@
 """Generate crates/lumen/src/cldr_units.rs from CLDR unit display patterns.
 
 Source: unicode-org/cldr-json, package `cldr-units-full` (CLDR 48.2.0).
-For each locale we read `<loc>/units.json` and emit the `unitPattern-count-{one,other}`
+For each locale we read `<loc>/units.json` and emit the `unitPattern-count-{zero,one,two,few,many,other}`
 strings for the ECMA-402 sanctioned single units, across the long/short/narrow styles.
 
 The CLDR key for a sanctioned unit is category-prefixed (e.g. `duration-second`,
@@ -34,7 +34,7 @@ LOCALES = [
 ]
 
 STYLES = ["long", "short", "narrow"]
-COUNTS = ["one", "other"]
+COUNTS = ["zero", "one", "two", "few", "many", "other"]
 
 # ECMA-402 sanctioned single units, in table order (simple units alphabetical, the two
 # compound speed units appended last).
@@ -52,7 +52,7 @@ UNITS = [
 def load_locale(loc):
     cldr_dir = os.environ.get("CLDR_DIR")
     if cldr_dir:
-        with open(os.path.join(cldr_dir, f"{loc}.json")) as f:
+        with open(os.path.join(cldr_dir, f"{loc}.json"), encoding="utf-8") as f:
             data = json.load(f)
     else:
         with urllib.request.urlopen(f"{BASE_URL}/{loc}/units.json", timeout=60) as r:
@@ -87,9 +87,12 @@ def main():
                 entry = section.get(keys[unit])
                 if not entry:
                     continue
+                other_pat = entry.get("unitPattern-count-other")
                 for count in COUNTS:
                     pat = entry.get(f"unitPattern-count-{count}")
                     if pat is None:
+                        continue
+                    if count != "other" and pat == other_pat:
                         continue
                     rows.append((loc, unit, style, count, pat))
 
@@ -119,7 +122,7 @@ def main():
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "crates", "lumen", "src", "cldr_units.rs",
     )
-    with open(dest, "w") as f:
+    with open(dest, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(out))
     print(f"wrote {len(rows)} rows to {dest}", file=sys.stderr)
 
