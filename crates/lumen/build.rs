@@ -43,6 +43,11 @@ mod likely;
 #[rustfmt::skip]
 #[path="src/cldr_compact.rs"]
 mod compact;
+#[cfg(feature="intl")]
+#[allow(dead_code)]
+#[rustfmt::skip]
+#[path="src/cldr_relative.rs"]
+mod relative;
 
 #[cfg(feature = "intl")]
 fn pack(name: &str, rows: impl Iterator<Item = (String, &'static str)>) {
@@ -98,6 +103,12 @@ fn main() {
             compact::COMPACT_PATTERNS
                 .iter()
                 .map(|&(l, s, t, c, v)| ([l, s, t, c].join("\0"), v)),
+        );
+        pack(
+            "relative",
+            relative::RELATIVE_PATTERNS
+                .iter()
+                .map(|&(l, u, s, k, c, v)| ([l, u, s, k, c].join("\0"), v)),
         );
     }
 

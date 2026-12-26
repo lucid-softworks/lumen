@@ -75,14 +75,14 @@ pub fn install(it: &mut Interp, ns: &Gc) {
     it.def_method(&proto, "formatRange", 2, |i, this, a| {
         let o = brand_slot(i, &this, "__dtf")?;
         let (s, e, kind) = range_dates(i, &o, &arg(a, 0), &arg(a, 1))?;
-        let pa = build_parts(&o, s, kind);
-        let pb = build_parts(&o, e, kind);
+        let (pa, pb) = range_endpoint_parts(&o, s, e, kind);
         let join = |ps: &[(&'static str, String)]| -> String {
             ps.iter().map(|(_, v)| v.as_str()).collect()
         };
-        // "Practically equal" (the two endpoints render identically) collapses to a single date.
+        // "Practically equal" (the two endpoints render identically) collapses to a single date,
+        // laid out as format() lays it out.
         if join(&pa) == join(&pb) {
-            return Ok(Value::from_string(join(&pa)));
+            return Ok(Value::from_string(join(&build_parts(&o, s, kind))));
         }
         let (p, sfx) = range_split(&pa, &pb).unwrap_or((0, 0));
         let out = format!(
@@ -119,8 +119,7 @@ pub fn install(it: &mut Interp, ns: &Gc) {
                 emit(i, &mut arr, ty, &val, "shared");
             }
         } else {
-            let pa = build_parts(&o, s, kind);
-            let pb = build_parts(&o, e, kind);
+            let (pa, pb) = range_endpoint_parts(&o, s, e, kind);
             let (p, sfx) = range_split(&pa, &pb).unwrap_or((0, 0));
             for (ty, val) in &pa[..p] {
                 emit(i, &mut arr, ty, val, "shared");
@@ -787,6 +786,206 @@ fn do_format_ms(o: &Gc, ms: f64, kind: u8) -> String {
     crate::intl::numberformat::xlate_digits(&s, &dtf_nu(o))
 }
 
+/// CLDR 48 patterns for the locales with Gregorian month names. Columns: short, medium, long and full
+/// dateStyle, then the numeric year-month-day, month-day and year-month skeletons. `d`, `M`, `y` and
+/// `E` are fields and `'…'` is literal text. A region key (`en-GB`) overrides its language. An empty
+/// entry leaves that style to the older layout (German long and full dates are still empty).
+#[rustfmt::skip]
+const DATE_PATTERNS: &[(&str, [&str; 7])] = &[
+    ("en", ["M/d/yy", "MMM d, y", "MMMM d, y", "EEEE, MMMM d, y", "M/d/y", "M/d", "M/y"]),
+    ("en-GB", ["dd/MM/y", "d MMM y", "d MMMM y", "EEEE, d MMMM y", "dd/MM/y", "dd/MM", "MM/y"]),
+    ("en-AU", ["d/M/yy", "d MMM y", "d MMMM y", "EEEE, d MMMM y", "dd/MM/y", "d/M", "MM/y"]),
+    ("en-IN", ["dd/MM/yy", "d MMM y", "d MMMM y", "EEEE, d MMMM y", "d/M/y", "dd/MM", "MM/y"]),
+    ("en-CA", ["y-MM-dd", "MMM d, y", "MMMM d, y", "EEEE, MMMM d, y", "y-MM-dd", "MM-dd", "y-MM"]),
+    ("fr", ["dd/MM/y", "d MMM y", "d MMMM y", "EEEE d MMMM y", "dd/MM/y", "dd/MM", "MM/y"]),
+    ("fr-BE", ["d/MM/yy", "", "", "", "", "", ""]),
+    ("fr-CA", ["y-MM-dd", "d MMM y", "d MMMM y", "EEEE d MMMM y", "y-MM-dd", "MM-dd", "y-MM"]),
+    ("de", ["dd.MM.yy", "dd.MM.y", "", "", "d.M.y", "d.M.", "M/y"]),
+    ("es", ["d/M/yy", "d MMM y", "d 'de' MMMM 'de' y", "EEEE, d 'de' MMMM 'de' y", "d/M/y", "d/M", "M/y"]),
+    ("es-MX", ["dd/MM/yy", "d MMM y", "d 'de' MMMM 'de' y", "EEEE, d 'de' MMMM 'de' y", "d/M/y", "d/M", "M/y"]),
+    ("it", ["dd/MM/yy", "d MMM y", "d MMMM y", "EEEE d MMMM y", "dd/MM/y", "dd/MM", "MM/y"]),
+    ("pt", ["dd/MM/y", "d 'de' MMM 'de' y", "d 'de' MMMM 'de' y", "EEEE, d 'de' MMMM 'de' y", "dd/MM/y", "dd/MM", "MM/y"]),
+    ("pt-PT", ["dd/MM/yy", "dd/MM/y", "d 'de' MMMM 'de' y", "EEEE, d 'de' MMMM 'de' y", "dd/MM/y", "dd/MM", "MM/y"]),
+    ("nl", ["dd-MM-y", "d MMM y", "d MMMM y", "EEEE d MMMM y", "d-M-y", "d-M", "M-y"]),
+    ("ru", ["dd.MM.y", "d MMM y 'г.'", "d MMMM y 'г.'", "EEEE, d MMMM y 'г.'", "dd.MM.y", "dd.MM", "MM.y"]),
+    ("ja", ["y/MM/dd", "y/MM/dd", "y年M月d日", "y年M月d日EEEE", "y/M/d", "M/d", "y/M"]),
+    ("ko", ["yy. M. d.", "y. M. d.", "y년 MMMM d일", "y년 MMMM d일 EEEE", "y. M. d.", "M. d.", "y. M."]),
+    ("zh-Hans", ["y/M/d", "y年M月d日", "y年M月d日", "y年M月d日EEEE", "y/M/d", "M/d", "y/M"]),
+    ("zh-Hant", ["y/M/d", "y年M月d日", "y年M月d日", "y年M月d日 EEEE", "y/M/d", "M/d", "y/M"]),
+];
+
+/// How one endpoint of a date is laid out: a single date, a range, or a same-day range that shows a time.
+#[derive(Clone, Copy, PartialEq)]
+enum RangeLayout {
+    Single,
+    Range,
+    TimedRange,
+}
+
+/// Short-date patterns where a range's layout differs from `format()`'s short date. Keyed by region
+/// or language.
+const SHORT_RANGE_PATTERNS: &[(&str, RangeLayout, &str)] = &[
+    ("es-MX", RangeLayout::Range, "d/M/yy"),
+    ("de", RangeLayout::TimedRange, "d.M.yy"),
+    ("fr-BE", RangeLayout::TimedRange, "d/M/yy"),
+];
+
+/// The region subtag of a locale tag (`GB` in `en-GB`), or "" when there is none.
+fn region_of(tag: &str) -> &str {
+    tag.split('-')
+        .skip(1)
+        .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .unwrap_or("")
+}
+
+/// The language and region of a locale tag as one key (`en-GB`, or `en-` without a region). Only a
+/// region right after the language counts: Node formats `en-Latn-GB` as `en`.
+fn locale_key(tag: &str) -> String {
+    let mut parts = tag.split('-');
+    let lang = parts.next().unwrap_or("en");
+    let region = parts
+        .next()
+        .filter(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+        .unwrap_or("");
+    format!("{lang}-{region}")
+}
+
+/// The pattern in `slot` (0-6, see [`DATE_PATTERNS`]) for a locale tag: a region entry first, then
+/// the language entry `lang_key` (which carries the script for zh).
+fn date_pattern(tag: &str, lang_key: &str, slot: usize) -> Option<&'static str> {
+    let regional = locale_key(tag);
+    let entry = |key: &str| {
+        DATE_PATTERNS
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, p)| p[slot])
+            .filter(|p| !p.is_empty())
+    };
+    entry(&regional).or_else(|| entry(lang_key))
+}
+
+/// The short-range pattern for a locale tag and layout: a region key, then the language key.
+fn short_range_pattern(tag: &str, lang_key: &str, layout: RangeLayout) -> Option<&'static str> {
+    let regional = locale_key(tag);
+    SHORT_RANGE_PATTERNS
+        .iter()
+        .find(|(k, l, _)| *l == layout && (*k == regional || *k == lang_key))
+        .map(|(_, _, p)| *p)
+}
+
+/// Render a dateStyle pattern as typed parts. Returns None when a field has no data (a weekday or a
+/// named month), so the caller keeps the older layout.
+fn date_style_parts(
+    pattern: &str,
+    d: u32,
+    mo: u32,
+    y: i64,
+    loc: &str,
+    weekday: Option<&str>,
+) -> Option<Vec<(&'static str, String)>> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    let mut lit = String::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            for q in chars.by_ref() {
+                if q == '\'' {
+                    break;
+                }
+                lit.push(q);
+            }
+            continue;
+        }
+        if !matches!(c, 'd' | 'M' | 'y' | 'E') {
+            lit.push(c);
+            continue;
+        }
+        let mut n = 1;
+        while chars.peek() == Some(&c) {
+            chars.next();
+            n += 1;
+        }
+        if !lit.is_empty() {
+            out.push(("literal", std::mem::take(&mut lit)));
+        }
+        out.push(match c {
+            'd' if n == 2 => ("day", format!("{d:02}")),
+            'd' => ("day", format!("{d}")),
+            'M' if n == 1 => ("month", format!("{mo}")),
+            'M' if n == 2 => ("month", format!("{mo:02}")),
+            'M' => {
+                let width = if n == 3 { "short" } else { "long" };
+                let name = crate::cldr::month_name(loc, "gregory", width, mo as u8)?;
+                ("month", name.to_string())
+            }
+            'y' if n == 2 => ("year", format!("{:02}", y % 100)),
+            'y' => ("year", format!("{y}")),
+            _ => ("weekday", weekday?.to_string()),
+        });
+    }
+    if !lit.is_empty() {
+        out.push(("literal", lit));
+    }
+    Some(out)
+}
+
+/// Typed parts of a single date.
+fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
+    build_parts_for(o, ms, kind, RangeLayout::Single)
+}
+
+/// Both endpoints of a range. Same-day endpoints use the timed short layout where the locale has one
+/// (de, fr-BE); otherwise each endpoint keeps its own date layout.
+fn range_endpoint_parts(
+    o: &Gc,
+    s: f64,
+    e: f64,
+    kind: u8,
+) -> (Vec<(&'static str, String)>, Vec<(&'static str, String)>) {
+    let pa = build_parts_for(o, s, kind, RangeLayout::Range);
+    let pb = build_parts_for(o, e, kind, RangeLayout::Range);
+    // Same date fields; only the time fields may differ.
+    let time_types = [
+        "hour",
+        "minute",
+        "second",
+        "dayPeriod",
+        "fractionalSecond",
+        "timeZoneName",
+        "literal",
+    ];
+    let same_day = pa.len() == pb.len()
+        && pa
+            .iter()
+            .zip(&pb)
+            .all(|(x, y)| x.0 == y.0 && (x.1 == y.1 || time_types.contains(&x.0)));
+    if same_day {
+        (
+            build_parts_for(o, s, kind, RangeLayout::TimedRange),
+            build_parts_for(o, e, kind, RangeLayout::TimedRange),
+        )
+    } else {
+        (pa, pb)
+    }
+}
+
+/// Whether CLDR separates a month name from a year with a comma when no day is shown:
+/// abbreviated Kurdish months ("MMM, y"), and Indian English in the calendars that inherit its
+/// generic patterns ("MMMM, y G").
+fn comma_after_month(locale_tag: &str, cldr_loc: &str, calendar: &str, width: &str) -> bool {
+    match cldr_loc {
+        "ku" => width != "long",
+        "en" => {
+            locale_key(locale_tag) == "en-IN"
+                && !matches!(
+                    calendar,
+                    "" | "gregory" | "iso8601" | "japanese" | "hebrew" | "chinese" | "dangi"
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Build the typed (type, value) parts for the given epoch-ms per the stored components (en, UTC).
 /// `kind` gates which components a Temporal receiver may show (see [`dtf_ms_kind`]).
 /// Range collapse decision: (shared-prefix, shared-suffix) part counts, or None to repeat both
@@ -853,13 +1052,13 @@ fn range_split(
     Some((prefix, suffix))
 }
 
-fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
+fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'static str, String)> {
+    let epoch_sec = (ms / 1000.0).floor() as i64;
     // An absolute instant (number/Date kind 0, Temporal.Instant kind 6) is shifted into the
     // formatter's time zone; Temporal wall-clock values (kinds 1-5) already carry their local time.
     let ms = if kind == 0 || kind == 6 {
         match o.borrow().props.get("__dtf_tz").map(|p| p.value()) {
             Some(Value::Str(tz)) => {
-                let epoch_sec = (ms / 1000.0).floor() as i64;
                 let off_ms = crate::tz::offset_at(&tz, epoch_sec)
                     .map(|s| s as f64 * 1000.0)
                     .unwrap_or_else(|| tz_offset_ms(&tz));
@@ -882,6 +1081,7 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
         _ => "iso8601".to_string(),
     };
     let greg_cal = matches!(dcal.as_str(), "" | "gregory" | "iso8601");
+    let mut adar_ii = false;
     let mut leap_month = false;
     if !greg_cal {
         let f = crate::temporal::cal_fields(&dcal, iso_date);
@@ -898,6 +1098,8 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             leap_month = leap;
         } else if dcal == "hebrew" {
             mo = crate::temporal::hebrew_cldr_month(iso_date) as u32;
+            // CLDR slot 7 is ordinal 6 in common years and 7 in leap years.
+            adar_ii = mo == 7 && f.1 == 7;
         } else if dcal == "japanese" {
             // The Japanese calendar's year is the era year (Reiwa 32), matching Temporal.
             if let (_, Some(ey)) = crate::temporal::cal_era("japanese", iso_date) {
@@ -943,17 +1145,14 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
         parts.push(("literal", s.to_string()));
     };
 
+    let locale_tag = match o.borrow().props.get("__dtf_locale").map(|p| p.value()) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => "en".to_string(),
+    };
     // CLDR locale key for name lookups (zh splits by script).
     let cldr_loc = {
-        let loc = match o.borrow().props.get("__dtf_locale").map(|p| p.value()) {
-            Some(Value::Str(s)) => s.to_string(),
-            _ => "en".to_string(),
-        };
-        let mut lp = loc.split('-');
-        let l = lp.next().unwrap_or("en");
-        let region = lp
-            .find(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-            .unwrap_or("");
+        let l = locale_tag.split('-').next().unwrap_or("en");
+        let region = region_of(&locale_tag);
         match (l, region) {
             ("zh", "TW" | "HK" | "MO") => "zh-Hant".to_string(),
             ("zh", _) => "zh-Hans".to_string(),
@@ -1009,12 +1208,135 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
                 "土曜日",
             ],
             ("ja", _) => ["日", "月", "火", "水", "木", "金", "土"],
+            ("fr", "long") => [
+                "dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi",
+            ],
+            ("es", "long") => [
+                "domingo",
+                "lunes",
+                "martes",
+                "miércoles",
+                "jueves",
+                "viernes",
+                "sábado",
+            ],
+            ("it", "long") => [
+                "domenica",
+                "lunedì",
+                "martedì",
+                "mercoledì",
+                "giovedì",
+                "venerdì",
+                "sabato",
+            ],
+            ("pt", "long") => [
+                "domingo",
+                "segunda-feira",
+                "terça-feira",
+                "quarta-feira",
+                "quinta-feira",
+                "sexta-feira",
+                "sábado",
+            ],
+            ("nl", "long") => [
+                "zondag",
+                "maandag",
+                "dinsdag",
+                "woensdag",
+                "donderdag",
+                "vrijdag",
+                "zaterdag",
+            ],
+            ("ru", "long") => [
+                "воскресенье",
+                "понедельник",
+                "вторник",
+                "среда",
+                "четверг",
+                "пятница",
+                "суббота",
+            ],
+            ("ko", "long") => [
+                "일요일",
+                "월요일",
+                "화요일",
+                "수요일",
+                "목요일",
+                "금요일",
+                "토요일",
+            ],
+            ("zh-Hans" | "zh-Hant", "long") => [
+                "星期日",
+                "星期一",
+                "星期二",
+                "星期三",
+                "星期四",
+                "星期五",
+                "星期六",
+            ],
             (_, "long") => WD_LONG,
             _ => WD_SHORT,
         };
         names[wd as usize]
     });
-    if !ja_locale {
+    // A dateStyle with a CLDR pattern lays out its own fields, weekday included.
+    let date_style = get("__dtf_datestyle");
+    let style_slot = match date_style.as_deref() {
+        Some("short") => Some(0),
+        Some("medium") => Some(1),
+        Some("long") => Some(2),
+        Some("full") => Some(3),
+        _ => None,
+    };
+    let has_date_fields =
+        get("__dtf_day").is_some() && get("__dtf_month").is_some() && get("__dtf_year").is_some();
+    // Numeric fields without a dateStyle (the toLocaleDateString default and component options) use
+    // the numeric skeleton that matches the fields present.
+    let numeric_slot = match (
+        get("__dtf_year").as_deref(),
+        get("__dtf_month").as_deref(),
+        get("__dtf_day").as_deref(),
+    ) {
+        (Some("numeric"), Some("numeric"), Some("numeric")) => Some(4),
+        (None, Some("numeric"), Some("numeric")) => Some(5),
+        (Some("numeric"), Some("numeric"), None) => Some(6),
+        _ => None,
+    };
+    // Parts of one DATE_PATTERNS slot, when the calendar is Gregorian and the year is positive.
+    // A range shows its short dates in the locale's range layout where that differs from format().
+    let pattern_parts = |slot: usize, weekday: Option<&str>| {
+        if !(greg_cal && y > 0) {
+            return None;
+        }
+        let pat = if slot == 0 && layout != RangeLayout::Single {
+            short_range_pattern(&locale_tag, &cldr_loc, layout)
+                .or_else(|| short_range_pattern(&locale_tag, &cldr_loc, RangeLayout::Range))
+                .or_else(|| date_pattern(&locale_tag, &cldr_loc, 0))
+        } else {
+            date_pattern(&locale_tag, &cldr_loc, slot)
+        }?;
+        date_style_parts(pat, d, mo, y, &cldr_loc, weekday)
+    };
+    let style_parts = style_slot
+        .filter(|_| has_date_fields)
+        .and_then(|slot| pattern_parts(slot, weekday_name));
+    // The numeric skeletons drop the era, so an era range keeps format()'s layout (Node: `1/6/1 d.C.`).
+    let era_range = layout != RangeLayout::Single && get("__dtf_era").is_some();
+    let numeric_parts = if style_slot.is_none() && !era_range {
+        numeric_slot.and_then(|slot| pattern_parts(slot, None))
+    } else {
+        None
+    };
+    // In US English a weekday follows a partial date, before the year
+    // for a day without a month. Full month-day patterns keep their prefix.
+    let partial_weekday = weekday_name.filter(|_| {
+        greg_cal
+            && cldr_loc == "en"
+            && matches!(region_of(&locale_tag), "" | "US")
+            && style_slot.is_none()
+            && (get("__dtf_day").is_none() || get("__dtf_month").is_none())
+    });
+    if !ja_locale && style_parts.is_none() && partial_weekday.is_none() {
         if let Some(name) = weekday_name {
             parts.push(("weekday", name.to_string()));
             if ["__dtf_day", "__dtf_month", "__dtf_year"]
@@ -1033,6 +1355,10 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
     let month_str = get("__dtf_month").map(|m| {
         // Hebrew months always render by name regardless of the requested width (CLDR-15510).
         if dcal == "hebrew" {
+            if adar_ii && cldr_loc == "en" {
+                month_is_named = true;
+                return "Adar II".to_string();
+            }
             if let Some(n) = crate::cldr::month_name(&cldr_loc, "hebrew", "long", mo as u8) {
                 month_is_named = true;
                 return n.to_string();
@@ -1200,7 +1526,33 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
 
     // Long Gregorian dates in Chinese and Japanese use a numeric month
     // with field suffixes, not the standalone CLDR month name.
-    if greg_cal
+    if let Some(pp) = &style_parts {
+        parts.extend(pp.iter().cloned());
+    } else if let Some(weekday) = partial_weekday {
+        if let Some(dd) = &day_str {
+            parts.push(("day", dd.clone()));
+            lit(&mut parts, " ");
+            parts.push(("weekday", weekday.to_string()));
+            if let Some(yy) = &year_str {
+                lit(&mut parts, " ");
+                parts.push(("year", yy.clone()));
+            }
+        } else {
+            if let Some(month) = &month_str {
+                parts.push(("month", month.clone()));
+            }
+            if let Some(yy) = &year_str {
+                if month_str.is_some() {
+                    lit(&mut parts, if named_month { " " } else { "/" });
+                }
+                parts.push(("year", yy.clone()));
+            }
+            if have_date {
+                lit(&mut parts, " ");
+            }
+            parts.push(("weekday", weekday.to_string()));
+        }
+    } else if greg_cal
         && matches!(cldr_loc.as_str(), "zh-Hans" | "zh-Hant" | "ja")
         && get("__dtf_month").as_deref() == Some("long")
         && (year_str.is_some() || day_str.is_some())
@@ -1243,10 +1595,12 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             parts.push(("day", dd.clone()));
             lit(&mut parts, "日");
         }
-    } else if greg_cal && cldr_loc == "de" && named_month {
+    } else if named_month
+        && ((greg_cal && cldr_loc == "de") || (dcal == "hebrew" && cldr_loc == "en"))
+    {
         if let Some(dd) = &day_str {
             parts.push(("day", dd.clone()));
-            lit(&mut parts, ". ");
+            lit(&mut parts, if cldr_loc == "de" { ". " } else { " " });
         }
         if let Some(m) = &month_str {
             parts.push(("month", m.clone()));
@@ -1264,22 +1618,24 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             parts.push(("day", dd.clone()));
         }
         if let Some(yy) = &year_str {
-            lit(&mut parts, ", ");
+            // CLDR puts the comma after the day ("MMMM d, y"); most locales have none in "MMMM y".
+            let width = get("__dtf_month").unwrap_or_default();
+            let comma =
+                day_str.is_some() || comma_after_month(&locale_tag, &cldr_loc, &dcal, &width);
+            lit(&mut parts, if comma { ", " } else { " " });
             match &year_cluster {
                 Some(c) => parts.extend(c.iter().cloned()),
                 None => parts.push(("year", yy.clone())),
             }
         }
+    } else if let Some(pp) = &numeric_parts {
+        parts.extend(pp.iter().cloned());
     } else if have_date {
-        // Numeric date: field order and separator follow the locale's CLDR short pattern
-        // (en: M/D/Y, de: D.M.Y, ja: Y/M/D, ...). Default is M/D/Y with "/".
-        let lang = {
-            let loc = match o.borrow().props.get("__dtf_locale").map(|p| p.value()) {
-                Some(Value::Str(s)) => s.to_string(),
-                _ => "en".to_string(),
-            };
-            loc.split('-').next().unwrap_or("en").to_string()
-        };
+        // Numeric year-month-day, month-day and year-month use the numeric columns of DATE_PATTERNS.
+        // This table covers a year and day without a month, lone fields, and languages without a row.
+        // Field order and separator follow the CLDR short pattern (en: M/D/Y, de: D.M.Y, ja: Y/M/D,
+        // ...). Default is M/D/Y with "/".
+        let lang = locale_tag.split('-').next().unwrap_or("en").to_string();
         // (order, separator, trailing separator after the year — de/fi style "1.2.1970" has none)
         let (order, sep): (&[u8], &str) = match lang.as_str() {
             "ku" | "de" | "ru" | "fi" | "cs" | "sk" | "uk" | "bg" | "sr" | "lv" | "et" | "ro"
@@ -1335,7 +1691,7 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
             }
         }
     }
-    if ja_locale {
+    if ja_locale && style_parts.is_none() {
         if let Some(name) = weekday_name {
             if have_date {
                 if get("__dtf_weekday").as_deref() == Some("long") {
@@ -1496,13 +1852,13 @@ fn build_parts(o: &Gc, ms: f64, kind: u8) -> Vec<(&'static str, String)> {
         }
     }
 
-    // Time-zone name (UTC only; the display form depends on the requested style).
+    // Time-zone name in the requested style.
     if let Some(style) = get("__dtf_tzname") {
         let tz = match o.borrow().props.get("__dtf_tz").map(|p| p.value()) {
             Some(Value::Str(s)) => s.to_string(),
             _ => "UTC".to_string(),
         };
-        let name = tz_display_name(&tz, &style);
+        let name = tz_display_name(&tz, &style, epoch_sec, &locale_tag);
         if !parts.is_empty() {
             lit(&mut parts, " ");
         }
@@ -1600,12 +1956,44 @@ fn day_period_word(h: u32, width: &str) -> &'static str {
     }
 }
 
-/// The time-zone display name for the (UTC) zone under a `timeZoneName` style.
-fn tz_display_name(tz: &str, style: &str) -> String {
+/// CLDR 48 localized GMT (OOOO): pad hours and minutes, keeping historical sub-minute offsets.
+/// The formatter localizes ASCII digits to the selected numbering system when emitting parts.
+fn long_offset_name(locale: &str, offset: i32) -> String {
+    let mut subtags = locale.split('-');
+    let (prefix, minus, sep) = match (subtags.next(), subtags.next()) {
+        (Some("ar"), _) => ("غرينتش", '-', ':'),
+        (Some("ckb"), _) => ("گرینیچ ", '-', ':'),
+        (Some("en"), Some("Dsrt")) => ("𐐘𐐣𐐓 ", '-', ':'),
+        (Some("en"), Some("Shaw")) => ("·𐑜𐑥𐑑", '-', ':'),
+        (Some("fr"), _) => ("UTC", '−', ':'),
+        (Some("si"), _) => ("ග්‍රිමවේ", '-', '.'),
+        (Some("sl"), _) => ("GMT ", '-', '.'),
+        (Some("sv"), _) => ("GMT", '−', ':'),
+        _ => ("GMT", '-', ':'),
+    };
+    let sign = if offset < 0 { minus } else { '+' };
+    let value = offset.unsigned_abs();
+    let (h, m, s) = (value / 3600, value / 60 % 60, value % 60);
+    if s == 0 {
+        format!("{prefix}{sign}{h:02}{sep}{m:02}")
+    } else {
+        format!("{prefix}{sign}{h:02}{sep}{m:02}{sep}{s:02}")
+    }
+}
+
+/// The display name of `tz` under a `timeZoneName` style, for a date at `epoch_sec`.
+fn tz_display_name(tz: &str, style: &str, epoch_sec: i64, locale: &str) -> String {
+    if style == "longOffset" {
+        let offset = if tz.starts_with(['+', '-']) {
+            (tz_offset_ms(tz) / 1000.0) as i32
+        } else {
+            crate::tz::offset_at(tz, epoch_sec).unwrap_or(0)
+        };
+        return long_offset_name(locale, offset);
+    }
     if tz == "UTC" {
         return match style {
             "long" | "longGeneric" => "Coordinated Universal Time",
-            "longOffset" => "GMT",
             _ => "UTC", // short, shortOffset, shortGeneric
         }
         .to_string();
@@ -1625,12 +2013,35 @@ fn tz_display_name(tz: &str, style: &str) -> String {
             format!("GMT{sign}{h}:{m:02}")
         };
     }
-    // Named zones: the short styles render a generic GMT offset; the long styles use the CLDR
+    // Zones that share a transition table can have distinct CLDR display names.
+    // Keep the requested location for the label and use the table for its offset.
+    if style == "long" {
+        let name = match tz {
+            "Asia/Singapore" | "Singapore" => Some("Singapore Standard Time"),
+            "Asia/Kuala_Lumpur" => Some("Malaysia Time"),
+            "Asia/Seoul" | "ROK" => Some("Korean Standard Time"),
+            "Europe/London" | "GB" | "GB-Eire" | "Europe/Belfast" => {
+                if crate::tz::offset_at(tz, epoch_sec) == Some(3600) {
+                    Some("British Summer Time")
+                } else {
+                    Some("Greenwich Mean Time")
+                }
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            return name.to_string();
+        }
+    }
+    // Named zones: the short styles render the GMT offset at that date; the long styles use the CLDR
     // standard-time metazone name where known, else the canonical identifier.
     let canon = crate::tz::canonicalize(tz).unwrap_or(tz).to_string();
     match style {
         "short" | "shortOffset" | "shortGeneric" => {
-            let off = crate::tz::offset_at(&canon, 0).unwrap_or(0) as i64;
+            let off = crate::tz::offset_at(&canon, epoch_sec).unwrap_or(0) as i64;
+            if off == 0 {
+                return "GMT".to_string();
+            }
             let sign = if off < 0 { "-" } else { "+" };
             let a = off.abs();
             let (h, m) = (a / 3600, (a % 3600) / 60);

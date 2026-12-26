@@ -2590,6 +2590,9 @@ fn emit_code(
                     a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
                     a.bytes(&[0x80, 0x38, 0x00]);
                     a.jcc(0x85, interrupt);
+                    if super::loop_creates_objects(ops, *target as usize, pc) {
+                        a.helper_spflag(super::H_POLL, pc as u32, unwind);
+                    }
                 }
                 if !numeric_loop::emit(
                     &mut a,
@@ -2753,7 +2756,10 @@ fn emit_code(
                 a.rel32(stub);
                 a.jcc(0x82, unwind);
             }
-            Op::New(argc, _) => {
+            // H_NEW packs the argument count into the upper 16 bits. Larger
+            // instruction indices use H_EXEC below, which reads both operands
+            // from the opcode at the full-width index.
+            Op::New(argc, _) if pc <= u16::MAX as usize => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
             }
             Op::GetElem | Op::GetElemLocal(_) | Op::GetMethodElem => {

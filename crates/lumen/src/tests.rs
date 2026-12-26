@@ -3,6 +3,9 @@
 
 use crate::{Completion, Engine};
 
+mod async_context;
+mod promise_hooks;
+
 fn run(src: &str) -> String {
     match Engine::new().eval(src, false).expect("parse") {
         Completion::Value(v) => v,
@@ -239,6 +242,19 @@ fn shared_field_creation_rechecks_displaced_prototypes() {
     let expected = "true:true:false:true:true:false:TypeError:a,b:TypeError";
     assert_eq!(run(script), expected);
     assert_eq!(run_jit(script), expected);
+}
+
+#[test]
+fn jit_constructor_after_large_function_body() {
+    // Keep the constructor beyond a 16-bit bytecode index, with a nonzero
+    // argument count and a result that depends on the preceding statements.
+    let script = format!(
+        "function Pair(a,b){{this.sum=a+b;}}
+         function build(n){{ {} return new Pair(n, 7); }}
+         build(1).sum",
+        "n += 1;".repeat(33_000)
+    );
+    assert_eq!(run_jit(&script), "33008");
 }
 
 #[test]
@@ -978,22 +994,29 @@ fn gc_reclaims_cycles_in_a_loop_without_calls() {
     for tier in [
         crate::bytecode::Tier::Interp,
         crate::bytecode::Tier::Bytecode,
+        crate::bytecode::Tier::Jit,
     ] {
-        let mut e = Engine::new();
-        e.set_tier(tier);
-        e.set_tier_threshold(0);
-        match e
-            .eval(
-                "function f() { for (let i = 0; i < 300000; i++) { const o = {}; o.self = o; } } f(); 'done'",
-                false,
-            )
-            .expect("parse")
-        {
-            Completion::Value(v) => assert_eq!(v, "done"),
-            Completion::Throw { name, message } => panic!("{tier:?}: threw {name}: {message}"),
+        for body in [
+            "const o = {}; o.self = o;",
+            "const a = []; a[0] = a;",
+            "const f = () => 0; f.self = f;",
+            "const { ...r } = source; r.self = r;",
+        ] {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(0);
+            let source = format!(
+                "function f(source) {{ for (let i = 0; i < 300000; i++) {{ {body} }} }} f({{}}); 'done'"
+            );
+            match e.eval(&source, false).expect("parse") {
+                Completion::Value(v) => assert_eq!(v, "done"),
+                Completion::Throw { name, message } => {
+                    panic!("{tier:?} {body}: threw {name}: {message}")
+                }
+            }
+            let live = crate::value::live_objects();
+            assert!(live < 250_000, "{tier:?} {body}: {live} objects are live");
         }
-        let live = crate::value::live_objects();
-        assert!(live < 250_000, "{tier:?}: {live} objects are live");
     }
 }
 
@@ -1596,6 +1619,12 @@ fn missing_methods_batch2() {
     assert_eq!(run("Uint8Array.from('123').join(',')"), "1,2,3");
     assert_eq!(run("escape('a b+')"), "a%20b+");
     assert_eq!(run("unescape('a%20b%75')"), "a bu");
+    // Characters that aren't escaped stay as they are, outside the BMP too.
+    assert_eq!(run(r"unescape('😀%41') === '😀A'"), "true");
+    assert_eq!(run(r"unescape('a\ud83db%41') === 'a\ud83dbA'"), "true");
+    assert_eq!(run(r"unescape('\ud83d%uDE00') === '😀'"), "true");
+    // Only hex digits form an escape, not a sign.
+    assert_eq!(run("unescape('%+1%u+123%u12%4')"), "%+1%u+123%u12%4");
     assert_eq!(run("'a'.localeCompare('b')"), "-1");
     assert_eq!(run("(255).toLocaleString()"), "255");
 }
@@ -9658,6 +9687,11 @@ fn tagged_templates() {
     assert_eq!(run("typeof String.raw"), "function");
     assert_eq!(run("String.raw`a\\nb`"), "a\\nb");
     assert_eq!(run("String.raw`${1}+${2}`"), "1+2");
+    // `raw` is converted to an object, so a string gives its characters.
+    assert_eq!(run("String.raw({ raw: 'text' }, 1, 2)"), "t1e2xt");
+    assert_eq!(run("String.raw({ raw: 5 }, 1)"), "");
+    assert_eq!(throws("String.raw({ raw: null })"), "TypeError");
+    assert_eq!(throws("String.raw({})"), "TypeError");
 }
 #[test]
 fn bigint_prop_names() {
@@ -9714,6 +9748,24 @@ fn split_limit_and_radix() {
     assert_eq!(run("'abc'.split('',2).join('|')"), "a|b");
     assert_eq!(run("'abc'.split(/(?:)/).length"), "3");
     assert_eq!(run("'a,b,c'.split(',').length"), "3");
+    // The limit is ToUint32, also for numbers that don't fit in 64 bits.
+    for separator in ["','", "/,/"] {
+        for (limit, length) in [
+            ("Number.MAX_VALUE", "0"),
+            ("2 ** 63", "0"),
+            ("2 ** 84", "0"),
+            ("-(2 ** 64)", "0"),
+            ("2 ** 63 + 2 ** 11", "3"),
+            ("2 ** 32 + 2", "2"),
+            ("-1", "3"),
+        ] {
+            assert_eq!(
+                run(&format!("'a,b,c'.split({separator}, {limit}).length")),
+                length,
+                "{separator} {limit}"
+            );
+        }
+    }
     assert_eq!(run("(255).toString(16)"), "ff");
     assert_eq!(run("(3.5).toString(2)"), "11.1");
     assert_eq!(run("(0.5).toString(2)"), "0.1");
@@ -13516,6 +13568,21 @@ fn object_freeze_seal_integrity() {
 }
 
 #[test]
+fn array_includes_truncates_from_index() {
+    // A fraction between -1 and 0 is 0, for arrays and array-likes.
+    assert_eq!(run("[1, 2, 3].includes(1, -0.5)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(1, '-0.9')"), "true");
+    assert_eq!(
+        run("Array.prototype.includes.call({ length: 2, 0: 'a' }, 'a', -0.5)"),
+        "true"
+    );
+    // Other negative fractions still count from the end.
+    assert_eq!(run("[1, 2, 3].includes(3, -1.9)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(2, -1.9)"), "false");
+    assert_eq!(run("[1, 2, 3].includes(1, 0.9)"), "true");
+}
+
+#[test]
 fn object_define_properties_spec() {
     // create/defineProperties handle symbol-keyed descriptors and ToObject(Properties).
     assert_eq!(
@@ -13525,6 +13592,16 @@ fn object_define_properties_spec() {
     // A null Properties argument throws (ToObject(null)).
     assert_eq!(throws("Object.create({}, null)"), "TypeError");
     assert_eq!(throws("Object.defineProperties({}, null)"), "TypeError");
+    // The elements of a typed array are entries too, and a number isn't a descriptor.
+    assert_eq!(throws("Object.create({}, new Uint8Array(1))"), "TypeError");
+    assert_eq!(
+        throws("Object.defineProperties({}, new BigInt64Array(1))"),
+        "TypeError"
+    );
+    assert_eq!(
+        run("var p = new Uint8Array(0); p.x = {value: 3}; Object.create({}, p).x"),
+        "3"
+    );
     // Only enumerable descriptor entries are applied.
     assert_eq!(
         run("Object.defineProperties({}, Object.defineProperty({}, 'skip', {value:{value:1}, enumerable:false})).hasOwnProperty('skip')"),
@@ -17037,6 +17114,24 @@ fn small_area_conformance_fixes() {
 }
 
 #[test]
+fn regex_after_async_function_declaration() {
+    assert_eq!(run("async function f() {} /ok/.source"), "ok");
+    assert_eq!(
+        run("async function f() {} function g() {} /^en/i.test('English')"),
+        "true"
+    );
+    assert_eq!(
+        run("function f() {} async function* g() {}/ok/.source"),
+        "ok"
+    );
+    assert_eq!(run("const n = async function() {} / 2; String(n)"), "NaN");
+    assert_eq!(
+        run("let async = 1; async\nfunction f() {} /ok/.source"),
+        "ok"
+    );
+}
+
+#[test]
 fn sub_ten_area_fixes() {
     // BigInt: constructor coercion + toString radix/length.
     assert_eq!(throws("BigInt(Infinity)"), "RangeError");
@@ -18625,6 +18720,58 @@ fn numberformat_compact_cldr_patterns() {
     assert_eq!(
         parts("en-IN", "long", "1e6"),
         "integer:10,literal:\u{202f},compact:lakh"
+    );
+}
+#[cfg(feature = "intl")]
+#[test]
+fn numberformat_compact_swahili() {
+    for (amount, display, sign) in [
+        ("-1500", "auto", "minusSign:-"),
+        ("1500", "always", "plusSign:+"),
+    ] {
+        assert_eq!(
+            run(&format!(
+                "const f = new Intl.NumberFormat('sw', {{notation:'compact',style:'currency',\
+                 currency:'USD',signDisplay:'{display}'}}); const parts = f.formatToParts({amount});\
+                 parts.map(p => p.value).join('') === f.format({amount}) && \
+                 parts.map(p => p.type + ':' + p.value).join()"
+            )),
+            format!("currency:US$,literal:\u{a0},compact:elfu,literal:\u{a0},{sign},integer:1,decimal:.,fraction:5")
+        );
+    }
+    // Regression (issue #997): sw resolved to en, so compact notation used the English "K" suffix
+    // instead of the Swahili prefix pattern.
+    let compact = |display: &str, x: &str, options: &str| {
+        run(&format!(
+            "new Intl.NumberFormat('sw',{{notation:'compact',compactDisplay:'{display}'{options}}})\
+             .format({x})"
+        ))
+    };
+    assert_eq!(compact("short", "12345", ""), "elfu\u{a0}12");
+    assert_eq!(compact("short", "1e6", ""), "1M");
+    assert_eq!(compact("long", "1e6", ""), "milioni 1");
+    // The negative subpattern ("elfu -0") puts the sign after the compact word.
+    assert_eq!(compact("short", "-1500", ""), "elfu\u{a0}-1.5");
+    assert_eq!(compact("short", "-1e6", ""), "-1M");
+    assert_eq!(compact("long", "-2e9", ""), "bilioni -2");
+    assert_eq!(
+        compact("short", "1500", ",signDisplay:'always'"),
+        "elfu\u{a0}+1.5"
+    );
+    assert_eq!(
+        run(
+            "new Intl.NumberFormat('sw',{notation:'compact'}).formatToParts(-1500)\
+             .map(p => p.type + ':' + p.value).join()"
+        ),
+        "compact:elfu,literal:\u{a0},minusSign:-,integer:1,decimal:.,fraction:5"
+    );
+    assert_eq!(
+        run("new Intl.NumberFormat('sw').resolvedOptions().locale"),
+        "sw"
+    );
+    assert_eq!(
+        run("new Intl.NumberFormat('sw').format(12345.678)"),
+        "12,345.678"
     );
 }
 #[cfg(feature = "intl")]

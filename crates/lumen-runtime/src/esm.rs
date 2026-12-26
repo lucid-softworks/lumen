@@ -19,8 +19,10 @@
 //! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
 
 use crate::jsx;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export let …`),
 /// generated from the enumerable export names captured during builtin installation.
@@ -58,13 +60,17 @@ pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> Str
 
 const EXTENSIONS: [&str; 5] = [".mjs", ".js", ".jsx", ".json", ".cjs"];
 
+pub(crate) type ModulePaths = Rc<RefCell<HashMap<String, String>>>;
+
 /// Build the loader closure `eval_module` wants. It owns everything (`'static`); the engine
 /// caches results by the canonical key we return, so returning a stable realpath per file is
-/// what dedupes shared dependencies.
-pub fn make_loader(
+/// what dedupes shared dependencies. Suffixed keys are recorded in `paths` so referrers and
+/// `import.meta` keep real `#`/`?` filesystem paths intact.
+pub(crate) fn make_loader_with_paths(
     builtins: BuiltinModules,
+    paths: ModulePaths,
 ) -> impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> {
-    move |specifier, referrer, attr_type| resolve(specifier, referrer, &builtins, attr_type)
+    move |specifier, referrer, attr_type| resolve(specifier, referrer, &builtins, attr_type, &paths)
 }
 
 pub(crate) fn require_esm(
@@ -89,11 +95,74 @@ pub(crate) fn require_esm(
     ctx.require_module(&key, src)
 }
 
+/// Turns a `file://` URL into a filesystem path, percent-decoding it once (as `pathToFileURL`
+/// encodes it). Anything without the `file://` prefix is a plain path and is returned unchanged.
+/// Reduces a `file://` URL to a path. Returns `None` when the path carries an encoded
+/// separator (`%2F`/`%2f`): that byte must not become `/` (it would load `a/b` for `a%2Fb`).
+/// On Windows `%5C`/`%5c` is a separator too, so it is refused as well. `%252F` and `%255C`
+/// are literal `%2F` and `%5C` in the name and pass through the single decode.
+fn file_url_to_path(s: &str) -> Option<String> {
+    let Some(rest) = s.strip_prefix("file://") else {
+        return Some(s.to_string());
+    };
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2f") || (cfg!(windows) && lower.contains("%5c")) {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            // A malformed or truncated escape is refused, not loaded as a literal path.
+            // Both bytes must be ASCII hex digits: from_str_radix alone accepts a leading `+`.
+            let hex = bytes.get(i + 1..i + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let v = std::str::from_utf8(hex)
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // Decoded bytes that are not UTF-8 are refused too, like decodeURIComponent does.
+    let mut path = String::from_utf8(out).ok()?;
+    // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it so the
+    // filesystem resolver sees `C:/x`.
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            path.remove(0);
+        }
+    }
+    Some(path)
+}
+
+/// An absolute specifier: a rooted path, or on Windows a drive path (`C:/x` or `C:\\x`), which
+/// `Path::join` treats as absolute rather than joining it onto the referrer's directory.
+fn is_absolute_specifier(s: &str) -> bool {
+    if s.starts_with('/') {
+        return true;
+    }
+    let b = s.as_bytes();
+    cfg!(windows)
+        && b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'/' || b[2] == b'\\')
+}
+
 fn resolve(
     specifier: &str,
     referrer: &str,
     builtins: &BuiltinModules,
     attr_type: Option<&str>,
+    paths: &ModulePaths,
 ) -> Option<(String, String)> {
     // Bun and node: specifiers are already canonical. Only Node builtins have bare aliases.
     if let Some(src) = builtins.0.get(specifier) {
@@ -107,13 +176,49 @@ fn resolve(
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
-    // `file://` specifier) to a plain path for the filesystem resolver.
-    let referrer = referrer.strip_prefix("file://").unwrap_or(referrer);
-    let specifier = specifier.strip_prefix("file://").unwrap_or(specifier);
+    // `file://` specifier) to a plain path for the filesystem resolver. Consult `paths` for
+    // query/fragment-suffixed keys instead of splitting real `#`/`?` filesystem names.
+    // An encoded separator in a file URL is refused outright, not loaded as a different file.
+    let mapped_referrer = if referrer.starts_with("file://") {
+        // Strip URL syntax before decoding literal filename characters.
+        Some(file_url_to_path(referrer.split(['?', '#']).next()?)?)
+    } else {
+        paths.borrow().get(referrer).cloned()
+    };
+    let referrer = mapped_referrer.as_deref().unwrap_or(referrer);
+    let is_file_url_specifier = specifier.starts_with("file://");
+    let (specifier, suffix) = if !is_file_url_specifier && specifier.starts_with('#') {
+        // Package subpath imports are exact `package.json#imports` keys, so `#foo?bar`
+        // or `#foo#bar` must not be split into `#foo` plus a suffix.
+        (specifier, "")
+    } else {
+        match specifier.find(['?', '#']) {
+            Some(i) => (&specifier[..i], &specifier[i..]),
+            None => (specifier, ""),
+        }
+    };
+    let decoded_specifier = if is_file_url_specifier {
+        Some(file_url_to_path(specifier)?)
+    } else {
+        None
+    };
+    let specifier = decoded_specifier.as_deref().unwrap_or(specifier);
+    let with_suffix = |(path, src): (String, String)| {
+        if suffix.is_empty() {
+            (path, src)
+        } else {
+            // A NUL cannot occur in a filesystem path. Keep the cache key distinct
+            // even from a real file whose name ends in the literal suffix.
+            let suffix = lumen_web::serialize_file_url_suffix(suffix);
+            let key = format!("{path}\0{suffix}");
+            paths.borrow_mut().insert(key.clone(), path);
+            (key, src)
+        }
+    };
 
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
-        || specifier.starts_with('/')
+        || is_absolute_specifier(specifier)
         || specifier.starts_with('#')
         || specifier.starts_with("node:")
     {
@@ -131,7 +236,7 @@ fn resolve(
             file
         } else if specifier.starts_with("./")
             || specifier.starts_with("../")
-            || specifier.starts_with('/')
+            || is_absolute_specifier(specifier)
         {
             let base = Path::new(referrer).parent()?.join(specifier);
             resolve_file_or_dir(&normalize(&base))?
@@ -142,16 +247,19 @@ fn resolve(
             .unwrap_or_else(|_| file.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        return Some((key, read_raw(&file, attr_type)?));
+        return Some(with_suffix((key, read_raw(&file, attr_type)?)));
     }
 
-    if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
+    if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || is_absolute_specifier(specifier)
+    {
         let base = Path::new(referrer).parent()?.join(specifier);
         let file = resolve_file_or_dir(&normalize(&base))?;
         // A relative `.js` or `.ts` file is CommonJS unless its nearest package.json is `type: module` —
         // Node's own rule. (A misresolved-as-ESM CJS file would expose no named exports.)
         let cjs = !file_is_esm(&file);
-        return load_as_module(&file, cjs);
+        return load_as_module(&file, cjs).map(with_suffix);
     }
 
     if specifier.starts_with('#') {
@@ -172,17 +280,17 @@ fn resolve(
             return None;
         }
         let file = dir.join(relative);
-        return load_as_module(&file, !file_is_esm(&file));
+        return load_as_module(&file, !file_is_esm(&file)).map(with_suffix);
     }
 
     if let Some(file) = mapped {
-        return load_as_module(&file, !file_is_esm(&file));
+        return load_as_module(&file, !file_is_esm(&file)).map(with_suffix);
     }
 
     // Bare package name.
     let from = Path::new(referrer).parent()?;
     let (file, is_esm_pkg) = resolve_node_modules(specifier, from)?;
-    load_as_module(&file, !is_esm_pkg)
+    load_as_module(&file, !is_esm_pkg).map(with_suffix)
 }
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).
@@ -229,7 +337,7 @@ fn read_raw(file: &Path, attr_type: Option<&str>) -> Option<String> {
 
 /// Exact paths entries are local aliases, even when their keys look like URLs.
 /// Do not apply the application's tsconfig to imports inside dependencies.
-fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_tsconfig_path(specifier: &str, from: &Path) -> Option<PathBuf> {
     let (root, config) = read_tsconfig(from)?;
     let options = json_field(&config, "compilerOptions")?;
     let paths = json_field(options, "paths")?;
@@ -283,7 +391,7 @@ pub(crate) fn transform_jsx(file: &Path, source: &str) -> Result<String, String>
 
 /// A resolved file (existing path, extension probe, or directory index/main). `None` if
 /// nothing matches.
-fn resolve_file_or_dir(base: &Path) -> Option<PathBuf> {
+pub(super) fn resolve_file_or_dir(base: &Path) -> Option<PathBuf> {
     if let Some(f) = resolve_file(base) {
         return Some(f);
     }
@@ -327,7 +435,7 @@ fn resolve_directory(dir: &Path) -> Option<PathBuf> {
 
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
 /// caller loads real ESM vs. a CJS default-export wrapper).
-fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
+pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
     let mut dir = Some(start);
     while let Some(d) = dir {
         if d.file_name().is_some_and(|n| n == "node_modules") {
@@ -931,7 +1039,7 @@ fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<String> {
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
-fn normalize(p: &Path) -> PathBuf {
+pub(super) fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in p.components() {
         match comp {
