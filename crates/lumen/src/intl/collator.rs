@@ -205,9 +205,14 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
     };
     let sa = ab(i.to_string(a))?.to_string();
     let sb = ab(i.to_string(b))?.to_string();
+    let order = LetterOrder::from_name(&get("__co_letter_order"));
     let opts = CollateOpts {
         kurdish: get("__co_locale").split('-').next() == Some("ku"),
-        order: LetterOrder::from_name(&get("__co_letter_order")),
+        order,
+        // Search imports Swedish standard; emoji and European ordering use their own tailoring.
+        expand_thorn: order == LetterOrder::Sv
+            && (get("__co_usage") == "search"
+                || !matches!(get("__co_collation").as_str(), "emoji" | "eor")),
         sensitivity: get("__co_sensitivity"),
         numeric: getb("__co_numeric"),
         ignore_punct: getb("__co_ignorepunct"),
@@ -235,6 +240,7 @@ struct CollateOpts {
     ignore_punct: bool,
     upper_first: bool,
     expand_umlaut: bool,
+    expand_thorn: bool,
 }
 
 /// Where a language sorts the Latin letters that have no canonical decomposition (ß, ł, æ, ...).
@@ -315,6 +321,8 @@ enum Class {
     LongS,
     /// ĳ differs from ij at the variant level only.
     Ligature,
+    /// Distinct after its base at tertiary strength, within the same case (Swedish thorn).
+    TailoredVariant,
 }
 
 /// One collation element: a primary (a lowercased letter and a slot that orders it after that
@@ -353,15 +361,20 @@ impl El {
 
     fn secondary(&self) -> (Class, &[u32]) {
         let class = match self.class {
-            Class::Ligature => Class::Plain,
+            Class::Ligature | Class::TailoredVariant => Class::Plain,
             class => class,
         };
         (class, &self.marks)
     }
 
-    fn tertiary(&self, upper_first: bool, variant: bool) -> (Class, bool) {
-        let class = if variant { self.class } else { Class::Plain };
-        (class, self.upper != upper_first)
+    fn tertiary(&self, upper_first: bool, variant: bool) -> (Class, bool, bool) {
+        let tailored = self.class == Class::TailoredVariant;
+        let class = if variant && !tailored {
+            self.class
+        } else {
+            Class::Plain
+        };
+        (class, self.upper != upper_first, variant && tailored)
     }
 }
 
@@ -423,12 +436,16 @@ fn special_letter(c: char) -> Option<Place> {
         'ħ' => accented('h', 0, STROKE),
         'ł' => accented('l', 0, STROKE),
         'ŀ' => accented('l', 0, MIDDLE_DOT),
+        'ƒ' => after('f', 1),
+        'ǥ' => after('g', 1),
         'ı' => after('i', 1),
         'ŋ' => after('n', 2),
         'ĸ' => after('q', 1),
         'ŧ' => after('t', 1),
+        'ȝ' => after('y', 1),
         'þ' => after('z', 1),
-        'ŉ' => after('z', 2),
+        'ƿ' => after('z', 2),
+        'ŉ' => after('z', 3),
         _ => return None,
     })
 }
@@ -439,11 +456,14 @@ fn tailored_letter(order: LetterOrder, c: char) -> Option<Place> {
         (LetterOrder::Sv, 'æ') => accented('z', 4, AE_SV),
         (LetterOrder::Sv, 'ø') => accented('z', 5, STROKE),
         (LetterOrder::Sv, 'œ') => accented('z', 5, OE_SV),
-        (LetterOrder::Sv, 'þ') => after('t', 1),
         (LetterOrder::Sv, 'ŧ') => after('t', 2),
         (LetterOrder::Pl, 'ł') => after('l', 1),
         (LetterOrder::Pl, 'þ') => after('z', 3),
-        (LetterOrder::Pl, 'ŉ') => after('z', 4),
+        (LetterOrder::Pl, 'ƿ') => after('z', 4),
+        (LetterOrder::Pl, 'ŉ') => after('z', 5),
+        // Swedish moves thorn away from z and reserves the third slot for å.
+        (LetterOrder::Sv, 'ƿ') => after('z', 1),
+        (LetterOrder::Sv, 'ŉ') => after('z', 2),
         (LetterOrder::CaSearch, 'ŀ') => after('l', 1),
         (LetterOrder::DStroke, 'đ') => after('d', 1),
         _ => return None,
@@ -510,6 +530,16 @@ fn elements(s: &str, opts: &CollateOpts) -> Vec<El> {
                     k += 1;
                 }
                 els.push(El::placed(place, upper));
+                continue;
+            }
+            // CLDR Swedish standard: &t<<<þ/h and &T<<<Þ/H. Only the first element
+            // gets the tailored tertiary weight; the h (or H) is the ordinary extension.
+            if base == 'þ' && opts.expand_thorn {
+                els.push(El {
+                    class: Class::TailoredVariant,
+                    ..El::plain('t' as u32, upper)
+                });
+                els.push(El::plain('h' as u32, upper));
                 continue;
             }
             if let Some(place) = tailored_letter(opts.order, base).or_else(|| special_letter(base))

@@ -12,6 +12,7 @@ fn currency_regions_and_minor_units() {
             ["en-US", "USD", 5, "$5.00"], ["zh-CN", "CNY", 1234.5, "¥1,234.50"],
             ["pt-BR", "EUR", 1234.5, "€\u00a01.234,50"], ["pt-PT", "EUR", 5, "5,00\u00a0€"],
             ["nl", "EUR", 1234.5, "€\u00a01.234,50"], ["sr", "EUR", 5, "5,00\u00a0€"],
+            ["de-CH", "USD", 1234.5, "$\u00a01'234.50"],
             ["de-CH", "EUR", 5, "EUR\u00a05.00"], ["de-DE", "EUR", 5, "5,00\u00a0€"]
         ]) {
             const f = new Intl.NumberFormat(locale, {style:"currency", currency});
