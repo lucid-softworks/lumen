@@ -1564,9 +1564,24 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     }) || month_str.is_some()
         || day_str.is_some()
         || year_str.is_some();
+    let english_era_year = locale_tag.split('-').next() == Some("en")
+        && year_str.is_some()
+        && matches!(
+            dcal.as_str(),
+            "buddhist" | "japanese" | "roc" | "islamic-civil" | "persian"
+        );
+    let era_width = get("__dtf_era").or_else(|| {
+        english_era_year.then(|| {
+            if dcal == "japanese" && !named_month && month_str.is_some() {
+                "narrow".to_string()
+            } else {
+                "short".to_string()
+            }
+        })
+    });
     // Resolve the displayed era once; Japanese dates place it before the year.
     let era_display: Option<String> = if have_date && localized_date.is_none() {
-        get("__dtf_era").and_then(|width| {
+        era_width.and_then(|width| {
             let era_cal = if greg_cal { "gregory" } else { dcal.as_str() };
             let code = crate::temporal::cal_era(era_cal, iso_date).0?;
             let jp_name = if dcal == "japanese" {
