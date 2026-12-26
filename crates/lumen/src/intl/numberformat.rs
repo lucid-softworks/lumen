@@ -1311,12 +1311,18 @@ fn assemble_with_affixes(
                 )
             }
         } else {
-            crate::intl::data::plural_cardinal(
+            let scaled = exponent.unwrap_or(0) != 0 || compact.map_or(0, |(_, scale)| scale) != 0;
+            let cat = crate::intl::data::plural_cardinal(
                 o_lang(o),
                 value.abs().trunc() as u64,
                 value.is_finite() && value.fract() != 0.0,
                 0,
-            )
+            );
+            if scaled && cat == "one" {
+                "other"
+            } else {
+                cat
+            }
         };
         unit_pattern_of(o, category)
     } else {
