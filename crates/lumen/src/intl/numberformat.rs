@@ -109,9 +109,11 @@ fn format_range_to_parts(
     let stype = suffix_type_of(&o);
     let (dec, grp) = loc_seps(&o);
     let nan = loc_nan(&o);
+    let locale = get_str(&o, "__nf_locale");
+    let lang = locale.split('-').next().unwrap_or("en");
     let mut out: Vec<Value> = Vec::new();
     let push_parts = |i: &mut Interp, whole: &str, source: &str, out: &mut Vec<Value>| {
-        for (t, v) in decompose_parts(whole, &stype, dec, grp, nan) {
+        for (t, v) in decompose_parts(whole, &stype, dec, grp, nan, lang) {
             let ob = i.new_object();
             set_data(&ob, "type", Value::str(t));
             set_data(&ob, "value", Value::from_string(v));
@@ -1256,8 +1258,9 @@ fn assemble_with_unit_pattern(
         None => grouped,
     };
     if let Some(e) = exponent {
-        // CLDR: "E" then the exponent with its sign ("E-6", "E6").
-        num = format!("{num}E{e}");
+        let separator = exponent_separator(lang);
+        let sign = if e < 0 { minus_sign(lang) } else { "" };
+        num = format!("{num}{separator}{sign}{}", e.unsigned_abs());
     }
     // Sign display. `auto`/`always` key off the sign bit (so -0 and values rounding to zero still
     // show "-0"); `exceptZero`/`negative` suppress the sign when the displayed value is zero or NaN.
@@ -1267,7 +1270,7 @@ fn assemble_with_unit_pattern(
         "never" => "",
         "always" => {
             if negative {
-                "-"
+                minus_sign(lang)
             } else {
                 "+"
             }
@@ -1276,21 +1279,21 @@ fn assemble_with_unit_pattern(
             if zeroish {
                 ""
             } else if negative {
-                "-"
+                minus_sign(lang)
             } else {
                 "+"
             }
         }
         "negative" => {
             if negative && !zeroish {
-                "-"
+                minus_sign(lang)
             } else {
                 ""
             }
         }
         _ => {
             if negative {
-                "-"
+                minus_sign(lang)
             } else {
                 ""
             }
@@ -1367,7 +1370,7 @@ fn assemble_with_unit_pattern(
             // Accounting wraps a negative in parentheses in symbol-before locales; symbol-after
             // locales (de) keep the minus sign. Swahili uses its standard pattern for accounting.
             let accounting = get_str(o, "__nf_currencysign") == "accounting";
-            if accounting && sign == "-" && !after && lang != "sw" {
+            if accounting && sign == minus_sign(lang) && !after && lang != "sw" {
                 num = format!("({body})");
             } else {
                 num = format!("{sign}{body}");
@@ -1647,10 +1650,10 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
         );
         let mut p = Vec::new();
         let mut rest = whole.as_str();
-        if let Some(unsigned) = rest.strip_prefix(['-', '+']) {
-            let sign = &rest[..1];
+        if let Some(unsigned) = rest.strip_prefix(['-', '−', '+']) {
+            let sign = &rest[..rest.len() - unsigned.len()];
             p.push((
-                if sign == "-" { "minusSign" } else { "plusSign" },
+                if sign == "+" { "plusSign" } else { "minusSign" },
                 sign.to_string(),
             ));
             rest = unsigned;
@@ -1663,7 +1666,14 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
                 p.push(("literal", body[..body.len() - rest.len()].to_string()));
             }
         }
-        p.extend(decompose_parts(rest, "compact", dec, grp, loc_nan(&o)));
+        p.extend(decompose_parts(
+            rest,
+            "compact",
+            dec,
+            grp,
+            loc_nan(&o),
+            lang,
+        ));
         p
     } else if style == "unit" && (finite || lang == "sw") {
         // Rebuild the unit affixes around the number using the CLDR pattern.
@@ -1680,14 +1690,21 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             } else {
                 "literal"
             };
-            p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
+            p.extend(decompose_parts(
+                num_only,
+                affix,
+                dec,
+                grp,
+                loc_nan(&o),
+                lang,
+            ));
             p.extend(unit_affix_parts(post, false));
             p
         } else {
-            decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
+            decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o), lang)
         }
     } else {
-        decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
+        decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o), lang)
     };
     let arr: Vec<Value> = parts
         .into_iter()
@@ -1797,6 +1814,21 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
     v
 }
 
+fn minus_sign(lang: &str) -> &'static str {
+    match lang {
+        "sv" | "sl" => "−",
+        _ => "-",
+    }
+}
+
+fn exponent_separator(lang: &str) -> &'static str {
+    match lang {
+        "sv" => "×10^",
+        "sl" => "e",
+        _ => "E",
+    }
+}
+
 fn number_symbols(
     o: &Gc,
     lang: &str,
@@ -1846,19 +1878,20 @@ fn decompose_parts(
     dec: char,
     grp: char,
     nan_sym: &str,
+    lang: &str,
 ) -> Vec<(&'static str, String)> {
     let mut parts: Vec<(&'static str, String)> = Vec::new();
-    // Split off the exponent, if any: an E right after a digit. Any other E belongs to a currency
-    // code or a unit. What follows the exponent is the trailing affix.
+    // Only a separator following a digit starts an exponent, not a letter in a code.
+    let separator = exponent_separator(lang);
     let exponent = s
-        .match_indices('E')
+        .match_indices(separator)
         .map(|(at, _)| at)
         .find(|&at| s[..at].ends_with(|c: char| c.is_ascii_digit()));
     let (main, exp, tail) = match exponent {
         Some(at) => {
-            let rest = &s[at + 1..];
+            let rest = &s[at + separator.len()..];
             let end = rest
-                .find(|c: char| c != '-' && !c.is_ascii_digit())
+                .find(|c: char| !matches!(c, '-' | '−') && !c.is_ascii_digit())
                 .unwrap_or(rest.len());
             (&s[..at], Some(&rest[..end]), &rest[end..])
         }
@@ -1868,9 +1901,9 @@ fn decompose_parts(
     let nan_chars: Vec<char> = nan_sym.chars().collect();
     let mut idx = 0;
     // Leading affix: a sign, then any non-digit prefix (currency symbol).
-    if idx < bytes.len() && (bytes[idx] == '-' || bytes[idx] == '+') {
+    if idx < bytes.len() && matches!(bytes[idx], '-' | '−' | '+') {
         parts.push((
-            if bytes[idx] == '-' {
+            if bytes[idx] != '+' {
                 "minusSign"
             } else {
                 "plusSign"
@@ -1902,7 +1935,7 @@ fn decompose_parts(
         // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
         // before the number is its own literal, and a sign placed inside the pattern (sw
         // "elfu -1") follows it.
-        let (body, sign) = match prefix.strip_suffix(['-', '+']) {
+        let (body, sign) = match prefix.strip_suffix(['-', '−', '+']) {
             Some(body) => (body, &prefix[body.len()..]),
             None => (prefix.as_str(), ""),
         };
@@ -1914,7 +1947,7 @@ fn decompose_parts(
             parts.push(("literal", body[word.len()..].to_string()));
         }
         match sign {
-            "-" => parts.push(("minusSign", "-".to_string())),
+            "-" | "−" => parts.push(("minusSign", sign.to_string())),
             "+" => parts.push(("plusSign", "+".to_string())),
             _ => {}
         }
@@ -1962,14 +1995,14 @@ fn decompose_parts(
     }
     // Exponent group.
     if let Some(e) = exp {
-        parts.push(("exponentSeparator", "E".to_string()));
-        let mut ec = e.chars().peekable();
-        if ec.peek() == Some(&'-') {
-            parts.push(("exponentMinusSign", "-".to_string()));
-            ec.next();
-        }
-        let digits: String = ec.collect();
-        parts.push(("exponentInteger", digits));
+        parts.push(("exponentSeparator", separator.to_string()));
+        let digits = if let Some(digits) = e.strip_prefix(minus_sign(lang)) {
+            parts.push(("exponentMinusSign", minus_sign(lang).to_string()));
+            digits
+        } else {
+            e
+        };
+        parts.push(("exponentInteger", digits.to_string()));
     }
     // Trailing affix (percent sign, unit, compact suffix, or literal).
     let mut suffix: String = bytes[idx..].iter().collect();
