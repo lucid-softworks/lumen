@@ -143,3 +143,31 @@ fn current_context_needs_no_engine_extension_or_global_eval() {
     engine.run_microtasks();
     assert_eq!(eval(&mut engine, "ready && __wasm === 17"), "true");
 }
+
+#[test]
+fn imports_can_call_through_a_live_table_and_recover_from_exceptions() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    let script = r#"
+        // Export the imported env.f and a local function g that returns 42.
+        const bytes = Uint8Array.of(
+            0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127,
+            2,9,1,3,101,110,118,1,102,0,0, 3,2,1,0,
+            7,9,2,1,102,0,0,1,103,0,1, 10,6,1,4,0,65,42,11
+        );
+        const table = new WebAssembly.Table({element:'anyfunc', initial:1});
+        const sentinel = new Error('retry');
+        const {f,g} = new WebAssembly.Instance(new WebAssembly.Module(bytes), {
+            env: {f() {
+                const fn = table.get(0);
+                if (!fn) throw sentinel;
+                return fn();
+            }}
+        }).exports;
+        let caught = false;
+        try { f(); } catch (e) { caught = e === sentinel; }
+        table.set(0,g);
+        caught && f() === 42 && g() === 42
+    "#;
+    assert_eq!(eval(&mut engine, script), "true");
+}
