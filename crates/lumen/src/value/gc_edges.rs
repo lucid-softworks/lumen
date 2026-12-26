@@ -19,25 +19,9 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
         slots.visit_values(|property| property.visit_edges(&mut edge));
     }
     if let super::Exotic::Promise(state) = &object.exotic {
-        use crate::interpreter::Reaction;
-        let visit_value = |v: &Value, edge: &mut dyn FnMut(&Gc)| {
-            if let Value::Obj(o) = v {
-                edge(o);
-            }
-        };
         visit_value(&state.value, &mut edge);
         for reaction in &state.reactions {
-            match reaction {
-                Reaction::Then { on_f, on_r, result } => {
-                    visit_value(on_f, &mut edge);
-                    visit_value(on_r, &mut edge);
-                    visit_value(result, &mut edge);
-                }
-                Reaction::Arithmetic(_, promise) | Reaction::Await(promise) => {
-                    visit_value(promise, &mut edge)
-                }
-                Reaction::All { state, .. } => edge(state),
-            }
+            visit_reaction(reaction, &mut edge);
         }
     }
     // Unobserved literal templates contain no JS edges other than
@@ -71,6 +55,35 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
             if let Value::Obj(object) = argument {
                 edge(object);
             }
+        }
+    }
+}
+
+fn visit_value(value: &Value, edge: &mut dyn FnMut(&Gc)) {
+    if let Value::Obj(object) = value {
+        edge(object);
+    }
+}
+
+/// A pending reaction belongs to its promise, including the async context it captured.
+fn visit_reaction(reaction: &crate::interpreter::Reaction, edge: &mut dyn FnMut(&Gc)) {
+    use crate::interpreter::Reaction;
+    match reaction {
+        Reaction::Then { on_f, on_r, result } => {
+            visit_value(on_f, edge);
+            visit_value(on_r, edge);
+            visit_value(result, edge);
+        }
+        Reaction::Arithmetic(_, promise) | Reaction::Await(promise) => visit_value(promise, edge),
+        Reaction::TrackedAwait { promise, throwaway } => {
+            visit_value(promise, edge);
+            visit_value(throwaway, edge);
+        }
+        Reaction::All { state, .. } => edge(state),
+        Reaction::InContext(inner) => {
+            let (reaction, context) = &**inner;
+            visit_reaction(reaction, edge);
+            visit_value(context, edge);
         }
     }
 }

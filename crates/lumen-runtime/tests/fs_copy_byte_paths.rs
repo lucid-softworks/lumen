@@ -26,6 +26,9 @@ fn copy_file_preserves_buffer_path_bytes() {
         const base = {dir:?} + "/";
         const bytes = (name, byte) => Buffer.concat([Buffer.from("!" + base + name), Buffer.from([byte, 33])]).subarray(1, -1);
         fs.copyFileSync(base + "plain", bytes("dst-", 254));
+        await new Promise((resolve, reject) =>
+            fs.copyFile(bytes("dst-", 254), bytes("callback-", 253), fs.constants.COPYFILE_EXCL,
+                err => err ? reject(err) : resolve()));
         await fs.promises.copyFile(bytes("src-", 255), base + "result");
         "#
     );
@@ -33,9 +36,11 @@ fn copy_file_preserves_buffer_path_bytes() {
         .eval_module(&script, "fs_copy_byte_paths.mjs")
         .map(|_| ());
     let copied = std::fs::read(target);
+    let callback = std::fs::read(dir.join(OsStr::from_bytes(b"callback-\xfd")));
     let returned = std::fs::read(dir.join("result"));
     std::fs::remove_dir_all(&dir).unwrap();
     result.unwrap();
     assert_eq!(copied.unwrap(), b"copy");
+    assert_eq!(callback.unwrap(), b"copy");
     assert_eq!(returned.unwrap(), b"original");
 }
