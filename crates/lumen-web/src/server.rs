@@ -286,7 +286,7 @@ pub(crate) fn op_server_respond(
         ));
     };
 
-    let tracked = take_dispatched(ctx, conn_id);
+    let tracked = take_dispatched(ctx, conn_id)?;
     let reusable = tracked.as_ref().is_some_and(|t| t.pending.is_some())
         && status >= 200
         && allows_reuse(&headers, body.len());
@@ -386,7 +386,7 @@ pub(crate) fn op_server_close_connections(
         .filter_map(|(&rid, socket)| (socket.server == server).then_some(rid))
         .collect();
     for rid in resources {
-        take_dispatched(ctx, rid);
+        take_dispatched(ctx, rid)?;
         ctx.resource_table().close(rid);
     }
     Ok(Value::Undefined)
@@ -399,18 +399,21 @@ pub(crate) fn op_server_detach(
     args: &[Value],
 ) -> Result<Value, Value> {
     if let Some(Value::Num(id)) = args.first() {
-        take_dispatched(ctx, *id as u32);
+        take_dispatched(ctx, *id as u32)?;
     }
     Ok(Value::Undefined)
 }
 
 /// Stop tracking an unanswered request, which also releases its disconnect callback.
-fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Option<TrackedSocket> {
-    let tracked = ctx
+fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Result<Option<TrackedSocket>, Value> {
+    let Some(tracked) = ctx
         .host_mut::<ServerRegistry>()
         .expect("server registry")
         .dispatched
-        .remove(&conn_id)?;
+        .remove(&conn_id)
+    else {
+        return Ok(None);
+    };
     let watch = tracked
         .sockets
         .lock()
@@ -418,11 +421,20 @@ fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Option<TrackedSocket> {
         .watched
         .remove(&tracked.id);
     if let Some((_, task)) = watch {
-        ctx.host_mut::<TaskRegistry>()
-            .expect("task registry")
-            .take(task);
+        cancel_watch(ctx, task)?;
     }
-    Some(tracked)
+    Ok(Some(tracked))
+}
+
+fn cancel_watch(ctx: &mut Ctx, task: TaskId) -> Result<(), Value> {
+    if let Some(entry) = ctx
+        .host_mut::<TaskRegistry>()
+        .expect("task registry")
+        .take(task)
+    {
+        entry.scope.destroy(ctx)?;
+    }
+    Ok(())
 }
 
 /// `__http_server.watch(connId, onDisconnect)`. Calls back once if the client disconnects before
@@ -431,21 +443,29 @@ pub(crate) fn op_server_watch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Re
     let [Value::Num(conn_id), callback, ..] = args else {
         return Ok(Value::Bool(false));
     };
+    // Registration can run JS async hooks. Look up the connection afterwards, outside the lock.
+    let task = TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        None,
+        |_, _| Ok(vec![]),
+        "HTTPINCOMINGMESSAGE",
+    )?;
     let Some((server, id, sockets)) = ctx
         .host_mut::<ServerRegistry>()
         .and_then(|reg| reg.dispatched.get(&(*conn_id as u32)))
         .map(|s| (s.server, s.id, Arc::clone(&s.sockets)))
     else {
+        cancel_watch(ctx, task)?;
         return Ok(Value::Bool(false));
     };
     let mut live = sockets.lock().expect("socket registry poisoned");
     if live.disconnected(server, id) {
+        drop(live);
+        cancel_watch(ctx, task)?;
         return Ok(Value::Bool(true));
     }
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry")
-        .register(callback.clone(), None, |_, _| Ok(vec![]));
+
     live.watched.insert(id, (server, task));
     if !live.watching {
         live.watching = true;
