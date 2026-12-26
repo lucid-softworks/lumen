@@ -9734,6 +9734,24 @@ fn split_limit_and_radix() {
     assert_eq!(run("'abc'.split('',2).join('|')"), "a|b");
     assert_eq!(run("'abc'.split(/(?:)/).length"), "3");
     assert_eq!(run("'a,b,c'.split(',').length"), "3");
+    // The limit is ToUint32, also for numbers that don't fit in 64 bits.
+    for separator in ["','", "/,/"] {
+        for (limit, length) in [
+            ("Number.MAX_VALUE", "0"),
+            ("2 ** 63", "0"),
+            ("2 ** 84", "0"),
+            ("-(2 ** 64)", "0"),
+            ("2 ** 63 + 2 ** 11", "3"),
+            ("2 ** 32 + 2", "2"),
+            ("-1", "3"),
+        ] {
+            assert_eq!(
+                run(&format!("'a,b,c'.split({separator}, {limit}).length")),
+                length,
+                "{separator} {limit}"
+            );
+        }
+    }
     assert_eq!(run("(255).toString(16)"), "ff");
     assert_eq!(run("(3.5).toString(2)"), "11.1");
     assert_eq!(run("(0.5).toString(2)"), "0.1");
