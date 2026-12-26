@@ -548,10 +548,15 @@ impl Props {
         let end = start.checked_add(count)?;
         if let Some(items) = self.elems.packed_ref() {
             let items = items.get(start..end)?;
-            if items.iter().any(|p| p.is_hole() || p.accessor()) {
-                return None;
+            // Validate while copying so long packed tails are read only once.
+            let mut values = Vec::with_capacity(count);
+            for item in items {
+                if item.is_hole() || item.accessor() {
+                    return None;
+                }
+                values.push(item.value());
             }
-            return Some(items.iter().map(Property::value).collect());
+            return Some(values);
         }
         // Numeric-first arrays use a dense slot map instead of packed storage.
         let slots = self.elems.elems.get(start..end)?;

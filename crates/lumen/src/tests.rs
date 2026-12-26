@@ -11605,6 +11605,20 @@ fn array_concat_slice_holes() {
     assert_eq!(run("[1,2,3].slice(1).join(',')"), "2,3");
 }
 #[test]
+fn array_slice_late_accessor_restarts_without_duplicate_reads() {
+    assert_eq!(
+        run(r#"
+            const tokens = [{}, {}, {}, {}];
+            let calls = 0;
+            Object.defineProperty(tokens, 3, {get() { calls++; return tokens[1]; }});
+            const tail = tokens.slice(1);
+            calls === 1 && tail[0] === tokens[1] && tail[2] === tail[0]
+        "#),
+        "true"
+    );
+}
+
+#[test]
 fn array_slice_keeps_boxed_receiver_for_indexed_reads() {
     assert_eq!(
         run(r#"
