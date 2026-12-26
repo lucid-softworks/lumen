@@ -84,9 +84,11 @@ function defineEventHandler(proto, name, afterSet) {
 const kPortCreate = Symbol("MessagePort-create");
 
 class MessagePort extends EventTarget {
+  #context;
   constructor(token) {
     if (token !== kPortCreate) throw new TypeError("Illegal constructor");
     super();
+    this.#context = __webAsyncContext.capture();
     this._other = null;
     this._queue = [];
     this._started = false;
@@ -148,7 +150,9 @@ class MessagePort extends EventTarget {
   }
   _dispatch(data) {
     if (this._closed) return;
-    this.dispatchEvent(new MessageEvent("message", { data }));
+    __webAsyncContext.run(this.#context, () => {
+      this.dispatchEvent(new MessageEvent("message", { data }));
+    });
   }
 }
 defineEventHandler(MessagePort.prototype, "message", (port) => port.start());
@@ -170,11 +174,13 @@ class MessageChannel {
 const broadcastChannels = new Map();
 
 class BroadcastChannel extends EventTarget {
+  #context;
   constructor(name) {
     if (arguments.length === 0) {
       throw new TypeError("BroadcastChannel requires a name");
     }
     super();
+    this.#context = __webAsyncContext.capture();
     this.name = String(name);
     this._closed = false;
     let set = broadcastChannels.get(this.name);
@@ -203,7 +209,9 @@ class BroadcastChannel extends EventTarget {
     setTimeout(() => {
       for (const peer of peers) {
         if (peer._closed) continue;
-        peer.dispatchEvent(new MessageEvent("message", { data: structuredClone(data) }));
+        __webAsyncContext.run(peer.#context, () => {
+          peer.dispatchEvent(new MessageEvent("message", { data: structuredClone(data) }));
+        });
       }
     }, 0);
   }

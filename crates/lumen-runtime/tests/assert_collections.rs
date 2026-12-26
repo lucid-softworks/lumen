@@ -30,10 +30,18 @@ fn assert_matches_collection_objects_once_in_any_order() {
             assert.deepStrictEqual(new Set([hidden]), new Set([key()]));
             assert.notDeepStrictEqual(new Set([new Number(1)]), new Set([new Number(2)]));
             assert.notDeepStrictEqual(new Set([new ArrayBuffer(1)]), new Set([new ArrayBuffer(2)]));
+            const date = ms => Object.defineProperty(new Date(ms), "getTime", { value: () => 0 });
+            assert.notDeepStrictEqual(new Set([date(1)]), new Set([date(2)]));
             const a = new Set(), b = new Set();
             a.add({ parent: a });
             b.add({ parent: b });
             assert.deepStrictEqual(a, b);
+            const self = new Set(), first = new Set(), second = new Set();
+            self.add(self);
+            first.add(second);
+            second.add(first);
+            assert.notDeepStrictEqual(self, first);
+            assert.notDeepStrictEqual(first, self);
             "#,
             "assert_collections.mjs",
         )

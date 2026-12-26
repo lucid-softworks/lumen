@@ -22,11 +22,11 @@ fn rmdir_only_removes_directories() {
       promise: (path, options) => fs.promises.rmdir(path, options),
     };
     for (const [name, rmdir] of Object.entries(variants)) {
-      const fails = async (path, options, code) => {
+      const fails = async (path, options, code, syscall = "rmdir") => {
         const label = `${name} ${path} ${JSON.stringify(options)}`;
         let err;
         try { await rmdir(path, options); } catch (e) { err = e; }
-        if (err?.code !== code || !(err.errno < 0) || err.syscall !== "rmdir" || err.path !== path)
+        if (err?.code !== code || !(err.errno < 0) || err.syscall !== syscall || err.path !== path)
           throw Error(`${label}: wrong error ${err?.code} ${err?.errno} ${err?.syscall} ${err?.path}`);
       };
       for (const options of [{}, {recursive: true}]) {
@@ -37,6 +37,11 @@ fn rmdir_only_removes_directories() {
       }
       await fails("target", {}, "ENOTEMPTY");
       await fails("missing", {}, "ENOENT");
+      await fails("file/child", {}, "ENOTDIR");
+      if (name !== "promise") {
+        await fails("missing", {recursive: true}, "ENOENT", "lstat");
+        await fails("file/child", {recursive: true}, "ENOTDIR", "lstat");
+      }
       fs.mkdirSync("empty");
       await rmdir("empty", {});
       fs.mkdirSync("tree/child", {recursive: true});

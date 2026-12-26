@@ -266,8 +266,7 @@ fn op_read(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         })
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
-    let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_read);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_read, "PIPEWRAP")?;
     track_child_task(
         ctx,
         child_id,
@@ -333,13 +332,7 @@ fn op_write(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         })
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_write,
-    );
-    // Like a libuv write request, an in-flight write keeps the loop alive until its
-    // callback settles, independently of whether the idle stdin handle is ref'd.
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "WRITEWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let mut guard = handle.lock().expect("stdin lock");
         let result = guard
@@ -380,8 +373,7 @@ fn op_wait(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         .map(|p| p.child.clone())
         .ok_or_else(|| ctx.make_error("Error", "child: unknown process"))?;
 
-    let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_exit);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_exit, "PROCESSWRAP")?;
     track_child_task(ctx, child_id, PROCESS, id);
     completions(ctx).run_blocking(id, move || {
         // Poll try_wait(), releasing the child lock between checks, so `kill()` can acquire it (a
