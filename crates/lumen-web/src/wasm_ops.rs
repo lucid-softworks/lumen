@@ -1,8 +1,9 @@
 //! Native ops backing the `WebAssembly.*` JS API (see `js/wasm.js`). All wasm entities live in a
-//! single shared [`Store`] in OpState; the JS handles (Instance/Memory/Table/Global) carry integer
+//! single [`Store`] per realm; the JS handles (Instance/Memory/Table/Global) carry integer
 //! *store addresses*, so entities can be imported and shared across instances (cross-module
 //! linking). Imported JS functions are called back through [`CtxHost`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -13,12 +14,32 @@ use crate::wasm::exec::{Host, Imports, Store, Val};
 use crate::wasm::parse::{Module, ValType};
 
 #[derive(Default)]
-pub(crate) struct WasmStore {
+struct WasmStore {
     next_module: u32,
     modules: HashMap<u32, Rc<Module>>,
     store: Store,
-    /// Imported JS callbacks, indexed by the host id stored in `FuncEntity::Host`.
-    host_funcs: Vec<Value>,
+    next_host: usize,
+}
+
+// Native addresses are meaningful only in the realm that allocated them. Keep JS
+// imports in a separate GC-traced root so a retired worker can be collected.
+fn realm_store(ctx: &mut Ctx) -> Rc<RefCell<WasmStore>> {
+    let global = ctx.global_this();
+    ctx.realm_resource_for_host(&global).unwrap_or_else(|| {
+        let store = Rc::new(RefCell::new(WasmStore::default()));
+        ctx.set_realm_resource_for_host(&global, store.clone());
+        store
+    })
+}
+
+fn callbacks(ctx: &mut Ctx) -> Value {
+    let global = ctx.global_this();
+    const KEY: &str = "lumen.web.wasm.callbacks";
+    ctx.realm_value_for_host(&global, KEY).unwrap_or_else(|| {
+        let imports = ctx.new_object_with_proto(&Value::Null);
+        ctx.set_realm_value_for_host(&global, KEY, imports.clone());
+        imports
+    })
 }
 
 // ---- value conversion -------------------------------------------------------------------------
@@ -63,7 +84,7 @@ fn num(a: &[Value], i: usize) -> f64 {
 
 struct CtxHost<'a> {
     ctx: &'a mut Ctx,
-    host_funcs: &'a [Value],
+    host_funcs: Value,
     error: Option<Value>,
 }
 
@@ -75,10 +96,9 @@ impl Host for CtxHost<'_> {
         results: &[ValType],
     ) -> Result<Vec<Val>, String> {
         let callback = self
-            .host_funcs
-            .get(id)
-            .cloned()
-            .ok_or("wasm: bad import id")?;
+            .ctx
+            .member_get_index(&self.host_funcs, id)
+            .map_err(|_| "wasm: bad import id")?;
         let js_args: Vec<Value> = args.iter().map(|v| val_to_js(*v)).collect();
         let ret = match self.ctx.invoke(callback, Value::Undefined, &js_args) {
             Ok(v) => v,
@@ -109,30 +129,21 @@ impl Host for CtxHost<'_> {
     }
 }
 
-/// Run store function `func_addr`, moving the store (and host callbacks) out of OpState so the
-/// interpreter can borrow them mutably while `CtxHost` re-enters JS for imports; then move back.
+/// Release the realm borrow before invoking JS imports.
 fn run_func(ctx: &mut Ctx, func_addr: usize, args: Vec<Val>) -> Result<Vec<Val>, Value> {
-    let (mut store, host_funcs) = {
-        let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-        (
-            std::mem::take(&mut ws.store),
-            std::mem::take(&mut ws.host_funcs),
-        )
-    };
+    let state = realm_store(ctx);
+    let mut store = std::mem::take(&mut state.borrow_mut().store);
+    let host_funcs = callbacks(ctx);
     let (result, host_err) = {
         let mut host = CtxHost {
             ctx: &mut *ctx,
-            host_funcs: &host_funcs,
+            host_funcs,
             error: None,
         };
         let r = store.invoke(func_addr, args, &mut host, 0);
         (r, host.error)
     };
-    {
-        let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-        ws.store = store;
-        ws.host_funcs = host_funcs;
-    }
+    state.borrow_mut().store = store;
     result.map_err(|msg| {
         host_err.unwrap_or_else(|| ctx.make_error("Error", format!("RuntimeError: {msg}")))
     })
@@ -154,7 +165,8 @@ pub(crate) fn op_compile(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value,
     let bytes = arg_bytes(ctx, a)?;
     match wasm::decode(&bytes) {
         Ok(module) => {
-            let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+            let state = realm_store(ctx);
+            let mut ws = state.borrow_mut();
             let id = ws.next_module;
             ws.next_module += 1;
             ws.modules.insert(id, module);
@@ -165,8 +177,11 @@ pub(crate) fn op_compile(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value,
 }
 
 fn module_of(ctx: &mut Ctx, id: u32) -> Result<Rc<Module>, Value> {
-    ctx.host_mut::<WasmStore>()
-        .and_then(|s| s.modules.get(&id).cloned())
+    realm_store(ctx)
+        .borrow()
+        .modules
+        .get(&id)
+        .cloned()
         .ok_or_else(|| ctx.make_error("Error", "wasm: unknown module"))
 }
 
@@ -203,20 +218,23 @@ pub(crate) fn op_module_imports(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result
 pub(crate) fn op_alloc_memory(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let min = num(a, 0) as usize;
     let max = a.get(1).and_then(Value::as_num_opt).map(|n| n as u32);
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
     Ok(Value::Num(ws.store.alloc_memory(min, max) as f64))
 }
 pub(crate) fn op_alloc_table(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let min = num(a, 0) as usize;
     let max = a.get(1).and_then(Value::as_num_opt).map(|n| n as u32);
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
     Ok(Value::Num(ws.store.alloc_table(min, max) as f64))
 }
 pub(crate) fn op_alloc_global(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let ty = valtype_of(&ctx.coerce_string(a.get(2).unwrap_or(&Value::Undefined))?);
     let val = js_to_val(ctx, a.first().unwrap_or(&Value::Undefined), ty);
     let mutable = matches!(a.get(1), Some(Value::Bool(true)));
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
     Ok(Value::Num(ws.store.alloc_global(val, mutable) as f64))
 }
 
@@ -280,14 +298,17 @@ pub(crate) fn op_instantiate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Va
     }
 
     // Build Imports + register host callbacks, then link.
+    let host_funcs = callbacks(ctx);
     let inst_result = {
-        let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+        let state = realm_store(ctx);
+        let mut ws = state.borrow_mut();
         let mut imports = Imports::default();
         for p in parsed {
             match p {
                 Parsed::Func(f, ty) => {
-                    let id = ws.host_funcs.len();
-                    ws.host_funcs.push(f);
+                    let id = ws.next_host;
+                    ws.next_host += 1;
+                    ctx.member_set(&host_funcs, &id.to_string(), f)?;
                     imports.funcs.push((id, ty));
                 }
                 Parsed::Mem(addr) => imports.mem_addr = Some(addr),
@@ -302,7 +323,8 @@ pub(crate) fn op_instantiate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Va
     // Run the start function, if any.
     if let Some(start) = module.start {
         let start_addr = {
-            let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+            let state = realm_store(ctx);
+            let ws = state.borrow();
             ws.store.instances[inst_idx].func_addrs[start as usize]
         };
         run_func(ctx, start_addr, Vec::new())?;
@@ -310,7 +332,8 @@ pub(crate) fn op_instantiate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Va
 
     // Export metadata: name, kind, and store address.
     let names: Vec<(String, wasm::ExportKind, usize)> = {
-        let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+        let state = realm_store(ctx);
+        let ws = state.borrow();
         module
             .exports
             .iter()
@@ -351,7 +374,8 @@ pub(crate) fn op_call(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Va
     let args_arr = a.get(1).cloned().unwrap_or(Value::Undefined);
 
     let params = {
-        let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+        let state = realm_store(ctx);
+        let ws = state.borrow();
         match ws.store.funcs.get(func_addr) {
             Some(f) => f.ty().params.clone(),
             None => return Err(ctx.make_error("Error", "wasm: bad function address")),
@@ -374,9 +398,11 @@ pub(crate) fn op_call(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Va
 
 pub(crate) fn op_mem_bytes(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let addr = num(a, 0) as usize;
-    let bytes = ctx
-        .host_mut::<WasmStore>()
-        .and_then(|ws| ws.store.memories.get(addr))
+    let bytes = realm_store(ctx)
+        .borrow()
+        .store
+        .memories
+        .get(addr)
         .map(|m| m.bytes.clone())
         .ok_or_else(|| ctx.make_error("Error", "wasm: bad memory address"))?;
     ctx.make_uint8array(&bytes)
@@ -388,7 +414,8 @@ pub(crate) fn op_mem_write(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Valu
     let bytes = ctx
         .typed_array_bytes(a.get(2).unwrap_or(&Value::Undefined))
         .ok_or_else(|| ctx.make_error("TypeError", "memWrite expects bytes"))?;
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
     match ws.store.memories.get_mut(addr) {
         Some(m) if offset + bytes.len() <= m.bytes.len() => {
             m.bytes[offset..offset + bytes.len()].copy_from_slice(&bytes);
@@ -402,7 +429,8 @@ pub(crate) fn op_mem_write(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Valu
 pub(crate) fn op_mem_grow(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let addr = num(a, 0) as usize;
     let delta = num(a, 1) as i32;
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
     if addr >= ws.store.memories.len() {
         return Err(ctx.make_error("Error", "wasm: bad memory address"));
     }
@@ -412,7 +440,8 @@ pub(crate) fn op_mem_grow(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value
 pub(crate) fn op_table_get(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let addr = num(a, 0) as usize;
     let i = num(a, 1) as usize;
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let ws = state.borrow();
     let slot = ws
         .store
         .tables
@@ -430,7 +459,8 @@ pub(crate) fn op_table_set(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Valu
     let addr = num(a, 0) as usize;
     let i = num(a, 1) as usize;
     let faddr = a.get(2).and_then(Value::as_num_opt);
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
     match ws
         .store
         .tables
@@ -447,7 +477,8 @@ pub(crate) fn op_table_set(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Valu
 
 pub(crate) fn op_table_size(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let addr = num(a, 0) as usize;
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let ws = state.borrow();
     Ok(Value::Num(
         ws.store
             .tables
@@ -459,9 +490,11 @@ pub(crate) fn op_table_size(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Val
 
 pub(crate) fn op_global_get(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let addr = num(a, 0) as usize;
-    let v = ctx
-        .host_mut::<WasmStore>()
-        .and_then(|ws| ws.store.globals.get(addr))
+    let v = realm_store(ctx)
+        .borrow()
+        .store
+        .globals
+        .get(addr)
         .map(|g| g.val)
         .ok_or_else(|| ctx.make_error("Error", "wasm: bad global address"))?;
     Ok(val_to_js(v))
@@ -472,7 +505,8 @@ pub(crate) fn op_global_set(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Val
     let raw = a.get(1).cloned().unwrap_or(Value::Undefined);
     // Coerce to the global's existing value type.
     let ty = {
-        let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+        let state = realm_store(ctx);
+        let ws = state.borrow();
         match ws.store.globals.get(addr) {
             Some(g) => match g.val {
                 Val::I64(_) => ValType::I64,
@@ -484,7 +518,8 @@ pub(crate) fn op_global_set(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Val
         }
     };
     let val = js_to_val(ctx, &raw, ty);
-    let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
     if let Some(g) = ws.store.globals.get_mut(addr) {
         if !g.mutable {
             return Err(ctx.make_error("TypeError", "cannot set an immutable global"));

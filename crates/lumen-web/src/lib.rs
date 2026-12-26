@@ -93,6 +93,32 @@ const WASM_OPS: &[lumen_host::OpDecl] = ops![
     "globalSet" (2) => wasm_ops::op_global_set,
 ];
 
+/// Install WebAssembly in the current realm before running worker scripts.
+/// Existing WebAssembly globals are left untouched. Each realm owns its native
+/// store, and the embedder drives promise reactions with `Engine::run_microtasks`.
+/// This also works independently of [`wasm_extension`].
+pub fn install_wasm_in_realm(ctx: &mut Ctx) -> Result<(), Value> {
+    let global = ctx.global_this();
+    if ctx.has_own_value(&global, &Value::str("WebAssembly"))? {
+        return Ok(());
+    }
+    let ops = ctx.new_object();
+    for op in WASM_OPS {
+        ctx.def_method(&ops, op.name, op.len, op.f);
+    }
+    // Pass the private namespace directly to the bundled glue. No temporary
+    // global, mutable eval function or other web APIs are required.
+    let init = ctx.compile_commonjs(
+        "lumen:wasm",
+        concat!(
+            "'use strict'; const __wasm = exports;\n",
+            include_str!("js/wasm.js")
+        ),
+    )?;
+    ctx.invoke(init, Value::Undefined, &[Value::Obj(ops)])?;
+    Ok(())
+}
+
 /// Install the native WebAssembly store and its JS API without the web bootstrap.
 /// Use once per engine, instead of the full web extension which already includes it.
 /// The embedder drives promise reactions with `Engine::run_microtasks`.
@@ -104,7 +130,6 @@ const WASM_OPS: &[lumen_host::OpDecl] = ops![
 pub fn wasm_extension() -> Extension {
     Extension {
         namespaces: &[("__wasm", WASM_OPS)],
-        state_init: Some(|state| state.put(wasm_ops::WasmStore::default())),
         js_init: Some(concat!(
             "(() => { 'use strict'; const __wasm = globalThis.__wasm; delete globalThis.__wasm;\n",
             include_str!("js/wasm.js"),
@@ -197,7 +222,6 @@ pub fn extension() -> Extension {
             state.put(server::ServerRegistry::default());
             state.put(websocket::WsRegistry::default());
             state.put(sse::SseRegistry::default());
-            state.put(wasm_ops::WasmStore::default());
         }),
         js_init: Some(JS_GLUE),
         js_init_snapshot: Some(JS_GLUE_SNAPSHOT),
