@@ -37,9 +37,25 @@ fn number_format_separators_follow_the_region() {
         ];
         const failures = [];
         for (const [locale, expected] of cases) {
-            const got = new Intl.NumberFormat(locale).format(1234567.5);
+            const formatter = new Intl.NumberFormat(locale);
+            const got = formatter.format(1234567.5);
+            const parts = formatter.formatToParts(1234567.5);
+            if (parts.map(p => p.value).join('') !== expected ||
+                parts.map(p => p.type).join() !== 'integer,group,integer,group,integer,decimal,fraction')
+                failures.push(locale + ' unexpected parts ' + JSON.stringify(parts));
             if (got !== expected) failures.push(locale + ' ' + got + ' should be ' + expected);
         }
+        // A script subtag also selects the language's grouping and currency placement.
+        const locale = 'es-Latn-MX';
+        if (new Intl.NumberFormat(locale).format(1234.5) !== '1234,5')
+            failures.push('unexpected script grouping');
+        const compact = new Intl.NumberFormat(locale, {
+            style: 'currency', currency: 'EUR', notation: 'compact'
+        });
+        const parts = compact.formatToParts(1500000);
+        if (parts.at(-1).type !== 'currency' ||
+            parts.map(p => p.value).join('') !== compact.format(1500000))
+            failures.push('unexpected script currency parts');
         failures.join('\n') || 'passed'
     "#;
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {

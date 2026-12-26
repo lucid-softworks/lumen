@@ -113,10 +113,7 @@ pub(crate) fn op_sse_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Res
         id
     };
 
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_connect);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_connect, "HTTPCLIENTREQUEST")?;
     let spawn = ctx
         .op_state()
         .get::<SpawnHandle>()
@@ -274,7 +271,7 @@ fn decode_connect(
                     ])
                 }
             };
-            arm_read(ctx, id, StreamReader { stream, closed });
+            arm_read(ctx, id, StreamReader { stream, closed })?;
             Ok(vec![Value::from_string("open".into())])
         }
         Err(ConnectError::Fatal(msg)) => {
@@ -294,15 +291,12 @@ fn decode_connect(
     }
 }
 
-fn arm_read(ctx: &mut Ctx, id: u64, reader: StreamReader) {
+fn arm_read(ctx: &mut Ctx, id: u64, reader: StreamReader) -> Result<(), Value> {
     let dispatch = match sse_registry(ctx).conns.get(&id) {
         Some(e) if !e.dead => e.dispatch.clone(),
-        _ => return,
+        _ => return Ok(()),
     };
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_read);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_read, "HTTPCLIENTREQUEST")?;
     let spawn = ctx
         .op_state()
         .get::<SpawnHandle>()
@@ -325,6 +319,7 @@ fn arm_read(ctx: &mut Ctx, id: u64, reader: StreamReader) {
             reader: keep.then_some(reader),
         })
     });
+    Ok(())
 }
 
 fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
@@ -343,7 +338,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
         Ok(bytes) if !bytes.is_empty() && !closed_now => {
             let arr = ctx.make_uint8array(&bytes)?;
             if let Some(r) = reader {
-                arm_read(ctx, id, r);
+                arm_read(ctx, id, r)?;
             }
             Ok(vec![Value::from_string("chunk".into()), arr])
         }
