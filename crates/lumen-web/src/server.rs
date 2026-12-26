@@ -19,7 +19,7 @@
 //!   (formatting an HTTP-date without a date library is deferred), **no TLS/https** (same
 //!   STOP-AND-FLAG as the client: TLS can't be built on std alone).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,8 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_HEADER_BYTES: usize = 64 << 10;
 /// Request-body cap, matching the client's response cap in `http.rs`.
 const MAX_BODY: u64 = 32 << 20;
+/// How often sockets with an observed `request.signal` are checked for a client disconnect.
+const DISCONNECT_POLL: Duration = Duration::from_millis(50);
 
 /// Live servers, keyed by the id handed to JS. Lives in `OpState`; the accept decoder reads it
 /// to re-arm and the `close` op flips the `closed` flag. JS values (`dispatch`) are `!Send` and
@@ -56,6 +58,12 @@ pub(crate) struct ServerRegistry {
 struct LiveSockets {
     next: u64,
     by_server: HashMap<u64, HashMap<u64, TcpStream>>,
+    /// Connections that have already received their single FIN probe.
+    probed: HashSet<u64>,
+    /// Socket id -> (server id, abort callback, stop watching FIN) while request is unanswered.
+    watched: HashMap<u64, (u64, TaskId, bool)>,
+    /// Whether the thread that polls `watched` is running.
+    watching: bool,
 }
 
 struct TrackedSocket {
@@ -63,6 +71,7 @@ struct TrackedSocket {
     server: u64,
     id: u64,
     pending: Option<Vec<u8>>,
+    probe_allowed: bool,
 }
 
 impl TrackedSocket {
@@ -81,6 +90,7 @@ impl TrackedSocket {
             server,
             id,
             pending: None,
+            probe_allowed: false,
         })
     }
 }
@@ -100,12 +110,14 @@ impl TrackedSocket {
 impl Drop for TrackedSocket {
     fn drop(&mut self) {
         let mut set = self.sockets.lock().expect("socket registry poisoned");
+        set.watched.remove(&self.id);
         if let Some(streams) = set.by_server.get_mut(&self.server) {
             streams.remove(&self.id);
             if streams.is_empty() {
                 set.by_server.remove(&self.server);
             }
         }
+        set.probed.remove(&self.id);
     }
 }
 
@@ -279,11 +291,7 @@ pub(crate) fn op_server_respond(
         ));
     };
 
-    let tracked = ctx
-        .host_mut::<ServerRegistry>()
-        .expect("server registry")
-        .dispatched
-        .remove(&conn_id);
+    let tracked = take_dispatched(ctx, conn_id)?;
     let reusable = tracked.as_ref().is_some_and(|t| t.pending.is_some())
         && status >= 200
         && allows_reuse(&headers, body.len());
@@ -382,10 +390,8 @@ pub(crate) fn op_server_close_connections(
         .iter()
         .filter_map(|(&rid, socket)| (socket.server == server).then_some(rid))
         .collect();
-    for rid in &resources {
-        reg.dispatched.remove(rid);
-    }
     for rid in resources {
+        take_dispatched(ctx, rid)?;
         ctx.resource_table().close(rid);
     }
     Ok(Value::Undefined)
@@ -398,12 +404,204 @@ pub(crate) fn op_server_detach(
     args: &[Value],
 ) -> Result<Value, Value> {
     if let Some(Value::Num(id)) = args.first() {
-        ctx.host_mut::<ServerRegistry>()
-            .expect("server registry")
-            .dispatched
-            .remove(&(*id as u32));
+        take_dispatched(ctx, *id as u32)?;
     }
     Ok(Value::Undefined)
+}
+
+/// Stop tracking an unanswered request, which also releases its disconnect callback.
+fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Result<Option<TrackedSocket>, Value> {
+    let Some(tracked) = ctx
+        .host_mut::<ServerRegistry>()
+        .expect("server registry")
+        .dispatched
+        .remove(&conn_id)
+    else {
+        return Ok(None);
+    };
+    let watch = tracked
+        .sockets
+        .lock()
+        .expect("socket registry poisoned")
+        .watched
+        .remove(&tracked.id);
+    if let Some((_, task, _)) = watch {
+        cancel_watch(ctx, task)?;
+    }
+    Ok(Some(tracked))
+}
+
+fn cancel_watch(ctx: &mut Ctx, task: TaskId) -> Result<(), Value> {
+    if let Some(entry) = ctx
+        .host_mut::<TaskRegistry>()
+        .expect("task registry")
+        .take(task)
+    {
+        entry.scope.destroy(ctx)?;
+    }
+    Ok(())
+}
+
+/// `__http_server.watch(connId, onDisconnect)`. Calls back once if the client disconnects before
+/// the request is answered. Returns true, without a callback, if it is already gone.
+pub(crate) fn op_server_watch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Num(conn_id), callback, ..] = args else {
+        return Ok(Value::Bool(false));
+    };
+    // Registration can run JS async hooks. Look up the connection afterwards, outside the lock.
+    let task = TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        None,
+        |_, _| Ok(vec![]),
+        "HTTPINCOMINGMESSAGE",
+    )?;
+    let Some((server, id, sockets, probe_allowed)) = ctx
+        .host_mut::<ServerRegistry>()
+        .and_then(|reg| reg.dispatched.get(&(*conn_id as u32)))
+        .map(|s| (s.server, s.id, Arc::clone(&s.sockets), s.probe_allowed))
+    else {
+        cancel_watch(ctx, task)?;
+        return Ok(Value::Bool(false));
+    };
+    let mut live = sockets.lock().expect("socket registry poisoned");
+    let stop_watching_fin = !probe_allowed || live.probed.contains(&id);
+    let disconnected = live
+        .by_server
+        .get(&server)
+        .and_then(|streams| streams.get(&id))
+        .is_some_and(|stream| peer_state(stream, !stop_watching_fin).0);
+    if disconnected {
+        drop(live);
+        cancel_watch(ctx, task)?;
+        return Ok(Value::Bool(true));
+    }
+
+    // The 100 Continue probe is only valid for HTTP/1.1 and only before a final response.
+    live.watched.insert(id, (server, task, stop_watching_fin));
+    if !live.watching {
+        live.watching = true;
+        let done = ctx
+            .op_state()
+            .get::<CompletionSender>()
+            .expect("completion sender")
+            .clone();
+        let sockets = Arc::clone(&sockets);
+        std::thread::spawn(move || watch_disconnects(&sockets, &done));
+    }
+    Ok(Value::Bool(false))
+}
+
+/// One thread serves every watched socket in the realm and exits once none are left.
+fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
+    loop {
+        std::thread::sleep(DISCONNECT_POLL);
+        let mut live = sockets.lock().expect("socket registry poisoned");
+        let watched: Vec<(u64, u64, bool)> = live
+            .watched
+            .iter()
+            .map(|(&id, &(server, _, probe_done))| (id, server, probe_done))
+            .collect();
+        let mut gone = Vec::new();
+        for (id, server, probe_done) in watched {
+            let Some(stream) = live
+                .by_server
+                .get(&server)
+                .and_then(|streams| streams.get(&id))
+            else {
+                gone.push(id);
+                continue;
+            };
+            let (disconnected, write_closed) = peer_state(stream, !probe_done);
+            if disconnected {
+                gone.push(id);
+            } else if write_closed && !probe_done {
+                // FIN alone is ambiguous: shutdown(SHUT_WR) and close() look the same here.
+                // An interim response lets a fully closed peer's TCP stack send a reset, while
+                // a half-closed peer can still read it and wait for the actual response.
+                let mut stream = stream;
+                if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                    gone.push(id);
+                } else {
+                    live.probed.insert(id);
+                    if let Some((_, _, done)) = live.watched.get_mut(&id) {
+                        *done = true;
+                    }
+                }
+            }
+        }
+        for id in gone {
+            if let Some((_, task, _)) = live.watched.remove(&id) {
+                done.post(task, true, |ctx, callback| {
+                    ctx.invoke(callback, Value::Undefined, &[]).map(|_| ())
+                });
+            }
+        }
+        if live.watched.is_empty() {
+            live.watching = false;
+            return;
+        }
+    }
+}
+
+/// Return (fully disconnected, peer closed its sending side). Reads nothing, so pipelined
+/// requests stay queued and do not hide the close.
+fn peer_state(stream: &TcpStream, watch_fin: bool) -> (bool, bool) {
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+    #[cfg(windows)]
+    use std::os::windows::io::AsRawSocket;
+    #[cfg(unix)]
+    type Handle = i32;
+    #[cfg(windows)]
+    type Handle = usize;
+    #[repr(C)]
+    struct PollFd {
+        fd: Handle,
+        events: i16,
+        returned: i16,
+    }
+    #[cfg(windows)]
+    #[link(name = "ws2_32")]
+    extern "system" {
+        #[link_name = "WSAPoll"]
+        fn poll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
+    }
+    #[cfg(target_vendor = "apple")]
+    type PollCount = u32;
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    type PollCount = std::os::raw::c_ulong;
+    #[cfg(unix)]
+    extern "C" {
+        fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
+    }
+    // A peer's FIN only closes its sending side: it may still be waiting for our response.
+    // Linux reports that as POLLRDHUP. A reset or full hangup surfaces as POLLERR/POLLHUP.
+    // The watcher probes a FIN once to distinguish a clean close from a half-close.
+    // macOS adds POLLHUP to a requested POLLIN. Windows always reports POLLHUP.
+    #[cfg(target_os = "linux")]
+    let (events, closed) = (if watch_fin { 0x2000 } else { 0 }, 0x8 | 0x10);
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let (events, closed) = (if watch_fin { 0x1 } else { 0 }, 0x8 | 0x10);
+    #[cfg(windows)]
+    let (events, closed) = (0, 0x1 | 0x2);
+    #[cfg(unix)]
+    let fd = stream.as_raw_fd();
+    #[cfg(windows)]
+    let fd = stream.as_raw_socket() as Handle;
+    let mut entry = PollFd {
+        fd,
+        events,
+        returned: 0,
+    };
+    // SAFETY: The socket is live, the count matches the single entry, and a zero timeout
+    // returns at once.
+    let ready = unsafe { poll(&mut entry, 1, 0) };
+    let returned = if ready > 0 { entry.returned } else { 0 };
+    #[cfg(target_os = "linux")]
+    return (returned & closed != 0, returned & 0x2000 != 0);
+    #[cfg(not(target_os = "linux"))]
+    (returned & closed != 0, watch_fin && returned & events != 0)
 }
 
 /// `__http_server.version()` -> the runtime version string (backs `Lumen.version`).
@@ -717,6 +915,7 @@ fn read_request(
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let version = parts.next().unwrap_or("");
+    let http_11 = version.eq_ignore_ascii_case("HTTP/1.1");
     if method.is_empty() {
         return Err("malformed request line".to_string());
     }
@@ -760,6 +959,9 @@ fn read_request(
             value.trim_matches([' ', '\t']).to_string(),
         ));
     }
+    // Lumen.serve does not handle Expect: 100-continue while reading a body. Avoid emitting a
+    // second, unrelated interim response for requests that carry that expectation.
+    tracked.probe_allowed = http_11 && header(&headers, "expect").is_none();
 
     let host = match header(&headers, "host") {
         Some(host) => host,
