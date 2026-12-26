@@ -235,6 +235,25 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
                 "other"
             }
         }
+        // Arabic (ar): zero/one/two on 0/1/2; few on n % 100 in 3..=10; many on n % 100 in 11..=99;
+        // fractions and other integers are other.
+        "ar" => {
+            if has_fraction {
+                "other"
+            } else if i == 0 {
+                "zero"
+            } else if i == 1 {
+                "one"
+            } else if i == 2 {
+                "two"
+            } else {
+                match i % 100 {
+                    3..=10 => "few",
+                    11..=99 => "many",
+                    _ => "other",
+                }
+            }
+        }
         // French: one iff i = 0,1; many when e=0 and i is a non-zero whole 10^6 multiple, or e∉0..5.
         "fr" => {
             if i == 0 || i == 1 {
