@@ -372,7 +372,15 @@
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
     const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
-    let rest = String(urlStr);
+    let rest = String(urlStr).trim();
+    // Backslashes are path separators only before the query or fragment.
+    const boundary = rest.search(/[?#]/);
+    const end = boundary < 0 ? rest.length : boundary;
+    rest = rest.slice(0, end).replace(/\\/g, "/") + rest.slice(end);
+    if (!/^javascript:/i.test(rest)) {
+      // Escape only the unsafe legacy URL characters, preserving existing escapes.
+      rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
+    }
 
     const hashIdx = rest.indexOf("#");
     if (hashIdx >= 0) { url.hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
@@ -393,7 +401,7 @@
       const bracketed = host.startsWith("[");
       const endBracket = bracketed ? host.indexOf("]") : -1;
       const colon = bracketed ? endBracket + 1 : host.indexOf(":");
-      const name = colon < 0 ? host : host.slice(0, colon);
+      const name = (colon < 0 ? host : host.slice(0, colon)).toLowerCase();
       const suffix = colon < 0 ? "" : host.slice(colon);
       if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
         const error = new TypeError("Invalid port in url");
@@ -402,7 +410,8 @@
       }
       url.port = suffix.length > 1 ? suffix.slice(1) : null;
       url.hostname = bracketed ? name.slice(1, -1) : name;
-      url.host = name + (url.port === null ? "" : suffix);
+      if (!bracketed) url.hostname = punycode.toASCII(url.hostname);
+      url.host = (bracketed ? name : url.hostname) + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
@@ -410,7 +419,7 @@
     else url.pathname = rest;
     if (url.search) url.query = parseQueryString ? querystring.parse(url.search.slice(1)) : url.search.slice(1);
     else url.query = parseQueryString ? Object.create(null) : null;
-    if (url.pathname === "" && url.host) url.pathname = "/";
+    if (url.pathname === "" && url.host && slashedProtocol.test(url.protocol)) url.pathname = "/";
     url.path = url.pathname + (url.search || "");
     return url;
   }
@@ -435,7 +444,7 @@
   }
 
   function format(urlObj, options) {
-    if (typeof urlObj === "string") return urlObj;
+    if (typeof urlObj === "string") urlObj = legacyParse(urlObj);
     if (typeof urlObj !== "object" || urlObj === null) throw invalidArgType('The "urlObject" argument must be one of type object or string.');
     if (urlObj instanceof URL) return formatURL(urlObj, options);
     let protocol = String(urlObj.protocol || "");
