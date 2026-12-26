@@ -802,6 +802,51 @@ fn force_clone(_from: &Path, _to: &Path, _exclusive: bool) -> std::io::Result<()
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(target_os = "macos")]
+fn try_clone_exclusive(source: &std::fs::File, to: &Path) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fclonefileat(src: i32, dir: i32, dst: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    const AT_FDCWD: i32 = -2;
+    let dest = std::ffi::CString::new(to.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: the source fd and NUL-terminated destination remain live for the call.
+    if unsafe { fclonefileat(source.as_raw_fd(), AT_FDCWD, dest.as_ptr(), 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(18 | 45 | 102) => Ok(false), // EXDEV, ENOTSUP, EOPNOTSUPP
+        _ => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_with_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fcopyfile(src: i32, dst: i32, state: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    const COPYFILE_ALL: u32 = 0xf; // ACL, stat, extended attributes and data
+
+    // SAFETY: both descriptors are live and null requests an internal copy state.
+    if unsafe {
+        fcopyfile(
+            source.as_raw_fd(),
+            target.as_raw_fd(),
+            std::ptr::null_mut(),
+            COPYFILE_ALL,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Copy between two handles that are each opened once, as Node does. Renaming or replacing either
 /// path during the copy cannot redirect the write.
 #[cfg(unix)]
@@ -813,6 +858,12 @@ fn copy_handles(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> 
     let eisdir = || Error::from_raw_os_error(21);
     let mut source = File::open(from)?;
     let metadata = source.metadata()?;
+    // fclonefileat refuses existing destinations but can recursively clone directories.
+    // Check the same descriptor we pass to the kernel.
+    #[cfg(target_os = "macos")]
+    if exclusive && metadata.is_file() && try_clone_exclusive(&source, to)? {
+        return Ok(());
+    }
     // An exclusive copy reports an existing destination first.
     if metadata.is_dir() && !exclusive {
         return Err(eisdir());
@@ -849,6 +900,10 @@ fn copy_handles(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> 
         }
         // Pipes and devices have no size and may have no end. Node copies nothing from them.
         if metadata.is_file() {
+            #[cfg(target_os = "macos")]
+            if exclusive {
+                return copy_with_metadata(&source, &dest);
+            }
             std::io::copy(&mut source, &mut dest)?;
         }
         Ok(())
@@ -870,8 +925,8 @@ fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
 fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    // Cloning and extended attributes need the system copy. It would empty a file copied onto
-    // itself, and an exclusive copy must create the destination first, so those use the handles.
+    // Avoid emptying a file copied onto itself. Exclusive copies need control over
+    // destination creation even when cloning fails.
     if let (false, Ok(source)) = (exclusive, std::fs::metadata(from)) {
         let same =
             std::fs::metadata(to).is_ok_and(|d| (d.dev(), d.ino()) == (source.dev(), source.ino()));
