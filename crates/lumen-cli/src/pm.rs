@@ -1,5 +1,5 @@
 //! Package commands run directly on the host, without starting a JS realm.
-mod document;
+pub(crate) mod document;
 mod extras;
 mod install;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]

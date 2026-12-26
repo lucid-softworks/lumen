@@ -117,6 +117,37 @@ pub fn compile_snapshot(src: &str) -> Result<Vec<u8>, String> {
     Ok(snapshot::encode(&body))
 }
 
+/// A compiled ECMAScript Unicode pattern for host tools without a JS realm.
+pub struct TextPattern(regex::Regex);
+
+impl TextPattern {
+    pub fn new(pattern: &str) -> Result<Self, String> {
+        regex::Regex::new(pattern, "u").map(Self)
+    }
+
+    pub fn is_match(&self, input: &str) -> Result<bool, String> {
+        let subject = regex::ReText::new_rc(true, &input.into());
+        self.0
+            .exec_text_shared(&subject, 0)
+            .map(|hit| hit.is_some())
+            .map_err(|_| "regular expression search limit exceeded".to_owned())
+    }
+}
+
+/// Parse JavaScript without creating a realm or executing user code.
+pub fn check_syntax(source: &str, module: bool) -> Result<(), ParseError> {
+    let result = if module {
+        parser::parse_module(source)
+    } else {
+        parser::parse_script(source, false)
+    };
+    result.map(|_| ()).map_err(|e| ParseError {
+        message: e.message,
+        line: e.line,
+        at_eof: e.at_eof,
+    })
+}
+
 /// A parse-phase failure. test262 reports these as a `SyntaxError` thrown during parsing.
 #[derive(Debug)]
 pub struct ParseError {
