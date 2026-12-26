@@ -13536,6 +13536,21 @@ fn object_freeze_seal_integrity() {
 }
 
 #[test]
+fn array_includes_truncates_from_index() {
+    // A fraction between -1 and 0 is 0, for arrays and array-likes.
+    assert_eq!(run("[1, 2, 3].includes(1, -0.5)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(1, '-0.9')"), "true");
+    assert_eq!(
+        run("Array.prototype.includes.call({ length: 2, 0: 'a' }, 'a', -0.5)"),
+        "true"
+    );
+    // Other negative fractions still count from the end.
+    assert_eq!(run("[1, 2, 3].includes(3, -1.9)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(2, -1.9)"), "false");
+    assert_eq!(run("[1, 2, 3].includes(1, 0.9)"), "true");
+}
+
+#[test]
 fn object_define_properties_spec() {
     // create/defineProperties handle symbol-keyed descriptors and ToObject(Properties).
     assert_eq!(
