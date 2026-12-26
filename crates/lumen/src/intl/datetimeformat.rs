@@ -1477,6 +1477,34 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     };
     let mut era_emitted = false;
 
+    // A PlainTime (kind 2), or a fully-defaulted formatter over a PlainDateTime (kind 3), shows the
+    // natural h:m:s even without explicit time components (the PlainDateTime format defaults to all).
+    let dtf_defaulted = o.borrow().props.contains("__dtf_defaults");
+    let has_frac = o.borrow().props.contains("__dtf_fracsec");
+    let day_period = get("__dtf_dayperiod");
+    let time_defaulted = (kind == 2 || ((kind == 3 || kind == 6) && dtf_defaulted))
+        && get("__dtf_hour").is_none()
+        && get("__dtf_minute").is_none()
+        && get("__dtf_second").is_none()
+        && day_period.is_none()
+        && !has_frac;
+    let have_time = time_defaulted
+        || day_period.is_some()
+        || has_frac
+        || get("__dtf_hour").is_some()
+        || get("__dtf_minute").is_some()
+        || get("__dtf_second").is_some();
+    let english_date = greg_cal && cldr_loc == "en" && have_date;
+    let date_join = if english_date
+        && (matches!(date_style.as_deref(), Some("long" | "full"))
+            || get("__dtf_month").as_deref() == Some("long"))
+    {
+        " at "
+    } else {
+        ", "
+    };
+    let zone_only = !have_time && get("__dtf_tzname").is_some();
+
     // Long Gregorian dates in Chinese and Japanese use a numeric month
     // with field suffixes, not the standalone CLDR month name.
     if let Some(pp) = &style_parts {
@@ -1533,7 +1561,8 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             parts.push(("day", dd.clone()));
         }
         if let Some(yy) = &year_str {
-            lit(&mut parts, ", ");
+            let month_year = english_date && day_str.is_none() && (have_time || zone_only);
+            lit(&mut parts, if month_year { " " } else { ", " });
             match &year_cluster {
                 Some(c) => parts.extend(c.iter().cloned()),
                 None => parts.push(("year", yy.clone())),
@@ -1625,26 +1654,9 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
     }
 
-    // A PlainTime (kind 2), or a fully-defaulted formatter over a PlainDateTime (kind 3), shows the
-    // natural h:m:s even without explicit time components (the PlainDateTime format defaults to all).
-    let dtf_defaulted = o.borrow().props.contains("__dtf_defaults");
-    let has_frac = o.borrow().props.contains("__dtf_fracsec");
-    let day_period = get("__dtf_dayperiod");
-    let time_defaulted = (kind == 2 || ((kind == 3 || kind == 6) && dtf_defaulted))
-        && get("__dtf_hour").is_none()
-        && get("__dtf_minute").is_none()
-        && get("__dtf_second").is_none()
-        && day_period.is_none()
-        && !has_frac;
-    let have_time = time_defaulted
-        || day_period.is_some()
-        || has_frac
-        || get("__dtf_hour").is_some()
-        || get("__dtf_minute").is_some()
-        || get("__dtf_second").is_some();
     if have_time {
         if have_date {
-            lit(&mut parts, ", ");
+            lit(&mut parts, date_join);
         }
         let has_hour = time_defaulted || get("__dtf_hour").is_some();
         // An explicit dayPeriod field replaces the AM/PM marker with a flexible period word; a plain
@@ -1771,7 +1783,14 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         };
         let name = tz_display_name(&tz, &style, epoch_sec);
         if !parts.is_empty() {
-            lit(&mut parts, " ");
+            lit(
+                &mut parts,
+                if english_date && zone_only {
+                    date_join
+                } else {
+                    " "
+                },
+            );
         }
         parts.push(("timeZoneName", name));
     }
