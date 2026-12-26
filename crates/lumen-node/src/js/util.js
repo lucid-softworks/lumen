@@ -36,8 +36,9 @@ function formatContainer(open, items, close, options, depth) {
 }
 
 function propertyLabel(object, key, options) {
-  if (typeof key === "symbol") return `[${key.toString()}]`;
-  if (options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key)) return `[${key}]`;
+  const hidden = options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key);
+  if (typeof key === "symbol") return hidden ? `[${key.toString()}]` : key.toString();
+  if (hidden) return `[${key}]`;
   return /^[A-Za-z_$][\w$]*$/.test(key) ? key : quoteString(key);
 }
 
@@ -217,7 +218,10 @@ function formatValue(value, options, seen, depth) {
   if (seen.has(value)) return "[Circular *1]";
   const truncated = options.depth !== null && depth > options.depth;
   const nullProto = Object.getPrototypeOf(value) === null;
-  if (truncated && !nullProto) return Array.isArray(value) ? "[Array]" : "[Object]";
+  if (truncated && !nullProto) {
+    if (Array.isArray(value)) return "[Array]";
+    return `[${constructorName(value) || "Object"}]`;
+  }
   seen.add(value);
   try {
     const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);

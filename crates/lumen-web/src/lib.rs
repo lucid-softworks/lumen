@@ -134,6 +134,7 @@ pub fn extension() -> Extension {
                 "__encoding",
                 ops![
                     "encode" (1) => op_encode,
+                    "isProxy" (1) => op_is_proxy,
                     "decode" (4) => op_decode,
                     "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
                 ],
@@ -253,6 +254,12 @@ fn op_time_origin(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value,
 }
 
 // ---- encoding ----
+
+fn op_is_proxy(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(
+        ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
+    ))
+}
 
 fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
