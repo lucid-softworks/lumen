@@ -1395,11 +1395,7 @@ pub(super) fn re_sym_split(i: &mut Interp, this: Value, a: &[Value]) -> Result<V
         v => {
             // ToUint32: modular, so a negative limit is a huge one.
             let n = ab(i.to_number(&v))?;
-            if n.is_nan() || n.is_infinite() || n == 0.0 {
-                0
-            } else {
-                (n.trunc() as i64).rem_euclid(1i64 << 32) as usize
-            }
+            to_uint32(n) as usize
         }
     };
     let mut out: Vec<Value> = Vec::new();

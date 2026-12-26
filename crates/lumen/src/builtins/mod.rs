@@ -9360,7 +9360,7 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
         Value::Undefined => u32::MAX as usize,
         v => {
             let n = ab(i.to_number(&v))?;
-            (if n.is_finite() { n as i64 as u32 } else { 0 }) as usize
+            to_uint32(n) as usize
         }
     };
     let is_live_regexp =
