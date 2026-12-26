@@ -56,6 +56,9 @@
           return run({
             deps: deps.map(dep => dep.ns),
             bind,
+            alias(key, original) {
+              bind(key, binding(ns, original));
+            },
             get(obj, name) {
               if (!(name in obj)) throw new SyntaxError("Missing export " + name + " imported by " + filename);
               return obj[name];

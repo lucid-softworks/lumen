@@ -1235,6 +1235,13 @@ fn bundle_omits_conflicting_stars_and_preserves_explicit_and_shared_bindings() {
             "diamond.mjs",
             "export * from './left.mjs'; export * from './right.mjs';",
         ),
+        ("aliases.mjs", "const x = 1; export {x as y, x as z};"),
+        ("via-y.mjs", "export {y as x} from './aliases.mjs';"),
+        ("via-z.mjs", "export {z as x} from './aliases.mjs';"),
+        (
+            "aliased-diamond.mjs",
+            "export * from './via-y.mjs'; export * from './via-z.mjs';",
+        ),
         (
             "named.mjs",
             "import {x} from './barrel.mjs'; console.log(x);",
@@ -1246,7 +1253,8 @@ fn bundle_omits_conflicting_stars_and_preserves_explicit_and_shared_bindings() {
             import * as reverse from "./reverse.mjs";
             import {x} from "./explicit.mjs";
             import {x as shared} from "./diamond.mjs";
-            console.log(Object.hasOwn(ns, "x"), Object.hasOwn(reverse, "x"), ns.onlyA, x, shared);
+            import {x as aliased} from "./aliased-diamond.mjs";
+            console.log(Object.hasOwn(ns, "x"), Object.hasOwn(reverse, "x"), ns.onlyA, x, shared, aliased);
             try { await import("./named.mjs"); } catch (e) { console.log(e.name); }
         "#,
         ),
@@ -1262,7 +1270,7 @@ fn bundle_omits_conflicting_stars_and_preserves_explicit_and_shared_bindings() {
         String::from_utf8_lossy(&run.stdout)
             .replace("\r\n", "\n")
             .trim(),
-        "false false 42 1 1\nSyntaxError"
+        "false false 42 1 1 1\nSyntaxError"
     );
     let named = dir.cli(&["named.js"]);
     assert!(!named.status.success(), "{named:?}");

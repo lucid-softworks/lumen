@@ -3,6 +3,7 @@
 use super::{decl_bound_names, parse_module_items, ImportSpec, Stmt, Tok};
 use crate::modules::{body_has_tla, js_string_literal as quote};
 use crate::Engine;
+use std::collections::HashMap;
 use std::fmt::Write;
 
 impl Engine {
@@ -73,6 +74,7 @@ impl Engine {
         let mut lazy = Vec::new();
         let mut imports = String::new();
         let mut exports = String::new();
+        let mut local_exports = HashMap::<String, String>::new();
         let mut stars = Vec::new();
         let mut code = String::with_capacity(src.len());
         let mut cursor = 0;
@@ -82,7 +84,14 @@ impl Engine {
             let end = item.last().unwrap().end as usize;
 
             let mut export = |name: &str, value: &str| {
-                writeln!(exports, "{h}.bind({},()=>{value});", quote(name)).unwrap();
+                // Star resolution compares getters. Reuse the first getter for
+                // every export of this local, even across separate declarations.
+                if let Some(first) = local_exports.get(value) {
+                    writeln!(exports, "{h}.alias({},{});", quote(name), quote(first)).unwrap();
+                } else {
+                    local_exports.insert(value.to_owned(), name.to_owned());
+                    writeln!(exports, "{h}.bind({},()=>{value});", quote(name)).unwrap();
+                }
             };
             code.push_str(&src[cursor..start]);
             cursor = end;
