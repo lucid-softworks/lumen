@@ -57,7 +57,7 @@ fn node_http_and_servers_keep_values_on_one_line() {
           const text = await exchange(port, "X: y");
           if (client !== "ERR_INVALID_CHAR" ||
               seen !== "y,ERR_INVALID_CHAR,ERR_INVALID_HTTP_TOKEN,ERR_INVALID_CHAR,ERR_INVALID_CHAR" ||
-              /injected/i.test(text) || !text.includes("\r\nok: 1, 2\r\n")) {
+              /injected/i.test(text) || !text.includes("\r\nok: 1\r\nok: 2\r\n")) {
             throw Error(`${client} ${seen} ${JSON.stringify(text)}`);
           }
           // One CR before the line feed ends the line. Any other is part of the header.
