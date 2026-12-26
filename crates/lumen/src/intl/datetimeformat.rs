@@ -1826,10 +1826,19 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         || get("__dtf_hour").is_some()
         || get("__dtf_minute").is_some()
         || get("__dtf_second").is_some();
+    let english_date = greg_cal && cldr_loc == "en" && have_date;
+    let date_join = if english_date
+        && (matches!(date_style.as_deref(), Some("long" | "full"))
+            || get("__dtf_month").as_deref() == Some("long"))
+    {
+        " at "
+    } else {
+        ", "
+    };
     let mut style_uses12 = false;
     if have_time {
         if have_date || (locale_time.is_some() && !parts.is_empty()) {
-            let join = locale_time.map_or(", ", |time| {
+            let join = locale_time.map_or(date_join, |time| {
                 style_slot.map_or(if cldr_loc == "am" { " " } else { ", " }, |slot| {
                     time.join[slot]
                 })
@@ -2022,7 +2031,9 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             || tz_display_name(&tz, &style, epoch_sec, &locale_tag),
             str::to_owned,
         );
-        if !parts.is_empty() {
+        if english_date && !have_time {
+            lit(&mut parts, date_join);
+        } else if !parts.is_empty() {
             if style_uses12
                 && locale_time.is_some_and(|time| time.parenthesized_period(&dcal))
                 && parts

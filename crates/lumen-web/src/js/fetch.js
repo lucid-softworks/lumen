@@ -88,7 +88,7 @@ function headerWirePairs(fields) {
 class Headers {
   constructor(init) {
     uncloneableObjects.add(this);
-    this._map = new Map(); // lower-name -> { original name, combined value }
+    Object.defineProperty(this, "_map", { value: new Map(), writable: true, configurable: true });
     headerFields.set(this, this._map);
     if (init === undefined) return;
     for (const entry of headerEntries(init)) {
@@ -133,6 +133,10 @@ class Headers {
   values() { return headerIterator(this._map, "values"); }
   [Symbol.iterator]() {
     return this.entries();
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options, inspect) {
+    const fields = Object.fromEntries(headerWirePairs(this._map));
+    return "Headers " + inspect(fields, { ...options, depth });
   }
   _pairs() {
     return [...this].map(([k, v]) => [k, v]);

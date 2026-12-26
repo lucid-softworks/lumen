@@ -1324,6 +1324,20 @@ fn assemble_with_unit_pattern(
             } else {
                 "other"
             }
+        } else if matches!(lang, "da" | "tr") && exponent.is_none() {
+            // A scaled compact value represents at least a thousand units.
+            if !finite || compact.is_some_and(|(_, scale)| scale != 0) {
+                "other"
+            } else {
+                crate::intl::data::plural_cardinal(
+                    lang,
+                    int_part.parse().unwrap_or(u64::MAX),
+                    frac_part
+                        .as_deref()
+                        .is_some_and(|f| f.bytes().any(|b| b != b'0')),
+                    0,
+                )
+            }
         } else {
             crate::intl::data::plural_cardinal(
                 o_lang(o),
@@ -1831,6 +1845,8 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
 fn o_lang(o: &Gc) -> &'static str {
     let loc = get_str(o, "__nf_locale");
     match loc.split('-').next().unwrap_or("en") {
+        "da" => "da",
+        "tr" => "tr",
         "de" => "de",
         "fr" => "fr",
         "es" => "es",

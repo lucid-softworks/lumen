@@ -38,10 +38,9 @@ pub fn formatting_language(lang: &str) -> bool {
     matches!(lang, "ku" | "ckb") || supported_language(lang)
 }
 
-/// NumberFormat also formats Swahili, whose number symbols match the English defaults and whose
-/// compact patterns come from CLDR.
+/// NumberFormat supports additional languages for localized digits, percent signs and unit patterns.
 pub fn number_format_language(lang: &str) -> bool {
-    matches!(lang, "sw" | "bn" | "fa" | "tr" | "eu") || formatting_language(lang)
+    matches!(lang, "bn" | "da" | "eu" | "fa" | "sw" | "tr") || formatting_language(lang)
 }
 
 pub fn collation_language(lang: &str) -> bool {
