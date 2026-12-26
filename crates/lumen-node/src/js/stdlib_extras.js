@@ -337,14 +337,7 @@
     throw new Error(`node:v8 ${what} is not supported in lumen`);
   };
 
-  // Until the engine exposes lifecycle events, registration must fail explicitly.
-  const promiseHooks = {
-    createHook: notSupported("promiseHooks.createHook"),
-    onInit: notSupported("promiseHooks.onInit"),
-    onBefore: notSupported("promiseHooks.onBefore"),
-    onAfter: notSupported("promiseHooks.onAfter"),
-    onSettled: notSupported("promiseHooks.onSettled"),
-  };
+  const promiseHooks = __asyncContext.promiseHooks;
 
   // startupSnapshot: we never build a V8 startup snapshot, so callbacks are inert and
   // isBuildingSnapshot is always false — the honest state for a non-snapshotting process.
@@ -476,7 +469,7 @@ __builtins.set("sys", __builtins.get("util"));
   const { EventEmitter } = __builtins.get("events");
   const { StringDecoder } = __builtins.get("string_decoder");
   const kKeypressWired = Symbol("readline.keypressWired");
-  const kLineEnding = /[\r\n\u2028\u2029]/;
+  const kLineEnding = /\r\n|[\r\n\u2028\u2029]/;
 
   class Interface extends EventEmitter {
     constructor(options) {
@@ -486,45 +479,42 @@ __builtins.set("sys", __builtins.get("util"));
       this.output = opts.output;
       this._buf = "";
       this._decoder = new StringDecoder("utf8");
+      this._lastWasCR = false;
       this._closed = false;
+      this._ended = false;
       if (this.input && typeof this.input.on === "function") {
         this.input.on("data", (chunk) => this._onData(chunk));
-        this.input.on("end", () => this._onEnd());
+        this.input.on("end", () => {
+          // The last line may have no newline after it.
+          const line = this._buf;
+          this._buf = "";
+          this._ended = true;
+          if (line && !this._closed) this.emit("line", line);
+          this.close();
+        });
       }
     }
 
     _onData(chunk) {
-      this._buf += this._decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      while (true) {
-        const match = kLineEnding.exec(this._buf);
-        if (!match) break;
-        const idx = match.index;
-        const ending = this._buf[idx];
-        // A CR at a chunk boundary may be the first half of CRLF. Keep it until the next
-        // chunk (or end) so CRLF produces one line event, not two.
-        if (ending === "\r" && idx + 1 === this._buf.length) break;
-        const width = ending === "\r" && this._buf[idx + 1] === "\n" ? 2 : 1;
-        const line = this._buf.slice(0, idx);
-        this._buf = this._buf.slice(idx + width);
+      // A chunk can end inside a multi-byte character.
+      let text = typeof chunk === "string" ? chunk : this._decoder.write(chunk);
+      if (!text) return;
+      // Emit a CR immediately, then skip the LF if CRLF spans chunks.
+      if (this._lastWasCR && text.startsWith("\n")) text = text.slice(1);
+      this._lastWasCR = text.endsWith("\r");
+      this._buf += text;
+      let match;
+      while ((match = kLineEnding.exec(this._buf))) {
+        const line = this._buf.slice(0, match.index);
+        this._buf = this._buf.slice(match.index + match[0].length);
         this.emit("line", line);
       }
-    }
-
-    _onEnd() {
-      this._buf += this._decoder.end();
-      // A terminal CR is a complete line ending; a non-terminated final line is handled
-      // separately from this delimiter fix.
-      if (this._buf.endsWith("\r")) {
-        const line = this._buf.slice(0, -1);
-        this._buf = "";
-        this.emit("line", line);
-      }
-      this.close();
     }
 
     question(query, callback) {
       if (this.output && typeof this.output.write === "function") this.output.write(query);
-      this.once("line", callback);
+      // Like Node, a last line without a newline is only a "line" event, not an answer.
+      this.once("line", (line) => { if (!this._ended) callback(line); });
     }
 
     close() {
@@ -564,7 +554,11 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const createInterface = (options) => new Interface(options);
-  const questionPromise = (rl) => (query) => new Promise((resolve) => rl.question(query, resolve));
+  class PromiseInterface extends Interface {
+    question(query) {
+      return new Promise((resolve) => super.question(query, resolve));
+    }
+  }
 
   // emitKeypressEvents(stream) — turn a stream's incoming data into 'keypress' events. lumen has no
   // TTY key decoding, so this emits one keypress per character with a best-effort key descriptor,
@@ -614,12 +608,8 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const promisesModule = {
-    createInterface: (options) => {
-      const rl = new Interface(options);
-      rl.question = questionPromise(rl);
-      return rl;
-    },
-    Interface,
+    createInterface: (options) => new PromiseInterface(options),
+    Interface: PromiseInterface,
     Readline,
   };
 
@@ -677,7 +667,6 @@ __builtins.set("sys", __builtins.get("util"));
   // Plain data slots (all settable, matching Node).
   proc.exitCode = undefined;
   proc.debugPort = 9229;
-  proc.domain = null;
   proc.moduleLoadList = [];
   proc.config = { target_defaults: {}, variables: {} };
   proc.sourceMapsEnabled = false;
