@@ -787,6 +787,64 @@ fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> 
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(target_os = "macos")]
+fn copy_exclusive_macos(from: &str, to: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    extern "C" {
+        fn fclonefileat(src: i32, dir: i32, dst: *const std::ffi::c_char, flags: u32) -> i32;
+        fn fcopyfile(src: i32, dst: i32, state: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    const AT_FDCWD: i32 = -2;
+    const COPYFILE_ALL: u32 = 0xf; // ACL, stat, extended attributes and data
+    let dest = CString::new(to).map_err(|_| ErrorKind::InvalidInput)?;
+    // Avoid blocking on a FIFO before checking the opened descriptor.
+    const O_NONBLOCK: i32 = 4;
+    let source = File::options()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(from)?;
+    // Check the opened descriptor, since clonefile can recursively clone a directory.
+    let meta = source.metadata()?;
+    if meta.is_dir() {
+        return Err(Error::from_raw_os_error(21));
+    }
+    if !meta.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: the source fd and NUL-terminated destination remain live for the call.
+    if unsafe { fclonefileat(source.as_raw_fd(), AT_FDCWD, dest.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    let error = Error::last_os_error();
+    if !matches!(error.raw_os_error(), Some(18 | 45 | 102)) {
+        // EXDEV, ENOTSUP, EOPNOTSUPP
+        return Err(error);
+    }
+    let target = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(to)?;
+    // SAFETY: both descriptors are live and null requests an internal copy state.
+    if unsafe {
+        fcopyfile(
+            source.as_raw_fd(),
+            target.as_raw_fd(),
+            std::ptr::null_mut(),
+            COPYFILE_ALL,
+        )
+    } != 0
+    {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let from = arg_path(ctx, args)?;
@@ -796,6 +854,12 @@ fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
     if mode & 4 != 0 {
         return force_clone(&from, &to, mode & 1 != 0)
+            .map(|()| Value::Undefined)
+            .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
+    }
+    #[cfg(target_os = "macos")]
+    if mode & 1 != 0 {
+        return copy_exclusive_macos(&from, &to)
             .map(|()| Value::Undefined)
             .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
     }
