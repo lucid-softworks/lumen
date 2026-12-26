@@ -40,6 +40,7 @@ mod shadowrealm;
 mod string_code_point;
 mod string_substring;
 pub(crate) use string_code_point::nf_code_point_at;
+pub(crate) use string_substring::{ascii_substring, nf_string_substring};
 mod typedarray;
 mod weakrefs;
 

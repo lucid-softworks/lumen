@@ -2,6 +2,7 @@
 use super::{ab, arg, this_string};
 use crate::{
     interpreter::Interp,
+    lstr::LStr,
     value::{Gc, Value},
 };
 
@@ -9,34 +10,52 @@ pub(super) fn install(i: &mut Interp, prototype: &Gc) {
     // Select once per realm: no getenv or cache lookup in the substring hot path.
     let function: crate::value::NativeFn = if std::env::var_os("LUMEN_NO_ASCII_SUBSTRING").is_none()
     {
-        substring::<true>
+        nf_string_substring
     } else {
         substring::<false>
     };
     i.def_method(prototype, "substring", 2, function);
 }
 
+pub(crate) fn nf_string_substring(
+    i: &mut Interp,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    substring::<true>(i, this, args)
+}
+
+/// Slice an ASCII string by Number bounds. None means the whole string.
+/// Saturating casts truncate fractions and map NaN and negatives to zero.
+pub(crate) fn ascii_substring(s: &LStr, start: f64, end: f64) -> Option<LStr> {
+    debug_assert!(s.ascii_hint());
+    #[cfg(test)]
+    ASCII_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let a = (start as usize).min(s.len());
+    let b = (end as usize).min(s.len());
+    let (lo, hi) = (a.min(b), a.max(b));
+    if lo == 0 && hi == s.len() {
+        return None;
+    }
+    if hi - lo == 1 {
+        return Some(crate::jstr::unit_lstr(s.as_bytes()[lo] as u16));
+    }
+    Some(s[lo..hi].into())
+}
+
+#[inline]
 fn substring<const ASCII: bool>(
     i: &mut Interp,
     this: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
     // Numeric bounds on a primitive ASCII string cannot invoke user code.
-    // Saturating casts truncate fractions and map NaN and negatives to zero.
     if let (Value::Str(s), [Value::Num(start), Value::Num(end), ..]) = (&this, args) {
         if ASCII && s.ascii_hint() {
-            #[cfg(test)]
-            ASCII_CALLS.with(|calls| calls.set(calls.get() + 1));
-            let a = (*start as usize).min(s.len());
-            let b = (*end as usize).min(s.len());
-            let (lo, hi) = (a.min(b), a.max(b));
-            if lo == 0 && hi == s.len() {
-                return Ok(this);
-            }
-            if hi - lo == 1 {
-                return Ok(Value::Str(crate::jstr::unit_lstr(s.as_bytes()[lo] as u16)));
-            }
-            return Ok(Value::str(&s[lo..hi]));
+            return Ok(match ascii_substring(s, *start, *end) {
+                Some(part) => Value::Str(part),
+                None => this,
+            });
         }
     }
     let s = this_string(i, &this)?;

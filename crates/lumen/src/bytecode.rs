@@ -406,6 +406,7 @@ pub const INTRINSIC_CHAR_AT: u8 = 12;
 pub const INTRINSIC_FROM_CHAR_CODE: u8 = 19;
 pub const INTRINSIC_STRING_CONCAT: u8 = 20;
 pub const INTRINSIC_MATH_RANDOM: u8 = 21;
+pub const INTRINSIC_STRING_SUBSTRING: u8 = 22;
 
 // IDs 13..=17 are collection operations. The JIT also reserves 18
 // for virtual arguments and 32 and above for scalar built-ins.
@@ -432,6 +433,9 @@ fn native_intrinsic(native: usize) -> u8 {
         p if p == crate::builtins::nf_math_random as *const () as usize => INTRINSIC_MATH_RANDOM,
         p if p == crate::builtins::nf_string_concat as *const () as usize => {
             INTRINSIC_STRING_CONCAT
+        }
+        p if p == crate::builtins::nf_string_substring as *const () as usize => {
+            INTRINSIC_STRING_SUBSTRING
         }
         p if p == crate::builtins::nf_array_push as *const () as usize => INTRINSIC_ARRAY_PUSH,
         p if p == crate::builtins::nf_array_pop as *const () as usize => INTRINSIC_ARRAY_POP,
@@ -8194,6 +8198,29 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             };
         }
     }
+    if intrinsic == INTRINSIC_STRING_SUBSTRING {
+        // The call probe established builtin identity, a string receiver and
+        // Number bounds. An ASCII slice cannot run JS or throw.
+        let tick = i.gc_tick.wrapping_add(1);
+        if let (Value::Str(s), Value::Num(start), Value::Num(end)) =
+            (&*base, &*base.add(2), &*base.add(3))
+        {
+            if tick & crate::interpreter::GC_CALL_POLL_MASK != 0
+                && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+                && s.ascii_hint()
+            {
+                if let Some(part) = crate::builtins::ascii_substring(s, *start, *end) {
+                    *base = Value::Str(part);
+                }
+                i.gc_tick = tick;
+                std::ptr::drop_in_place(base.add(1));
+                return crate::jit::SpFlag {
+                    sp: base.add(1),
+                    flag: 0,
+                };
+            }
+        }
+    }
     let mut this_moved = false;
     let mut push_arg_moved = false;
     let mut call_args_moved = 0usize;
@@ -8219,6 +8246,12 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                     )
                     .map_err(Abrupt::Throw)
                 }
+                INTRINSIC_STRING_SUBSTRING => crate::builtins::nf_string_substring(
+                    i,
+                    base.replace(Value::Undefined),
+                    std::slice::from_raw_parts(base.add(2), 2),
+                )
+                .map_err(Abrupt::Throw),
                 INTRINSIC_CHAR_AT => {
                     let Value::Str(s) = &*base else {
                         unreachable!("charAt intrinsic receiver guard")
