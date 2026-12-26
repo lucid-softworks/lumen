@@ -26,6 +26,12 @@ fn collator_tailors_letters_and_digraphs() {
         if (new Intl.Collator("en",{sensitivity:"case"}).compare("Ł","l·") !== 1 ||
             new Intl.Collator("en").compare("ŀ","l·") !== 0) throw Error("middle dot");
         for (const l of ["da","nb","nn","no","fo","kl"]) check(l,"å ø æ z","z æ ø å");
+        // Keep Extended-B letters distinct from tailored letters and digraphs.
+        check("cy","ǥ ng g h","g ng ǥ h");
+        for (const l of ["da","is"]) check(l,"æ ŉ ƿ z","z ƿ ŉ æ");
+        check("fi","å ŉ ƿ z","z ƿ ŉ å");
+        check("se","ø ŉ ƿ z","z ƿ ŉ ø");
+        check("smn","ŉ ƿ þ ö æ z","z æ ö þ ƿ ŉ");
         check("haw","b u a e i o","a e i o u b");
         check("tk","k ž j","j ž k");
         check("ee","i x h","h x i");

@@ -205,6 +205,7 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
     };
     let sa = ab(i.to_string(a))?.to_string();
     let sb = ab(i.to_string(b))?.to_string();
+    let order = LetterOrder::from_name(&get("__co_letter_order"));
     let locale = get("__co_locale");
     let lang = locale.split('-').next().unwrap_or("");
     let sort = get("__co_usage") == "sort";
@@ -212,17 +213,16 @@ fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, 
         kurdish: lang == "ku" && sort,
         alphabet: if sort { lang } else { "" },
         backwards: lang == "fr" && locale.split('-').any(|p| p == "CA"),
-        order: LetterOrder::from_name(&get("__co_letter_order")),
+        order,
+        // Search imports Swedish standard; emoji and European ordering use their own tailoring.
+        expand_thorn: order == LetterOrder::Sv
+            && (!sort || !matches!(get("__co_collation").as_str(), "emoji" | "eor")),
         sensitivity: get("__co_sensitivity"),
         numeric: getb("__co_numeric"),
         ignore_punct: getb("__co_ignorepunct"),
         upper_first: get("__co_casefirst") == "upper",
         // German ä/ö/ü expand to ae/oe/ue under the phonebook collation and in search usage.
-        expand_umlaut: {
-            let lang = get("__co_locale");
-            let lang = lang.split('-').next().unwrap_or("");
-            lang == "de" && (get("__co_collation") == "phonebk" || get("__co_usage") == "search")
-        },
+        expand_umlaut: lang == "de" && (get("__co_collation") == "phonebk" || !sort),
     };
     let ord = match collate(&sa, &sb, &opts) {
         std::cmp::Ordering::Less => -1.0,
@@ -242,6 +242,7 @@ struct CollateOpts<'a> {
     ignore_punct: bool,
     upper_first: bool,
     expand_umlaut: bool,
+    expand_thorn: bool,
 }
 
 /// Where a language sorts the Latin letters that have no canonical decomposition (ß, ł, æ, ...).
@@ -312,6 +313,8 @@ enum Class {
     LongS,
     /// ĳ differs from ij at the variant level only.
     Ligature,
+    /// Distinct after its base at tertiary strength, within the same case (Swedish thorn).
+    TailoredVariant,
 }
 
 /// One collation element: a primary (a lowercased letter and a slot that orders it after that
@@ -350,15 +353,20 @@ impl El {
 
     fn secondary(&self) -> (Class, &[u32]) {
         let class = match self.class {
-            Class::Ligature => Class::Plain,
+            Class::Ligature | Class::TailoredVariant => Class::Plain,
             class => class,
         };
         (class, &self.marks)
     }
 
-    fn tertiary(&self, upper_first: bool, variant: bool) -> (Class, bool) {
-        let class = if variant { self.class } else { Class::Plain };
-        (class, self.upper != upper_first)
+    fn tertiary(&self, upper_first: bool, variant: bool) -> (Class, bool, bool) {
+        let tailored = self.class == Class::TailoredVariant;
+        let class = if variant && !tailored {
+            self.class
+        } else {
+            Class::Plain
+        };
+        (class, self.upper != upper_first, variant && tailored)
     }
 }
 
@@ -420,12 +428,16 @@ fn special_letter(c: char) -> Option<Place> {
         'ħ' => accented('h', 0, STROKE),
         'ł' => accented('l', 0, STROKE),
         'ŀ' => accented('l', 0, MIDDLE_DOT),
+        'ƒ' => after('f', 1),
+        'ǥ' => after('g', 1),
         'ı' => after('i', 1),
         'ŋ' => after('n', 2),
         'ĸ' => after('q', 1),
         'ŧ' => after('t', 1),
+        'ȝ' => after('y', 1),
         'þ' => after('z', 1),
-        'ŉ' => after('z', 2),
+        'ƿ' => after('z', 2),
+        'ŉ' => after('z', 3),
         _ => return None,
     })
 }
@@ -436,11 +448,14 @@ fn tailored_letter(order: LetterOrder, c: char) -> Option<Place> {
         (LetterOrder::Sv, 'æ') => accented('z', 4, AE_SV),
         (LetterOrder::Sv, 'ø') => accented('z', 5, STROKE),
         (LetterOrder::Sv, 'œ') => accented('z', 5, OE_SV),
-        (LetterOrder::Sv, 'þ') => after('t', 1),
         (LetterOrder::Sv, 'ŧ') => after('t', 2),
         (LetterOrder::Pl, 'ł') => after('l', 1),
         (LetterOrder::Pl, 'þ') => after('z', 3),
-        (LetterOrder::Pl, 'ŉ') => after('z', 4),
+        (LetterOrder::Pl, 'ƿ') => after('z', 4),
+        (LetterOrder::Pl, 'ŉ') => after('z', 5),
+        // Swedish moves thorn away from z and reserves the third slot for å.
+        (LetterOrder::Sv, 'ƿ') => after('z', 1),
+        (LetterOrder::Sv, 'ŉ') => after('z', 2),
         (LetterOrder::CaSearch, 'ŀ') => after('l', 1),
         (LetterOrder::DStroke, 'đ') => after('d', 1),
         _ => return None,
@@ -474,18 +489,19 @@ fn alphabet_place(lang: &str, base: char, upper: bool, next: Option<u32>) -> Opt
     let nordic = matches!(lang, "da" | "nb" | "nn" | "no" | "fo" | "kl");
     let turkic = matches!(lang, "tr" | "az");
     let place = match (lang, base, next) {
-        (_, 'a', Some('a')) if nordic => accented('z', 5, PSEUDO),
-        (_, 'a', Some('\u{30a}')) if nordic || lang == "is" => after('z', 5),
-        (_, 'a', Some('\u{308}')) if nordic || lang == "is" => accented('z', 3, PSEUDO),
-        (_, 'o', Some('\u{308}')) if nordic => accented('z', 4, PSEUDO),
-        ("is", 'o', Some('\u{308}')) => after('z', 4),
-        ("fi", 'a', Some('\u{30a}')) => after('z', 3),
-        ("fi", 'a', Some('\u{308}')) => after('z', 4),
-        ("fi", 'o', Some('\u{308}')) => after('z', 5),
-        ("se" | "smn", 'a', Some('\u{30a}')) => after('z', 5),
-        ("se" | "smn", 'a', Some('\u{308}')) => after('z', 6),
-        ("se" | "smn", 'o', Some('\u{308}')) => after('z', 7),
-        ("se", 'o', Some('\u{303}')) => after('z', 8),
+        // Root reserves the first three slots after z for þ, ƿ and ŉ.
+        (_, 'a', Some('a')) if nordic => accented('z', 6, PSEUDO),
+        (_, 'a', Some('\u{30a}')) if nordic || lang == "is" => after('z', 6),
+        (_, 'a', Some('\u{308}')) if nordic || lang == "is" => accented('z', 4, PSEUDO),
+        (_, 'o', Some('\u{308}')) if nordic => accented('z', 5, PSEUDO),
+        ("is", 'o', Some('\u{308}')) => after('z', 5),
+        ("fi", 'a', Some('\u{30a}')) => after('z', 4),
+        ("fi", 'a', Some('\u{308}')) => after('z', 5),
+        ("fi", 'o', Some('\u{308}')) => after('z', 6),
+        ("se" | "smn", 'a', Some('\u{30a}')) => after('z', 6),
+        ("se" | "smn", 'a', Some('\u{308}')) => after('z', 7),
+        ("se" | "smn", 'o', Some('\u{308}')) => after('z', 8),
+        ("se", 'o', Some('\u{303}')) => after('z', 9),
         ("et", 's', Some('\u{30c}')) => after('s', 1),
         ("et", 'z', Some('\u{30c}')) => after('s', 3),
         ("et", 'o', Some('\u{303}')) => after('w', 1),
@@ -498,15 +514,18 @@ fn alphabet_place(lang: &str, base: char, upper: bool, next: Option<u32>) -> Opt
         (_, 'i', Some('\u{307}')) if turkic && upper => after('i', 0),
         _ => {
             let single = match (lang, base) {
-                (_, 'æ') if nordic || lang == "is" => after('z', 3),
-                (_, 'ø') if nordic => after('z', 4),
-                ("is", 'ø') => accented('z', 4, STROKE),
+                (_, 'æ') if nordic || lang == "is" => after('z', 4),
+                (_, 'ø') if nordic => after('z', 5),
+                ("is", 'ø') => accented('z', 5, STROKE),
                 ("is", 'ð') => after('d', 1),
-                ("fi", 'æ') => accented('z', 4, AE_SV),
-                ("fi", 'ø') => accented('z', 5, STROKE),
-                ("se", 'ø') | ("smn", 'æ') => after('z', 3),
-                ("se", 'æ') | ("smn", 'ø') => after('z', 4),
-                ("smn", 'þ') => after('z', 8),
+                ("fi", 'æ') => accented('z', 5, AE_SV),
+                ("fi", 'ø') => accented('z', 6, STROKE),
+                ("se", 'ø') | ("smn", 'æ') => after('z', 4),
+                ("se", 'æ') | ("smn", 'ø') => after('z', 5),
+                ("smn", 'þ') => after('z', 9),
+                ("smn", 'ƿ') => after('z', 10),
+                ("smn", 'ŉ') => after('z', 11),
+                ("cy", 'ǥ') => after('g', 2),
                 ("se", 'þ') => after('t', 2),
                 ("et", 'z') => after('s', 2),
                 ("lt" | "lv" | "fy", 'y') => accented('i', 0, PSEUDO),
@@ -582,6 +601,16 @@ fn elements(s: &str, opts: &CollateOpts<'_>) -> Vec<El> {
                     k += 1;
                 }
                 els.push(El::placed(place, upper));
+                continue;
+            }
+            // CLDR Swedish standard: &t<<<þ/h and &T<<<Þ/H. Only the first element
+            // gets the tailored tertiary weight; the h (or H) is the ordinary extension.
+            if base == 'þ' && opts.expand_thorn {
+                els.push(El {
+                    class: Class::TailoredVariant,
+                    ..El::plain('t' as u32, upper)
+                });
+                els.push(El::plain('h' as u32, upper));
                 continue;
             }
             if let Some(place) = tailored_letter(opts.order, base).or_else(|| special_letter(base))
