@@ -10009,9 +10009,9 @@ fn install_string(it: &mut Interp) {
     it.def_method(&ctor, "raw", 1, |i, _this, args| {
         let template = arg(args, 0);
         let raw = ab(i.get_member(&template, "raw"))?;
-        let raw_obj =
-            this_obj(&raw).ok_or_else(|| i.make_error("TypeError", "raw is not an object"))?;
+        let raw_obj = to_object_arg(i, raw, "String.raw")?;
         let len = ab(i.to_length(&raw_obj))?;
+        let raw = Value::Obj(raw_obj);
         let mut out = String::new();
         for k in 0..len {
             let seg = ab(i.get_member(&raw, &k.to_string()))?;
