@@ -605,21 +605,17 @@ fn op_exit(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
     std::process::exit(code);
 }
 
-/// CLI ticks run before the unhandled-rejection checkpoint. Other embedders
-/// retain the regular callback-queue ordering.
+/// Drain nested ticks together before checking unhandled rejections.
 #[derive(Default)]
-pub(crate) struct CliNextTicks(pub(crate) VecDeque<(Value, Vec<Value>)>);
+pub(crate) struct NextTicks(pub(crate) VecDeque<(Value, Vec<Value>)>);
 
-/// Queued on the loop's callback queue: runs next turn, before timers. (Node runs nextTick
-/// callbacks even sooner — between microtask checkpoints — but "before any timer" is the
-/// part programs rely on; noted as a deliberate approximation.)
 fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let callback = match args.first() {
         Some(cb) if cb.is_callable() => cb.clone(),
         _ => return Err(ctx.make_error("TypeError", "process.nextTick expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    if let Some(ticks) = ctx.host_mut::<CliNextTicks>() {
+    if let Some(ticks) = ctx.host_mut::<NextTicks>() {
         ticks.0.push_back((callback, extra));
     } else {
         CallbackQueue::enqueue(ctx.op_state(), callback, extra);

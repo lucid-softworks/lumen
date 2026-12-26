@@ -85,6 +85,18 @@ function parseRequiredMode(mode) {
   return mode;
 }
 
+// The COPYFILE_* flags of a copy. A bad value must throw: ignoring it would drop
+// COPYFILE_EXCL and overwrite the destination.
+function parseCopyMode(mode) {
+  if (mode === undefined || mode === null) return 0;
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  // copyFile truncates fractions, so -0.5 and 7.5 are valid.
+  if (!(mode > -1 && mode < 8)) throw outOfRange("mode", ">= 0 && <= 7", mode);
+  return mode | 0;
+}
+
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
     `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
@@ -345,8 +357,8 @@ const nodeFs = {
   renameSync(from, to) {
     __node.rename(toPath(from), toPath(to));
   },
-  copyFileSync(from, to, mode = 0) {
-    __node.copyFile(toPath(from), toPath(to), mode);
+  copyFileSync(from, to, mode) {
+    __node.copyFile(toPath(from), toPath(to), parseCopyMode(mode));
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
@@ -562,7 +574,11 @@ nodeFs.rm = callbackify(nodeFs.rmSync);
 nodeFs.readdir = callbackify(nodeFs.readdirSync);
 nodeFs.unlink = callbackify(nodeFs.unlinkSync);
 nodeFs.rename = callbackify(nodeFs.renameSync);
-nodeFs.copyFile = callbackify(nodeFs.copyFileSync);
+const copyFileCallback = callbackify(__node.copyFile);
+nodeFs.copyFile = function (from, to, mode, cb) {
+  if (typeof mode === "function") { cb = mode; mode = undefined; }
+  return copyFileCallback(toPath(from), toPath(to), parseCopyMode(mode), cb);
+};
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
 // Only synchronous lstat supports throwIfNoEntry.
@@ -573,9 +589,17 @@ nodeFs.statfs = callbackify(nodeFs.statfsSync);
 nodeFs.readlink = callbackify(nodeFs.readlinkSync);
 nodeFs.symlink = callbackify(nodeFs.symlinkSync);
 nodeFs.access = callbackify(nodeFs.accessSync);
-nodeFs.chmod = callbackify(nodeFs.chmodSync);
-nodeFs.fchmod = callbackify(nodeFs.fchmodSync);
-nodeFs.lchmod = callbackify(nodeFs.lchmodSync);
+// Validate modes at call time, while keeping filesystem errors in the callback.
+const chmodCallback = callbackify((path, mode) => __node.chmod(path, mode));
+const fchmodCallback = callbackify((fd, mode) => __fs_native.fchmodSync(fd, mode));
+const lchmodCallback = callbackify((path, mode) => __node.lchmod(path, mode));
+nodeFs.chmod = (path, mode, cb) => chmodCallback(toPath(path), parseRequiredMode(mode), cb);
+nodeFs.fchmod = (fd, mode, cb) => fchmodCallback(fd, parseRequiredMode(mode), cb);
+nodeFs.lchmod = (path, mode, cb) => {
+  if (typeof cb !== "function") throw new TypeError("callback is not a function");
+  const parsedMode = parseRequiredMode(mode);
+  return lchmodCallback(toPath(path), parsedMode, cb);
+};
 nodeFs.chown = callbackify(nodeFs.chownSync);
 nodeFs.lchown = callbackify(nodeFs.lchownSync);
 nodeFs.fchown = callbackify(nodeFs.fchownSync);
@@ -738,7 +762,6 @@ function copyEntry(src, dest, o, asyncCopy) {
   const alreadyExists = () => cpError(asyncCopy, "ERR_FS_CP_EEXIST", 17, dest, "destination already exists");
   const parent = p.dirname(dest);
   if (directory) {
-    if (!o.recursive) throw cpError(asyncCopy, "ERR_FS_EISDIR", 21, src, "recursive option not set for a directory");
     // Prevent recursive self-copies, including an alias of the source directory.
     // Walk existing ancestors even when intermediate directories are missing.
     const relative = p.relative(src, dest);
@@ -753,6 +776,7 @@ function copyEntry(src, dest, o, asyncCopy) {
     if (insideSource) {
       throw cpError(asyncCopy, "ERR_FS_CP_EINVAL", 22, dest, "cannot copy a directory inside itself");
     }
+    if (!o.recursive) throw cpError(asyncCopy, "ERR_FS_EISDIR", 21, src, "recursive option not set for a directory");
     if (destIdentity && !o.force && o.errorOnExist) throw alreadyExists();
     nodeFs.mkdirSync(dest, { recursive: true });
     return __fs_native.readdirSync(src);
