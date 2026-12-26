@@ -9,7 +9,7 @@ fn http_dispatch() {
             const server = createServer((req, res) => {
                 if (req.url.startsWith("/echo-target")) return res.end(req.url);
                 if (req.url === "/bytes") {
-                    const pos = req.rawHeaders.indexOf("x-test");
+                    const pos = req.rawHeaders.indexOf("X-Test");
                     if (pos < 0 || req.rawHeaders[pos + 1] !== "yes" || req.headers["x-test"] !== "yes")
                         return res.end("bad headers");
                     const bytes = new Uint8Array([0, 97, 98, 0]).subarray(1, 3);
