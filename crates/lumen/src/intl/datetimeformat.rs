@@ -1805,7 +1805,10 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         } else {
             time_style_slot
         };
-        let period_first = locale_time.is_some() && cldr_loc == "am" && period_style_slot.is_none();
+        let period_first = locale_time.is_some()
+            && cldr_loc == "am"
+            && period_style_slot.is_none()
+            && (dcal != "iso8601" || kind == 2);
         if period_first {
             if let Some(ap) = ampm {
                 parts.push(("dayPeriod", ap.to_string()));
@@ -1819,7 +1822,14 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             // A 24-hour cycle (h23/h24) renders 2-digit even for a numeric hour (CLDR "HH"); a
             // 12-hour cycle uses 1-digit unless "2-digit" was explicitly requested.
             let pad = get("__dtf_hour").as_deref() == Some("2-digit")
-                || locale_time.map_or(!use12, |time| time.pad_hour(time_style_slot, use12, &dcal));
+                || locale_time.map_or(!use12, |time| {
+                    time.pad_hour(
+                        time_style_slot,
+                        use12,
+                        &dcal,
+                        time_defaulted || get("__dtf_minute").is_some(),
+                    )
+                });
             parts.push((
                 "hour",
                 if pad {
@@ -1873,7 +1883,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                         time.period_separator(
                             period_style_slot,
                             has_clock && get("__dtf_minute").is_some(),
-                            if time_style_slot.is_some() {
+                            if time_style_slot.is_some() || kind != 2 {
                                 &dcal
                             } else {
                                 "gregory"
@@ -1883,7 +1893,8 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
                 );
             }
             parts.push(("dayPeriod", ap.to_string()));
-            if time_style_slot.is_some()
+            if has_clock
+                && (time_style_slot.is_some() || kind != 2)
                 && locale_time.is_some_and(|time| time.parenthesized_period(&dcal))
             {
                 lit(&mut parts, ")");
@@ -1904,9 +1915,11 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         let name = localized::utc_name(&locale_tag, &tz, &style)
             .map_or_else(|| tz_display_name(&tz, &style, epoch_sec), str::to_owned);
         if !parts.is_empty() {
-            if time_style_slot.is_some()
-                && style_uses12
+            if style_uses12
                 && locale_time.is_some_and(|time| time.parenthesized_period(&dcal))
+                && parts
+                    .last()
+                    .is_some_and(|(kind, value)| *kind == "literal" && value == ")")
             {
                 // The closing period parenthesis and following separator form one literal.
                 if let Some(("literal", value)) = parts.last_mut() {

@@ -433,13 +433,23 @@ impl TimeData {
         self.styles[0].starts_with('h')
     }
 
-    pub(super) fn pad_hour(&self, style: Option<usize>, use12: bool, calendar: &str) -> bool {
+    pub(super) fn pad_hour(
+        &self,
+        style: Option<usize>,
+        use12: bool,
+        calendar: &str,
+        has_minute: bool,
+    ) -> bool {
         if let Some(style) = style {
             self.style_pattern(style, calendar, use12).starts_with("HH")
                 || self.style_pattern(style, calendar, use12).starts_with("hh")
                 || (!use12 && self.uses_hour12())
         } else {
-            !use12 && self.styles[0].starts_with("HH") || (!use12 && self.uses_hour12())
+            // A component clock uses its own skeleton, not the preset's width.
+            // ISO and lunisolar component clocks always pad 24-hour hours.
+            !use12
+                && (matches!(calendar, "iso8601" | "chinese" | "dangi")
+                    || (self.locale != "ca" && (self.locale != "am" || has_minute)))
         }
     }
 
@@ -469,8 +479,22 @@ impl TimeData {
             {
                 return "\u{202f}";
             }
-        } else if !has_minute || !self.periods[0].eq("AM") {
-            return "\u{202f}";
+        } else {
+            if matches!(calendar, "chinese" | "dangi") {
+                return " ";
+            }
+            if calendar == "iso8601" {
+                return "\u{202f}";
+            }
+            if self.parenthesized_period(calendar) {
+                return " (";
+            }
+            if !has_minute
+                || !matches!(self.locale, "am" | "ka" | "uz-Cyrl")
+                || (self.locale == "uz-Cyrl" && matches!(calendar, "" | "gregory"))
+            {
+                return "\u{202f}";
+            }
         }
         " "
     }
