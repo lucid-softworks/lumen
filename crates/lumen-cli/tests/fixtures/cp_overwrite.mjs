@@ -134,6 +134,20 @@ async function identity(copy, variant, src, dest, file) {
   await rejectsCopy(() => copy(directory, subdir, { recursive: true }), "ERR_FS_CP_EINVAL", errno);
   assert.equal(fs.existsSync(subdir), false);
 
+  // A relative parent is not the working directory's ancestor after
+  // dirname("..") returns ".". Keep the relative sibling copy legal.
+  write(path.join(directory, "child.txt"), "relative sibling");
+  const cwd = process.cwd();
+  try {
+    process.chdir(directory);
+    await copy(".", "../backup", { recursive: true });
+    assert.equal(read("../backup/child.txt"), "relative sibling");
+    await rejectsCopy(() => copy(".", "./nested", { recursive: true }), "ERR_FS_CP_EINVAL", errno);
+    assert.equal(fs.existsSync("./nested"), false);
+  } finally {
+    process.chdir(cwd);
+  }
+
   if (process.platform === "win32") return;
   const hard = file("same-inode");
   fs.linkSync(src, hard);

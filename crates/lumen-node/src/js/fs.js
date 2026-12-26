@@ -780,7 +780,7 @@ function copyEntry(src, dest, o, asyncCopy) {
     const relative = p.relative(src, dest);
     let insideSource = relative === "" ||
       (relative !== ".." && !relative.startsWith(".." + p.sep) && !p.isAbsolute(relative));
-    for (let ancestor = parent; !insideSource;) {
+    for (let ancestor = p.resolve(parent); !insideSource;) {
       insideSource = sameCpEntry(srcIdentity, nodeFs.statSync(ancestor, optionalCpStat));
       const next = p.dirname(ancestor);
       if (next === ancestor) break;
