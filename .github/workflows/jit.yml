@@ -78,6 +78,7 @@ jobs:
           mkdir -p v8-v7
           for fixture in base.js richards.js; do
             curl --fail --silent --show-error --location \
+              --retry 3 --retry-max-time 60 --connect-timeout 10 --max-time 30 \
               "https://raw.githubusercontent.com/mozilla/arewefastyet/${V8_BENCHMARK_REV}/benchmarks/v8-v7/${fixture}" \
               --output "v8-v7/${fixture}"
           done
