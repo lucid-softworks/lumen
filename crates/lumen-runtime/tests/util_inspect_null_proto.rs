@@ -88,3 +88,45 @@ fn util_inspect_preserves_null_prototype_map_set_and_arraybuffer() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn inspect_keeps_null_prototype_marker_at_the_depth_limit() {
+    let source = r#"
+        const assert = require('node:assert');
+        const { inspect } = require('node:util');
+        const marker = '[Object: null prototype]';
+        const empty = Object.create(null);
+        const filled = Object.assign(Object.create(null), { x: 1 });
+        for (const depth of [-2, -1, 0, 1, null]) {
+            assert.strictEqual(inspect(empty, { depth }), marker + ' {}');
+            assert.strictEqual(inspect(filled, { depth }), depth < 0 ? marker : marker + ' { x: 1 }');
+        }
+        assert.strictEqual(inspect({ child: empty }, { depth: 0 }), '{ child: ' + marker + ' {} }');
+        assert.strictEqual(inspect({ child: filled }, { depth: 0 }), '{ child: ' + marker + ' }');
+        assert.strictEqual(inspect({ child: filled }, { depth: 1 }), '{ child: ' + marker + ' { x: 1 } }');
+
+        const hidden = Object.defineProperty(Object.create(null), 'secret', {
+            get() { throw Error('getter ran'); }
+        });
+        assert.strictEqual(inspect(hidden, { depth: -1 }), marker + ' {}');
+        assert.strictEqual(inspect(hidden, { depth: -1, showHidden: true }), marker);
+        const symbols = Object.assign(Object.create(null), { [Symbol('s')]: 1 });
+        assert.strictEqual(inspect(symbols, { depth: -1 }), marker);
+        const spoofed = Object.assign(Object.create(null), { constructor: 1 });
+        assert.strictEqual(inspect(spoofed, { depth: 0 }), marker + ' { constructor: 1 }');
+
+        const ordinary = { x: 1 };
+        const custom = Object.assign(Object.create({ inherited: true }), ordinary);
+        for (const value of [ordinary, custom]) {
+            assert.strictEqual(inspect(value, { depth: -1 }), '[Object]');
+            assert.strictEqual(inspect(value, { depth: 0 }), '{ x: 1 }');
+        }
+        assert.strictEqual(inspect(new (class Box { x = 1 })(), { depth: 0 }), 'Box { x: 1 }');
+        assert.strictEqual(inspect([1], { depth: -1 }), '[Array]');
+        const proxy = new Proxy(empty, { getPrototypeOf() { throw Error('trap ran'); } });
+        assert.ok(inspect(proxy, { depth: -1 }).includes(marker + ' {}'));
+    "#;
+    if let Completion::Throw { name, message } = Runtime::new().eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+}

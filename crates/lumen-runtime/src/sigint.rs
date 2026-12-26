@@ -1,6 +1,6 @@
 //! SIGINT is process-wide. Each subscribed runtime observes the generation
 //! independently and runs its callback on its own event loop.
-use lumen_host::{Ctx, Value};
+use lumen_host::{AsyncScope, Ctx, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::Mutex;
@@ -32,17 +32,18 @@ extern "C" fn interrupt(_: i32) {
 
 pub(crate) struct Watch {
     callback: Value,
+    scope: AsyncScope,
     seen: usize,
 }
 
 impl Watch {
-    pub(crate) fn pending(&mut self) -> Option<Value> {
+    pub(crate) fn pending(&mut self) -> Option<(Value, AsyncScope)> {
         let current = GENERATION.load(Ordering::Relaxed);
         if current == self.seen {
             return None;
         }
         self.seen = current;
-        Some(self.callback.clone())
+        Some((self.callback.clone(), self.scope.clone()))
     }
 }
 
@@ -63,10 +64,13 @@ impl Drop for Watch {
 #[cfg(unix)]
 pub(crate) fn watch(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     let Some(callback) = args.first().filter(|v| v.is_callable()) else {
-        ctx.op_state().take::<Watch>();
+        if let Some(watch) = ctx.op_state().take::<Watch>() {
+            watch.scope.destroy(ctx)?;
+        }
         return Ok(Value::Undefined);
     };
     if !ctx.op_state().has::<Watch>() {
+        let scope = AsyncScope::capture(ctx, "SIGNALWRAP")?;
         let seen = GENERATION.load(Ordering::Relaxed);
         let mut handler = HANDLER.lock().unwrap();
         if handler.subscribers == 0 {
@@ -81,6 +85,7 @@ pub(crate) fn watch(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Va
         drop(handler);
         ctx.op_state().put(Watch {
             callback: callback.clone(),
+            scope,
             seen,
         });
     }

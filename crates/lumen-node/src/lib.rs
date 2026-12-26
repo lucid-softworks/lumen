@@ -24,6 +24,7 @@ use std::path::Path;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
+mod async_context;
 mod buffer;
 mod bunhash;
 mod child;
@@ -61,6 +62,7 @@ pub fn extension() -> Extension {
         name: "node",
         globals: &[],
         namespaces: &[
+            ("__asyncContextOps", async_context::OPS),
             (
                 "__node",
                 ops![
@@ -380,14 +382,12 @@ fn op_read_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 }
 
 fn read_error(ctx: &mut Ctx, path: &str, e: std::io::Error) -> Value {
-    let err = ctx.make_error("Error", format!("cannot read '{path}': {e}"));
-    let code = match e.kind() {
-        std::io::ErrorKind::NotFound => "ENOENT",
-        std::io::ErrorKind::PermissionDenied => "EACCES",
-        _ => "EIO",
+    let op = if e.kind() == std::io::ErrorKind::IsADirectory {
+        "read"
+    } else {
+        "open"
     };
-    let _ = ctx.set_member(&err, "code", Value::str(code));
-    err
+    fs_error(ctx, op, path, &e)
 }
 
 struct ReadBufferPrototype(Value);
@@ -404,10 +404,13 @@ fn op_read_bytes_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value,
     if !state.has::<ReadBufferPrototype>() {
         state.put(ReadBufferPrototype(proto.clone()));
     }
-    let id = state
-        .get_mut::<lumen_host::TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(callback.clone(), Some(callback.clone()), decode_file_read);
+    let id = lumen_host::TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        Some(callback.clone()),
+        decode_file_read,
+        "FSREQCALLBACK",
+    )?;
     spawn_handle(ctx).spawn_blocking(id, move || {
         Box::new(read_file_bytes(&path).map_err(|error| (path, error)))
     });
@@ -589,10 +592,18 @@ fn fs_error_with_dest(
         std::io::ErrorKind::AlreadyExists => "EEXIST",
         std::io::ErrorKind::Unsupported => "ENOTSUP",
         std::io::ErrorKind::CrossesDevices => "EXDEV",
+        std::io::ErrorKind::StorageFull => "ENOSPC",
+        std::io::ErrorKind::IsADirectory => "EISDIR",
+        std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
         _ => match e.raw_os_error() {
-            Some(20) => "ENOTDIR",
-            Some(21) => "EISDIR",
-            Some(39) | Some(66) => "ENOTEMPTY",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(36) => "ENAMETOOLONG",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(40) => "ELOOP",
+            #[cfg(target_vendor = "apple")]
+            Some(63) => "ENAMETOOLONG",
+            #[cfg(target_vendor = "apple")]
+            Some(62) => "ELOOP",
             _ => "EIO",
         },
     };
@@ -655,7 +666,7 @@ fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
 }
 
 /// `rm(path, recursive, force, rmdir)` — remove a file or directory tree.
-/// With `rmdir`, only a directory can be removed and errors name that syscall.
+/// With `rmdir`, only a directory can be removed.
 fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
@@ -670,7 +681,11 @@ fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     } else {
         trimmed
     };
-    let result = std::fs::symlink_metadata(path).and_then(|metadata| {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(e) if recursive && rmdir => return Err(fs_error(ctx, "lstat", &p, &e)),
+        result => result,
+    };
+    let result = metadata.and_then(|metadata| {
         if metadata.is_dir() {
             // Reject a final dot before remove_dir_all can empty the directory
             // and only then fail to remove the dot entry.
@@ -771,7 +786,7 @@ fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
             let _ = std::fs::remove_file(to);
         }
         return Err(match error.raw_os_error() {
-            Some(25 | 95) => ErrorKind::Unsupported.into(),
+            Some(25) => Error::from_raw_os_error(95),
             _ => error,
         });
     }
@@ -788,48 +803,34 @@ fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> 
 }
 
 #[cfg(target_os = "macos")]
-fn copy_exclusive_macos(from: &str, to: &str) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::fs::File;
-    use std::io::{Error, ErrorKind};
+fn try_clone_exclusive(source: &std::fs::File, to: &str) -> std::io::Result<bool> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
 
     extern "C" {
         fn fclonefileat(src: i32, dir: i32, dst: *const std::ffi::c_char, flags: u32) -> i32;
-        fn fcopyfile(src: i32, dst: i32, state: *mut std::ffi::c_void, flags: u32) -> i32;
     }
     const AT_FDCWD: i32 = -2;
-    const COPYFILE_ALL: u32 = 0xf; // ACL, stat, extended attributes and data
-    let dest = CString::new(to).map_err(|_| ErrorKind::InvalidInput)?;
-    // Avoid blocking on a FIFO before checking the opened descriptor.
-    const O_NONBLOCK: i32 = 4;
-    let source = File::options()
-        .read(true)
-        .custom_flags(O_NONBLOCK)
-        .open(from)?;
-    // Check the opened descriptor, since clonefile can recursively clone a directory.
-    let meta = source.metadata()?;
-    if meta.is_dir() {
-        return Err(Error::from_raw_os_error(21));
-    }
-    if !meta.is_file() {
-        return Err(ErrorKind::InvalidInput.into());
-    }
+    let dest = std::ffi::CString::new(to).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     // SAFETY: the source fd and NUL-terminated destination remain live for the call.
     if unsafe { fclonefileat(source.as_raw_fd(), AT_FDCWD, dest.as_ptr(), 0) } == 0 {
-        return Ok(());
+        return Ok(true);
     }
-    let error = Error::last_os_error();
-    if !matches!(error.raw_os_error(), Some(18 | 45 | 102)) {
-        // EXDEV, ENOTSUP, EOPNOTSUPP
-        return Err(error);
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(18 | 45 | 102) => Ok(false), // EXDEV, ENOTSUP, EOPNOTSUPP
+        _ => Err(error),
     }
-    let target = File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(to)?;
+}
+
+#[cfg(target_os = "macos")]
+fn copy_with_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fcopyfile(src: i32, dst: i32, state: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    const COPYFILE_ALL: u32 = 0xf; // ACL, stat, extended attributes and data
+
     // SAFETY: both descriptors are live and null requests an internal copy state.
     if unsafe {
         fcopyfile(
@@ -840,7 +841,117 @@ fn copy_exclusive_macos(from: &str, to: &str) -> std::io::Result<()> {
         )
     } != 0
     {
-        return Err(Error::last_os_error());
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Copy between two handles that are each opened once, as Node does. Renaming or replacing either
+/// path during the copy cannot redirect the write.
+#[cfg(unix)]
+fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let eisdir = || Error::from_raw_os_error(21);
+    let mut source = File::open(from)?;
+    let metadata = source.metadata()?;
+    // fclonefileat refuses existing destinations but can recursively clone directories.
+    // Check the same descriptor we pass to the kernel.
+    #[cfg(target_os = "macos")]
+    if exclusive && metadata.is_file() && try_clone_exclusive(&source, to)? {
+        return Ok(());
+    }
+    // An exclusive copy reports an existing destination first.
+    if metadata.is_dir() && !exclusive {
+        return Err(eisdir());
+    }
+    let mut options = File::options();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(metadata.permissions().mode());
+    let (mut dest, created) = match options.open(to) {
+        Ok(file) => (file, true),
+        Err(e) if !exclusive && e.kind() == ErrorKind::AlreadyExists => {
+            (options.create_new(false).create(true).open(to)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    let mut remove_on_error = created;
+    let mut copy = || {
+        if metadata.is_dir() {
+            return Err(eisdir());
+        }
+        let existing = dest.metadata()?;
+        // Truncating the destination would empty the source.
+        if (existing.dev(), existing.ino()) == (metadata.dev(), metadata.ino()) {
+            return Ok(());
+        }
+        if existing.is_file() {
+            dest.set_permissions(metadata.permissions())?;
+            // Truncating a new file is needless, and makes ext4 flush it on close.
+            if !created {
+                dest.set_len(0)?;
+                remove_on_error = true;
+            }
+        }
+        // Pipes and devices have no size and may have no end. Node copies nothing from them.
+        if metadata.is_file() {
+            #[cfg(target_os = "macos")]
+            if exclusive {
+                return copy_with_metadata(&source, &dest);
+            }
+            std::io::copy(&mut source, &mut dest)?;
+        }
+        Ok(())
+    };
+    let result = copy();
+    // Like Node, leave no partial copy behind. A destination that still has its contents stays.
+    if result.is_err() && remove_on_error {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    copy_handles(from, to, exclusive)
+}
+
+#[cfg(target_vendor = "apple")]
+fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Avoid emptying a file copied onto itself. Exclusive copies need control over
+    // destination creation even when cloning fails.
+    if let (false, Ok(source)) = (exclusive, std::fs::metadata(from)) {
+        let same =
+            std::fs::metadata(to).is_ok_and(|d| (d.dev(), d.ino()) == (source.dev(), source.ino()));
+        if source.is_file() && !same {
+            return std::fs::copy(from, to).map(|_| ());
+        }
+    }
+    copy_handles(from, to, exclusive)
+}
+
+#[cfg(windows)]
+fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+    if !exclusive {
+        return std::fs::copy(from, to).map(|_| ());
+    }
+    extern "system" {
+        fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;
+    }
+    if from.contains('\0') || to.contains('\0') {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let from: Vec<u16> = from.encode_utf16().chain([0]).collect();
+    let to: Vec<u16> = to.encode_utf16().chain([0]).collect();
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -857,14 +968,8 @@ fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
             .map(|()| Value::Undefined)
             .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
     }
-    #[cfg(target_os = "macos")]
-    if mode & 1 != 0 {
-        return copy_exclusive_macos(&from, &to)
-            .map(|()| Value::Undefined)
-            .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
-    }
-    match std::fs::copy(&from, &to) {
-        Ok(_) => Ok(Value::Undefined),
+    match copy_file(&from, &to, mode & 1 != 0) {
+        Ok(()) => Ok(Value::Undefined),
         Err(e) => Err(fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e)),
     }
 }
