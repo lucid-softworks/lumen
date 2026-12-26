@@ -573,9 +573,17 @@ nodeFs.statfs = callbackify(nodeFs.statfsSync);
 nodeFs.readlink = callbackify(nodeFs.readlinkSync);
 nodeFs.symlink = callbackify(nodeFs.symlinkSync);
 nodeFs.access = callbackify(nodeFs.accessSync);
-nodeFs.chmod = callbackify(nodeFs.chmodSync);
-nodeFs.fchmod = callbackify(nodeFs.fchmodSync);
-nodeFs.lchmod = callbackify(nodeFs.lchmodSync);
+// Validate modes at call time, while keeping filesystem errors in the callback.
+const chmodCallback = callbackify((path, mode) => __node.chmod(path, mode));
+const fchmodCallback = callbackify((fd, mode) => __fs_native.fchmodSync(fd, mode));
+const lchmodCallback = callbackify((path, mode) => __node.lchmod(path, mode));
+nodeFs.chmod = (path, mode, cb) => chmodCallback(toPath(path), parseRequiredMode(mode), cb);
+nodeFs.fchmod = (fd, mode, cb) => fchmodCallback(fd, parseRequiredMode(mode), cb);
+nodeFs.lchmod = (path, mode, cb) => {
+  if (typeof cb !== "function") throw new TypeError("callback is not a function");
+  const parsedMode = parseRequiredMode(mode);
+  return lchmodCallback(toPath(path), parsedMode, cb);
+};
 nodeFs.chown = callbackify(nodeFs.chownSync);
 nodeFs.lchown = callbackify(nodeFs.lchownSync);
 nodeFs.fchown = callbackify(nodeFs.fchownSync);
