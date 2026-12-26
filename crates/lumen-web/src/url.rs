@@ -114,6 +114,17 @@ pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Serialize the query and fragment of a file import without changing its filesystem path.
+pub fn serialize_file_url_suffix(suffix: &str) -> String {
+    let suffix = suffix
+        .trim_end_matches(|c| c <= ' ')
+        .replace(['\t', '\n', '\r'], "");
+    let (query, fragment) = suffix.split_at(suffix.find('#').unwrap_or(suffix.len()));
+    let mut out = encode_suffix(query, true, true);
+    out.push_str(&encode_suffix(fragment, false, false));
+    out
+}
+
 fn encode_suffix(input: &str, query: bool, special: bool) -> String {
     let mut out = String::new();
     for byte in input.bytes() {

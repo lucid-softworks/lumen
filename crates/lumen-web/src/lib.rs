@@ -34,6 +34,7 @@ mod server;
 mod sha1;
 mod sse;
 mod url;
+pub use url::serialize_file_url_suffix;
 mod websocket;
 
 /// WebSocket protocol internals — a from-scratch RFC 6455 codec. `websocket::testing` exposes a

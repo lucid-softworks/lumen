@@ -209,6 +209,7 @@ fn resolve(
         } else {
             // A NUL cannot occur in a filesystem path. Keep the cache key distinct
             // even from a real file whose name ends in the literal suffix.
+            let suffix = lumen_web::serialize_file_url_suffix(suffix);
             let key = format!("{path}\0{suffix}");
             paths.borrow_mut().insert(key.clone(), path);
             (key, src)

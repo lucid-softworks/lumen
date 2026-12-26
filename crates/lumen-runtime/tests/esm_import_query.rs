@@ -68,6 +68,14 @@ fn dynamic_import_preserves_query_in_module_identity() {
             const q1b = await import("./mod.mjs?i=1");
             const q2 = await import("./mod.mjs?i=2");
             const qMeta = await import("./mod.mjs?i=a/b#tag");
+            const spaced = await import("./mod.mjs?q=a b");
+            const escaped = await import("./mod.mjs?q=a%20b");
+            if (spaced !== escaped || spaced === q2 || !spaced.meta[0].endsWith("?q=a%20b"))
+              throw Error("noncanonical query: " + spaced.meta[0]);
+            const mixed = await import("./mod.mjs?q='é#é ' `#");
+            const suffix = "?q=%27%C3%A9#%C3%A9%20'%20%60#";
+            if (!mixed.meta[0].endsWith(suffix) || mixed !== await import(base + "mod.mjs" + suffix))
+              throw Error("noncanonical fragment: " + mixed.meta[0]);
             const again = await import(qMeta.meta[0]);
             const fromQuery = await qMeta.loadHelper();
             const parsedUrl = new URL(qMeta.meta[0]);
