@@ -146,6 +146,49 @@ mod tests {
         ));
     }
 
+    /// Run with --release --ignored --nocapture on each native backend.
+    #[test]
+    #[ignore = "throughput measurement"]
+    fn controlled_search_throughput() {
+        for controlled in [false, true] {
+            let mut engine = Engine::new();
+            let control = ExecutionControl::default();
+            if controlled {
+                engine.interp.set_execution_control(control.clone());
+            }
+            engine.set_tier_threshold(0);
+            let _guard = control.enter(Duration::from_secs(60));
+            let setup = r#"
+                function search(a, x) {
+                    for (let i = 0; i < a.length; ++i) if (a[i] === x) return i;
+                    return -1;
+                }
+                const data = new Array(8192).fill(0);
+                function batch() {
+                    let sum = 0;
+                    for (let j = 0; j < 512; ++j) sum += search(data, 1);
+                    if (sum !== -512) throw Error("search mismatch");
+                }
+                batch();
+            "#;
+            assert!(matches!(engine.eval(setup, false), Ok(Completion::Value(_))));
+            let mut samples = [Duration::ZERO; 7];
+            for elapsed in &mut samples {
+                let start = Instant::now();
+                let result = engine.eval("batch()", false);
+                *elapsed = start.elapsed();
+                assert!(matches!(result, Ok(Completion::Value(_))));
+            }
+            samples.sort();
+            eprintln!(
+                "{} controlled={controlled} median={:?} polls={}",
+                std::env::consts::ARCH,
+                samples[3],
+                control.0.native_polls.load(Ordering::Relaxed)
+            );
+        }
+    }
+
     #[test]
     fn native_interrupt_deadline_and_external_cancel() {
         for source in [

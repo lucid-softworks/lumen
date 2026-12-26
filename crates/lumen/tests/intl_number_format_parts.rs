@@ -69,6 +69,20 @@ fn regional_number_and_currency_separators() {
             const nf = new Intl.NumberFormat(locale, { style: "currency", currency: "EUR" });
             if (nf.format(1234567.5).replaceAll("\u00a0", "_") !== expected) failures.push(locale + " EUR");
         }
+        for (const [locale, small, large] of [
+            ["en-PL", "-5_CHF", "-CHF_1,5M"],
+            ["en-CH", "CHF-5", "-CHF_1.5M"],
+        ]) {
+            const nf = new Intl.NumberFormat(locale, { style: "currency", currency: "CHF", notation: "compact" });
+            for (const [value, expected] of [[-5, small], [-1500000, large]]) {
+                const parts = nf.formatToParts(value);
+                if (nf.format(value).replaceAll("\u00a0", "_") !== expected ||
+                    parts.map(p => p.value).join("") !== nf.format(value) ||
+                    !parts.some(p => p.type === "currency" && p.value === "CHF") ||
+                    !parts.some(p => p.type === "minusSign") ||
+                    parts.some(p => p.type === "compact") !== (value === -1500000)) failures.push(locale + " compact " + nf.format(value));
+            }
+        }
         for (const [amount, expected, sign] of [
             [-1234, "CHF-1'234.00", "minusSign"], [1234, "CHF+1'234.00", "plusSign"]
         ]) {
