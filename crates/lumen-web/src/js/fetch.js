@@ -53,6 +53,32 @@ function normalizeHeaderValue(value) {
   return value;
 }
 
+// Iterators keep a position in the live sorted list. Share the sorted names
+// until a mutation changes membership, but read each value at the time of next().
+const sortedHeaderNames = new WeakMap();
+const headerIteratorPrototype = Object.create(Iterator.prototype, {
+  [Symbol.toStringTag]: { value: "Headers Iterator", configurable: true },
+});
+function headerIterator(map, kind) {
+  let index = 0;
+  return {
+    __proto__: headerIteratorPrototype,
+    next() {
+      let names = sortedHeaderNames.get(map);
+      // Size catches additions. Deletion invalidates explicitly because
+      // delete followed by append can restore the old size with new names.
+      if (!names || names.length !== map.size) {
+        names = [...map.keys()].sort();
+        sortedHeaderNames.set(map, names);
+      }
+      if (index >= names.length) return { value: undefined, done: true };
+      const key = names[index++];
+      const value = map.get(key).value;
+      return { value: kind === "keys" ? key : kind === "values" ? value : [key, value], done: false };
+    },
+  };
+}
+
 // The HTTP transport keeps insertion order and spelling. The public iterators
 // still expose sorted lower-case names and combined values.
 function headerWirePairs(fields) {
@@ -79,12 +105,12 @@ class Headers {
     const values = existing ? [...existing.values, value] : [value];
     this._map.set(key, {
       name: existing ? existing.name : name,
-      value: values.join(", "),
+      value: values.join(key === "cookie" ? "; " : ", "),
       values,
     });
   }
   delete(name) {
-    this._map.delete(normalizeHeaderName(name));
+    if (this._map.delete(normalizeHeaderName(name))) sortedHeaderNames.delete(this._map);
   }
   get(name) {
     const hit = this._map.get(normalizeHeaderName(name));
@@ -102,17 +128,9 @@ class Headers {
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
   }
-  *entries() {
-    // Sorted by name, per spec.
-    const keys = [...this._map.keys()].sort();
-    for (const k of keys) yield [k, this._map.get(k).value];
-  }
-  *keys() {
-    for (const [k] of this) yield k;
-  }
-  *values() {
-    for (const [, v] of this) yield v;
-  }
+  entries() { return headerIterator(this._map, "entries"); }
+  keys() { return headerIterator(this._map, "keys"); }
+  values() { return headerIterator(this._map, "values"); }
   [Symbol.iterator]() {
     return this.entries();
   }

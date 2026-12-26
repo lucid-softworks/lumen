@@ -758,7 +758,7 @@ fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn force_clone(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::fs::File;
     use std::io::{Error, ErrorKind};
     use std::os::fd::AsRawFd;
@@ -798,14 +798,14 @@ fn force_clone(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-fn force_clone(_from: &str, _to: &str, _exclusive: bool) -> std::io::Result<()> {
+fn force_clone(_from: &Path, _to: &Path, _exclusive: bool) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Copy between two handles that are each opened once, as Node does. Renaming or replacing either
 /// path during the copy cannot redirect the write.
 #[cfg(unix)]
-fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn copy_handles(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::fs::File;
     use std::io::{Error, ErrorKind};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -862,12 +862,12 @@ fn copy_handles(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
-fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     copy_handles(from, to, exclusive)
 }
 
 #[cfg(target_vendor = "apple")]
-fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     // Cloning and extended attributes need the system copy. It would empty a file copied onto
@@ -883,7 +883,7 @@ fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
     if !exclusive {
         return std::fs::copy(from, to).map(|_| ());
     }
@@ -891,12 +891,14 @@ fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
         fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;
     }
     use std::os::windows::ffi::OsStrExt;
-    fn wide_path(path: &str) -> std::io::Result<Vec<u16>> {
-        if path.is_empty() || path.contains('\0') {
+    fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut raw: Vec<_> = path.as_os_str().encode_wide().collect();
+        if raw.is_empty() || raw.contains(&0) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        let raw: Vec<_> = path.encode_utf16().chain([0]).collect();
-        if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+        raw.push(0);
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.starts_with(br"\\?\") || bytes.starts_with(br"\\.\") {
             return Ok(raw);
         }
         // Extended paths must be absolute and have no relative components.
@@ -927,20 +929,23 @@ fn copy_file(from: &str, to: &str, exclusive: bool) -> std::io::Result<()> {
 
 /// `copyFile(from, to, mode)`.
 fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let from = arg_path(ctx, args)?;
-    let to = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let from = lumen_fs::path_arg(ctx, args, 0)?;
+    let to = lumen_fs::path_arg(ctx, args, 1)?;
     let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
-    if mode & 4 != 0 {
-        return force_clone(&from, &to, mode & 1 != 0)
-            .map(|()| Value::Undefined)
-            .map_err(|e| fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e));
-    }
-    match copy_file(&from, &to, mode & 1 != 0) {
-        Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error_with_dest(ctx, "copyfile", &from, Some(&to), &e)),
-    }
+    let result = if mode & 4 != 0 {
+        force_clone(&from, &to, mode & 1 != 0)
+    } else {
+        copy_file(&from, &to, mode & 1 != 0)
+    };
+    result.map(|()| Value::Undefined).map_err(|e| {
+        fs_error_with_dest(
+            ctx,
+            "copyfile",
+            &from.to_string_lossy(),
+            Some(&to.to_string_lossy()),
+            &e,
+        )
+    })
 }
 
 /// `readdirTypes(path)` — directory entries as `[name, kind]` pairs for `withFileTypes`.
