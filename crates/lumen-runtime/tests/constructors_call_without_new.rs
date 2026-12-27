@@ -9,3 +9,13 @@ fn stream_constructors_accept_an_existing_instance() {
         )
         .expect("stream constructors must work with Base.call(this) and util.inherits");
 }
+
+#[test]
+fn net_constructors_accept_an_existing_instance() {
+    Runtime::new()
+        .eval_module(
+            include_str!("fixtures/net_call_without_new.mjs"),
+            "net_call_without_new.mjs",
+        )
+        .expect("net constructors must work with Base.call(this) and util.inherits");
+}
