@@ -170,6 +170,10 @@ function hmacRaw(reg, keyBytes, dataBytes) {
 
 // ---- Hash / Hmac classes ----------------------------------------------------------------------
 
+function assertNotFinalized(hash) {
+  if (hash._used) throw codedError(Error, "Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
+}
+
 class Hash {
   constructor(algorithm) {
     this._reg = resolveHash(algorithm);
@@ -178,8 +182,8 @@ class Hash {
     this._used = false;
   }
   update(data, encoding) {
+    assertNotFinalized(this);
     if (this._state) {
-      if (this._used) throw new Error("Digest already called");
       const utf8 = typeof data === "string" && (!encoding || encoding === "utf8" || encoding === "utf-8");
       this._state(utf8 ? data : toBytes(data, encoding));
     } else {
@@ -196,16 +200,16 @@ class Hash {
     return all;
   }
   digest(encoding) {
-    if (this._used) throw new Error("Digest already called");
+    assertNotFinalized(this);
     this._used = true;
     const digest = this._state ? this._state(null, Buffer.prototype) : Buffer.from(this._reg.fn(this._bytes()));
     return encoding && encoding !== "buffer" ? digest.toString(encoding) : digest;
   }
   copy() {
+    assertNotFinalized(this);
     const h = new Hash("md5");
     h._reg = this._reg;
     if (this._state) {
-      if (this._used) throw new Error("Digest already called");
       h._state = this._state();
       h._chunks = null;
     } else {
@@ -223,11 +227,13 @@ class Hmac {
     this._used = false;
   }
   update(data, encoding) {
+    assertNotFinalized(this);
     this._chunks.push(toBytes(data, encoding));
     return this;
   }
   digest(encoding) {
-    if (this._used) throw new Error("Digest already called");
+    // Unlike Hash, a second digest() is an empty result in Node, not an error.
+    if (this._used) return encoding && encoding !== "buffer" ? "" : Buffer.alloc(0);
     this._used = true;
     let total = 0;
     for (const c of this._chunks) total += c.length;
