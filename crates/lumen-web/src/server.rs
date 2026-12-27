@@ -19,7 +19,7 @@
 //!   (formatting an HTTP-date without a date library is deferred), **no TLS/https** (same
 //!   STOP-AND-FLAG as the client: TLS can't be built on std alone).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +39,16 @@ const MAX_HEADER_BYTES: usize = 64 << 10;
 const MAX_BODY: u64 = 32 << 20;
 /// How often sockets with an observed `request.signal` are checked for a client disconnect.
 const DISCONNECT_POLL: Duration = Duration::from_millis(50);
+/// Leading bytes shared by every response from `build_response`, used to probe FIN without
+/// emitting an unsolicited `100 Continue` interim response.
+const RESPONSE_PROBE_PREFIX: &[u8] = b"HTTP/1.1 ";
+/// Number of probe bytes needed to distinguish a half-close from a full close.
+/// Linux reports the RST from the first byte via `POLLERR | POLLHUP`; non-Linux targets may
+/// report only `POLLHUP` for FIN until a second write fails with reset/broken pipe.
+#[cfg(target_os = "linux")]
+const PROBE_STEPS: usize = 1;
+#[cfg(not(target_os = "linux"))]
+const PROBE_STEPS: usize = 2;
 
 /// Live servers, keyed by the id handed to JS. Lives in `OpState`; the accept decoder reads it
 /// to re-arm and the `close` op flips the `closed` flag. JS values (`dispatch`) are `!Send` and
@@ -54,14 +64,21 @@ pub(crate) struct ServerRegistry {
 
 // Track a socket from accept through the final write. Its shutdown handle can interrupt
 // a blocking read without taking ownership from the reader or writer.
+struct WatchedSocket {
+    server: u64,
+    task: TaskId,
+    probe_allowed: bool,
+    fin_seen: bool,
+}
+
 #[derive(Default)]
 struct LiveSockets {
     next: u64,
     by_server: HashMap<u64, HashMap<u64, TcpStream>>,
-    /// Connections that have already received their single FIN probe.
-    probed: HashSet<u64>,
-    /// Socket id -> (server id, abort callback, stop watching FIN) while request is unanswered.
-    watched: HashMap<u64, (u64, TaskId, bool)>,
+    /// Bytes of `RESPONSE_PROBE_PREFIX` already written for the active request on a socket.
+    prefix_sent: HashMap<u64, usize>,
+    /// Socket id -> watch entry while its request is unanswered.
+    watched: HashMap<u64, WatchedSocket>,
     /// Whether the thread that polls `watched` is running.
     watching: bool,
 }
@@ -111,13 +128,13 @@ impl Drop for TrackedSocket {
     fn drop(&mut self) {
         let mut set = self.sockets.lock().expect("socket registry poisoned");
         set.watched.remove(&self.id);
+        set.prefix_sent.remove(&self.id);
         if let Some(streams) = set.by_server.get_mut(&self.server) {
             streams.remove(&self.id);
             if streams.is_empty() {
                 set.by_server.remove(&self.server);
             }
         }
-        set.probed.remove(&self.id);
     }
 }
 
@@ -291,11 +308,18 @@ pub(crate) fn op_server_respond(
         ));
     };
 
-    let tracked = take_dispatched(ctx, conn_id)?;
+    let (tracked, prefix_sent) = take_dispatched(ctx, conn_id)?;
     let reusable = tracked.as_ref().is_some_and(|t| t.pending.is_some())
         && status >= 200
         && allows_reuse(&headers, body.len());
     let bytes = build_response(status, &status_text, &headers, &body, reusable);
+    let skip = if prefix_sent <= RESPONSE_PROBE_PREFIX.len()
+        && bytes.starts_with(&RESPONSE_PROBE_PREFIX[..prefix_sent])
+    {
+        prefix_sent
+    } else {
+        0
+    };
 
     let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "WRITEWRAP")?;
     let spawn = ctx
@@ -311,7 +335,7 @@ pub(crate) fn op_server_respond(
         .writers
         .get_or_insert_with(|| spawn.worker_pool(2));
     writers.spawn_blocking(id, move || {
-        Box::new(write_response(&stream, &bytes).map(|()| {
+        Box::new(write_response(&stream, &bytes[skip..]).map(|()| {
             if reusable {
                 tracked.map(|tracked| (stream, tracked))
             } else {
@@ -391,7 +415,7 @@ pub(crate) fn op_server_close_connections(
         .filter_map(|(&rid, socket)| (socket.server == server).then_some(rid))
         .collect();
     for rid in resources {
-        take_dispatched(ctx, rid)?;
+        let _ = take_dispatched(ctx, rid)?;
         ctx.resource_table().close(rid);
     }
     Ok(Value::Undefined)
@@ -404,31 +428,32 @@ pub(crate) fn op_server_detach(
     args: &[Value],
 ) -> Result<Value, Value> {
     if let Some(Value::Num(id)) = args.first() {
-        take_dispatched(ctx, *id as u32)?;
+        let _ = take_dispatched(ctx, *id as u32)?;
     }
     Ok(Value::Undefined)
 }
 
-/// Stop tracking an unanswered request, which also releases its disconnect callback.
-fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Result<Option<TrackedSocket>, Value> {
+/// Stop tracking an unanswered request, which also releases its disconnect callback and returns
+/// how many bytes of `RESPONSE_PROBE_PREFIX` were already written for it.
+fn take_dispatched(ctx: &mut Ctx, conn_id: u32) -> Result<(Option<TrackedSocket>, usize), Value> {
     let Some(tracked) = ctx
         .host_mut::<ServerRegistry>()
         .expect("server registry")
         .dispatched
         .remove(&conn_id)
     else {
-        return Ok(None);
+        return Ok((None, 0));
     };
-    let watch = tracked
-        .sockets
-        .lock()
-        .expect("socket registry poisoned")
-        .watched
-        .remove(&tracked.id);
-    if let Some((_, task, _)) = watch {
-        cancel_watch(ctx, task)?;
+    let (watch, prefix_sent) = {
+        let mut set = tracked.sockets.lock().expect("socket registry poisoned");
+        let watch = set.watched.remove(&tracked.id);
+        let prefix_sent = set.prefix_sent.remove(&tracked.id).unwrap_or(0);
+        (watch, prefix_sent)
+    };
+    if let Some(entry) = watch {
+        cancel_watch(ctx, entry.task)?;
     }
-    Ok(Some(tracked))
+    Ok((Some(tracked), prefix_sent))
 }
 
 fn cancel_watch(ctx: &mut Ctx, task: TaskId) -> Result<(), Value> {
@@ -465,20 +490,26 @@ pub(crate) fn op_server_watch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Re
         return Ok(Value::Bool(false));
     };
     let mut live = sockets.lock().expect("socket registry poisoned");
-    let stop_watching_fin = !probe_allowed || live.probed.contains(&id);
     let disconnected = live
         .by_server
         .get(&server)
         .and_then(|streams| streams.get(&id))
-        .is_some_and(|stream| peer_state(stream, !stop_watching_fin).0);
+        .is_some_and(|stream| peer_state(stream, false).0);
     if disconnected {
         drop(live);
         cancel_watch(ctx, task)?;
         return Ok(Value::Bool(true));
     }
 
-    // The 100 Continue probe is only valid for HTTP/1.1 and only before a final response.
-    live.watched.insert(id, (server, task, stop_watching_fin));
+    live.watched.insert(
+        id,
+        WatchedSocket {
+            server,
+            task,
+            probe_allowed,
+            fin_seen: false,
+        },
+    );
     if !live.watching {
         live.watching = true;
         let done = ctx
@@ -497,13 +528,13 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
     loop {
         std::thread::sleep(DISCONNECT_POLL);
         let mut live = sockets.lock().expect("socket registry poisoned");
-        let watched: Vec<(u64, u64, bool)> = live
+        let watched: Vec<(u64, u64, bool, bool)> = live
             .watched
             .iter()
-            .map(|(&id, &(server, _, probe_done))| (id, server, probe_done))
+            .map(|(&id, entry)| (id, entry.server, entry.probe_allowed, entry.fin_seen))
             .collect();
         let mut gone = Vec::new();
-        for (id, server, probe_done) in watched {
+        for (id, server, probe_allowed, fin_seen) in watched {
             let Some(stream) = live
                 .by_server
                 .get(&server)
@@ -512,27 +543,35 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
                 gone.push(id);
                 continue;
             };
-            let (disconnected, write_closed) = peer_state(stream, !probe_done);
+            let sent = live.prefix_sent.get(&id).copied().unwrap_or(0);
+            let watch_fin = probe_allowed && !fin_seen;
+            let (disconnected, write_closed) = peer_state(stream, watch_fin);
             if disconnected {
                 gone.push(id);
-            } else if write_closed && !probe_done {
-                // FIN alone is ambiguous: shutdown(SHUT_WR) and close() look the same here.
-                // An interim response lets a fully closed peer's TCP stack send a reset, while
-                // a half-closed peer can still read it and wait for the actual response.
+                continue;
+            }
+            if (fin_seen || write_closed) && probe_allowed && sent < PROBE_STEPS {
+                // FIN alone is ambiguous: shutdown(SHUT_WR) and close() look the same until we
+                // write. Sending the next byte of the real HTTP/1.1 status line lets a fully
+                // closed peer's TCP stack send a reset, while a half-closed peer simply buffers
+                // the start of its actual final response with no synthetic 100 Continue.
                 let mut stream = stream;
-                if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+                if stream
+                    .write_all(&RESPONSE_PROBE_PREFIX[sent..sent + 1])
+                    .is_err()
+                {
                     gone.push(id);
                 } else {
-                    live.probed.insert(id);
-                    if let Some((_, _, done)) = live.watched.get_mut(&id) {
-                        *done = true;
+                    live.prefix_sent.insert(id, sent + 1);
+                    if let Some(entry) = live.watched.get_mut(&id) {
+                        entry.fin_seen = true;
                     }
                 }
             }
         }
         for id in gone {
-            if let Some((_, task, _)) = live.watched.remove(&id) {
-                done.post(task, true, |ctx, callback| {
+            if let Some(entry) = live.watched.remove(&id) {
+                done.post(entry.task, true, |ctx, callback| {
                     ctx.invoke(callback, Value::Undefined, &[]).map(|_| ())
                 });
             }
@@ -576,15 +615,17 @@ fn peer_state(stream: &TcpStream, watch_fin: bool) -> (bool, bool) {
         fn poll(fds: *mut PollFd, count: PollCount, timeout: i32) -> i32;
     }
     // A peer's FIN only closes its sending side: it may still be waiting for our response.
-    // Linux reports that as POLLRDHUP. A reset or full hangup surfaces as POLLERR/POLLHUP.
-    // The watcher probes a FIN once to distinguish a clean close from a half-close.
-    // macOS adds POLLHUP to a requested POLLIN. Windows always reports POLLHUP.
+    // Never treat ordinary readability (POLLIN/POLLRDNORM) as FIN, because unread pipelined
+    // request bytes also make the socket readable while the client stays open.
+    // - Linux reports FIN as POLLRDHUP (on request) and reset/hangup as POLLERR | POLLHUP.
+    // - Non-Linux Unix reports FIN as POLLHUP when POLLIN is requested, and errors as POLLERR.
+    // - Windows WSAPoll reports POLLERR/POLLHUP automatically with events = 0.
     #[cfg(target_os = "linux")]
-    let (events, closed) = (if watch_fin { 0x2000 } else { 0 }, 0x8 | 0x10);
+    let (events, err_mask, fin_mask) = (if watch_fin { 0x2000 } else { 0 }, 0x8 | 0x10, 0x2000);
     #[cfg(all(unix, not(target_os = "linux")))]
-    let (events, closed) = (if watch_fin { 0x1 } else { 0 }, 0x8 | 0x10);
+    let (events, err_mask, fin_mask) = (if watch_fin { 0x1 } else { 0 }, 0x8, 0x10);
     #[cfg(windows)]
-    let (events, closed) = (0, 0x1 | 0x2);
+    let (events, err_mask, fin_mask) = (0, 0x1, 0x2);
     #[cfg(unix)]
     let fd = stream.as_raw_fd();
     #[cfg(windows)]
@@ -599,9 +640,11 @@ fn peer_state(stream: &TcpStream, watch_fin: bool) -> (bool, bool) {
     let ready = unsafe { poll(&mut entry, 1, 0) };
     let returned = if ready > 0 { entry.returned } else { 0 };
     #[cfg(target_os = "linux")]
-    return (returned & closed != 0, returned & 0x2000 != 0);
+    let disconnected = returned & err_mask != 0;
     #[cfg(not(target_os = "linux"))]
-    (returned & closed != 0, watch_fin && returned & events != 0)
+    let disconnected = returned & err_mask != 0 || stream.take_error().ok().flatten().is_some();
+    let write_closed = watch_fin && returned & fin_mask != 0;
+    (disconnected, write_closed)
 }
 
 /// `__http_server.version()` -> the runtime version string (backs `Lumen.version`).
@@ -901,6 +944,7 @@ fn read_request(
     fallback_host: &str,
     tracked: &mut TrackedSocket,
 ) -> Result<(String, String, Vec<(String, String)>, Vec<u8>, Vec<u8>), String> {
+    tracked.probe_allowed = false;
     let prefix = tracked.pending.take().unwrap_or_default();
     let mut reader = BufReader::new(prefix.as_slice().chain(stream));
 
@@ -959,13 +1003,14 @@ fn read_request(
             value.trim_matches([' ', '\t']).to_string(),
         ));
     }
-    // Lumen.serve does not handle Expect: 100-continue while reading a body. Avoid emitting a
-    // second, unrelated interim response for requests that carry that expectation.
-    tracked.probe_allowed = http_11 && header(&headers, "expect").is_none();
+    // Upgraded and tunneled (CONNECT) sockets leave HTTP framing, so never write response bytes
+    // from the disconnect watcher on them.
+    tracked.probe_allowed =
+        header(&headers, "upgrade").is_none() && !method.eq_ignore_ascii_case("CONNECT");
 
     let host = match header(&headers, "host") {
         Some(host) => host,
-        None if version.eq_ignore_ascii_case("HTTP/1.1") => {
+        None if http_11 => {
             return Err("missing Host header".to_string());
         }
         None => fallback_host.to_string(),
@@ -1167,5 +1212,130 @@ fn reason_phrase(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (server, client)
+    }
+
+    fn wait_peer_state(stream: &TcpStream, watch_fin: bool, pred: impl Fn((bool, bool)) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = peer_state(stream, watch_fin);
+            if pred(state) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for peer_state, last={state:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn peer_state_ignores_unread_pipelined_bytes_while_open() {
+        let (mut server, mut client) = socket_pair();
+        client
+            .write_all(b"GET /first HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 128];
+        let _ = server.read(&mut buf).unwrap();
+        client
+            .write_all(b"GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(peer_state(&server, true), (false, false));
+    }
+
+    #[test]
+    fn peer_state_reports_write_closed_on_half_close_and_preserves_response() {
+        let (mut server, mut client) = socket_pair();
+        client
+            .write_all(b"GET /half HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 128];
+        let _ = server.read(&mut buf).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+
+        wait_peer_state(&server, true, |(disconnected, write_closed)| {
+            !disconnected && write_closed
+        });
+        server
+            .write_all(&RESPONSE_PROBE_PREFIX[..PROBE_STEPS])
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!peer_state(&server, false).0);
+
+        let response = build_response(200, "OK", &[], b"delayed", false);
+        server.write_all(&response[PROBE_STEPS..]).unwrap();
+        server.shutdown(Shutdown::Both).unwrap();
+
+        let mut received = Vec::new();
+        client.read_to_end(&mut received).unwrap();
+        assert_eq!(received, response);
+        assert!(!String::from_utf8_lossy(&received).contains("100 Continue"));
+    }
+
+    #[test]
+    fn peer_state_detects_full_disconnect_after_prefix_probe_with_pipelined_data() {
+        let (mut server, mut client) = socket_pair();
+        client
+            .write_all(b"GET /first HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 128];
+        let _ = server.read(&mut buf).unwrap();
+        client
+            .write_all(b"GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(peer_state(&server, true), (false, false));
+
+        client.shutdown(Shutdown::Both).unwrap();
+        drop(client);
+
+        wait_peer_state(&server, true, |(_, write_closed)| write_closed);
+        let mut disconnected = false;
+        for step in 0..PROBE_STEPS {
+            if server
+                .write_all(&RESPONSE_PROBE_PREFIX[step..step + 1])
+                .is_err()
+            {
+                disconnected = true;
+                break;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if peer_state(&server, false).0 {
+                    disconnected = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if disconnected {
+                break;
+            }
+        }
+        assert!(disconnected);
+    }
+
+    #[test]
+    fn build_response_always_starts_with_probe_prefix() {
+        for status in [200, 204, 400, 500] {
+            let response = build_response(status, "", &[], b"body", false);
+            assert!(
+                response.starts_with(RESPONSE_PROBE_PREFIX),
+                "status {status} response missing probe prefix"
+            );
+        }
     }
 }

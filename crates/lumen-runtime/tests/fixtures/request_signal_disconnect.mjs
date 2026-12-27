@@ -44,7 +44,9 @@ const serveOnce = (path, handle) => new Promise((resolve, reject) => {
     return new Response("late");
   };
 });
-const aborted = signal => new Promise(resolve => signal.addEventListener("abort", resolve));
+const aborted = signal => signal.aborted
+  ? Promise.resolve()
+  : new Promise(resolve => signal.addEventListener("abort", resolve));
 const stage = (label, run) => within(run(), label).catch(error => {
   throw new Error(`${label}: ${error}`);
 });
@@ -70,7 +72,9 @@ try {
       for (const copy of copies) assert.equal(copy.signal.reason, request.signal.reason);
       assert.equal(detached.signal.aborted, false);
     });
-    const socket = await connect(get("/disconnect"));
+    const socket = await connect(
+      "GET /disconnect HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nExpect: 100-continue\r\n\r\n",
+    );
     await started;
     socket.destroy();
     await handled;
@@ -96,8 +100,8 @@ try {
       const ended = new Promise(resolve => socket.once("end", resolve));
       socket.end();
       await within(ended, "half-close response");
-      assert.match(socket.text, /HTTP\/1\.1 100 Continue/, socket.text);
-      assert.match(socket.text, /HTTP\/1\.1 200/, socket.text);
+      assert.doesNotMatch(socket.text, /100 Continue/, socket.text);
+      assert.ok(socket.text.startsWith("HTTP/1.1 200 OK\r\n"), socket.text);
       assert.ok(socket.text.endsWith("delayed"), `half-closed response was incomplete: ${socket.text}`);
       assert.ok(ticks >= 5, "event loop keeps processing timers while the read side is closed");
     } finally {
@@ -123,11 +127,11 @@ try {
     socket.end();
     await within(ended, "HTTP/1.0 half-close response");
     assert.doesNotMatch(socket.text, /100 Continue/);
+    assert.ok(socket.text.startsWith("HTTP/1.1 200"), socket.text);
     assert.ok(socket.text.endsWith("http10"));
   });
 
-  // Do not use the disconnect probe as a response to an Expect request. The complete body is
-  // already present here; Lumen.serve currently does not implement Expect while reading bodies.
+  // Never emit synthetic 100 Continue responses for Expect requests either when probing FIN.
   await stage("Expect request", async () => {
     let entered;
     const started = new Promise(resolve => { entered = resolve; });
@@ -146,33 +150,83 @@ try {
     const ended = new Promise(resolve => socket.once("end", resolve));
     socket.end();
     await within(ended, "Expect response");
-    assert.doesNotMatch(socket.text, /100 Continue/);
+    assert.doesNotMatch(socket.text, /100 Continue/, socket.text);
+    assert.ok(socket.text.startsWith("HTTP/1.1 200"), socket.text);
     assert.ok(socket.text.endsWith("expect:x"));
   });
 
-  // A pipelined keep-alive connection gets at most one FIN probe across its queued requests.
-  await stage("one probe for pipelined requests", async () => {
+  // Unread pipelined bytes must not look like FIN while the client keeps the socket open.
+  await stage("open pipelined requests", async () => {
+    let firstSignal, secondSignal, firstEntered, releaseFirst;
+    const started = new Promise(resolve => { firstEntered = resolve; });
+    const gate = new Promise(resolve => { releaseFirst = resolve; });
     let count = 0;
-    let bothEntered;
-    const entered = new Promise(resolve => { bothEntered = resolve; });
-    routes["/probe-pipeline"] = async request => {
-      const signal = request.signal;
+    routes["/open-pipeline"] = async request => {
       const index = ++count;
-      if (count === 2) bothEntered();
+      if (index === 1) {
+        firstSignal = request.signal;
+        firstEntered();
+        await gate;
+        assert.equal(firstSignal.aborted, false);
+        return new Response("first", { headers: { connection: "keep-alive" } });
+      }
+      secondSignal = request.signal;
       await sleep(100);
-      assert.equal(signal.aborted, false);
-      return new Response(String(index), {
-        headers: { connection: index === 1 ? "keep-alive" : "close" },
-      });
+      assert.equal(secondSignal.aborted, false);
+      return new Response("second", { headers: { connection: "close" } });
     };
-    const socket = await connect(get("/probe-pipeline") + get("/probe-pipeline"));
+    const socket = await connect(get("/open-pipeline"));
+    await within(started, "first pipelined handler");
+    socket.write(get("/open-pipeline"));
+    await sleep(150);
+    assert.equal(socket.text, "", `unexpected early bytes on open socket: ${socket.text}`);
+    assert.equal(firstSignal.aborted, false);
+    const ended = new Promise(resolve => socket.once("end", resolve));
+    releaseFirst();
+    await within(ended, "open pipelined responses");
+    assert.equal((socket.text.match(/100 Continue/g) || []).length, 0, socket.text);
+    assert.equal((socket.text.match(/HTTP\/1\.1 200/g) || []).length, 2, socket.text);
+    assert.ok(socket.text.startsWith("HTTP/1.1 200 OK\r\n"), socket.text);
+    assert.ok(socket.text.endsWith("second"), socket.text);
+    assert.equal(firstSignal.aborted, false);
+    assert.equal(secondSignal.aborted, false);
+  });
+
+  // A write-only shutdown after a pipelined request preserves both requests and sends no 100 Continue.
+  await stage("pipelined write-only shutdown", async () => {
+    let firstSignal, secondSignal, firstEntered, releaseFirst;
+    const started = new Promise(resolve => { firstEntered = resolve; });
+    const gate = new Promise(resolve => { releaseFirst = resolve; });
+    let count = 0;
+    routes["/probe-pipeline"] = async request => {
+      const index = ++count;
+      if (index === 1) {
+        firstSignal = request.signal;
+        firstEntered();
+        await gate;
+        assert.equal(firstSignal.aborted, false);
+        return new Response("first", { headers: { connection: "keep-alive" } });
+      }
+      secondSignal = request.signal;
+      await sleep(150);
+      assert.equal(secondSignal.aborted, false);
+      return new Response("second", { headers: { connection: "close" } });
+    };
+    const socket = await connect(get("/probe-pipeline"));
+    await within(started, "first pipelined handler");
+    socket.write(get("/probe-pipeline"));
     const ended = new Promise(resolve => socket.once("end", resolve));
     socket.end();
-    await entered;
-    await within(ended, "pipelined response");
-    assert.equal((socket.text.match(/100 Continue/g) || []).length, 1, socket.text);
+    await sleep(150);
+    assert.equal(firstSignal.aborted, false);
+    releaseFirst();
+    await within(ended, "pipelined write-only shutdown responses");
+    assert.equal((socket.text.match(/100 Continue/g) || []).length, 0, socket.text);
     assert.equal((socket.text.match(/HTTP\/1\.1 200/g) || []).length, 2, socket.text);
-    assert.ok(socket.text.endsWith("2"));
+    assert.ok(socket.text.startsWith("HTTP/1.1 200 OK\r\n"), socket.text);
+    assert.ok(socket.text.endsWith("second"), socket.text);
+    assert.equal(firstSignal.aborted, false);
+    assert.equal(secondSignal.aborted, false);
   });
 
   // EOF before the declared request body is complete is a truncated request, not a valid
@@ -202,7 +256,9 @@ try {
       entered();
       await within(abort, "pipelined disconnect");
     });
-    const socket = await connect(get("/pipelined-disconnect"));
+    const socket = await connect(
+      "GET /pipelined-disconnect HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nExpect: 100-continue\r\n\r\n",
+    );
     await started;
     socket.write(get("/never"));
     await sleep(50);
@@ -224,7 +280,9 @@ try {
       assert.equal(request.signal.aborted, true);
       assert.equal(request.signal.reason.name, "AbortError");
     });
-    const socket = await connect(get("/late-read"));
+    const socket = await connect(
+      "GET /late-read HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nExpect: 100-continue\r\n\r\n",
+    );
     await started;
     socket.destroy();
     await sleep(200);
@@ -248,7 +306,9 @@ try {
         },
       }));
     });
-    const socket = await connect(get("/stream"));
+    const socket = await connect(
+      "GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nExpect: 100-continue\r\n\r\n",
+    );
     await started;
     socket.destroy();
     await within(abort, "stream disconnect");
