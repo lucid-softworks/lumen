@@ -297,15 +297,38 @@
   }
   const qsEscape = (s) => encodeURIComponent(s);
 
-  function parse(str, sep = "&", eq = "=") {
+  // A custom decoder sees every key and value that isn't empty, with '+' already turned into %20.
+  function customDecoder(decode) {
+    return (s) => {
+      if (s === "") return s;
+      s = s.replace(/\+/g, "%20");
+      try {
+        return decode(s);
+      } catch {
+        return querystring.unescape(s, true);
+      }
+    };
+  }
+
+  function parse(str, sep, eq, options) {
     const obj = Object.create(null);
     if (typeof str !== "string" || str.length === 0) return obj;
-    for (const part of str.split(sep)) {
+    sep = sep ? String(sep) : "&";
+    eq = eq ? String(eq) : "=";
+    const custom = options?.decodeURIComponent;
+    const unescape = typeof custom === "function" ? custom : querystring.unescape;
+    const decode = unescape === qsUnescape ? decodeFormComponent : customDecoder(unescape);
+    // Empty parts count towards the limit, and a value that isn't a positive integer lifts it.
+    const maxKeys = typeof options?.maxKeys === "number" ? options.maxKeys : 1000;
+    const limit = maxKeys > 0 && Number.isInteger(maxKeys) ? maxKeys : Infinity;
+    const parts = str.split(sep);
+    if (parts.length > limit) parts.length = limit;
+    for (const part of parts) {
       if (part === "") continue;
       const idx = part.indexOf(eq);
       let k, v;
-      if (idx < 0) { k = decodeFormComponent(part); v = ""; }
-      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length), true); }
+      if (idx < 0) { k = decode(part); v = ""; }
+      else { k = decode(part.slice(0, idx)); v = decode(part.slice(idx + eq.length), true); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
@@ -325,14 +348,18 @@
     }
   }
 
-  function stringify(obj, sep = "&", eq = "=") {
+  function stringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== "object") return "";
+    sep = sep || "&";
+    eq = eq || "=";
+    const custom = options?.encodeURIComponent;
+    const encode = typeof custom === "function" ? custom : querystring.escape;
     const pairs = [];
     for (const k of Object.keys(obj)) {
-      const ek = qsEscape(k);
+      const ek = encode(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(item))}`);
-      else pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(v))}`);
+      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(item))}`);
+      else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
@@ -358,7 +385,8 @@
     return out.slice(0, n);
   }
 
-  __builtins.set("querystring", { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer });
+  const querystring = { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer };
+  __builtins.set("querystring", querystring);
 }
 
 // ---- node:url ---------------------------------------------------------------------------------
