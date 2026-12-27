@@ -209,6 +209,15 @@ class Writable extends Stream {
       if (cb) queueMicrotask(() => cb(err)); else this.emit("error", err);
       return false;
     }
+    if (!state.objectMode) {
+      if (typeof chunk === "string") {
+        encoding = encoding ? checkedEncoding(encoding) : state.defaultEncoding;
+        if (state.decodeStrings) chunk = Buffer.from(chunk, encoding);
+      } else if (ArrayBuffer.isView(chunk) && !Buffer.isBuffer(chunk)) {
+        chunk = _uint8ArrayToBuffer(chunk);
+      }
+      if (Buffer.isBuffer(chunk)) encoding = "buffer";
+    }
     const length = state.objectMode ? 1 : (chunk && chunk.length !== undefined ? chunk.length : Buffer.byteLength(String(chunk), encoding || "utf8"));
     state.length += length;
     const entry = { kind: "write", chunk, encoding, cb, length };
@@ -265,7 +274,10 @@ class Writable extends Stream {
     if (state.corked) state.corked--;
     if (!state.corked && state.corkBuffer.length) this._queueBatch(state.corkBuffer.splice(0));
   }
-  setDefaultEncoding() { return this; }
+  setDefaultEncoding(encoding) {
+    this._writableState.defaultEncoding = checkedEncoding(encoding).toLowerCase();
+    return this;
+  }
   get writableCorked() { return this._writableState.corked; }
   get writableLength() { return this._writableState.length; }
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
@@ -320,9 +332,18 @@ function finishFileDestroy(stream, state, originalError) {
   });
 }
 
+function checkedEncoding(encoding) {
+  if (!Buffer.isEncoding(encoding)) {
+    throw Object.assign(new TypeError(`Unknown encoding: ${encoding}`), { code: "ERR_UNKNOWN_ENCODING" });
+  }
+  return encoding;
+}
+
 function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
   const state = { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
+  state.decodeStrings = opts.decodeStrings !== false;
+  state.defaultEncoding = opts.defaultEncoding ? checkedEncoding(opts.defaultEncoding) : "utf8";
   // Only the completion callback must be distinct for each write. A late
   // callback for an earlier write must not complete the current one.
   state.dispatch = () => {

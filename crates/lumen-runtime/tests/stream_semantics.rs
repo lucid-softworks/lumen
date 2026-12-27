@@ -82,6 +82,57 @@ fn streams_account_for_exact_reads_backpressure_and_corking() {
 }
 
 #[test]
+fn writable_normalizes_chunks_before_queuing_writes() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Writable, Duplex } = require("node:stream");
+        const assert = require("node:assert/strict");
+        globalThis.events = [];
+        function record(chunk, encoding) {
+            events.push([Buffer.isBuffer(chunk) ? chunk.toString("hex") : chunk, encoding]);
+        }
+        function write(chunk, encoding, done) {
+            record(chunk, encoding);
+            done();
+        }
+
+        const w = new Writable({ highWaterMark: 2, write });
+        w.cork();
+        assert.equal(w.write("é"), false);
+        assert.equal(w.writableLength, 2);
+        w.uncork();
+        new Writable({ write }).setDefaultEncoding("hex").end("ff");
+        new Writable({ decodeStrings: false, write }).end("text");
+        new Duplex({ writableObjectMode: true, write }).end("object", "hex");
+
+        const batch = new Writable({
+            defaultEncoding: "latin1",
+            writev(entries, done) {
+                for (const { chunk, encoding } of entries) record(chunk, encoding);
+                done();
+            }
+        });
+        batch.cork();
+        batch.write("é");
+        batch.write("4142", "hex");
+        batch.write(Buffer.from("C"));
+        batch.end(new Uint8Array([0, 68, 69]).subarray(1));
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    let verify = r#"
+        assert.deepEqual(events, [
+            ["c3a9", "buffer"], ["ff", "buffer"], ["text", "utf8"], ["object", "hex"],
+            ["e9", "buffer"], ["4142", "buffer"], ["43", "buffer"], ["4445", "buffer"]
+        ]);
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(verify).unwrap() {
+        panic!("{name}: {message}");
+    }
+}
+
+#[test]
 fn writable_serializes_reentrant_writes_and_waits_for_final() {
     let mut runtime = Runtime::new();
     let source = r#"

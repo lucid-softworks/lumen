@@ -56,14 +56,14 @@ const eventTurn = () => new Promise(resolve => setImmediate(resolve));
 }
 
 {
-  const name = path("normal"), stream = fs.createWriteStream(name);
+  const name = path("normal"), stream = fs.createWriteStream(name, { encoding: "hex" });
   const events = [], close = record(stream, events);
   await once(stream, "ready");
-  stream.end("finished data", () => events.push("end"));
+  stream.end("64617461", () => events.push("end"));
   await close;
   await eventTurn();
   check(events.join(","), "end,finish,close");
-  check(fs.readFileSync(name, "utf8"), "finished data");
+  check(fs.readFileSync(name, "utf8"), "data");
   check(stream.fd, null);
 }
 
