@@ -209,6 +209,46 @@ mod tests {
     }
 
     #[test]
+    fn data_count_belongs_between_elements_and_code() {
+        let header = &ADD[..8];
+        let elements: &[u8] = &[9, 1, 0];
+        let count: &[u8] = &[12, 1, 0];
+        let code: &[u8] = &[10, 1, 0];
+        let data: &[u8] = &[11, 1, 0];
+        let custom: &[u8] = &[0, 1, 0];
+        assert!(validate(&[header, count, code].concat()));
+        assert!(validate(
+            &[header, elements, count, custom, code, data].concat()
+        ));
+        assert!(validate(&[header, count, data].concat()));
+        for invalid in [
+            &[count, elements][..],
+            &[code, count],
+            &[data, count],
+            &[data, code],
+            &[count, custom, count],
+            &[count, code, code],
+            &[count, data, data],
+        ] {
+            assert!(
+                !validate(&[header, &invalid.concat()].concat()),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_count_matches_the_number_of_segments() {
+        let header = &ADD[..8];
+        let count: &[u8] = &[12, 1, 1];
+        let passive: &[u8] = &[11, 4, 1, 1, 1, b'x'];
+        let module = decode(&[header, count, passive].concat()).unwrap();
+        assert_eq!(module.data[0].bytes, b"x");
+        assert!(!validate(&[header, count].concat()));
+        assert!(!validate(&[header, &[12, 1, 0], passive].concat()));
+    }
+
+    #[test]
     fn validate_accepts_and_rejects() {
         assert!(validate(ADD));
         assert!(!validate(b"not wasm"));
