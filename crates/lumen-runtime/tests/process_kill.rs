@@ -25,6 +25,10 @@ fn process_kill_delivers_the_named_signal_and_rejects_bad_arguments() {
         check(failure(99999999), "Error,ESRCH,-3,kill,kill ESRCH");
         check(failure(process.pid, 999), "Error,EINVAL,-22,kill,kill EINVAL");
 
+        // A number that isn't a 32-bit integer is no signal, so the system isn't asked.
+        check(failure(99999999, 9.5), "TypeError,ERR_UNKNOWN_SIGNAL,,,Unknown signal: 9.5");
+        check(failure(99999999, 2 ** 32), "TypeError,ERR_UNKNOWN_SIGNAL,,,Unknown signal: 4294967296");
+
         const child = spawn("sleep", ["30"]);
         const exited = once(child, "exit");
         await once(child, "spawn");

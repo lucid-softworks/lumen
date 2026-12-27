@@ -263,7 +263,7 @@ const JS_INIT: &str = r#"(() => {
       });
     }
     const util = process.getBuiltinModule("util");
-    if (typeof sig !== "number") {
+    if (sig !== (sig | 0)) {
       const { signals } = process.getBuiltinModule("os").constants;
       const name = sig || "SIGTERM";
       if (typeof name !== "string" || !Object.hasOwn(signals, name)) {
