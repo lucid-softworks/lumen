@@ -17,6 +17,7 @@
     UNDEFINED: 0, NULL: 1, TRUE: 2, FALSE: 3, NUMBER: 4, STRING: 5, BIGINT: 6,
     ARRAY: 7, OBJECT: 8, MAP: 9, SET: 10, DATE: 11, REGEXP: 12,
     ARRAYBUFFER: 13, TYPEDARRAY: 14, BUFFER: 15, REF: 16, DOM_EXCEPTION: 17,
+    BOXED: 18, ARRAY_PROPERTIES: 19,
   };
   // Ordered so an index survives round-trips; BUFFER is handled separately (it is Uint8Array too).
   const VIEW_CTORS = [
@@ -83,10 +84,27 @@
         return this._writeString(value.name);
       }
       if (Array.isArray(value)) {
-        this._byte(TAG.ARRAY);
+        // Length and enumerable keys are independent for sparse arrays.
+        this._byte(TAG.ARRAY_PROPERTIES);
         this.writeUint32(value.length);
-        for (let i = 0; i < value.length; i++) this.writeValue(value[i]);
+        // A getter can delete a later key. Fill in the count after visiting the values.
+        const countOffset = this._bytes.length;
+        this.writeUint32(0);
+        let count = 0;
+        for (const key of Object.keys(value)) {
+          if (!Object.hasOwn(value, key)) continue;
+          this._writeString(key);
+          this.writeValue(value[key]);
+          count++;
+        }
+        for (let i = 0; i < 4; i++) this._bytes[countOffset + i] = (count >>> (8 * i)) & 0xff;
         return;
+      }
+      for (const type of [Number, Boolean, String, BigInt]) {
+        if (value instanceof type) {
+          this._byte(TAG.BOXED);
+          return this.writeValue(type.prototype.valueOf.call(value));
+        }
       }
       if (value instanceof Date) { this._byte(TAG.DATE); return this.writeDouble(value.getTime()); }
       if (value instanceof RegExp) {
@@ -187,6 +205,22 @@
           const error = new DOMException(this._readString(), this._readString());
           this._objs.push(error);
           return error;
+        }
+        case TAG.BOXED: {
+          const wrapper = Object(this.readValue());
+          this._objs.push(wrapper);
+          return wrapper;
+        }
+        case TAG.ARRAY_PROPERTIES: {
+          const arr = new Array(this.readUint32());
+          this._objs.push(arr);
+          const count = this.readUint32();
+          for (let i = 0; i < count; i++) {
+            Object.defineProperty(arr, this._readString(), {
+              value: this.readValue(), enumerable: true, configurable: true, writable: true,
+            });
+          }
+          return arr;
         }
         case TAG.ARRAY: {
           const n = this.readUint32();
@@ -337,14 +371,7 @@
     throw new Error(`node:v8 ${what} is not supported in lumen`);
   };
 
-  // Until the engine exposes lifecycle events, registration must fail explicitly.
-  const promiseHooks = {
-    createHook: notSupported("promiseHooks.createHook"),
-    onInit: notSupported("promiseHooks.onInit"),
-    onBefore: notSupported("promiseHooks.onBefore"),
-    onAfter: notSupported("promiseHooks.onAfter"),
-    onSettled: notSupported("promiseHooks.onSettled"),
-  };
+  const promiseHooks = __asyncContext.promiseHooks;
 
   // startupSnapshot: we never build a V8 startup snapshot, so callbacks are inert and
   // isBuildingSnapshot is always false — the honest state for a non-snapshotting process.
@@ -474,7 +501,9 @@ __builtins.set("sys", __builtins.get("util"));
 // all work).
 {
   const { EventEmitter } = __builtins.get("events");
+  const { StringDecoder } = __builtins.get("string_decoder");
   const kKeypressWired = Symbol("readline.keypressWired");
+  const kLineEnding = /\r\n|[\r\n\u2028\u2029]/;
 
   class Interface extends EventEmitter {
     constructor(options) {
@@ -483,26 +512,43 @@ __builtins.set("sys", __builtins.get("util"));
       this.input = opts.input;
       this.output = opts.output;
       this._buf = "";
+      this._decoder = new StringDecoder("utf8");
+      this._lastWasCR = false;
       this._closed = false;
+      this._ended = false;
       if (this.input && typeof this.input.on === "function") {
         this.input.on("data", (chunk) => this._onData(chunk));
-        this.input.on("end", () => this.close());
+        this.input.on("end", () => {
+          // The last line may have no newline after it.
+          const line = this._buf;
+          this._buf = "";
+          this._ended = true;
+          if (line && !this._closed) this.emit("line", line);
+          this.close();
+        });
       }
     }
 
     _onData(chunk) {
-      this._buf += chunk.toString();
-      let idx;
-      while ((idx = this._buf.indexOf("\n")) >= 0) {
-        const line = this._buf.slice(0, idx).replace(/\r$/, "");
-        this._buf = this._buf.slice(idx + 1);
+      // A chunk can end inside a multi-byte character.
+      let text = typeof chunk === "string" ? chunk : this._decoder.write(chunk);
+      if (!text) return;
+      // Emit a CR immediately, then skip the LF if CRLF spans chunks.
+      if (this._lastWasCR && text.startsWith("\n")) text = text.slice(1);
+      this._lastWasCR = text.endsWith("\r");
+      this._buf += text;
+      let match;
+      while ((match = kLineEnding.exec(this._buf))) {
+        const line = this._buf.slice(0, match.index);
+        this._buf = this._buf.slice(match.index + match[0].length);
         this.emit("line", line);
       }
     }
 
     question(query, callback) {
       if (this.output && typeof this.output.write === "function") this.output.write(query);
-      this.once("line", callback);
+      // Like Node, a last line without a newline is only a "line" event, not an answer.
+      this.once("line", (line) => { if (!this._ended) callback(line); });
     }
 
     close() {
@@ -542,7 +588,11 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const createInterface = (options) => new Interface(options);
-  const questionPromise = (rl) => (query) => new Promise((resolve) => rl.question(query, resolve));
+  class PromiseInterface extends Interface {
+    question(query) {
+      return new Promise((resolve) => super.question(query, resolve));
+    }
+  }
 
   // emitKeypressEvents(stream) — turn a stream's incoming data into 'keypress' events. lumen has no
   // TTY key decoding, so this emits one keypress per character with a best-effort key descriptor,
@@ -592,12 +642,8 @@ __builtins.set("sys", __builtins.get("util"));
   }
 
   const promisesModule = {
-    createInterface: (options) => {
-      const rl = new Interface(options);
-      rl.question = questionPromise(rl);
-      return rl;
-    },
-    Interface,
+    createInterface: (options) => new PromiseInterface(options),
+    Interface: PromiseInterface,
     Readline,
   };
 
@@ -655,7 +701,6 @@ __builtins.set("sys", __builtins.get("util"));
   // Plain data slots (all settable, matching Node).
   proc.exitCode = undefined;
   proc.debugPort = 9229;
-  proc.domain = null;
   proc.moduleLoadList = [];
   proc.config = { target_defaults: {}, variables: {} };
   proc.sourceMapsEnabled = false;

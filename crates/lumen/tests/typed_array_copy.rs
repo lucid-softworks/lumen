@@ -43,7 +43,11 @@ fn direct_typed_array_copy_and_descriptors() {
         buffer.transfer();
         assert(keys(Object.assign({}, fixed)) === "extra" && keys({...fixed}) === "extra", "detached");
 
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        const offset = new Uint8Array(bytes.buffer, 1, 2);
+        assert(JSON.stringify({...offset}) === '{"0":2,"1":3}', "spread respects byte offset and length");
         const bigint = new BigInt64Array([4n]);
+        assert(Object.assign({}, bigint)[0] === 4n, "assign preserves BigInt elements");
         assert(({...bigint})[0] === 4n && Object.getOwnPropertyDescriptors(bigint)[0].value === 4n, "BigInt");
         const throwing = new Uint8Array([1]);
         Object.defineProperty(throwing, "fail", {enumerable: true, get() {throw 42;}});

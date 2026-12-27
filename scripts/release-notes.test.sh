@@ -41,8 +41,29 @@ for tag in v1.2.2 v1.2.4 v1.2 main; do
   fi
 done
 
-# Use a fake GitHub API to test the publication step without credentials.
 cd "$(dirname "$0")"
+
+# Keep the shared changelog in sync when workspace members change.
+python3 - <<'PY'
+import tomllib
+from pathlib import Path
+
+workspace = tomllib.loads(Path("../Cargo.toml").read_text())["workspace"]
+# The scripts job only checks out the root manifest. Crate directories match package names.
+members = {Path(member).name for member in workspace["members"]}
+config = tomllib.loads(Path("../release-plz.toml").read_text())
+defaults = config["workspace"]
+packages = {p["name"]: p for p in config["package"]}
+included = set(packages["lumen"]["changelog_include"])
+assert included == members - {"lumen"}, included ^ (members - {"lumen"})
+for name in members:
+    settings = defaults | packages.get(name, {})
+    assert settings["git_only"] and settings.get("release", True), name
+    assert settings["git_tag_enable"] == (name == "lumen"), name
+    assert settings["changelog_update"] == (name == "lumen"), name
+PY
+
+# Use a fake GitHub API to test the publication step without credentials.
 python3 - <<'PY'
 import runpy
 from unittest.mock import patch

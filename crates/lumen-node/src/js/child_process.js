@@ -130,6 +130,9 @@ class ChildProcess extends EventEmitter {
     } else if (onIpcMessage) {
       disconnected = this.stdout._ipcDone.then(() => this.disconnect());
     }
+    // Capture the original pipes before user code can replace the public streams.
+    // IPC on stdout is already covered by disconnected.
+    const pipes = [this.stdout?._pumpDone, this.stderr?._pumpDone, disconnected];
     queueMicrotask(() => this.emit("spawn"));
     new Promise((resolve, reject) =>
       __child.wait(childId, (code, signal) => resolve([code, signal]), reject)).then(
@@ -140,10 +143,12 @@ class ChildProcess extends EventEmitter {
         this.emit("exit", code, this.signalCode);
         // Writable.destroy queues close once, ahead of the child's close.
         if (this.stdin) this.stdin.destroy();
-        // The exit notification may win the race with the final IPC read.
-        const close = () => this.emit("close", code, this.signalCode);
-        if (disconnected) disconnected.then(close);
-        else queueMicrotask(close);
+        // The child can exit while another process still holds a pipe writer.
+        // Wait for native EOF even when nobody consumes the readable stream.
+        Promise.all(pipes).then(
+          () => this.emit("close", code, this.signalCode),
+          (err) => this.emit("error", err),
+        );
       },
       (err) => this.emit("error", err),
     );
@@ -291,11 +296,7 @@ function collect(child, encoding, callback) {
     callback(null, asText(stdout), asText(stderr));
   };
   child.on("error", (e) => finish(e));
-  // A fast child can exit before the native pipe reads deliver their final chunks.
-  child.on("close", (code) => {
-    Promise.all([child.stdout?._pumpDone, child.stderr?._pumpDone])
-      .then(() => finish(null, code), finish);
-  });
+  child.on("close", (code) => finish(null, code));
 }
 
 function exec(command, options, callback) {

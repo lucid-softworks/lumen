@@ -1,5 +1,5 @@
 //! A blocking HTTP/1.1 client on `std::net::TcpStream`, run on the threadpool by the fetch
-//! op. Fetch closes connections and follows up to five redirects. Registry GETs reuse
+//! op. Fetch closes connections and can follow up to five redirects. Registry GETs reuse
 //! connections for framed responses and reject redirects. HTTPS uses lumen-tls's dynamically loaded system OpenSSL
 //! backend with CA and hostname verification; no TLS crate is linked into the workspace.
 
@@ -19,6 +19,14 @@ pub(crate) struct HttpResponse {
     pub body: Option<ResponseBody>,
     /// Where the response actually came from (after redirects).
     pub url: String,
+    pub redirected: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedirectMode {
+    Follow,
+    Error,
+    Manual,
 }
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +37,7 @@ const MAX_BODY: u64 = 32 << 20;
 #[derive(Debug)]
 pub(crate) enum FetchError {
     Refused(String),
+    UnexpectedRedirect,
     Other(String),
 }
 
@@ -43,6 +52,7 @@ impl From<FetchError> for String {
     fn from(error: FetchError) -> Self {
         match error {
             FetchError::Refused(message) | FetchError::Other(message) => message,
+            FetchError::UnexpectedRedirect => "unexpected redirect".to_string(),
         }
     }
 }
@@ -54,11 +64,12 @@ pub(crate) fn request(
     body: Option<&[u8]>,
     address: Option<std::net::IpAddr>,
     proxy: Option<(String, String)>,
+    redirect: RedirectMode,
 ) -> Result<HttpResponse, FetchError> {
     let mut method = method.to_ascii_uppercase();
     let mut target = target.to_string();
     let mut body = body.map(|b| b.to_vec());
-    for _ in 0..=MAX_REDIRECTS {
+    for redirect_count in 0..=MAX_REDIRECTS {
         let u = url::parse(&target, None)?;
         match u.scheme.as_str() {
             "http" | "https" => {}
@@ -104,38 +115,30 @@ pub(crate) fn request(
             drop(response);
             response = send()?;
         }
+        let is_redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
+        if is_redirect && redirect == RedirectMode::Error {
+            return Err(FetchError::UnexpectedRedirect);
+        }
         // A pinned Node request must return redirects to the caller. Never
         // reuse a checked address for another origin or resolve a new one.
-        if address.is_some() {
-            return Ok(HttpResponse {
-                url: u.href(),
-                ..response
-            });
-        }
-        match response.status {
-            301 | 302 | 303 | 307 | 308 => {
-                let Some(location) = header(&response.headers, "location") else {
-                    return Ok(HttpResponse {
-                        url: u.href(),
-                        ..response
-                    });
-                };
+        if is_redirect && address.is_none() && redirect == RedirectMode::Follow {
+            if let Some(location) = header(&response.headers, "location") {
                 target = url::parse(&location, Some(&u.href()))?.href();
-                // 303 (and historically 301/302) switch to GET and drop the body.
-                if response.status == 303
-                    || ((response.status == 301 || response.status == 302) && method == "POST")
+                // 303 changes methods other than GET/HEAD to GET; 301/302 change POST.
+                if (response.status == 303 && method != "GET" && method != "HEAD")
+                    || (matches!(response.status, 301 | 302) && method == "POST")
                 {
                     method = "GET".to_string();
                     body = None;
                 }
-            }
-            _ => {
-                return Ok(HttpResponse {
-                    url: u.href(),
-                    ..response
-                })
+                continue;
             }
         }
+        return Ok(HttpResponse {
+            url: u.href(),
+            redirected: redirect_count != 0,
+            ..response
+        });
     }
     Err(format!("fetch '{target}': too many redirects").into())
 }
@@ -420,6 +423,7 @@ fn exchange(
         headers: headers_out,
         body,
         url: String::new(), // stamped by the redirect loop
+        redirected: false,
     })
 }
 
@@ -884,7 +888,16 @@ mod tests {
     #[test]
     #[ignore = "requires external network and a system OpenSSL trust store"]
     fn https_uses_verified_tls() {
-        let response = request("GET", "https://example.com/", &[], None, None, None).unwrap();
+        let response = request(
+            "GET",
+            "https://example.com/",
+            &[],
+            None,
+            None,
+            None,
+            RedirectMode::Follow,
+        )
+        .unwrap();
         assert_eq!(response.status, 200);
     }
 }

@@ -248,6 +248,33 @@ fn to_radix_string(n: f64, radix: u32) -> String {
             .to_string_radix(radix);
     }
     let mut int = x.trunc() as u64;
+    let mut frac = x.fract();
+    // Fraction digits, as V8's DoubleToRadixCString picks them: stop when what is left is under half
+    // the gap to the next number, and round the last digit.
+    let mut tail: Vec<u8> = Vec::new();
+    let mut half_gap = ((x.next_up() - x) / 2.0).max(f64::from_bits(1));
+    if frac >= half_gap {
+        loop {
+            frac *= radix as f64;
+            half_gap *= radix as f64;
+            let digit = frac as u8;
+            tail.push(digit);
+            frac -= digit as f64;
+            if (frac > 0.5 || frac == 0.5 && digit % 2 == 1) && frac + half_gap > 1.0 {
+                while tail.last().is_some_and(|d| *d as u32 + 1 == radix) {
+                    tail.pop();
+                }
+                match tail.last_mut() {
+                    Some(d) => *d += 1,
+                    None => int += 1,
+                }
+                break;
+            }
+            if frac < half_gap {
+                break;
+            }
+        }
+    }
     // Integer part (most-significant digit first after reversal).
     let mut ipart = Vec::new();
     if int == 0 {
@@ -263,18 +290,9 @@ fn to_radix_string(n: f64, radix: u32) -> String {
         out.push('-');
     }
     out.push_str(std::str::from_utf8(&ipart).unwrap());
-    // Fractional part: repeatedly multiply by the radix, emitting the integer digit each step.
-    let mut frac = x.fract();
-    if frac > 0.0 {
+    if !tail.is_empty() {
         out.push('.');
-        let mut count = 0;
-        while frac > 0.0 && count < 52 {
-            frac *= radix as f64;
-            let d = frac.trunc() as usize;
-            out.push(digits[d] as char);
-            frac -= d as f64;
-            count += 1;
-        }
+        out.extend(tail.iter().map(|d| digits[*d as usize] as char));
     }
     out
 }

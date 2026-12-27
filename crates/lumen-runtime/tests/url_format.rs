@@ -1,0 +1,66 @@
+use lumen_runtime::{Completion, Runtime};
+
+fn run(source: &str) {
+    match Runtime::new().eval(source).expect("source parses") {
+        Completion::Value(_) => {}
+        Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
+    }
+}
+
+#[test]
+fn format_adds_the_separators_an_object_leaves_out() {
+    run(r##"
+      const assert = require("node:assert");
+      const url = require("node:url");
+      const cases = [
+        [{ protocol: "http", host: "a.com", pathname: "x" }, "http://a.com/x"],
+        [{ protocol: "http:", hostname: "a.com", port: 80, pathname: "/x" }, "http://a.com:80/x"],
+        [{ protocol: "http", hostname: "::1", port: 80 }, "http://[::1]:80"],
+        [{ protocol: "http", host: "a.com", query: { a: 1, b: ["x y", 2] } }, "http://a.com?a=1&b=x%20y&b=2"],
+        [{ protocol: "http", host: "a.com", search: "a=1#b", query: { c: 2 }, hash: "h" }, "http://a.com?a=1%23b#h"],
+        [{ protocol: "http", auth: "u:p@/x", host: "a.com" }, "http://u:p%40%2Fx@a.com"],
+        [{ protocol: "mailto", pathname: "a@b.com" }, "mailto:a@b.com"],
+        [{ protocol: "mailto", auth: "a", host: "b.com" }, "mailto:a@b.com"],
+        [{ protocol: "file", pathname: "/a/b" }, "file:///a/b"],
+        [{ protocol: "foo", host: "a", pathname: "/b", slashes: true }, "foo://a/b"],
+        [{ slashes: true, host: "a.com", pathname: "x" }, "//a.com/x"],
+        [{ pathname: "/a?b#c", query: {} }, "/a%3Fb%23c"],
+        [{ auth: "u" }, ""],
+      ];
+      for (const [object, expected] of cases) {
+        assert.strictEqual(url.format(object), expected, JSON.stringify(object));
+      }
+      for (const text of ["http://u:p%40@h.com/x?y#z", "http://[::1]:3/", "/p?q", "mailto:a@b.com"]) {
+        assert.strictEqual(url.format(url.parse(text)), text);
+        assert.strictEqual(url.format(url.parse(text, true)).split("?")[0], text.split("?")[0]);
+      }
+      assert.strictEqual(url.parse("http://u:p%40@h.com/").auth, "u:p@");
+      for (const value of [undefined, null, 1, () => {}]) {
+        assert.throws(() => url.format(value), { code: "ERR_INVALID_ARG_TYPE" });
+      }
+    "##);
+}
+
+#[test]
+fn format_applies_options_to_url_objects() {
+    run(r##"
+      const assert = require("node:assert");
+      const url = require("node:url");
+      const input = new URL("http://u:p@xn--g6w251d.com:81/a?b#c");
+      const cases = [
+        [undefined, "http://u:p@xn--g6w251d.com:81/a?b#c"],
+        [{}, "http://u:p@xn--g6w251d.com:81/a?b#c"],
+        [{ fragment: false }, "http://u:p@xn--g6w251d.com:81/a?b"],
+        [{ search: false }, "http://u:p@xn--g6w251d.com:81/a#c"],
+        [{ auth: false }, "http://xn--g6w251d.com:81/a?b#c"],
+        [{ unicode: true }, "http://u:p@測試.com:81/a?b#c"],
+        [{ unicode: true, auth: false, search: false, fragment: false }, "http://測試.com:81/a"],
+      ];
+      for (const [options, expected] of cases) {
+        assert.strictEqual(url.format(input, options), expected);
+      }
+      assert.strictEqual(input.href, "http://u:p@xn--g6w251d.com:81/a?b#c");
+      assert.strictEqual(url.format(new URL("mailto:a@b?x#y"), { auth: false }), "mailto:a@b?x#y");
+      assert.throws(() => url.format(input, 1), { code: "ERR_INVALID_ARG_TYPE" });
+    "##);
+}

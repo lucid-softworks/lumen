@@ -5,6 +5,8 @@
 //!   lumen-cli repl                     repl explicitly (even when piped — for scripting it)
 //!   lumen-cli <file.js> [args...]      run a script to loop quiescence
 //!   lumen-cli -e '<code>'              evaluate a string
+//!   lumen-cli build <entry>... [--outfile <path>]
+//!   lumen-cli compile <entry> [--outfile <path>]
 //!   lumen-cli build --compile <entry> [--outfile <path>]
 //!   lumen-cli -v | --version           print the version
 //!   --tier=interp|bytecode|jit, --tier-threshold=N   select the engine execution tier
@@ -199,9 +201,9 @@ fn main() -> ExitCode {
                 die(1, &format!("{a} failed: {error}"));
             }
             return ExitCode::SUCCESS;
-        } else if a == "build" {
-            if let Err(e) = standalone::build(args) {
-                die(2, &format!("build failed: {e}"));
+        } else if matches!(a.as_str(), "build" | "compile") && eval_source.is_none() {
+            if let Err(e) = standalone::build(args, a == "compile") {
+                die(2, &format!("{a} failed: {e}"));
             }
             return ExitCode::SUCCESS;
         } else if a == "repl" && file.is_none() {

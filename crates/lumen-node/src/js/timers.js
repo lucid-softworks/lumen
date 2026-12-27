@@ -14,8 +14,8 @@
     unref() { this._referenced = false; setRef(timerId(this), false); return this; }
     hasRef() { return this._referenced !== false; }
     [Symbol.toPrimitive]() { return timerId(this); }
-    close() { gClearTimeout(timerId(this)); return this; }
-    [Symbol.dispose]() { gClearTimeout(timerId(this)); }
+    close() { clearTimer(timerId(this)); return this; }
+    [Symbol.dispose]() { clearTimer(timerId(this)); }
   }
   class Immediate {
     ref() { setImmediateRef(this, true); return this; }
@@ -26,30 +26,72 @@
   installHandles(Timeout.prototype, Immediate.prototype);
   globalThis.clearImmediate = clearImmediate;
 
-  const domains = __builtins.get("domain");
-  function bindTimer(callback) {
-    if (domains.active) callback = domains.active.bind(callback);
-    return bindTimerContext ? bindTimerContext(callback) : callback;
+  const timerState = Symbol("timerState");
+  const activeTimers = new Map();
+  const activeImmediates = new WeakMap();
+
+  function destroy(state) {
+    if (!state || state.destroyed) return;
+    state.destroyed = true;
+    state.resource.emitDestroy();
+    if (state.type === "Timeout") activeTimers.delete(timerId(state.handle));
+    else activeImmediates.delete(state.handle);
   }
-  refreshTimerHooks = () => setHooks(domains.active || bindTimerContext ? bindTimer : undefined, notifyTimerInit);
-  refreshTimerHooks();
+
+  function bindTimer(callback) {
+    function bound(...args) {
+      const state = bound[timerState];
+      try {
+        return __asyncContext.invokeCallback(state.resource, callback, state.handle, args);
+      } finally {
+        if (!state.repeat) destroy(state);
+      }
+    }
+    return bound;
+  }
+
+  function initializeTimer(handle, callback, repeat, type) {
+    // An init hook can cancel the already-scheduled native timer. Publish its
+    // resource before dispatch so cancellation removes the state and queues destroy.
+    __asyncContext.managedResource(type, handle, (resource) => {
+      const state = { handle, repeat, type, destroyed: false, resource };
+      callback[timerState] = state;
+      if (type === "Timeout") activeTimers.set(timerId(handle), state);
+      else activeImmediates.set(handle, state);
+    });
+  }
+
+  const rawClearImmediate = clearImmediate;
+  globalThis.clearImmediate = function (handle) {
+    destroy(activeImmediates.get(handle));
+    rawClearImmediate(handle);
+  };
+  const clearTimer = function (handle) {
+    const id = Number(handle);
+    destroy(activeTimers.get(id));
+    gClearTimeout(id);
+  };
+  globalThis.clearTimeout = clearTimer;
+  globalThis.clearInterval = clearTimer;
+  Immediate.prototype[Symbol.dispose] = function () { globalThis.clearImmediate(this); };
+  setHooks(bindTimer, initializeTimer);
 
   // --- legacy "unenrolled timer" API (deprecated, still exported) -------------------------------
   // Operates on an object carrying `_onTimeout` and `_idleTimeout` (ms). `active`/`_unrefActive`
   // (re)arm the timer; `enroll`/`unenroll` set/clear its duration.
   function enroll(item, msecs) {
     item._idleTimeout = msecs;
-    if (item._idleTimeoutId != null) { gClearTimeout(item._idleTimeoutId); item._idleTimeoutId = null; }
+    if (item._idleTimeoutId != null) { clearTimer(item._idleTimeoutId); item._idleTimeoutId = null; }
     return item;
   }
   function unenroll(item) {
-    if (item && item._idleTimeoutId != null) { gClearTimeout(item._idleTimeoutId); item._idleTimeoutId = null; }
+    if (item && item._idleTimeoutId != null) { clearTimer(item._idleTimeoutId); item._idleTimeoutId = null; }
     if (item) item._idleTimeout = -1;
     return item;
   }
   function active(item) {
     if (!item || typeof item._idleTimeout !== "number" || item._idleTimeout < 0) return;
-    if (item._idleTimeoutId != null) gClearTimeout(item._idleTimeoutId);
+    if (item._idleTimeoutId != null) clearTimer(item._idleTimeoutId);
     item._idleTimeoutId = gSetTimeout(() => {
       if (typeof item._onTimeout === "function") item._onTimeout();
     }, item._idleTimeout);
@@ -72,7 +114,7 @@
     const signal = options.signal;
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) { reject(abortReason(signal)); return; }
-      const onAbort = () => { gClearTimeout(id); reject(abortReason(signal)); };
+      const onAbort = () => { clearTimer(id); reject(abortReason(signal)); };
       const id = gSetTimeout(() => {
         if (signal) signal.removeEventListener("abort", onAbort);
         resolve(value);
@@ -91,7 +133,7 @@
         resolve(value);
       });
       if (options.ref === false) handle.unref();
-      const onAbort = () => { clearImmediate(handle); reject(abortReason(signal)); };
+      const onAbort = () => { globalThis.clearImmediate(handle); reject(abortReason(signal)); };
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -120,11 +162,11 @@
 
   __builtins.set("timers", {
     setTimeout: gSetTimeout,
-    clearTimeout: gClearTimeout,
+    clearTimeout: clearTimer,
     setInterval: gSetInterval,
-    clearInterval: gClearInterval,
+    clearInterval: clearTimer,
     setImmediate,
-    clearImmediate,
+    clearImmediate: globalThis.clearImmediate,
     active,
     _unrefActive,
     enroll,

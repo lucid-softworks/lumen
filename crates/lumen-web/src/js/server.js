@@ -112,7 +112,7 @@ async function __handleRequest(entry, conn, method, url, headerPairs, bodyBytes,
   } catch {
     bodyOut = new Uint8Array(0); // body already consumed, etc.
   }
-  const headerPairsOut = response.headers._pairs();
+  const headerPairsOut = response.headers._wirePairs();
   // Resolve/reject settle when the socket write finishes; a write failure means the client hung
   // up, which is not actionable here.
   await new Promise((resolve, reject) => {

@@ -10,7 +10,7 @@ use std::cmp::Reverse;
 use std::collections::{hash_map, BinaryHeap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use lumen_host::{ops, Ctx, Extension, HostHandle, Value};
+use lumen_host::{ops, AsyncScope, Ctx, Extension, HostHandle, Value};
 
 /// The extension a runtime installs: the timer globals and the two callback stores.
 pub fn extension() -> Extension {
@@ -68,10 +68,12 @@ enum Callback {
     Bare {
         function: Value,
         referenced: bool,
+        scope: AsyncScope,
     },
     WithArgs {
         values: Box<[Value]>,
         referenced: bool,
+        scope: AsyncScope,
     },
 }
 
@@ -81,13 +83,21 @@ impl Callback {
             Self::Bare {
                 function,
                 referenced: true,
+                scope: AsyncScope::default(),
             }
         } else {
             args.push(function);
             Self::WithArgs {
                 values: args.into_boxed_slice(),
                 referenced: true,
+                scope: AsyncScope::default(),
             }
+        }
+    }
+
+    fn set_scope(&mut self, captured: AsyncScope) {
+        match self {
+            Self::Bare { scope, .. } | Self::WithArgs { scope, .. } => *scope = captured,
         }
     }
 
@@ -97,19 +107,24 @@ impl Callback {
         }
     }
 
-    fn claim(self, count: &mut usize) -> (Value, Vec<Value>) {
+    fn claim(self, count: &mut usize) -> (Value, Vec<Value>, AsyncScope) {
         match self {
             Self::Bare {
                 function,
                 referenced,
+                scope,
             } => {
                 *count -= usize::from(referenced);
-                (function, Vec::new())
+                (function, Vec::new(), scope)
             }
-            Self::WithArgs { values, referenced } => {
+            Self::WithArgs {
+                values,
+                referenced,
+                scope,
+            } => {
                 *count -= usize::from(referenced);
                 let mut args = values.into_vec();
-                (args.pop().unwrap(), args)
+                (args.pop().unwrap(), args, scope)
             }
         }
     }
@@ -178,6 +193,7 @@ pub struct Immediates {
     proto: Option<Value>,
     bind: Option<Value>,
     next_id: u64,
+    init: Option<Value>,
     pending: ReadyQueue<Option<HostHandle>>,
     active: ReadyQueue<Option<HostHandle>>,
     referenced: usize,
@@ -220,14 +236,15 @@ impl Immediates {
         }
     }
 
-    pub fn pop_active(&mut self) -> Option<(Value, Value, Vec<Value>)> {
+    pub fn pop_active(&mut self) -> Option<(Value, Value, Vec<Value>, AsyncScope)> {
         // Remove the reference before invoking JS, but keep the exact handle as this.
         let (receiver, entry) = self.active.pop()?;
-        let (callback, args) = entry.claim(&mut self.referenced);
+        let (callback, args, scope) = entry.claim(&mut self.referenced);
         Some((
             callback,
             receiver.map_or(Value::Undefined, HostHandle::into_value),
             args,
+            scope,
         ))
     }
 
@@ -237,12 +254,13 @@ impl Immediates {
         }
     }
 
-    pub fn take(&mut self) -> Vec<(Value, Vec<Value>)> {
+    pub fn take(&mut self) -> Vec<(Value, Vec<Value>, AsyncScope)> {
         let mut batch = Vec::with_capacity(self.active.live + self.pending.live);
         while !self.is_empty() {
             self.begin_phase();
             batch.extend(std::iter::from_fn(|| {
-                self.pop_active().map(|(cb, _, args)| (cb, args))
+                self.pop_active()
+                    .map(|(cb, _, args, scope)| (cb, args, scope))
             }));
         }
         batch
@@ -265,6 +283,7 @@ struct Entry {
     args: Vec<Value>,
     /// `Some(period)` for `setInterval`: reschedule after each firing.
     repeat: Option<Duration>,
+    scope: AsyncScope,
     referenced: bool,
 }
 
@@ -310,6 +329,7 @@ impl Timers {
                 args,
                 repeat: repeat.then_some(delay),
                 referenced: true,
+                scope: AsyncScope::default(),
             },
         );
         self.heap.push(Reverse((Instant::now() + delay, id)));
@@ -402,7 +422,7 @@ impl Timers {
 
     /// Claim one due timer just before calling JS. Earlier callbacks can still
     /// clear later timers, and one-shot arguments move out without a clone.
-    pub fn pop_due(&mut self, phase: &TimerPhase) -> Option<(Value, Vec<Value>)> {
+    pub fn pop_due(&mut self, phase: &TimerPhase) -> Option<(Value, Vec<Value>, AsyncScope)> {
         while let Some((deadline, id, ready)) = self.next() {
             if deadline > phase.now || id > phase.last_id {
                 break;
@@ -426,17 +446,21 @@ impl Timers {
                     phase.now + period
                 };
                 self.heap.push(Reverse((next, id)));
-                return Some((entry.callback.clone(), entry.args.clone()));
+                return Some((
+                    entry.callback.clone(),
+                    entry.args.clone(),
+                    entry.scope.clone(),
+                ));
             }
             let entry = slot.remove();
             self.referenced -= usize::from(entry.referenced);
             self.compact_cancelled();
-            return Some((entry.callback, entry.args));
+            return Some((entry.callback, entry.args, entry.scope));
         }
         None
     }
 
-    pub fn take_due(&mut self, now: Instant) -> Vec<(Value, Vec<Value>)> {
+    pub fn take_due(&mut self, now: Instant) -> Vec<(Value, Vec<Value>, AsyncScope)> {
         let phase = TimerPhase {
             now,
             last_id: self.next_id,
@@ -468,7 +492,10 @@ fn op_set_hooks(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value>
     let timers = ctx.host_mut::<Timers>().unwrap();
     timers.bind = bind.clone();
     timers.init = args.get(1).filter(|v| v.is_callable()).cloned();
-    ctx.host_mut::<Immediates>().unwrap().bind = bind;
+    let init = timers.init.clone();
+    let immediates = ctx.host_mut::<Immediates>().unwrap();
+    immediates.bind = bind;
+    immediates.init = init;
     Ok(Value::Undefined)
 }
 
@@ -505,15 +532,30 @@ fn schedule_op(ctx: &mut Ctx, args: &[Value], repeat: bool) -> Result<Value, Val
         extra.reserve_exact(args.len() - 1);
         extra.extend_from_slice(&args[2..]);
     }
+    let scope = AsyncScope::context_only(ctx);
     let timers = ctx.host_mut::<Timers>().expect("timers state installed");
-    let id = timers.schedule(callback, extra, delay, repeat);
+    let id = timers.schedule(callback.clone(), extra, delay, repeat);
+    if let Some(Some((_, entry))) = timers.ready.slot(id) {
+        entry.set_scope(scope);
+    } else if let Some(entry) = timers.entries.get_mut(&id) {
+        entry.scope = scope;
+    }
     let Some(proto) = timers.proto.clone() else {
         return Ok(Value::Num(id as f64));
     };
     let init = timers.init.clone();
     let handle = HostHandle::new(&proto, TIMEOUT, id).into_value();
     if let Some(init) = init {
-        ctx.invoke(init, Value::Undefined, std::slice::from_ref(&handle))?;
+        ctx.invoke(
+            init,
+            Value::Undefined,
+            &[
+                handle.clone(),
+                callback,
+                Value::Bool(repeat),
+                Value::str("Timeout"),
+            ],
+        )?;
     }
     Ok(handle)
 }
@@ -553,14 +595,25 @@ fn op_set_ref(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     Ok(Value::Undefined)
 }
 
+/// Convert a JavaScript number to a timer ID only when it is an exact integer that
+/// round-trips through `u64`. Fractional values must not truncate onto a live timer,
+/// and values `>= 2^64` must not saturate onto `u64::MAX`.
+fn numeric_timer_id(id: f64) -> Option<u64> {
+    if !(id.is_finite() && id >= 0.0 && id.fract() == 0.0 && id < u64::MAX as f64) {
+        return None;
+    }
+    let converted = id as u64;
+    (converted as f64 == id).then_some(converted)
+}
+
 /// Shared by `clearTimeout`/`clearInterval` (per spec either clears either kind). Unknown or
 /// non-numeric ids are ignored.
 fn op_clear_timer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     if let Some(v) = args.first() {
         let id = ctx.coerce_number(v)?;
-        if id.is_finite() && id >= 0.0 {
+        if let Some(id) = numeric_timer_id(id) {
             let timers = ctx.host_mut::<Timers>().expect("timers state installed");
-            timers.clear(id as u64);
+            timers.clear(id);
         }
     }
     Ok(Value::Undefined)
@@ -597,6 +650,7 @@ fn op_set_immediate(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Va
         Some(cb) if cb.is_callable() => cb.clone(),
         _ => return Err(ctx.make_error("TypeError", "setImmediate expects a function")),
     };
+    let scope = AsyncScope::context_only(ctx);
     let queue = ctx.host_mut::<Immediates>().expect("immediates installed");
     let (queue, callback) = if let Some(bind) = queue.bind.clone() {
         let bound = ctx.invoke(bind, Value::Undefined, &[callback])?;
@@ -616,7 +670,21 @@ fn op_set_immediate(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Va
     let handle = receiver
         .as_ref()
         .map_or(Value::Undefined, HostHandle::value);
-    queue.schedule(callback, extra, receiver);
+    let init = queue.init.clone();
+    let id = queue.schedule(callback.clone(), extra, receiver);
+    queue.entry(id).unwrap().set_scope(scope);
+    if let Some(init) = init {
+        ctx.invoke(
+            init,
+            Value::Undefined,
+            &[
+                handle.clone(),
+                callback,
+                Value::Bool(false),
+                Value::str("Immediate"),
+            ],
+        )?;
+    }
     Ok(handle)
 }
 
@@ -701,7 +769,10 @@ mod tests {
         let late = timers.next_deadline().unwrap() + Duration::from_secs(30);
         assert_eq!(timers.take_due(late).len(), 1);
         assert_eq!(timers.next_deadline(), Some(late + period));
+        assert!(timers.take_due(late).is_empty());
         timers.clear(id);
+        assert!(timers.take_due(late + period).is_empty());
+        assert!(timers.next_deadline().is_none());
         assert!(!timers.has_pending());
     }
 
@@ -743,6 +814,18 @@ mod tests {
         assert_eq!(due[0].0.as_num_opt(), Some(3.0));
         assert!(!timers.has_pending());
         assert!(timers.next_deadline().is_some());
+    }
+
+    #[test]
+    fn numeric_timer_id_rejects_fractions_and_saturating_bounds() {
+        assert_eq!(numeric_timer_id(1.0), Some(1));
+        assert_eq!(numeric_timer_id(0.0), Some(0));
+        assert_eq!(numeric_timer_id(1.5), None);
+        assert_eq!(numeric_timer_id(-1.0), None);
+        assert_eq!(numeric_timer_id(f64::NAN), None);
+        assert_eq!(numeric_timer_id(f64::INFINITY), None);
+        assert_eq!(numeric_timer_id(u64::MAX as f64), None);
+        assert_eq!(numeric_timer_id(2f64.powi(64)), None);
     }
 
     #[test]

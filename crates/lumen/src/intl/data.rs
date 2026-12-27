@@ -6,25 +6,97 @@ pub fn number_symbols(lang: &str, region: &str) -> (&'static str, &'static str, 
     // (decimal, group, (primary_group, secondary_group))
     match (lang, region) {
         ("en", "IN") | ("hi", _) | ("bn", "IN") | ("ta", "IN") => (".", ",", (3, 2)),
-        ("ku", _)
+        // Regional separators that differ from the language's (CLDR). Left out: the European en-*
+        // regions except en-AT (their currency keeps the English pair), and de-AT (its currency
+        // already matches Node). One pair per region.
+        ("de", "CH" | "LI") | ("it", "CH") => (".", "'", (3, 3)),
+        ("fr", "CH") => (",", "'", (3, 3)),
+        // Comma decimal, no-break group: en-ZA, fr-CA, es-CR and the Portuguese regions below.
+        ("en", "ZA")
+        | ("fr", "CA")
+        | ("es", "CR")
+        | ("pt", "AO" | "CH" | "CV" | "GQ" | "GW" | "LU" | "MO" | "MZ" | "PT" | "ST" | "TL") => {
+            (",", "\u{a0}", (3, 3))
+        }
+        (
+            "es",
+            "419" | "BR" | "BZ" | "CU" | "DO" | "GT" | "HN" | "MX" | "NI" | "PA" | "PE" | "PR"
+            | "SV" | "US",
+        ) => (".", ",", (3, 3)),
+        ("ku" | "sl" | "sr" | "ln", _)
         | ("de", _)
         | ("es", "ES")
         | ("it", _)
         | ("nl", _)
         | ("da", _)
         | ("id", _)
-        | ("tr", _) => (",", ".", (3, 3)),
-        // European Portuguese groups with a no-break space; Brazilian uses ".".
-        ("pt", "PT") => (",", "\u{00a0}", (3, 3)),
+        | ("tr", _)
+        | ("en", "AT" | "ID")
+        | ("fr", "LU" | "MA")
+        | ("sw", "CD")
+        | ("ar", "DZ" | "LY" | "MA" | "TN") => (",", ".", (3, 3)),
         // Polish groups with a plain no-break space (U+00A0) and applies minimumGroupingDigits=2.
         ("pl", _) => (",", "\u{00a0}", (3, 3)),
-        ("fr", _) | ("ru", _) | ("cs", _) | ("hu", _) | ("fi", _) | ("sv", _) => {
-            (",", "\u{202f}", (3, 3))
-        }
+        ("ru" | "sv", _) => (",", "\u{00a0}", (3, 3)),
+        ("fr", _) | ("cs", _) | ("hu", _) | ("fi", _) => (",", "\u{202f}", (3, 3)),
         ("es", _) => (",", ".", (3, 3)),
         ("pt", _) => (",", ".", (3, 3)),
         // English, Japanese, Chinese, Korean, and the default: "." decimal, "," group, 3;3.
         _ => (".", ",", (3, 3)),
+    }
+}
+
+/// Whether a Spanish region follows Latin American conventions (CLDR parent locale es-419) instead
+/// of those of Spain.
+fn latin_american_spanish(region: &str) -> bool {
+    matches!(
+        region,
+        "419"
+            | "AR"
+            | "BO"
+            | "BR"
+            | "BZ"
+            | "CL"
+            | "CO"
+            | "CR"
+            | "CU"
+            | "DO"
+            | "EC"
+            | "GT"
+            | "HN"
+            | "MX"
+            | "NI"
+            | "PA"
+            | "PE"
+            | "PR"
+            | "PY"
+            | "SV"
+            | "US"
+            | "UY"
+            | "VE"
+    )
+}
+
+/// CLDR `minimumGroupingDigits`: how many digits must come before the first separator. With 2,
+/// 1234 is not grouped and 12345 is.
+pub fn minimum_grouping_digits(lang: &str, region: &str) -> usize {
+    match (lang, region) {
+        ("es", r) if !latin_american_spanish(r) => 2,
+        ("it", _) => 2,
+        ("pl", _) | ("pt", "PT") => 2,
+        _ => 1,
+    }
+}
+
+/// Whether the currency symbol follows the amount (with a NBSP) in this locale.
+pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
+    match lang {
+        "de" => region != "CH",
+        "pt" => !matches!(region, "" | "BR"),
+        "ar" | "fr" | "fi" | "sv" | "cs" | "sk" | "hu" | "pl" | "ru" | "sr" => true,
+        "es" => !latin_american_spanish(region),
+        "it" => region != "CH",
+        _ => false,
     }
 }
 
@@ -176,12 +248,32 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
 /// notation); `has_fraction` proxies the CLDR `v != 0` operand test.
 pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'static str {
     match lang {
+        "da" if has_fraction && i <= 1 => "one",
         // English-like: one iff i==1 and no fraction.
         "en" | "de" | "nl" | "it" | "es" | "pt" | "sv" | "da" | "et" | "fi" => {
             if i == 1 && !has_fraction {
                 "one"
             } else {
                 "other"
+            }
+        }
+        // Arabic (ar): zero/one/two on 0/1/2; few on n % 100 in 3..=10; many on n % 100 in 11..=99;
+        // fractions and other integers are other.
+        "ar" => {
+            if has_fraction {
+                "other"
+            } else if i == 0 {
+                "zero"
+            } else if i == 1 {
+                "one"
+            } else if i == 2 {
+                "two"
+            } else {
+                match i % 100 {
+                    3..=10 => "few",
+                    11..=99 => "many",
+                    _ => "other",
+                }
             }
         }
         // French: one iff i = 0,1; many when e=0 and i is a non-zero whole 10^6 multiple, or e∉0..5.
@@ -245,6 +337,54 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
             }
         }
     }
+}
+
+/// The cardinal category of a value that was rounded first (standard, scientific or engineering notation).
+/// Where a language's zero differs from its unrounded rules, this is the CLDR rule for a rounded value:
+/// Portuguese is one for integer part 0 or 1, Hindi for integer part 0 or an exact 1, Lingala for an
+/// exact 0 or 1, and Sinhala for an exact 0 or 1 or for integer part 0 with `fraction_is_one` (the
+/// visible fraction digits read as an integer are 1: 0.1 and 0.01, not 0.10). Every other language
+/// uses `plural_cardinal`.
+pub fn plural_cardinal_rounded(
+    lang: &str,
+    i: u64,
+    has_fraction: bool,
+    fraction_is_one: bool,
+    e: i32,
+) -> &'static str {
+    match lang {
+        "pt" => {
+            if i <= 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        "hi" => {
+            if i == 0 || (i == 1 && !has_fraction) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        "si" | "ln" => {
+            if (i <= 1 && !has_fraction) || (lang == "si" && i == 0 && fraction_is_one) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        _ => plural_cardinal(lang, i, has_fraction, e),
+    }
+}
+
+/// Whether a language's cardinal rules test `v`, the count of visible fraction digits, so that a
+/// visible zero can change the category (English "1.0" is "other", not "one").
+pub fn plural_counts_zeros(lang: &str) -> bool {
+    matches!(
+        lang,
+        "en" | "de" | "nl" | "it" | "sv" | "fr" | "gv" | "pl" | "sl" | "ru" | "sr"
+    )
 }
 
 /// The line direction of a script, from the RTL column of CLDR's scriptMetadata.txt. `None` when

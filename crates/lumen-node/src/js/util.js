@@ -36,8 +36,9 @@ function formatContainer(open, items, close, options, depth) {
 }
 
 function propertyLabel(object, key, options) {
-  if (typeof key === "symbol") return `[${key.toString()}]`;
-  if (options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key)) return `[${key}]`;
+  const hidden = options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key);
+  if (typeof key === "symbol") return hidden ? `[${key.toString()}]` : key.toString();
+  if (hidden) return `[${key}]`;
   return /^[A-Za-z_$][\w$]*$/.test(key) ? key : quoteString(key);
 }
 
@@ -215,11 +216,17 @@ function formatValue(value, options, seen, depth) {
   }
 
   if (seen.has(value)) return "[Circular *1]";
-  if (options.depth !== null && depth > options.depth) return Array.isArray(value) ? "[Array]" : "[Object]";
+  const truncated = options.depth !== null && depth > options.depth;
+  const nullProto = Object.getPrototypeOf(value) === null;
+  if (truncated && !nullProto) {
+    if (Array.isArray(value)) return "[Array]";
+    return `[${constructorName(value) || "Object"}]`;
+  }
   seen.add(value);
   try {
     const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);
     if (typedArray || Array.isArray(value)) {
+      if (truncated) return Array.isArray(value) ? "[Array]" : "[Object]";
       const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
       const items = formatEntries(value, limit, options, seen, depth + 1);
       for (const key of options.showHidden ? Reflect.ownKeys(value) : Object.keys(value)) {
@@ -232,25 +239,25 @@ function formatValue(value, options, seen, depth) {
     let mapSize;
     try { mapSize = mapSizeGetter.call(value); } catch {}
     if (mapSize !== undefined) {
+      if (truncated) return "[Object]";
       const items = [...mapEntries.call(value)].map(
         ([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`,
       );
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? `[Map(${mapSize}): null prototype]` : `Map(${mapSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
     let setSize;
     try { setSize = setSizeGetter.call(value); } catch {}
     if (setSize !== undefined) {
+      if (truncated) return "[Object]";
       const items = [...setValues.call(value)].map((v) => formatValue(v, options, seen, depth + 1));
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? `[Set(${setSize}): null prototype]` : `Set(${setSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
     if (__node.isArrayBuffer(value)) {
+      if (truncated) return "[Object]";
       const byteLength = abByteLengthGetter.call(value);
       const detached = abDetachedGetter.call(value);
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
       if (detached) return `${header} { (detached), [byteLength]: 0 }`;
       const bytes = new Uint8Array(value);
@@ -263,9 +270,13 @@ function formatValue(value, options, seen, depth) {
     if (symbols.length > 0) {
       keys = keys.concat(symbols.filter((key) => Object.prototype.propertyIsEnumerable.call(value, key)));
     }
-    const ctor = constructorName(value);
-    const prefix = ctor && ctor !== "Object" ? `${ctor} ` : "";
-    if (keys.length === 0) return prefix ? `${prefix}{}` : "{}";
+    // Keep the null-prototype marker even when the recursion depth is exhausted. Empty
+    // objects still print their braces; objects with visible properties print just the marker.
+    const marker = "[Object: null prototype]";
+    const ctor = nullProto ? undefined : constructorName(value);
+    const prefix = nullProto ? marker + " " : ctor && ctor !== "Object" ? `${ctor} ` : "";
+    if (keys.length === 0) return prefix + "{}";
+    if (truncated) return marker;
     const items = keys.map((k) => {
       const label = propertyLabel(value, k, options);
       return `${label}: ${formatProperty(value, k, options, seen, depth + 1)}`;
@@ -695,12 +706,6 @@ function ownEnumerableKeys(obj) {
   return keys;
 }
 
-function bytesEqual(a, b) {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
 function deepStrictEqual(a, b, seen, skipPrototype) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
@@ -712,29 +717,37 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
   const prior = seen.get(a);
   if (prior !== undefined) return prior === b;
   seen.set(a, b);
+  const equal = sameContents(a, b, tag, seen, skipPrototype);
+  // Only cycles need the pair. An object shared within `a` may match separate copies in `b`.
+  seen.delete(a);
+  return equal;
+}
 
+function sameContents(a, b, tag, seen, skipPrototype) {
+  if (isNativeError(a) || isNativeError(b)) {
+    if (!sameErrorFields(a, b, (x, y) => deepStrictEqual(x, y, seen, skipPrototype))) return false;
+  }
   if (tag === "Date") {
-    const ta = a.getTime();
-    const tb = b.getTime();
+    const ta = dateGetTime.call(a);
+    const tb = dateGetTime.call(b);
     return ta === tb || (Number.isNaN(ta) && Number.isNaN(tb));
   }
   if (tag === "RegExp") {
     if (a.source !== b.source || a.flags !== b.flags) return false;
   }
-  if (BOXED_TAGS.has(tag)) {
-    if (!Object.is(a.valueOf(), b.valueOf())) return false;
-  }
+  // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+  if (tag !== "Object" && !Object.is(boxedValue(a), boxedValue(b))) return false;
   if (tag === "ArrayBuffer" || tag === "SharedArrayBuffer") {
+    if (a.byteLength !== b.byteLength) return false;
     if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
   }
-  if (ArrayBuffer.isView(a) && tag !== "DataView") {
+  const left = dataViewBytes(a), right = dataViewBytes(b);
+  if (left || right) {
+    if (!left || !right || a.byteLength !== b.byteLength || !bytesEqual(left, right)) return false;
+  } else if (ArrayBuffer.isView(a)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
       if (!deepStrictEqual(a[i], b[i], seen, skipPrototype)) return false;
-    }
-  } else if (tag === "DataView") {
-    if (!bytesEqual(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), new Uint8Array(b.buffer, b.byteOffset, b.byteLength))) {
-      return false;
     }
   }
   if (tag === "Map") {

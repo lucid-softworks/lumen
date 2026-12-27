@@ -1,0 +1,15 @@
+// Shared only inside the bootstrap closure. Bind call before user code can
+// replace it, so internal callers pass the receiver as the first argument.
+const primordials = (() => {
+  const uncurry = (fn) => Function.prototype.call.bind(fn);
+  return Object.freeze({
+    ArrayIsArray: Array.isArray,
+    ArrayPrototypeJoin: uncurry(Array.prototype.join),
+    ArrayPrototypeSlice: uncurry(Array.prototype.slice),
+    Set,
+    SetPrototypeAdd: uncurry(Set.prototype.add),
+    SetPrototypeDelete: uncurry(Set.prototype.delete),
+    SetPrototypeForEach: uncurry(Set.prototype.forEach),
+    TypeError,
+  });
+})();

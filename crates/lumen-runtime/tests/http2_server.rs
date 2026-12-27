@@ -2,7 +2,6 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::process::Command;
 use std::rc::Rc;
-use std::time::Duration;
 
 use lumen_runtime::{Completion, ConsoleOut, Runtime};
 
@@ -20,16 +19,55 @@ impl Write for Captured {
     }
 }
 
+// Both transports bind synchronously. Read the OS-assigned port before
+// pumping the event loop so the client cannot race startup or port reuse.
+fn start_server(runtime: &mut Runtime, source: &str) -> u16 {
+    match runtime.engine().eval(source, false).expect("source parses") {
+        Completion::Value(port) => port.parse().expect("server bound a port"),
+        Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
+    }
+}
+
 #[test]
 fn server_handles_multiplexed_node_requests() {
     if Command::new("node").arg("--version").output().is_err() {
         return;
     }
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reservation.local_addr().unwrap().port();
-    drop(reservation);
+    let mut runtime = Runtime::new();
+    let out = Captured::default();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(Captured::default()),
+    });
+    let source = r#"
+        const http2 = require("node:http2");
+        let requests = 0, streams = 0;
+        const server = http2.createServer((request, response) => {
+          let body = "";
+          request.on("data", chunk => body += chunk);
+          request.on("end", () => {
+            response.setHeader("x-lumen", "yes");
+            response.end(request.url + ":" + body.toUpperCase());
+            if (++requests === 2) server.close();
+          });
+        });
+        server.on("stream", stream => {
+          if (stream.state.localWindowSize !== 65535) throw Error("initial window");
+          let remaining = 65535;
+          stream.on("data", chunk => {
+            remaining -= chunk.length;
+            if (stream.state.localWindowSize !== remaining) throw Error("stale window");
+          });
+          stream.on("end", () => {
+            if (remaining !== 65535) console.log("window", stream.state.localWindowSize);
+          });
+          if (++streams === 2) console.log("streams", streams);
+        });
+        server.listen(0, "127.0.0.1");
+        server.address().port;
+    "#;
+    let port = start_server(&mut runtime, source);
     let client = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
         let source = format!(
             r#"
           const http2 = require("node:http2");
@@ -47,44 +85,7 @@ fn server_handles_multiplexed_node_requests() {
         Command::new("node").args(["-e", &source]).output().unwrap()
     });
 
-    let mut runtime = Runtime::new();
-    let out = Captured::default();
-    runtime.engine().ctx().op_state().put(ConsoleOut {
-        out: Box::new(out.clone()),
-        err: Box::new(Captured::default()),
-    });
-    let source = format!(
-        r#"
-        const http2 = require("node:http2");
-        let requests = 0, streams = 0;
-        const server = http2.createServer((request, response) => {{
-          let body = "";
-          request.on("data", chunk => body += chunk);
-          request.on("end", () => {{
-            response.setHeader("x-lumen", "yes");
-            response.end(request.url + ":" + body.toUpperCase());
-            if (++requests === 2) server.close();
-          }});
-        }});
-        server.on("stream", stream => {{
-          if (stream.state.localWindowSize !== 65535) throw Error("initial window");
-          let remaining = 65535;
-          stream.on("data", chunk => {{
-            remaining -= chunk.length;
-            if (stream.state.localWindowSize !== remaining) throw Error("stale window");
-          }});
-          stream.on("end", () => {{
-            if (remaining !== 65535) console.log("window", stream.state.localWindowSize);
-          }});
-          if (++streams === 2) console.log("streams", streams);
-        }});
-        server.listen({port}, "127.0.0.1");
-    "#
-    );
-    match runtime.eval(&source).expect("source parses") {
-        Completion::Value(_) => {}
-        Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
-    }
+    runtime.run_to_completion();
     let child = client.join().unwrap();
     assert!(
         child.status.success(),
@@ -138,11 +139,23 @@ fn secure_server_negotiates_h2_with_node_client() {
         .output()
         .unwrap();
     assert!(generated.status.success());
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = reservation.local_addr().unwrap().port();
-    drop(reservation);
+    let mut runtime = Runtime::new();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(Captured::default()),
+        err: Box::new(Captured::default()),
+    });
+    let source = format!(
+        r#"
+        const fs = require("node:fs"), http2 = require("node:http2");
+        const server = http2.createSecureServer({{
+          cert: fs.readFileSync({certificate:?}), key: fs.readFileSync({key:?})
+        }}, (request, response) => {{ response.end("secure:" + request.url); server.close(); }});
+        server.listen(0, "127.0.0.1");
+        server.address().port;
+    "#
+    );
+    let port = start_server(&mut runtime, &source);
     let client = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
         let source = format!(
             r#"
           const http2 = require("node:http2");
@@ -158,24 +171,7 @@ fn secure_server_negotiates_h2_with_node_client() {
         Command::new("node").args(["-e", &source]).output().unwrap()
     });
 
-    let mut runtime = Runtime::new();
-    runtime.engine().ctx().op_state().put(ConsoleOut {
-        out: Box::new(Captured::default()),
-        err: Box::new(Captured::default()),
-    });
-    let source = format!(
-        r#"
-        const fs = require("node:fs"), http2 = require("node:http2");
-        const server = http2.createSecureServer({{
-          cert: fs.readFileSync({certificate:?}), key: fs.readFileSync({key:?})
-        }}, (request, response) => {{ response.end("secure:" + request.url); server.close(); }});
-        server.listen({port}, "127.0.0.1");
-    "#
-    );
-    match runtime.eval(&source).expect("source parses") {
-        Completion::Value(_) => {}
-        Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
-    }
+    runtime.run_to_completion();
     let child = client.join().unwrap();
     let _ = std::fs::remove_dir_all(directory);
     assert!(

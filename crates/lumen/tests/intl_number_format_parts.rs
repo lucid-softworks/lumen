@@ -38,6 +38,67 @@ fn format_to_parts_tells_an_exponent_from_a_letter_e() {
         failures.join('\n') || 'passed'
     "#;
 
+    check_tiers(source);
+}
+
+#[test]
+fn regional_number_and_currency_separators() {
+    let source = r#"
+        const failures = [];
+        for (const [locale, plain, money] of [
+            ["en-CH", "1'234'567.5", "CHF_1'234'567.50"],
+            ["de-AT", "1_234_567,5", "CHF_1.234.567,50"],
+            ["fr-CH", "1'234'567,5", "1'234'567.50_CHF"],
+            ["pt-CV", "1_234_567,5", "1_234_567$50_CHF"],
+            ["en-EE", "1_234_567,5", "CHF_1,234,567.50"],
+            ["en-SE", "1_234_567,5", "1_234_567,50_CHF"],
+            ["en-PL", "1.234.567,5", "1.234.567,50_CHF"],
+            ["en-DE", "1.234.567,5", "CHF_1,234,567.50"],
+        ]) {
+            for (const [options, expected] of [[{}, plain], [{ style: "currency", currency: "CHF" }, money]]) {
+                const nf = new Intl.NumberFormat(locale, options);
+                const text = nf.format(1234567.5);
+                const parts = nf.formatToParts(1234567.5);
+                if (text.replaceAll("\u00a0", "_") !== expected ||
+                    parts.map(p => p.value).join("") !== text ||
+                    parts.filter(p => p.type === "group").length !== 2 ||
+                    parts.filter(p => p.type === "decimal").length !== 1) failures.push(locale + ": " + text);
+            }
+        }
+        for (const [locale, expected] of [["en-CH", "€1,234,567.50"], ["en-PL", "€1,234,567.50"], ["de-AT", "€_1.234.567,50"]]) {
+            const nf = new Intl.NumberFormat(locale, { style: "currency", currency: "EUR" });
+            if (nf.format(1234567.5).replaceAll("\u00a0", "_") !== expected) failures.push(locale + " EUR");
+        }
+        for (const [locale, small, large] of [
+            ["en-PL", "-5_CHF", "-CHF_1,5M"],
+            ["en-CH", "CHF-5", "-CHF_1.5M"],
+        ]) {
+            const nf = new Intl.NumberFormat(locale, { style: "currency", currency: "CHF", notation: "compact" });
+            for (const [value, expected] of [[-5, small], [-1500000, large]]) {
+                const parts = nf.formatToParts(value);
+                if (nf.format(value).replaceAll("\u00a0", "_") !== expected ||
+                    parts.map(p => p.value).join("") !== nf.format(value) ||
+                    !parts.some(p => p.type === "currency" && p.value === "CHF") ||
+                    !parts.some(p => p.type === "minusSign") ||
+                    parts.some(p => p.type === "compact") !== (value === -1500000)) failures.push(locale + " compact " + nf.format(value));
+            }
+        }
+        for (const [amount, expected, sign] of [
+            [-1234, "CHF-1'234.00", "minusSign"], [1234, "CHF+1'234.00", "plusSign"]
+        ]) {
+            const nf = new Intl.NumberFormat("en-CH", {
+                style: "currency", currency: "CHF", signDisplay: "always", currencySign: "accounting"
+            });
+            const parts = nf.formatToParts(amount);
+            if (nf.format(amount) !== expected || parts.map(p => p.value).join("") !== expected ||
+                parts[0].type !== "currency" || parts[1].type !== sign) failures.push("Swiss sign " + nf.format(amount));
+        }
+        failures.join('\n') || 'passed'
+    "#;
+    check_tiers(source);
+}
+
+fn check_tiers(source: &str) {
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         let mut engine = Engine::new();
         engine.set_tier(tier);

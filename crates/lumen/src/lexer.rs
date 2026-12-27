@@ -64,7 +64,9 @@ pub(crate) fn tokenize_for_parser(
         src,
         pos: 0,
         line: 1,
-        out: Vec::new(),
+        // Avoid repeated growth on typical JS, but bound the initial allocation
+        // for large comments, strings and other single-token inputs.
+        out: Vec::with_capacity((src.len() / 4 + 1).min(32 * 1024)),
         has_private_names: false,
         nl_pending: false,
         html_comments,
@@ -278,50 +280,70 @@ impl<'a> Lexer<'a> {
         if self.peek() == Some('#') && self.peek2() == Some('!') {
             self.skip_line_comment();
         }
-        while let Some(c) = self.peek() {
+        let bytes = self.src.as_bytes();
+        while let Some(&byte) = bytes.get(self.pos) {
             self.tok_start = self.pos;
-            if matches!(c, ' ' | '\t' | '\x0b' | '\x0c' | '\n' | '\r') {
-                self.skip_ascii_whitespace();
-            } else if is_line_terminator(c) {
-                self.nl_pending = true;
-                self.bump();
-            } else if c.is_whitespace() || c == '\u{FEFF}' {
-                // ZWNBSP (U+FEFF) is JS whitespace anywhere in the source, not just as a BOM.
-                self.bump();
-            } else if c == '/' && self.peek2() == Some('/') {
-                self.skip_line_comment();
-            } else if c == '/' && self.peek2() == Some('*') {
-                self.skip_block_comment()?;
-            } else if c == '<'
-                && self.html_comments
-                && self.peek_at(1) == Some('!')
-                && self.peek_at(2) == Some('-')
-                && self.peek_at(3) == Some('-')
-            {
-                // Annex B HTML-like comment: `<!--` opens a single-line comment.
-                self.skip_line_comment();
-            } else if c == '-'
-                && self.html_comments
-                && self.peek_at(1) == Some('-')
-                && self.peek_at(2) == Some('>')
-                && (self.nl_pending || self.out.is_empty())
-            {
-                // Annex B: `-->` at the start of a line (or of the source) is a comment to EOL.
-                self.skip_line_comment();
-            } else if c == '/' && self.regex_allowed() {
-                self.read_regex()?;
-            } else if c == '"' || c == '\'' {
-                self.read_string(c)?;
-            } else if c == '`' {
-                self.read_template()?;
-            } else if c.is_ascii_digit()
-                || (c == '.' && self.peek2().is_some_and(|d| d.is_ascii_digit()))
-            {
-                self.read_number()?;
-            } else if is_ident_start(c) || c == '#' || (c == '\\' && self.peek2() == Some('u')) {
-                self.read_ident()?;
-            } else {
-                self.read_punct()?;
+            // Dispatch on the first byte. Only non-ASCII input needs a decoded
+            // scalar, and unambiguous single-byte tokens need no lookahead.
+            match byte {
+                b' ' | b'\t' | 0x0b | 0x0c | b'\n' | b'\r' => self.skip_ascii_whitespace(),
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'#' => self.read_ident()?,
+                b'\\' if bytes.get(self.pos + 1) == Some(&b'u') => self.read_ident()?,
+                b'0'..=b'9' => self.read_number()?,
+                b'.' if bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit) => {
+                    self.read_number()?
+                }
+                b'"' | b'\'' => self.read_string(byte as char)?,
+                b'`' => self.read_template()?,
+                b'/' => match bytes.get(self.pos + 1) {
+                    Some(b'/') => self.skip_line_comment(),
+                    Some(b'*') => self.skip_block_comment()?,
+                    _ if self.regex_allowed() => self.read_regex()?,
+                    _ => self.read_punct()?,
+                },
+                b'<' if self.html_comments && bytes[self.pos..].starts_with(b"<!--") => {
+                    self.skip_line_comment()
+                }
+                b'-' if self.html_comments
+                    && (self.nl_pending || self.out.is_empty())
+                    && bytes[self.pos..].starts_with(b"-->") =>
+                {
+                    self.skip_line_comment()
+                }
+                128..=255 => {
+                    let c = self.peek().unwrap();
+                    if is_line_terminator(c) {
+                        self.nl_pending = true;
+                        self.bump();
+                    } else if c.is_whitespace() || c == '\u{FEFF}' {
+                        self.bump();
+                    } else if is_ident_start(c) {
+                        self.read_ident()?;
+                    } else {
+                        return Err(self.err(format!("unexpected character {c:?}")));
+                    }
+                }
+                _ => {
+                    let single = match byte {
+                        b'(' => "(",
+                        b')' => ")",
+                        b'[' => "[",
+                        b']' => "]",
+                        b'{' => "{",
+                        b'}' => "}",
+                        b',' => ",",
+                        b':' => ":",
+                        b';' => ";",
+                        b'~' => "~",
+                        b'@' => "@",
+                        _ => {
+                            self.read_punct()?;
+                            continue;
+                        }
+                    };
+                    self.pos += 1;
+                    self.push(Tok::Punct(single));
+                }
             }
         }
         self.tok_start = self.pos;
@@ -1142,11 +1164,16 @@ impl<'a> Lexer<'a> {
                 self.bump();
             }
         }
-        self.validate_seps(start, self.pos, 10)?;
-        let text: String = self.src[start..self.pos]
-            .chars()
-            .filter(|c| *c != '_')
-            .collect();
+        // A plain decimal is already a valid input slice for Rust's parser.
+        let raw = &self.src[start..self.pos];
+        let cleaned;
+        let text = if raw.contains('_') {
+            self.validate_seps(start, self.pos, 10)?;
+            cleaned = raw.replace('_', "");
+            cleaned.as_str()
+        } else {
+            raw
+        };
         let n: f64 = text
             .parse()
             .map_err(|_| self.err("invalid numeric literal"))?;

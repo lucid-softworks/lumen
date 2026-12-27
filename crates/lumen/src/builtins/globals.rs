@@ -60,30 +60,31 @@ pub(super) fn install_globals(it: &mut Interp) {
     });
     global_fn(it, "unescape", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
-        let chars: Vec<char> = s.chars().collect();
-        let mut units: Vec<u16> = Vec::new();
+        // Work on code units, so characters outside the BMP and lone surrogates pass through.
+        let input = crate::jstr::units(&s);
+        let hex = |digits: &[u16]| {
+            digits.iter().try_fold(0u16, |value, unit| {
+                let digit = char::from_u32(u32::from(*unit))?.to_digit(16)?;
+                Some(value << 4 | digit as u16)
+            })
+        };
+        let mut units: Vec<u16> = Vec::with_capacity(input.len());
         let mut k = 0;
-        while k < chars.len() {
-            if chars[k] == '%' {
-                if k + 5 < chars.len() + 1 && chars.get(k + 1) == Some(&'u') {
-                    if let Some(h) = chars
-                        .get(k + 2..k + 6)
-                        .and_then(|s| u16::from_str_radix(&s.iter().collect::<String>(), 16).ok())
-                    {
+        while k < input.len() {
+            if input[k] == u16::from(b'%') {
+                if input.get(k + 1) == Some(&u16::from(b'u')) {
+                    if let Some(h) = input.get(k + 2..k + 6).and_then(hex) {
                         units.push(h);
                         k += 6;
                         continue;
                     }
-                } else if let Some(h) = chars
-                    .get(k + 1..k + 3)
-                    .and_then(|s| u16::from_str_radix(&s.iter().collect::<String>(), 16).ok())
-                {
+                } else if let Some(h) = input.get(k + 1..k + 3).and_then(hex) {
                     units.push(h);
                     k += 3;
                     continue;
                 }
             }
-            units.push(chars[k] as u16);
+            units.push(input[k]);
             k += 1;
         }
         Ok(Value::from_string(crate::jstr::from_units(&units)))

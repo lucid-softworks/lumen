@@ -2022,10 +2022,22 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
     let Some(sender) = state.get::<CompletionSender>().cloned() else {
         return NAPI_INVALID_ARG;
     };
-    let Some(tasks) = state.get_mut::<TaskRegistry>() else {
+    if !state.has::<TaskRegistry>() {
         return NAPI_INVALID_ARG;
+    }
+    let task = match TaskRegistry::register(
+        (*env).interp(),
+        value_of(func),
+        None,
+        |_, _| Ok(vec![]),
+        "NAPI_THREADSAFEFUNCTION",
+    ) {
+        Ok(task) => task,
+        Err(error) => {
+            (*env).pending = Some(error);
+            return NAPI_PENDING_EXCEPTION;
+        }
     };
-    let task = tasks.register(value_of(func), None, |_, _| Ok(vec![]));
     let id = NEXT_FUNCTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FUNCTIONS.lock().unwrap().insert(
         id,

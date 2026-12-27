@@ -29,3 +29,29 @@ child.on("close", () => console.log(clean(out)));
         "{output:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn child_close_waits_for_both_inherited_pipes() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            const { spawn } = require("node:child_process");
+            // The shell exits first. Its descendant still holds both pipe writers.
+            const child = spawn("/bin/sh", ["-c", "(sleep 0.15; printf late; printf err >&2) &"]);
+            let out = "", err = "";
+            child.stdout.on("data", chunk => out += chunk);
+            child.stderr.on("data", chunk => err += chunk);
+            child.on("exit", () => console.log("exit"));
+            child.on("close", () => console.log("close", out, err));
+            "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "exit\nclose late err\n"
+    );
+}

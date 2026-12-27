@@ -1,5 +1,6 @@
 //! `Intl.Segmenter` (grapheme = per code point; word/sentence = coarse boundaries).
 
+use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
     resolve_locale,
@@ -8,7 +9,7 @@ use super::{
     ab, arg, canonicalize_locale_list, get_options_object as coerce_options, make_service,
 };
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Object, Property, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "Segmenter", 0, construct);
@@ -17,6 +18,33 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         segment(i, &this, &arg(a, 0))
     });
     it.def_method(&proto, "resolvedOptions", 0, resolved_options);
+    let segments = Object::new(Some(it.object_proto.clone()));
+    it.extra_protos
+        .insert("%SegmentsPrototype%", segments.clone());
+    it.def_method(&segments, "containing", 1, containing);
+    let segment_iterator = Object::new(it.extra_protos.get("%IteratorPrototype%").cloned());
+    it.extra_protos
+        .insert("%SegmentIteratorPrototype%", segment_iterator.clone());
+    it.def_method(&segment_iterator, "next", 0, segment_iterator_next);
+    if let Some(key) = crate::builtins::well_known_key(it, "toStringTag") {
+        segment_iterator.borrow_mut().props.insert(
+            key,
+            Property::data(Value::str("Segmenter String Iterator"), false, false, true),
+        );
+    }
+    if let Some(sym) = it.iterator_sym.clone() {
+        let iterator = it.make_native("[Symbol.iterator]", 0, |i, this, _| {
+            let records = segment_records(i, &this)?;
+            let iterator = Object::new(i.extra_protos.get("%SegmentIteratorPrototype%").cloned());
+            set_slot(&iterator, "__seg_iter_records", Value::Obj(records));
+            set_slot(&iterator, "__seg_iter_index", Value::Num(0.0));
+            Ok(Value::Obj(iterator))
+        });
+        segments.borrow_mut().props.insert(
+            Interp::sym_key(&sym),
+            Property::builtin(Value::Obj(iterator)),
+        );
+    }
 }
 
 fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
@@ -39,9 +67,9 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.Segmenter")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__sg", Value::Bool(true));
-    set_builtin(&obj, "__sg_locale", Value::from_string(resolved.locale));
-    set_builtin(&obj, "__sg_granularity", Value::from_string(granularity));
+    set_slot(&obj, "__sg", Value::Bool(true));
+    set_slot(&obj, "__sg_locale", Value::from_string(resolved.locale));
+    set_slot(&obj, "__sg_granularity", Value::from_string(granularity));
     Ok(Value::Obj(obj))
 }
 
@@ -333,7 +361,7 @@ fn is_word_cp(c: u32) -> bool {
 
 fn segment(i: &mut Interp, this: &Value, input: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__sg")?;
-    let granularity = match o.borrow().props.get("__sg_granularity").map(|p| p.value()) {
+    let granularity = match o.borrow().builtin_slot("__sg_granularity") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "grapheme".to_string(),
     };
@@ -344,7 +372,7 @@ fn segment(i: &mut Interp, this: &Value, input: &Value) -> Result<Value, Value> 
 
     // Build an array-like "Segments" object that is iterable and has a `containing` method. We
     // pre-materialise the segment records.
-    let segments = i.new_object();
+    let segments = Object::new(i.extra_protos.get("%SegmentsPrototype%").cloned());
     let mut records: Vec<Value> = Vec::new();
     for (k, &(start, wordlike)) in bnds.iter().enumerate() {
         let end = bnds.get(k + 1).map(|&(e, _)| e).unwrap_or(units.len());
@@ -358,58 +386,88 @@ fn segment(i: &mut Interp, this: &Value, input: &Value) -> Result<Value, Value> 
         }
         records.push(Value::Obj(rec));
     }
-    // Make `segments` iterable by giving it a @@iterator returning an array iterator over records.
-    let arr = i.make_array(records);
-    set_builtin(&segments, "__seg_records", arr.clone());
-    if let Some(sym) = i.iterator_sym.clone() {
-        let f = i.make_native("[Symbol.iterator]", 0, |i, this, _| {
-            let recs = ab(i.get_member(&this, "__seg_records"))?;
-            let itf = ab(i.get_member(&recs, "values"))?;
-            ab(i.call(itf, recs, &[]))
-        });
-        segments.borrow_mut().props.insert(
-            crate::interpreter::Interp::sym_key(&sym),
-            crate::value::Property::builtin(Value::Obj(f)),
-        );
-    }
-    it_containing(i, &segments);
+    set_slot(&segments, "__seg_records", i.make_array(records));
     Ok(Value::Obj(segments))
 }
 
-fn it_containing(i: &mut Interp, segments: &Gc) {
-    let f = i.make_native("containing", 1, |i, this, a| {
-        let idx = ab(i.to_number(&arg(a, 0)))? as i64;
-        let recs = ab(i.get_member(&this, "__seg_records"))?;
-        let len = ab(i.get_member(&recs, "length"))?;
-        let len = ab(i.to_number(&len))? as usize;
-        for k in 0..len {
-            let rec = ab(i.get_member(&recs, &k.to_string()))?;
-            let idxv = ab(i.get_member(&rec, "index"))?;
-            let start = ab(i.to_number(&idxv))? as i64;
-            let seg = ab(i.get_member(&rec, "segment"))?;
-            let slen = if let Value::Str(s) = &seg {
-                crate::jstr::unit_len(s) as i64
-            } else {
-                0
-            };
-            if idx >= start && idx < start + slen {
-                return Ok(rec);
-            }
+fn segment_records(i: &mut Interp, this: &Value) -> Result<Gc, Value> {
+    let segments = brand_slot(i, this, "__seg_records")?;
+    let records = segments.borrow().builtin_slot("__seg_records").unwrap();
+    Ok(records.as_obj().unwrap().clone())
+}
+
+fn record_count(records: &Gc) -> usize {
+    let length = records.borrow().props.length_property().unwrap().value();
+    let Value::Num(length) = length else {
+        unreachable!("segment records are kept in an array");
+    };
+    length as usize
+}
+
+fn record_at(records: &Gc, index: usize) -> Value {
+    records
+        .borrow()
+        .props
+        .get(&index.to_string())
+        .unwrap()
+        .value()
+}
+
+fn segment_iterator_next(i: &mut Interp, this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let iterator = brand_slot(i, &this, "__seg_iter_index")?;
+    let records = iterator
+        .borrow()
+        .builtin_slot("__seg_iter_records")
+        .unwrap();
+    let Some(records) = records.as_obj() else {
+        return Ok(i.iter_result_obj(Value::Undefined, true));
+    };
+    let Some(Value::Num(index)) = iterator.borrow().builtin_slot("__seg_iter_index") else {
+        unreachable!("segment iterator has a numeric cursor");
+    };
+    if index as usize >= record_count(records) {
+        set_slot(&iterator, "__seg_iter_records", Value::Undefined);
+        return Ok(i.iter_result_obj(Value::Undefined, true));
+    }
+    set_slot(&iterator, "__seg_iter_index", Value::Num(index + 1.0));
+    let record = copy_segment(i, &record_at(records, index as usize));
+    Ok(i.iter_result_obj(record, false))
+}
+
+fn copy_segment(i: &Interp, record: &Value) -> Value {
+    let record = record.as_obj().unwrap().borrow();
+    let copy = i.new_object();
+    for key in ["segment", "index", "input", "isWordLike"] {
+        if let Some(property) = record.props.get(key) {
+            set_data(&copy, key, property.value());
         }
-        Ok(Value::Undefined)
-    });
-    set_builtin(segments, "containing", Value::Obj(f));
+    }
+    Value::Obj(copy)
+}
+
+fn containing(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let records = segment_records(i, &this)?;
+    let idx = ab(i.to_number(&arg(args, 0)))? as i64;
+    for k in 0..record_count(&records) {
+        let record = record_at(&records, k);
+        let object = record.as_obj().unwrap().borrow();
+        let Value::Num(start) = object.props.get("index").unwrap().value() else {
+            unreachable!("segment records have numeric start indices");
+        };
+        let Value::Str(segment) = object.props.get("segment").unwrap().value() else {
+            unreachable!("segment records have string contents");
+        };
+        let start = start as i64;
+        if idx >= start && idx < start + crate::jstr::unit_len(&segment) as i64 {
+            return Ok(copy_segment(i, &record));
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = brand_slot(i, &this, "__sg")?;
-    let get = |k: &str| {
-        o.borrow()
-            .props
-            .get(k)
-            .map(|p| p.value())
-            .unwrap_or(Value::Undefined)
-    };
+    let get = |k: &str| o.borrow().builtin_slot(k).unwrap_or(Value::Undefined);
     let res = i.new_object();
     set_data(&res, "locale", get("__sg_locale"));
     set_data(&res, "granularity", get("__sg_granularity"));

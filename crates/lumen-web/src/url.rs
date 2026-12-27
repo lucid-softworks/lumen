@@ -114,6 +114,17 @@ pub(crate) fn parse(input: &str, base: Option<&str>) -> Result<Url, String> {
     Ok(url)
 }
 
+/// Serialize the query and fragment of a file import without changing its filesystem path.
+pub fn serialize_file_url_suffix(suffix: &str) -> String {
+    let suffix = suffix
+        .trim_end_matches(|c| c <= ' ')
+        .replace(['\t', '\n', '\r'], "");
+    let (query, fragment) = suffix.split_at(suffix.find('#').unwrap_or(suffix.len()));
+    let mut out = encode_suffix(query, true, true);
+    out.push_str(&encode_suffix(fragment, false, false));
+    out
+}
+
 fn encode_suffix(input: &str, query: bool, special: bool) -> String {
     let mut out = String::new();
     for byte in input.bytes() {
@@ -132,9 +143,7 @@ fn encode_suffix(input: &str, query: bool, special: bool) -> String {
 
 fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
     // Special schemes treat backslashes as separators before the query.
-    let explicit = input
-        .split_once(':')
-        .filter(|(scheme, _)| !scheme.contains(['/', '?', '#']));
+    let explicit = split_scheme(input);
     let scheme = explicit
         .map(|(s, _)| s)
         .or_else(|| base?.split_once(':').map(|(s, _)| s))
@@ -176,25 +185,26 @@ fn parse_trimmed(input: &str, base: Option<&str>) -> Result<Url, String> {
     resolve(input, base)
 }
 
+// A colon in the first path segment need not introduce a scheme. Relative references
+// must use their base scheme when interpreting backslashes.
+fn split_scheme(input: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = input.split_once(':')?;
+    let mut bytes = scheme.bytes();
+    if bytes.next()?.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some((scheme, rest))
+    } else {
+        None
+    }
+}
+
 /// `Some(url)` when input has a scheme, `None` when it's relative.
 fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
-    let Some(colon) = input.find(':') else {
+    let Some((scheme, rest)) = split_scheme(input) else {
         return Ok(None);
     };
-    let scheme = &input[..colon];
-    if scheme.is_empty()
-        || !scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-        || !scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    {
-        return Ok(None); // "a/b:c" style — not a scheme, treat as relative
-    }
     let scheme = scheme.to_ascii_lowercase();
-    let rest = &input[colon + 1..];
 
     if let Some(rest) = rest.strip_prefix("//") {
         // A special URL other than `file:` cannot have an empty host, so any further slashes
@@ -268,6 +278,81 @@ fn try_parse_absolute(input: &str) -> Result<Option<Url>, String> {
     }
 }
 
+// WHATWG IPv4 numbers allow hexadecimal and legacy octal spelling. A syntactically
+// numeric last label commits the host to IPv4 even if conversion would overflow.
+fn ipv4_digits(part: &str) -> (&str, u32) {
+    if let Some(hex) = part.strip_prefix("0x") {
+        (hex, 16)
+    } else if part.len() > 1 && part.starts_with('0') {
+        (&part[1..], 8)
+    } else {
+        (part, 10)
+    }
+}
+
+fn special_host(raw: &str) -> Result<String, String> {
+    let mut host = String::with_capacity(raw.len());
+    let mut bytes = raw.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let mut hex = || {
+                bytes
+                    .next()
+                    .and_then(|b| (b as char).to_digit(16))
+                    .ok_or("invalid host escape")
+            };
+            (hex()? * 16 + hex()?) as u8
+        } else {
+            byte
+        };
+        if !byte.is_ascii_graphic() || b"#%/:<>?@[\\]^|".contains(&byte) {
+            return Err("invalid special host".into());
+        }
+        host.push(byte.to_ascii_lowercase() as char);
+    }
+    let name = host.strip_suffix('.').unwrap_or(&host);
+    let last = name.rsplit('.').next().unwrap_or("");
+    let numeric = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit());
+    let hex = last
+        .strip_prefix("0x")
+        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !numeric && !hex {
+        return Ok(host);
+    }
+
+    let mut parts = name.split('.').peekable();
+    let mut address = 0u32;
+    let mut shift = 24;
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            return Err("empty IPv4 component".into());
+        }
+        let (digits, radix) = ipv4_digits(part);
+        if digits.starts_with('+') {
+            return Err("invalid IPv4 component".into());
+        }
+        let number = if digits.is_empty() {
+            0
+        } else {
+            u32::from_str_radix(digits, radix).map_err(|_| "invalid IPv4 component")?
+        };
+        if parts.peek().is_none() {
+            // The last number fills all remaining octets.
+            if number > (u32::MAX >> (24 - shift)) {
+                return Err("IPv4 component overflow".into());
+            }
+            address |= number;
+        } else {
+            if number > 255 || shift == 0 {
+                return Err("invalid IPv4 address".into());
+            }
+            address |= number << shift;
+            shift -= 8;
+        }
+    }
+    Ok(std::net::Ipv4Addr::from(address).to_string())
+}
+
 fn parse_hostport(hostport: &str, scheme: &str) -> Result<(String, Option<u16>), String> {
     // [v6::addr]:port — the bracket form is the only place ':' is part of a host.
     let (host, port_str) = if let Some(rest) = hostport.strip_prefix('[') {
@@ -289,12 +374,7 @@ fn parse_hostport(hostport: &str, scheme: &str) -> Result<(String, Option<u16>),
             return Err("invalid host".into());
         }
         let host = if is_special(scheme) {
-            if !host.is_ascii() {
-                return Err(format!(
-                    "non-ASCII host '{host}' (IDNA is not implemented yet)"
-                ));
-            }
-            host.to_ascii_lowercase()
+            special_host(host)?
         } else {
             // In a non-special URL a backslash is not a path separator. Opaque hosts
             // preserve case and existing percent escapes, even malformed ones.
@@ -461,6 +541,57 @@ mod tests {
             assert_eq!(parse(input, base).unwrap().href(), expected);
         }
         assert!(parse("http://[::1]extra", None).is_err());
+    }
+
+    #[test]
+    fn numeric_special_hosts() {
+        for host in [
+            "192.0x00A80001",
+            "0300.0250.1",
+            "0xc0a80001",
+            "192.168.0.1.",
+            "%30%78%63%30%2e%30%32%35%30.01",
+        ] {
+            assert_eq!(p(&format!("http://{host}/")).href(), "http://192.168.0.1/");
+        }
+        for host in [
+            "1.2.3.256",
+            "1.2.3.4.5",
+            "1..2",
+            "1.09",
+            "a.1",
+            "0x100000000",
+            "%2f",
+            "%",
+            "%4",
+            "%gg",
+            "%25",
+            "1.16777216",
+            "1.+1.2",
+        ] {
+            assert!(parse(&format!("https://{host}/"), None).is_err(), "{host}");
+        }
+        assert_eq!(p("git://0300.0250.1/").host, "0300.0250.1");
+        assert_eq!(p("http://%41.test/").host, "a.test");
+    }
+
+    #[test]
+    fn invalid_scheme_prefix_inherits_the_base_separator_rules() {
+        let base = Some("http://example.org/foo/bar");
+        for (reference, expected) in [
+            (r":foo.com\", "http://example.org/foo/:foo.com/"),
+            (r"1x:y\z", "http://example.org/foo/1x:y/z"),
+            (r"a*:b\c?q\x#f\y", r"http://example.org/foo/a*:b/c?q\x#f\y"),
+        ] {
+            assert_eq!(parse(reference, base).unwrap().href(), expected);
+            assert!(parse(reference, None).is_err());
+        }
+        // Non-special bases and valid explicit schemes retain literal backslashes.
+        assert_eq!(
+            parse(r"1x:y\z", Some("custom://h/a/b")).unwrap().href(),
+            r"custom://h/a/1x:y\z"
+        );
+        assert_eq!(parse(r"x+1-.z:y\z", base).unwrap().href(), r"x+1-.z:y\z");
     }
 
     #[test]

@@ -7,6 +7,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.19](https://github.com/lucid-softworks/lumen/compare/v0.1.18...v0.1.19) - 2026-12-26
+
+### Fixed
+
+- *(web)* share live WebAssembly memory with JavaScript imports ([#1363](https://github.com/lucid-softworks/lumen/pull/1363))
+
+## [0.1.18](https://github.com/lucid-softworks/lumen/compare/v0.1.17...v0.1.18) - 2026-12-26
+
+### Fixed
+
+- *(web)* retire completed Wasm if labels and expose the live store to imports ([#1357](https://github.com/lucid-softworks/lumen/pull/1357))
+
+## [0.1.17](https://github.com/lucid-softworks/lumen/compare/v0.1.16...v0.1.17) - 2026-12-26
+
+### Fixed
+
+- *(web)* install WebAssembly in the current embedded realm ([#1348](https://github.com/lucid-softworks/lumen/pull/1348))
+
+## [0.1.16](https://github.com/lucid-softworks/lumen/compare/v0.1.15...v0.1.16) - 2026-12-26
+
+### Fixed
+
+- *(intl)* localize numbering systems, percent patterns and range markers ([#1312](https://github.com/lucid-softworks/lumen/pull/1312))
+- *(intl)* render currency names using the displayed amount ([#1307](https://github.com/lucid-softworks/lumen/pull/1307))
+- *(intl)* distinguish regional currency and decimal separators ([#1248](https://github.com/lucid-softworks/lumen/pull/1248))
+- *(intl)* use the regional separators for es-MX and it-CH ([#1196](https://github.com/lucid-softworks/lumen/pull/1196))
+- *(intl)* label percent, unit and Arabic affixes in formatToParts ([#1167](https://github.com/lucid-softworks/lumen/pull/1167))
+- *(intl)* include default eras in English calendar dates ([#1303](https://github.com/lucid-softworks/lumen/pull/1303))
+- *(intl)* apply locale-specific letter and accent ordering in Collator ([#1318](https://github.com/lucid-softworks/lumen/pull/1318))
+- *(intl)* localize grouping, minus signs and scientific exponents ([#1292](https://github.com/lucid-softworks/lumen/pull/1292))
+- *(intl)* defer NumberFormat digit conversion until rounding options are read ([#1291](https://github.com/lucid-softworks/lumen/pull/1291))
+- *(intl)* resolve Danish and Turkish plurals and compact units ([#1213](https://github.com/lucid-softworks/lumen/pull/1213))
+- *(intl)* join long English dates to times and zones with at ([#1302](https://github.com/lucid-softworks/lumen/pull/1302))
+- *(intl)* select plural categories from rounded locale-specific operands ([#1309](https://github.com/lucid-softworks/lumen/pull/1309))
+- *(intl)* respect regional currency symbols, placement and minor units ([#1306](https://github.com/lucid-softworks/lumen/pull/1306))
+- *(intl)* emit all CLDR unit plural forms and fix placeholder-less unit parts ([#1273](https://github.com/lucid-softworks/lumen/pull/1273))
+- *(intl)* render localized Gregorian date and month-year patterns ([#1289](https://github.com/lucid-softworks/lumen/pull/1289))
+- *(intl)* localize German weekdays and named-month date order ([#1073](https://github.com/lucid-softworks/lumen/pull/1073))
+- *(node)* make recursive copy overwrite policy preserve source data ([#1288](https://github.com/lucid-softworks/lumen/pull/1288))
+- *(node)* validate fs callbacks and paths ([#1305](https://github.com/lucid-softworks/lumen/pull/1305))
+- *(fs)* preserve Unix buffer paths when copying files ([#1297](https://github.com/lucid-softworks/lumen/pull/1297))
+- *(node)* use extended Windows paths for exclusive file copies ([#1314](https://github.com/lucid-softworks/lumen/pull/1314))
+- *(assert)* match object members and map entries by structure ([#1247](https://github.com/lucid-softworks/lumen/pull/1247))
+- *(node)* clone exclusive macOS copies from regular file descriptors ([#1315](https://github.com/lucid-softworks/lumen/pull/1315))
+- *(web)* keep each Set-Cookie value separate in Headers ([#1284](https://github.com/lucid-softworks/lumen/pull/1284))
+- *(node)* recognize same-file sharing violations on Windows ([#1313](https://github.com/lucid-softworks/lumen/pull/1313))
+- *(node)* recognize readline line terminators ([#1236](https://github.com/lucid-softworks/lumen/pull/1236))
+- *(assert)* compare errors, buffers and boxed values in deep equality ([#1183](https://github.com/lucid-softworks/lumen/pull/1183))
+- *(assert)* match RegExp fields and reject invalid doesNotThrow matchers ([#1192](https://github.com/lucid-softworks/lumen/pull/1192))
+- *(util)* preserve constructor names and symbol visibility in inspect ([#1219](https://github.com/lucid-softworks/lumen/pull/1219))
+- *(http)* preserve duplicate fields and join cookies with semicolons ([#1299](https://github.com/lucid-softworks/lumen/pull/1299))
+- *(runtime)* preserve clone identity and serialize boxed values and array keys ([#1311](https://github.com/lucid-softworks/lumen/pull/1311))
+- *(web)* clone wrapper objects and named array properties ([#1212](https://github.com/lucid-softworks/lumen/pull/1212))
+- *(web)* inspect Headers without exposing the backing map ([#1295](https://github.com/lucid-softworks/lumen/pull/1295))
+- *(web)* keep Headers iteration live across mutations ([#1296](https://github.com/lucid-softworks/lumen/pull/1296))
+- *(web)* consume WebAssembly custom sections within their declared bounds ([#1344](https://github.com/lucid-softworks/lumen/pull/1344))
+- *(web)* parse IPv4 numbers and decode ASCII special hosts ([#1216](https://github.com/lucid-softworks/lumen/pull/1216))
+
+### Testing
+
+- *(engine)* cover typed array offsets and BigInt assignment ([#1144](https://github.com/lucid-softworks/lumen/pull/1144))
+
+## [0.1.15](https://github.com/lucid-softworks/lumen/compare/v0.1.14...v0.1.15) - 2026-12-26
+
+### Added
+
+- *(cli)* bundle JavaScript and TypeScript, compile standalone apps and speed up parsing ([#784](https://github.com/lucid-softworks/lumen/pull/784))
+- *(lumen)* add engine async context and node async hooks ([#720](https://github.com/lucid-softworks/lumen/pull/720))
+
+### Fixed
+
+- *(runtime)* resolve ESM specifiers with query or fragment strings ([#757](https://github.com/lucid-softworks/lumen/pull/757))
+- *(global)* keep surrogates and signed escapes in unescape ([#1330](https://github.com/lucid-softworks/lumen/pull/1330))
+- *(string)* accept a primitive raw value in String.raw ([#1332](https://github.com/lucid-softworks/lumen/pull/1332))
+- *(object)* read typed array elements as descriptors in defineProperties ([#1331](https://github.com/lucid-softworks/lumen/pull/1331))
+- *(string)* wrap a split limit of 2 ** 63 or more ([#1329](https://github.com/lucid-softworks/lumen/pull/1329))
+- *(array)* treat a fromIndex between -1 and 0 as 0 in includes ([#1328](https://github.com/lucid-softworks/lumen/pull/1328))
+- *(intl)* preserve location names for long time zone labels ([#1308](https://github.com/lucid-softworks/lumen/pull/1308))
+- *(intl)* distinguish Adar II and order English Hebrew dates day first ([#1304](https://github.com/lucid-softworks/lumen/pull/1304))
+- *(intl)* position weekdays in partial US English dates ([#1301](https://github.com/lucid-softworks/lumen/pull/1301))
+- *(intl)* apply trailingZeroDisplay in NumberFormat ([#1286](https://github.com/lucid-softworks/lumen/pull/1286))
+- *(intl)* drop the comma between a month name and a year ([#1285](https://github.com/lucid-softworks/lumen/pull/1285))
+- *(bench)* expose snapshot decoding in non-test bench builds ([#1239](https://github.com/lucid-softworks/lumen/pull/1239))
+- *(intl)* order extended Latin letters by collation weight ([#1233](https://github.com/lucid-softworks/lumen/pull/1233))
+- *(intl)* expand Swedish thorn in collation ([#1207](https://github.com/lucid-softworks/lumen/pull/1207))
+- *(engine)* stop radix fractions at the precision of the number ([#1205](https://github.com/lucid-softworks/lumen/pull/1205))
+- *(intl)* format longOffset using localized numeric GMT offsets ([#1199](https://github.com/lucid-softworks/lumen/pull/1199))
+- *(intl)* round before selecting the PluralRules category ([#1185](https://github.com/lucid-softworks/lumen/pull/1185))
+- *(intl)* place the currency symbol and group digits as Spanish and Italian do ([#1142](https://github.com/lucid-softworks/lumen/pull/1142))
+- *(engine)* reject impossible dates and read mail dates in new Date ([#1120](https://github.com/lucid-softworks/lumen/pull/1120))
+- *(lexer)* recognize regex literals after async function declarations ([#1227](https://github.com/lucid-softworks/lumen/pull/1227))
+- *(regexp)* compile large grouped quantifiers as counted loops ([#1218](https://github.com/lucid-softworks/lumen/pull/1218))
+- *(jit)* preserve wide constructor instruction indices on x86-64 ([#1209](https://github.com/lucid-softworks/lumen/pull/1209))
+- *(intl)* sort ß, ł, æ and similar letters like Node ([#1194](https://github.com/lucid-softworks/lumen/pull/1194))
+- *(intl)* label time zones with the offset at the formatted date ([#1169](https://github.com/lucid-softworks/lumen/pull/1169))
+- *(intl)* format Swahili units and currency spacing ([#1174](https://github.com/lucid-softworks/lumen/pull/1174))
+- *(intl)* use en-001 list patterns outside American English ([#1176](https://github.com/lucid-softworks/lumen/pull/1176))
+
+### Testing
+
+- *(jit)* measure controlled and uncontrolled array searches ([#1238](https://github.com/lucid-softworks/lumen/pull/1238))
+
 ## [0.1.14](https://github.com/lucid-softworks/lumen/compare/v0.1.13...v0.1.14) - 2026-12-25
 
 ### Added

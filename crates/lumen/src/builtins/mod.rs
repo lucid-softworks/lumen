@@ -582,12 +582,7 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
                     crate::interpreter::buffers::Backing::Private(_) => None,
                     crate::interpreter::buffers::Backing::Published(v) => Some(v),
                 })
-                .is_some_and(|b| {
-                    matches!(
-                        b.borrow().props.get("__abResizable").map(|p| p.value()),
-                        Some(Value::Bool(true))
-                    )
-                });
+                .is_some_and(|b| matches!(b.borrow().buffer_limits(), Some((_, true))));
             let shared = i.shared_buffers.contains_key(&info.buffer);
             if info.track || (resizable && !shared) {
                 return Ok(false);
@@ -662,9 +657,10 @@ pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
     // lifetime are installed. Subarrays and later getters share it.
     let bytes = i.array_buffers[&(Rc::as_ptr(&buffer) as usize)].len();
     i.gc_pin(&buffer);
-    buffer.borrow_mut().exotic = Exotic::ArrayBuffer;
-    set_internal(&buffer, "__abMaxByteLength", Value::Num(bytes as f64));
-    set_internal(&buffer, "__abResizable", Value::Bool(false));
+    buffer.borrow_mut().exotic = Exotic::ArrayBuffer {
+        max_byte_length: bytes,
+        resizable: false,
+    };
     i.typed_arrays.publish(ptr, buffer.clone());
     Value::Obj(buffer)
 }
@@ -1814,50 +1810,37 @@ fn object_define_properties(
     who: &str,
 ) -> Result<(), Value> {
     let props = Value::Obj(to_object_arg(i, props_arg, who)?);
-    let keys: Vec<String> = if let Some((t, h)) = proxy_pair(i, &props) {
-        let mut ks = Vec::new();
-        for k in proxy_own_keys(i, &t, &h)? {
-            ks.push(ab(i.to_property_key(&k))?);
-        }
-        ks
-    } else {
-        props
-            .as_obj()
-            .unwrap()
-            .borrow()
-            .props
-            .ordered_keys()
-            .iter()
-            .filter(|k| !Interp::is_private_key(k))
-            .map(|k| k.to_string())
-            .collect()
-    };
     // Convert each enumerable own key's descriptor as it is read, so a later getter can't change an
     // earlier one. All of this precedes any define.
     let mut descs: Vec<(String, PartialDesc)> = Vec::new();
-    for key in keys {
-        let enumerable = if let Some((t, h)) = proxy_pair(i, &props) {
+    if let Some((t, h)) = proxy_pair(i, &props) {
+        let mut keys = Vec::new();
+        for k in proxy_own_keys(i, &t, &h)? {
+            keys.push(ab(i.to_property_key(&k))?);
+        }
+        for key in keys {
             let d = proxy_gopd_value(i, &t, &h, &key)?;
-            match &d {
-                Value::Obj(_) => {
-                    let e = ab(i.get_member(&d, "enumerable"))?;
-                    i.to_boolean(&e)
-                }
-                _ => false,
+            if !matches!(d, Value::Obj(_)) {
+                continue;
             }
-        } else {
-            props
-                .as_obj()
-                .unwrap()
-                .borrow()
-                .props
-                .get(&key)
-                .map(|p| p.enumerable())
-                .unwrap_or(false)
-        };
-        if enumerable {
-            let desc_obj = ab(i.get_member(&props, &key))?;
-            descs.push((key, ab(build_partial(i, &desc_obj))?));
+            let enumerable = ab(i.get_member(&d, "enumerable"))?;
+            if i.to_boolean(&enumerable) {
+                let desc_obj = ab(i.get_member(&props, &key))?;
+                descs.push((key, ab(build_partial(i, &desc_obj))?));
+            }
+        }
+    } else {
+        // This includes the elements of a typed array, which aren't in its property map.
+        let source = props.as_obj().unwrap();
+        let ta = ta_info(i, source);
+        for key in untrapped_own_keys(i, source, ta.as_ref()) {
+            if Interp::is_private_key(&key) {
+                continue;
+            }
+            if let Some(desc_obj) = ab(enumerable_own_value(i, &props, source, ta.as_ref(), &key))?
+            {
+                descs.push((key.to_string(), ab(build_partial(i, &desc_obj))?));
+            }
         }
     }
     for (key, desc) in &descs {
@@ -3141,7 +3124,7 @@ fn builtin_tag(i: &Interp, this: &Value) -> &'static str {
                 "Number"
             } else if matches!(b.exotic, Exotic::StrWrap(_)) {
                 "String"
-            } else if b.props.contains("__date_ms") {
+            } else if matches!(b.exotic, Exotic::Date(_)) {
                 "Date"
             } else if i.regexps.contains_key(&(Rc::as_ptr(o) as usize)) {
                 "RegExp"
@@ -5567,12 +5550,14 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 if n == f64::INFINITY {
                     return Ok(Value::Bool(false));
                 }
+                // Truncate before the sign check: -0.5 is 0, not an offset from the end.
+                let n = n.trunc();
                 if n == f64::NEG_INFINITY || n.is_nan() {
                     0
                 } else if n >= 0.0 {
-                    n.trunc() as i64
+                    n as i64
                 } else {
-                    (len + n.trunc() as i64).max(0)
+                    (len + n as i64).max(0)
                 }
             }
         };
@@ -7249,7 +7234,7 @@ fn dispose_settle_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 }
 
 /// CreateRegExpStringIterator: a lazy iterator over a regex's matches in a string. Its state lives in
-/// internal properties; `next` drives it via RegExpExec.
+/// internal slots; `next` drives it via RegExpExec.
 fn create_regexp_string_iterator(
     i: &Interp,
     matcher: Value,
@@ -7257,49 +7242,37 @@ fn create_regexp_string_iterator(
     global: bool,
     unicode: bool,
 ) -> Value {
-    let obj = Object::new(
+    let obj = Object::iterator_helper(
         i.extra_protos
             .get("%RegExpStringIteratorPrototype%")
             .cloned(),
     );
-    set_internal(&obj, "__rsi_regexp", matcher);
-    set_internal(&obj, "__rsi_string", Value::Str(s.into()));
-    set_internal(&obj, "__rsi_global", Value::Bool(global));
-    set_internal(&obj, "__rsi_unicode", Value::Bool(unicode));
-    set_internal(&obj, "__rsi_done", Value::Bool(false));
+    set_helper_slot(&obj, "rsi_regexp", matcher);
+    set_helper_slot(&obj, "rsi_string", Value::Str(s.into()));
+    set_helper_slot(&obj, "rsi_global", Value::Bool(global));
+    set_helper_slot(&obj, "rsi_unicode", Value::Bool(unicode));
+    set_helper_slot(&obj, "rsi_done", Value::Bool(false));
     Value::Obj(obj)
 }
 
 fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = match &this {
-        Value::Obj(o) if o.borrow().props.contains("__rsi_regexp") => o.clone(),
+        Value::Obj(o) if has_helper_slot(&this, "rsi_regexp") => o.clone(),
         _ => return Err(i.make_error("TypeError", "next called on a non-RegExp-String-Iterator")),
     };
-    let done = o
-        .borrow()
-        .props
-        .get("__rsi_done")
-        .map(|p| matches!(p.value(), Value::Bool(true)))
-        .unwrap_or(true);
-    if done {
+    if matches!(helper_slot(&this, "rsi_done"), Value::Bool(true)) {
         return Ok(i.iter_result_obj(Value::Undefined, true));
     }
-    let r = o.borrow().props.get("__rsi_regexp").unwrap().value();
-    let s = match o.borrow().props.get("__rsi_string").map(|p| p.value()) {
-        Some(Value::Str(s)) => s,
+    let r = helper_slot(&this, "rsi_regexp");
+    let s = match helper_slot(&this, "rsi_string") {
+        Value::Str(s) => s,
         _ => crate::lstr::LStr::from(""),
     };
-    let global = matches!(
-        o.borrow().props.get("__rsi_global").map(|p| p.value()),
-        Some(Value::Bool(true))
-    );
-    let unicode = matches!(
-        o.borrow().props.get("__rsi_unicode").map(|p| p.value()),
-        Some(Value::Bool(true))
-    );
+    let global = matches!(helper_slot(&this, "rsi_global"), Value::Bool(true));
+    let unicode = matches!(helper_slot(&this, "rsi_unicode"), Value::Bool(true));
     let m = regexp_exec_abstract(i, &r, s.clone())?;
     if matches!(m, Value::Null) {
-        set_internal(&o, "__rsi_done", Value::Bool(true));
+        set_helper_slot(&o, "rsi_done", Value::Bool(true));
         return Ok(i.iter_result_obj(Value::Undefined, true));
     }
     if global {
@@ -7312,7 +7285,7 @@ fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Res
             ab(i.set_member(&r, "lastIndex", Value::Num(next as f64)))?;
         }
     } else {
-        set_internal(&o, "__rsi_done", Value::Bool(true));
+        set_helper_slot(&o, "rsi_done", Value::Bool(true));
     }
     Ok(i.iter_result_obj(m, false))
 }
@@ -7776,7 +7749,7 @@ fn iterator_proto_weird_set(
     }
 }
 
-/// Read an iterator helper's internal slot, or undefined. Slots are kept apart from the object's
+/// Read an iterator's internal slot, or undefined. Slots are kept apart from the object's
 /// properties, so no property key can reach them.
 fn helper_slot(this: &Value, key: &str) -> Value {
     this.as_obj()
@@ -8564,7 +8537,6 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 }
 
 /// Build an Array Iterator over `target`. `kind`: 0 = values, 1 = keys, 2 = [key, value] entries.
-/// State lives in non-enumerable internal slots so `next` can advance it.
 fn make_array_iterator(i: &mut Interp, target: Value, kind: u8) -> Value {
     make_array_iterator_at(i, target, kind, 0)
 }
@@ -8575,18 +8547,23 @@ pub(crate) fn make_array_iterator_at(i: &Interp, target: Value, kind: u8, index:
         .get("%ArrayIteratorPrototype%")
         .cloned()
         .or_else(|| i.extra_protos.get("%IteratorPrototype%").cloned());
-    let obj = Object::new(proto);
-    set_internal(&obj, "__ai_target", target);
-    set_internal(&obj, "__ai_index", Value::Num(index as f64));
-    set_internal(&obj, "__ai_kind", Value::Num(kind as f64));
-    Value::Obj(obj)
+    let state = ArrayIterator {
+        target,
+        index: index as usize,
+        kind,
+    };
+    Value::Obj(Object::new_with_parts(
+        proto,
+        Props::default(),
+        Exotic::ArrayIterator(Box::new(state)),
+    ))
 }
 
 /// `next()` for a String Iterator: advance one code point through the iterated string. The
-/// `__si_str` slot doubles as the brand check.
+/// `si_str` slot doubles as the brand check.
 fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = match &this {
-        Value::Obj(o) if o.borrow().props.contains("__si_str") => o.clone(),
+        Value::Obj(o) if has_helper_slot(&this, "si_str") => o.clone(),
         _ => {
             return Err(i.make_error(
                 "TypeError",
@@ -8594,29 +8571,29 @@ fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
             ));
         }
     };
-    let s = match o.borrow().props.get("__si_str").map(|p| p.value()) {
-        Some(Value::Str(s)) => s,
+    let s = match helper_slot(&this, "si_str") {
+        Value::Str(s) => s,
         _ => return Ok(i.iter_result_obj(Value::Undefined, true)),
     };
-    let idx = match o.borrow().props.get("__si_index").map(|p| p.value()) {
-        Some(Value::Num(n)) => n as usize,
+    let idx = match helper_slot(&this, "si_index") {
+        Value::Num(n) => n as usize,
         _ => 0,
     };
     let mut rest = s[idx.min(s.len())..].chars();
     let Some(ch) = rest.next() else {
         // Exhausted: clear the string so the iterator stays done.
-        set_internal(&o, "__si_str", Value::Undefined);
+        set_helper_slot(&o, "si_str", Value::Undefined);
         return Ok(i.iter_result_obj(Value::Undefined, true));
     };
     // A smuggled surrogate pair is one code point: yield both scalars together.
     if let Some(next) = rest.next() {
         if crate::jstr::paired_char(ch, next).is_some() {
             let end = idx + ch.len_utf8() + next.len_utf8();
-            set_internal(&o, "__si_index", Value::Num(end as f64));
+            set_helper_slot(&o, "si_index", Value::Num(end as f64));
             return Ok(i.iter_result_obj(Value::str(&s[idx..end]), false));
         }
     }
-    set_internal(&o, "__si_index", Value::Num((idx + ch.len_utf8()) as f64));
+    set_helper_slot(&o, "si_index", Value::Num((idx + ch.len_utf8()) as f64));
     Ok(i.iter_result_obj(Value::str(ch), false))
 }
 
@@ -9364,7 +9341,7 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
         Value::Undefined => u32::MAX as usize,
         v => {
             let n = ab(i.to_number(&v))?;
-            (if n.is_finite() { n as i64 as u32 } else { 0 }) as usize
+            to_uint32(n) as usize
         }
     };
     let is_live_regexp =
@@ -9491,9 +9468,10 @@ fn install_string(it: &mut Interp) {
     if let Some(sym) = it.iterator_sym.clone() {
         let f = it.make_native("[Symbol.iterator]", 0, |i, this, _| {
             let s = this_string(i, &this)?;
-            let obj = Object::new(i.extra_protos.get("%StringIteratorPrototype%").cloned());
-            set_internal(&obj, "__si_str", Value::Str(s));
-            set_internal(&obj, "__si_index", Value::Num(0.0));
+            let obj =
+                Object::iterator_helper(i.extra_protos.get("%StringIteratorPrototype%").cloned());
+            set_helper_slot(&obj, "si_str", Value::Str(s));
+            set_helper_slot(&obj, "si_index", Value::Num(0.0));
             Ok(Value::Obj(obj))
         });
         sp.borrow_mut()
@@ -10015,9 +9993,9 @@ fn install_string(it: &mut Interp) {
     it.def_method(&ctor, "raw", 1, |i, _this, args| {
         let template = arg(args, 0);
         let raw = ab(i.get_member(&template, "raw"))?;
-        let raw_obj =
-            this_obj(&raw).ok_or_else(|| i.make_error("TypeError", "raw is not an object"))?;
+        let raw_obj = to_object_arg(i, raw, "String.raw")?;
         let len = ab(i.to_length(&raw_obj))?;
+        let raw = Value::Obj(raw_obj);
         let mut out = String::new();
         for k in 0..len {
             let seg = ab(i.get_member(&raw, &k.to_string()))?;
