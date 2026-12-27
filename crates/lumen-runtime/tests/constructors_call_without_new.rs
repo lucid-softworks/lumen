@@ -1,0 +1,11 @@
+use lumen_runtime::Runtime;
+
+#[test]
+fn stream_constructors_accept_an_existing_instance() {
+    Runtime::new()
+        .eval_module(
+            include_str!("fixtures/stream_call_without_new.mjs"),
+            "stream_call_without_new.mjs",
+        )
+        .expect("stream constructors must work with Base.call(this) and util.inherits");
+}
