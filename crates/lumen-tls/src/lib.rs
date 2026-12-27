@@ -117,8 +117,7 @@ impl Api {
     }
 
     fn load() -> Result<Self, String> {
-        let crypto = Library::open_candidates(crypto_candidates())?;
-        let ssl = Library::open_candidates(ssl_candidates())?;
+        let (ssl, crypto) = open_matching_pair(Library::open, Library::uses_crypto)?;
         unsafe {
             let init: InitSsl = ssl.function("OPENSSL_init_ssl")?;
             if init(0, std::ptr::null()) != 1 {
@@ -729,6 +728,27 @@ fn socket_fd(stream: &TcpStream) -> Result<c_int, String> {
     }
 }
 
+/// Opens libssl and libcrypto from one OpenSSL installation, because objects created by one are
+/// passed to the other. Entries at the same position in the two candidate lists form a pair.
+fn open_matching_pair<L>(
+    open: impl Fn(&str) -> Result<L, String>,
+    matches: impl Fn(&L, &L) -> bool,
+) -> Result<(L, L), String> {
+    let mut errors = Vec::new();
+    for (ssl_path, crypto_path) in ssl_candidates().iter().zip(crypto_candidates()) {
+        match open(crypto_path).and_then(|crypto| Ok((open(ssl_path)?, crypto))) {
+            Ok((ssl, crypto)) if matches(&ssl, &crypto) => return Ok((ssl, crypto)),
+            Ok(_) => errors.push(format!("{ssl_path} does not use {crypto_path}")),
+            Err(error) => errors.push(error),
+        }
+    }
+    Err(format!(
+        "no compatible OpenSSL library found: {}",
+        errors.join("; ")
+    ))
+}
+
+// Keep in the same order as `crypto_candidates`.
 fn ssl_candidates() -> &'static [&'static str] {
     #[cfg(windows)]
     {
@@ -747,6 +767,7 @@ fn ssl_candidates() -> &'static [&'static str] {
         &["libssl.so.3", "libssl.so.4", "libssl.so"]
     }
 }
+// Keep in the same order as `ssl_candidates`.
 fn crypto_candidates() -> &'static [&'static str] {
     #[cfg(windows)]
     {
@@ -829,6 +850,19 @@ impl Library {
             Ok(Self { handle })
         }
     }
+    /// Whether this libssl was loaded with the given libcrypto. On Linux a lookup through libssl
+    /// also searches the libcrypto it depends on, so both lookups must find the same function.
+    #[cfg(target_os = "linux")]
+    fn uses_crypto(&self, crypto: &Self) -> bool {
+        let version =
+            |library: &Self| unsafe { library.function::<*const c_void>("OpenSSL_version_num") };
+        matches!((version(self), version(crypto)), (Ok(a), Ok(b)) if a == b)
+    }
+    // The candidates here all name version 3, so a pair cannot mix major versions.
+    #[cfg(not(target_os = "linux"))]
+    fn uses_crypto(&self, _crypto: &Self) -> bool {
+        true
+    }
     unsafe fn function<T: Copy>(&self, name: &str) -> Result<T, String> {
         let name = CString::new(name).map_err(|_| "symbol contains NUL".to_string())?;
         #[cfg(windows)]
@@ -877,6 +911,48 @@ mod tests {
     #[test]
     fn loads_verified_client_api() {
         Api::load().expect("system OpenSSL should load");
+    }
+
+    /// Runs the pair selection on a machine with only the given files, each with a major version.
+    #[cfg(target_os = "linux")]
+    fn select_pair(installed: &[(&str, u32)]) -> Result<((String, u32), (String, u32)), String> {
+        open_matching_pair(
+            |path| {
+                installed
+                    .iter()
+                    .find(|(name, _)| *name == path)
+                    .map(|(name, major)| (name.to_string(), *major))
+                    .ok_or_else(|| format!("cannot load {path}"))
+            },
+            |ssl, crypto| ssl.1 == crypto.1,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selects_ssl_and_crypto_from_the_same_openssl() {
+        let v4 = [("libssl.so.4", 4), ("libcrypto.so.4", 4)];
+        let v4_pair = (("libssl.so.4".into(), 4), ("libcrypto.so.4".into(), 4));
+
+        // Only half of version 3 is installed, next to all of version 4.
+        for stray in [("libcrypto.so.3", 3), ("libssl.so.3", 3)] {
+            let selected = select_pair(&[stray, v4[0], v4[1]]);
+            assert_eq!(selected, Ok(v4_pair.clone()));
+        }
+
+        // Version 3 stays the first choice when it is complete.
+        let v3 = [("libssl.so.3", 3), ("libcrypto.so.3", 3)];
+        let selected = select_pair(&[v3[0], v3[1], v4[0], v4[1]]);
+        assert_eq!(selected.unwrap().0 .0, "libssl.so.3");
+
+        // Halves of different versions are refused, also through the unversioned names.
+        assert!(select_pair(&[("libcrypto.so.3", 3), ("libssl.so.4", 4)]).is_err());
+        let error = select_pair(&[("libssl.so", 4), ("libcrypto.so", 3)]).unwrap_err();
+        assert!(
+            error.contains("libssl.so does not use libcrypto.so"),
+            "{error}"
+        );
+        assert!(select_pair(&[("libssl.so", 4), ("libcrypto.so", 4)]).is_ok());
     }
 
     #[test]
