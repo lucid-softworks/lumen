@@ -19,3 +19,13 @@ fn net_constructors_accept_an_existing_instance() {
         )
         .expect("net constructors must work with Base.call(this) and util.inherits");
 }
+
+#[test]
+fn http_constructors_accept_an_existing_instance() {
+    Runtime::new()
+        .eval_module(
+            include_str!("fixtures/http_call_without_new.mjs"),
+            "http_call_without_new.mjs",
+        )
+        .expect("http constructors must work with Base.call(this) and util.inherits");
+}
