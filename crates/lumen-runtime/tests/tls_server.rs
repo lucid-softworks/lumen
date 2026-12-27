@@ -95,11 +95,14 @@ fn tls_server_accepts_verified_client_and_exchanges_data() {
     let source = format!(
         r#"
         const fs = require("node:fs"), tls = require("node:tls");
+        let connection;
         const server = tls.createServer({{ cert: fs.readFileSync({certificate:?}), key: fs.readFileSync({key:?}) }}, function(socket) {{
+            connection = socket;
             socket.on("data", function(data) {{ clearTimeout(timer); console.log("server", data.toString(), socket.authorized); socket.end("pong"); server.close(); }});
         }});
-        // Report a failed connection instead of listening forever.
-        const timer = setTimeout(function() {{ console.log("no data from the client"); server.close(); }}, 60000);
+        // Report a failed connection instead of waiting forever. Closing the server does not end
+        // a connection that is already open.
+        const timer = setTimeout(function() {{ console.log("no data from the client"); connection?.destroy(); server.close(); }}, 60000);
         server.on("tlsClientError", function(error) {{ clearTimeout(timer); console.log("tlsClientError", error.message); server.close(); }});
         server.listen({port}, "127.0.0.1", function() {{ fs.writeFileSync({listening:?}, ""); }});
     "#
