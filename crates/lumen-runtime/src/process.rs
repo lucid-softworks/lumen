@@ -254,14 +254,26 @@ const JS_INIT: &str = r#"(() => {
     };
     process.initgroups = (user, extraGroup) => proc.initgroups(String(user), Number(extraGroup));
   }
-  // Portable signal numbers (identical on Linux/macOS); named signals outside this set fall back
-  // to SIGTERM's number so `process.kill(pid)` still delivers a terminating signal.
-  const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGABRT: 6, SIGFPE: 8,
-    SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
   const rawKill = proc.kill;
-  process.kill = (pid, sig = "SIGTERM") => {
-    const n = typeof sig === "number" ? sig : (SIGNALS[sig] ?? 15);
-    rawKill(pid | 0, n);
+  process.kill = (pid, sig) => {
+    // An unusual pid must not turn into 0, which would signal the whole process group.
+    if (pid != (pid | 0)) {
+      throw Object.assign(new TypeError('The "pid" argument must be of type number'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    const util = process.getBuiltinModule("util");
+    if (typeof sig !== "number") {
+      const { signals } = process.getBuiltinModule("os").constants;
+      const name = sig || "SIGTERM";
+      if (typeof name !== "string" || !Object.hasOwn(signals, name)) {
+        const shown = typeof name === "string" ? name : util.inspect(name);
+        throw Object.assign(new TypeError(`Unknown signal: ${shown}`), { code: "ERR_UNKNOWN_SIGNAL" });
+      }
+      sig = signals[name];
+    }
+    const errno = rawKill(pid | 0, sig);
+    if (errno !== 0) throw util._errnoException(-errno, "kill");
     return true;
   };
 })();"#;
@@ -640,18 +652,20 @@ fn op_abort(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Valu
     std::process::abort();
 }
 
-/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)`. Real on unix; a no-op that
-/// reports failure elsewhere (lumen ships unix-first). The JS wrapper maps signal names to numbers.
+/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)` and return its errno, or 0. Real
+/// on unix; a no-op that reports failure elsewhere (lumen ships unix-first). The JS wrapper maps
+/// signal names to numbers.
 #[cfg(unix)]
 fn op_kill(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let pid = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))? as i32;
     let sig = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))? as i32;
     let rc = unsafe { ffi::kill(pid, sig) };
-    if rc == 0 {
-        Ok(Value::Undefined)
+    let errno = if rc == 0 {
+        0
     } else {
-        Err(ctx.make_error("Error", format!("kill {pid} failed (errno set)")))
-    }
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    };
+    Ok(Value::Num(errno.into()))
 }
 #[cfg(not(unix))]
 fn op_kill(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
