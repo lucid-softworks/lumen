@@ -378,6 +378,20 @@
     const end = boundary < 0 ? rest.length : boundary;
     rest = rest.slice(0, end).replace(/\\/g, "/") + rest.slice(end);
     if (!/^javascript:/i.test(rest)) {
+      // A character that cannot belong to the authority starts the path. Preserve it there so
+      // escaping does not accidentally turn it into a valid hostname character.
+      const protocol = /^([a-z0-9.+-]+:)/i.exec(rest);
+      const authorityStart = protocol && rest.startsWith("//", protocol[1].length)
+        ? protocol[1].length + 2
+        : -1;
+      if (authorityStart >= 0) {
+        const authority = rest.slice(authorityStart).split(/[/?#]/, 1)[0];
+        const unsafe = authority.search(/[\t\n\r "'<>`^{}|]/);
+        if (unsafe >= 0) {
+          const pathStart = authorityStart + unsafe;
+          rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
+        }
+      }
       // Escape only the unsafe legacy URL characters, preserving existing escapes.
       rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
     }
