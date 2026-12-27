@@ -138,6 +138,7 @@ function fillIndex(value, name, max) {
 
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
+const typedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "length").get;
 const [typedArrayBounds, dataViewBounds] = [typedArrayPrototype, DataView.prototype].map((prototype) =>
   ["buffer", "byteOffset", "byteLength"].map((key) => Object.getOwnPropertyDescriptor(prototype, key).get));
 
@@ -443,7 +444,7 @@ class Buffer extends Uint8Array {
     const bytes = bytesOfView(view);
     if (bytes.length === 0) return new Buffer(0);
     offset = offset === undefined ? 0 : checkIndex(offset, "offset");
-    const size = Object.getPrototypeOf(view).BYTES_PER_ELEMENT;
+    const size = bytes.length / typedArrayLength.call(view);
     const end = length === undefined ? undefined : (offset + checkIndex(length, "length")) * size;
     return new Buffer(bytes.subarray(offset * size, end));
   }

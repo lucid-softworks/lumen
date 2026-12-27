@@ -124,6 +124,13 @@ fn buffer_copy_bytes_from_counts_elements_and_copies() {
         same(Buffer.copyBytesFrom(view, 3).length, 0, 'offset at the end');
         same(Buffer.copyBytesFrom(view.subarray(1), 1).toString('hex'), '0300', 'offset of a subarray');
         same(Buffer.copyBytesFrom(new Uint8Array(0), -1).length, 0, 'empty view');
+        const bare = new Uint16Array([257, 514, 771]);
+        Object.setPrototypeOf(bare, null);
+        same(Buffer.copyBytesFrom(bare, 1, 1).toString('hex'), '0202', 'null prototype');
+        class OneByte extends Uint16Array {
+            get BYTES_PER_ELEMENT() { return 1; }
+        }
+        same(Buffer.copyBytesFrom(new OneByte([257, 514, 771]), 1, 1).toString('hex'), '0202', 'subclass getter');
         const copy = Buffer.copyBytesFrom(view);
         view[0] = 9;
         same(copy[0], 1, 'independent copy');
