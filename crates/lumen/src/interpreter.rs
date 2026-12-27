@@ -1308,7 +1308,7 @@ pub struct Interp {
     pub(crate) new_target: Value,
     /// The `new.target` to install for the next constructor invocation (set by `construct`).
     pub(crate) pending_new_target: Value,
-    /// The `$262.IsHTMLDDA` objects, one per realm (emulate `document.all`): typeof "undefined",
+    /// Host `document.all` and test harness `$262.IsHTMLDDA` objects: typeof "undefined",
     /// falsy, and loosely equal to undefined/null, despite being callable Objects.
     pub(crate) htmldda: Vec<Gc>,
     /// The caller's realm during a cross-realm [[Construct]]: the spec pops the callee context
@@ -4892,7 +4892,28 @@ impl Interp {
         }
     }
 
-    /// Whether `v` is the [[IsHTMLDDA]] object.
+    /// Give a callable (including a callable proxy) the legacy `document.all`
+    /// conversions. Register the final exposed identity before publishing it.
+    /// Repeated calls are harmless. Returns false for non-callable values.
+    #[cfg(feature = "embed")]
+    pub fn mark_html_dda_for_host(&mut self, value: &Value) -> bool {
+        if !value.is_callable() {
+            return false;
+        }
+        if !self.is_htmldda(value) {
+            self.register_html_dda(value.as_obj().unwrap().clone());
+        }
+        true
+    }
+
+    pub(crate) fn register_html_dda(&mut self, object: Gc) {
+        // The JIT fast paths for ordinary objects assume truthiness and
+        // non-nullish loose equality. Force checked conversions instead.
+        object.borrow().ic_plain.set(false);
+        self.htmldda.push(object);
+    }
+
+    /// Whether `v` is an [[IsHTMLDDA]] object.
     pub(crate) fn is_htmldda(&self, v: &Value) -> bool {
         match v {
             Value::Obj(o) => self.htmldda.iter().any(|d| Rc::ptr_eq(o, d)),
