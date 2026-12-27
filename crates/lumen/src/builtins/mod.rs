@@ -7232,7 +7232,7 @@ fn dispose_settle_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 }
 
 /// CreateRegExpStringIterator: a lazy iterator over a regex's matches in a string. Its state lives in
-/// internal properties; `next` drives it via RegExpExec.
+/// internal slots; `next` drives it via RegExpExec.
 fn create_regexp_string_iterator(
     i: &Interp,
     matcher: Value,
@@ -7240,49 +7240,37 @@ fn create_regexp_string_iterator(
     global: bool,
     unicode: bool,
 ) -> Value {
-    let obj = Object::new(
+    let obj = Object::iterator_helper(
         i.extra_protos
             .get("%RegExpStringIteratorPrototype%")
             .cloned(),
     );
-    set_internal(&obj, "__rsi_regexp", matcher);
-    set_internal(&obj, "__rsi_string", Value::Str(s.into()));
-    set_internal(&obj, "__rsi_global", Value::Bool(global));
-    set_internal(&obj, "__rsi_unicode", Value::Bool(unicode));
-    set_internal(&obj, "__rsi_done", Value::Bool(false));
+    set_helper_slot(&obj, "rsi_regexp", matcher);
+    set_helper_slot(&obj, "rsi_string", Value::Str(s.into()));
+    set_helper_slot(&obj, "rsi_global", Value::Bool(global));
+    set_helper_slot(&obj, "rsi_unicode", Value::Bool(unicode));
+    set_helper_slot(&obj, "rsi_done", Value::Bool(false));
     Value::Obj(obj)
 }
 
 fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = match &this {
-        Value::Obj(o) if o.borrow().props.contains("__rsi_regexp") => o.clone(),
+        Value::Obj(o) if has_helper_slot(&this, "rsi_regexp") => o.clone(),
         _ => return Err(i.make_error("TypeError", "next called on a non-RegExp-String-Iterator")),
     };
-    let done = o
-        .borrow()
-        .props
-        .get("__rsi_done")
-        .map(|p| matches!(p.value(), Value::Bool(true)))
-        .unwrap_or(true);
-    if done {
+    if matches!(helper_slot(&this, "rsi_done"), Value::Bool(true)) {
         return Ok(i.iter_result_obj(Value::Undefined, true));
     }
-    let r = o.borrow().props.get("__rsi_regexp").unwrap().value();
-    let s = match o.borrow().props.get("__rsi_string").map(|p| p.value()) {
-        Some(Value::Str(s)) => s,
+    let r = helper_slot(&this, "rsi_regexp");
+    let s = match helper_slot(&this, "rsi_string") {
+        Value::Str(s) => s,
         _ => crate::lstr::LStr::from(""),
     };
-    let global = matches!(
-        o.borrow().props.get("__rsi_global").map(|p| p.value()),
-        Some(Value::Bool(true))
-    );
-    let unicode = matches!(
-        o.borrow().props.get("__rsi_unicode").map(|p| p.value()),
-        Some(Value::Bool(true))
-    );
+    let global = matches!(helper_slot(&this, "rsi_global"), Value::Bool(true));
+    let unicode = matches!(helper_slot(&this, "rsi_unicode"), Value::Bool(true));
     let m = regexp_exec_abstract(i, &r, s.clone())?;
     if matches!(m, Value::Null) {
-        set_internal(&o, "__rsi_done", Value::Bool(true));
+        set_helper_slot(&o, "rsi_done", Value::Bool(true));
         return Ok(i.iter_result_obj(Value::Undefined, true));
     }
     if global {
@@ -7295,7 +7283,7 @@ fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Res
             ab(i.set_member(&r, "lastIndex", Value::Num(next as f64)))?;
         }
     } else {
-        set_internal(&o, "__rsi_done", Value::Bool(true));
+        set_helper_slot(&o, "rsi_done", Value::Bool(true));
     }
     Ok(i.iter_result_obj(m, false))
 }
@@ -7759,7 +7747,7 @@ fn iterator_proto_weird_set(
     }
 }
 
-/// Read an iterator helper's internal slot, or undefined. Slots are kept apart from the object's
+/// Read an iterator's internal slot, or undefined. Slots are kept apart from the object's
 /// properties, so no property key can reach them.
 fn helper_slot(this: &Value, key: &str) -> Value {
     this.as_obj()
@@ -8547,7 +8535,6 @@ fn iter_helper_step(i: &mut Interp, this: Value) -> Result<Value, Value> {
 }
 
 /// Build an Array Iterator over `target`. `kind`: 0 = values, 1 = keys, 2 = [key, value] entries.
-/// State lives in non-enumerable internal slots so `next` can advance it.
 fn make_array_iterator(i: &mut Interp, target: Value, kind: u8) -> Value {
     make_array_iterator_at(i, target, kind, 0)
 }
@@ -8558,18 +8545,23 @@ pub(crate) fn make_array_iterator_at(i: &Interp, target: Value, kind: u8, index:
         .get("%ArrayIteratorPrototype%")
         .cloned()
         .or_else(|| i.extra_protos.get("%IteratorPrototype%").cloned());
-    let obj = Object::new(proto);
-    set_internal(&obj, "__ai_target", target);
-    set_internal(&obj, "__ai_index", Value::Num(index as f64));
-    set_internal(&obj, "__ai_kind", Value::Num(kind as f64));
-    Value::Obj(obj)
+    let state = ArrayIterator {
+        target,
+        index: index as usize,
+        kind,
+    };
+    Value::Obj(Object::new_with_parts(
+        proto,
+        Props::default(),
+        Exotic::ArrayIterator(Box::new(state)),
+    ))
 }
 
 /// `next()` for a String Iterator: advance one code point through the iterated string. The
-/// `__si_str` slot doubles as the brand check.
+/// `si_str` slot doubles as the brand check.
 fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = match &this {
-        Value::Obj(o) if o.borrow().props.contains("__si_str") => o.clone(),
+        Value::Obj(o) if has_helper_slot(&this, "si_str") => o.clone(),
         _ => {
             return Err(i.make_error(
                 "TypeError",
@@ -8577,29 +8569,29 @@ fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
             ));
         }
     };
-    let s = match o.borrow().props.get("__si_str").map(|p| p.value()) {
-        Some(Value::Str(s)) => s,
+    let s = match helper_slot(&this, "si_str") {
+        Value::Str(s) => s,
         _ => return Ok(i.iter_result_obj(Value::Undefined, true)),
     };
-    let idx = match o.borrow().props.get("__si_index").map(|p| p.value()) {
-        Some(Value::Num(n)) => n as usize,
+    let idx = match helper_slot(&this, "si_index") {
+        Value::Num(n) => n as usize,
         _ => 0,
     };
     let mut rest = s[idx.min(s.len())..].chars();
     let Some(ch) = rest.next() else {
         // Exhausted: clear the string so the iterator stays done.
-        set_internal(&o, "__si_str", Value::Undefined);
+        set_helper_slot(&o, "si_str", Value::Undefined);
         return Ok(i.iter_result_obj(Value::Undefined, true));
     };
     // A smuggled surrogate pair is one code point: yield both scalars together.
     if let Some(next) = rest.next() {
         if crate::jstr::paired_char(ch, next).is_some() {
             let end = idx + ch.len_utf8() + next.len_utf8();
-            set_internal(&o, "__si_index", Value::Num(end as f64));
+            set_helper_slot(&o, "si_index", Value::Num(end as f64));
             return Ok(i.iter_result_obj(Value::str(&s[idx..end]), false));
         }
     }
-    set_internal(&o, "__si_index", Value::Num((idx + ch.len_utf8()) as f64));
+    set_helper_slot(&o, "si_index", Value::Num((idx + ch.len_utf8()) as f64));
     Ok(i.iter_result_obj(Value::str(ch), false))
 }
 
@@ -9474,9 +9466,10 @@ fn install_string(it: &mut Interp) {
     if let Some(sym) = it.iterator_sym.clone() {
         let f = it.make_native("[Symbol.iterator]", 0, |i, this, _| {
             let s = this_string(i, &this)?;
-            let obj = Object::new(i.extra_protos.get("%StringIteratorPrototype%").cloned());
-            set_internal(&obj, "__si_str", Value::Str(s));
-            set_internal(&obj, "__si_index", Value::Num(0.0));
+            let obj =
+                Object::iterator_helper(i.extra_protos.get("%StringIteratorPrototype%").cloned());
+            set_helper_slot(&obj, "si_str", Value::Str(s));
+            set_helper_slot(&obj, "si_index", Value::Num(0.0));
             Ok(Value::Obj(obj))
         });
         sp.borrow_mut()

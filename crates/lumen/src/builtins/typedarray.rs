@@ -252,6 +252,9 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
             Some(n as usize)
         }
     };
+    if i.array_buffers.is_host_owned(ptr) {
+        return Err(i.make_error("TypeError", "cannot transfer a host ArrayBuffer"));
+    }
     if i.immutable_buffers.contains(&ptr) {
         return Err(i.make_error("TypeError", "an immutable ArrayBuffer is not detachable"));
     }
@@ -282,12 +285,44 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
     Ok(bv)
 }
 
+impl Interp {
+    /// Move a fixed host allocation into this realm without exposing a detachable
+    /// buffer. Reuse the old object when returning an unchanged allocation.
+    pub fn publish_host_buffer(&mut self, old: &Value, bytes: Vec<u8>, replace: bool) -> Value {
+        if let Some(obj) = old.as_obj() {
+            let key = Rc::as_ptr(obj) as usize;
+            if self.array_buffers.restore_host(key, bytes.len(), replace) {
+                self.array_buffers.insert(key, bytes);
+                return old.clone();
+            }
+        }
+        let (buffer, key) = make_array_buffer_with_bytes(self, bytes);
+        self.array_buffers.mark_host_owned(key);
+        buffer
+    }
+
+    /// Take exclusive ownership while executing native code. Republish before
+    /// entering JS. Removing the storage invalidates cached native view pointers.
+    pub fn take_host_buffer(&mut self, buffer: &Value) -> Option<Vec<u8>> {
+        let key = self.object_addr(buffer)?;
+        if !self.array_buffers.is_host_owned(key) {
+            return None;
+        }
+        self.array_buffers.take_storage(&key)
+    }
+}
+
 fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
+    make_array_buffer_with_bytes(i, vec![0u8; byte_len])
+}
+
+fn make_array_buffer_with_bytes(i: &mut Interp, bytes: Vec<u8>) -> (Value, usize) {
+    let byte_len = bytes.len();
     let obj = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
     obj.borrow_mut().exotic = Exotic::ArrayBuffer;
     let p = Rc::as_ptr(&obj) as usize;
     i.gc_pin(&obj);
-    i.array_buffers.insert(p, vec![0u8; byte_len]);
+    i.array_buffers.insert(p, bytes);
     // byteLength/detached derive from the side table; only max/resizable need stored slots, hidden
     // behind the `__ab*` prefix and surfaced through prototype accessor getters.
     set_internal(&obj, "__abMaxByteLength", Value::Num(byte_len as f64));

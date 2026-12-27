@@ -99,6 +99,8 @@ pub struct TableEntity {
 }
 
 pub struct MemEntity {
+    /// Even grow(0) replaces the JS buffer on success.
+    pub grown: bool,
     pub bytes: Vec<u8>,
     pub max: Option<u32>,
 }
@@ -145,6 +147,7 @@ pub struct Store {
 pub trait Host {
     fn call_host(
         &mut self,
+        store: &mut Store,
         id: usize,
         args: &[Val],
         results: &[ValType],
@@ -375,7 +378,7 @@ impl Store {
             FuncEntity::Host { id, ty } => {
                 let (id, nres) = (*id, ty.results.len());
                 let results = ty.results.clone();
-                let r = host.call_host(id, &args, &results)?;
+                let r = host.call_host(self, id, &args, &results)?;
                 if r.len() != nres {
                     return Err("wasm: host function returned wrong arity".into());
                 }
@@ -436,10 +439,8 @@ impl Store {
                     });
                 }
                 0x05 => {
-                    // else: reached only by falling out of the `then` arm → jump to end
-                    if let Some(c) = ctrl.last() {
-                        ip = c.end_ip;
-                    }
+                    // end_ip points past the matching end, so retire the if label here.
+                    ip = ctrl.pop().ok_or("wasm: unexpected else")?.end_ip;
                 }
                 0x0b => {
                     // end
@@ -628,12 +629,14 @@ impl Store {
         if new_pages > 65536 {
             return -1;
         }
+        mem.grown = true;
         mem.bytes.resize(new_pages as usize * PAGE_SIZE, 0);
         old_pages as i32
     }
 
     pub fn alloc_memory(&mut self, min_pages: usize, max: Option<u32>) -> usize {
         self.memories.push(MemEntity {
+            grown: false,
             bytes: vec![0u8; min_pages * PAGE_SIZE],
             max,
         });
@@ -972,7 +975,12 @@ fn do_branch(
         ctrl[target_idx].end_ip
     };
     // Keep the top `arity` values, drop the rest down to the label's base height.
-    let kept: Vec<Val> = stack.split_off(stack.len() - arity);
+    let start = stack
+        .len()
+        .checked_sub(arity)
+        .filter(|&start| start >= height)
+        .ok_or("wasm: stack underflow on branch")?;
+    let kept = stack.split_off(start);
     stack.truncate(height);
     stack.extend(kept);
     // Popping to (and including) the target frame; a loop keeps its own frame.
