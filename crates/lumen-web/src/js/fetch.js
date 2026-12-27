@@ -15,6 +15,11 @@ function normalizeHeaderName(name) {
 }
 
 const headerFields = new WeakMap();
+const immutableHeaders = new WeakSet();
+
+function checkMutableHeaders(headers) {
+  if (immutableHeaders.has(headers)) throw new TypeError("immutable headers");
+}
 
 // Convert a headers init to a list of string entries, reading each member of it once.
 function headerEntries(init) {
@@ -114,6 +119,7 @@ class Headers {
     }
   }
   append(name, value) {
+    checkMutableHeaders(this);
     name = String(name);
     validateHeaderNameString(name);
     value = normalizeHeaderValue(value);
@@ -127,6 +133,7 @@ class Headers {
     });
   }
   delete(name) {
+    checkMutableHeaders(this);
     if (this._map.delete(normalizeHeaderName(name))) sortedHeaderNames.delete(this._map);
   }
   get(name) {
@@ -141,6 +148,7 @@ class Headers {
     return this._map.has(normalizeHeaderName(name));
   }
   set(name, value) {
+    checkMutableHeaders(this);
     name = String(name);
     validateHeaderNameString(name);
     value = normalizeHeaderValue(value);
@@ -622,6 +630,8 @@ Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 Object.defineProperty(Request.prototype, "redirect", { enumerable: true });
 bodyMixin(Request.prototype);
 
+const redirectStatuses = [301, 302, 303, 307, 308];
+
 class Response {
   constructor(body = null, init = {}) {
     uncloneableObjects.add(this);
@@ -670,7 +680,18 @@ class Response {
     }
     r.url = this.url;
     r.redirected = this.redirected;
+    if (immutableHeaders.has(this.headers)) immutableHeaders.add(r.headers);
     return r;
+  }
+  static redirect(url, status = 302) {
+    const input = `${url}`.toWellFormed();
+    // Web IDL unsigned short conversion truncates and wraps modulo 65536.
+    status = +status & 0xffff;
+    const location = new URL(input).href;
+    if (!redirectStatuses.includes(status)) throw new RangeError("invalid redirect status");
+    const response = new Response(null, { status, headers: { location } });
+    immutableHeaders.add(response.headers);
+    return response;
   }
   static json(data, init) {
     const r = new Response(JSON.stringify(data), init);
@@ -803,7 +824,7 @@ function fetch(input, init = {}) {
           onHeaders(status, raw, resume, statusText) {
             if (settled) return false;
             if (status < 200) return true;
-            if (redirect === "error" && [301, 302, 303, 307, 308].includes(status)) {
+            if (redirect === "error" && redirectStatuses.includes(status)) {
               const cause = new Error("unexpected redirect");
               fail(cause);
               if (cancelDispatch) cancelDispatch(cause);
