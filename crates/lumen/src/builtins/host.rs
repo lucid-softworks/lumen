@@ -64,6 +64,9 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
     it.def_method(&host, "detachArrayBuffer", 1, |i, _t, args| {
         if let Value::Obj(o) = arg(args, 0) {
             let p = Rc::as_ptr(&o) as usize;
+            if i.array_buffers.is_host_owned(p) {
+                return Err(i.make_error("TypeError", "cannot detach a host ArrayBuffer"));
+            }
             // Truly detach: drop the backing store (so views see it as detached) and zero the views.
             i.array_buffers.remove(&p);
             let views: Vec<usize> = i
@@ -132,9 +135,10 @@ fn agent_make_shared(i: &mut Interp, id: u64, len: usize) -> Value {
     let p = Rc::as_ptr(&obj) as usize;
     i.gc_pin(&obj);
     i.array_buffers.insert(p, vec![0u8; len]); // length placeholder; bytes live in the registry
-    set_internal(&obj, "__abMaxByteLength", Value::Num(len as f64));
-    set_internal(&obj, "__abResizable", Value::Bool(false));
-    set_internal(&obj, "__sab_id", Value::Num(id as f64));
+    obj.borrow_mut().exotic = Exotic::SharedArrayBuffer {
+        max_byte_length: len,
+        growable: false,
+    };
     i.shared_buffers.insert(p, id);
     Value::Obj(obj)
 }

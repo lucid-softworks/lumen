@@ -2687,7 +2687,7 @@ impl Interp {
     }
 
     pub fn is_array_buffer(&self, v: &Value) -> bool {
-        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer))
+        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
     }
 
     /// Store a private host intrinsic with the lifetime of its realm. Retired realms and
@@ -3890,10 +3890,14 @@ impl Interp {
         // exotic-provided and never live in `entries`, and StrWrap maps are NOT `elem_mode`,
         // so named entries stay shape-pinned — a named non-index IC over one is as sound as
         // over an ordinary object.
-        // Iterator helper slots are not properties, so those objects read like ordinary ones.
+        // Iterator slots are not properties, so those objects read like ordinary ones.
         matches!(
             b.exotic,
-            Exotic::None | Exotic::Array | Exotic::StrWrap(_) | Exotic::IteratorHelper(_)
+            Exotic::None
+                | Exotic::Array
+                | Exotic::StrWrap(_)
+                | Exotic::IteratorHelper(_)
+                | Exotic::ArrayIterator(_)
         ) && b.ic_plain.get()
     }
 
