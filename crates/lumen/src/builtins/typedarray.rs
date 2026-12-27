@@ -1199,6 +1199,18 @@ fn ta_native(
                 .min(curlen as i64 - to as i64)
                 .min(curlen as i64 - from as i64);
             if count > 0 {
+                // The revalidated view bounds both ranges. Moving the bytes
+                // directly also preserves NaN payloads across overlapping copies.
+                // Shared buffers use the synchronized element accessors below.
+                if !i.shared_buffers.contains_key(&info.buffer) {
+                    if let Some(buf) = i.array_buffers.get_mut(&info.buffer) {
+                        let size = info.kind.elsize();
+                        let src = info.offset + from * size;
+                        let dst = info.offset + to * size;
+                        buf.copy_within(src..src + count as usize * size, dst);
+                        return Ok(this.clone());
+                    }
+                }
                 let snap: Vec<Value> = (0..count as usize)
                     .map(|j| i.ta_read(&info, from + j))
                     .collect();
