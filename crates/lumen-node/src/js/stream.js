@@ -210,9 +210,11 @@ class Writable extends Stream {
       return false;
     }
     if (!state.objectMode) {
-      if (typeof chunk === "string") {
-        encoding = encoding ? checkedEncoding(encoding) : state.defaultEncoding;
-        if (state.decodeStrings) chunk = Buffer.from(chunk, encoding);
+      const decode = typeof chunk === "string" && state.decodeStrings;
+      if (!encoding) encoding = state.defaultEncoding;
+      else if (decode || encoding !== "buffer") checkedEncoding(encoding);
+      if (decode) {
+        chunk = Buffer.from(chunk, encoding);
       } else if (ArrayBuffer.isView(chunk) && !Buffer.isBuffer(chunk)) {
         chunk = _uint8ArrayToBuffer(chunk);
       }

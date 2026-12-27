@@ -98,11 +98,13 @@ fn writable_normalizes_chunks_before_queuing_writes() {
 
         const w = new Writable({ highWaterMark: 2, write });
         w.cork();
+        assert.throws(() => w.write(Buffer.from("a"), "bogus"), { code: "ERR_UNKNOWN_ENCODING" });
         assert.equal(w.write("é"), false);
         assert.equal(w.writableLength, 2);
         w.uncork();
         new Writable({ write }).setDefaultEncoding("hex").end("ff");
         new Writable({ decodeStrings: false, write }).end("text");
+        new Writable({ decodeStrings: false, write }).write("a", "buffer");
         new Duplex({ writableObjectMode: true, write }).end("object", "hex");
 
         const batch = new Writable({
@@ -123,7 +125,7 @@ fn writable_normalizes_chunks_before_queuing_writes() {
     }
     let verify = r#"
         assert.deepEqual(events, [
-            ["c3a9", "buffer"], ["ff", "buffer"], ["text", "utf8"], ["object", "hex"],
+            ["c3a9", "buffer"], ["ff", "buffer"], ["text", "utf8"], ["a", "buffer"], ["object", "hex"],
             ["e9", "buffer"], ["4142", "buffer"], ["43", "buffer"], ["4445", "buffer"]
         ]);
     "#;
