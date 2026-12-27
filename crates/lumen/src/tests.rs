@@ -642,6 +642,54 @@ fn dates() {
 }
 
 #[test]
+fn date_value_is_an_internal_slot() {
+    let source = r#"
+        function check(condition, message) {
+            if (!condition) throw new Error(message);
+        }
+        function testDateSlot() {
+            class SpecialDate extends Date {}
+            const date = new SpecialDate(0);
+            check(Reflect.ownKeys(date).length === 0, "new Date has no own keys");
+            check(Object.prototype.toString.call(date) === "[object Date]", "Date tag");
+            Object.defineProperty(date, "__date_ms", {
+                get() { throw new Error("ordinary property accessed"); }
+            });
+            date[Symbol.toPrimitive] = () => { throw new Error("Date coerced while cloning"); };
+            Object.freeze(date);
+
+            check(date.getTime() === 0, "Date getter reads the slot");
+            check(date.setTime(1500) === 1500, "setTime on a frozen Date");
+            check(date.setUTCMilliseconds(250) === 1250, "UTC setter on a frozen Date");
+            check(date.setYear(2001) === date.getTime() && date.getFullYear() === 2001, "Annex B setter");
+            check(new Date(date).getTime() === date.getTime(), "clone reads the slot");
+            check(Number.isNaN(new Date(new Date(NaN)).getTime()), "clone an invalid Date");
+
+            const fake = { __date_ms: 1, valueOf() { return 42; } };
+            check(Object.prototype.toString.call(fake) === "[object Object]", "ordinary object tag");
+            check(new Date(fake).getTime() === 42, "ordinary object still coerces");
+            for (const receiver of [fake, Object.create(date), new Proxy(date, {})]) {
+                let error;
+                try { Date.prototype.getTime.call(receiver); } catch (e) { error = e; }
+                check(error instanceof TypeError, "Date slot is specific to the receiver");
+            }
+            return "passed";
+        }
+        testDateSlot()
+    "#;
+    use crate::bytecode::Tier;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).expect("parse") {
+            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?} threw {name}: {message}"),
+        }
+    }
+}
+
+#[test]
 fn typed_arrays() {
     assert_eq!(run("var a = new Int8Array(3); a.length"), "3");
     assert_eq!(
@@ -18222,6 +18270,42 @@ fn gc_retries_private_host_buffers_after_a_burst_of_reads() {
     }
     assert_eq!(i.typed_array_bytes(&retained).unwrap()[0], 42);
     assert_eq!(i.array_buffers[&key][0], 99);
+}
+
+#[test]
+fn dataview_keeps_its_buffer_alive_and_allows_cycles_to_be_collected() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let views = engine.interp.data_views.len();
+    let buffers = engine.interp.array_buffers.len();
+    let result = engine
+        .eval(
+            r#"
+            function viewWithCycle() {
+                const buffer = new ArrayBuffer(1);
+                const view = new DataView(buffer);
+                buffer.view = view;
+                view.setUint8(0, 42);
+                return view;
+            }
+            let retained = viewWithCycle();
+            for (let i = 0; i < 3; ++i) viewWithCycle();
+            "ready"
+            "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "ready"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.data_views.len(), views + 1);
+    assert_eq!(engine.interp.array_buffers.len(), buffers + 1);
+    let result = engine
+        .eval(
+            "retained.buffer.view === retained && retained.getUint8(0) === 42",
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "true"));
 }
 
 #[test]

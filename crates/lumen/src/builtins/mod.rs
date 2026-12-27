@@ -582,12 +582,7 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
                     crate::interpreter::buffers::Backing::Private(_) => None,
                     crate::interpreter::buffers::Backing::Published(v) => Some(v),
                 })
-                .is_some_and(|b| {
-                    matches!(
-                        b.borrow().props.get("__abResizable").map(|p| p.value()),
-                        Some(Value::Bool(true))
-                    )
-                });
+                .is_some_and(|b| matches!(b.borrow().buffer_limits(), Some((_, true))));
             let shared = i.shared_buffers.contains_key(&info.buffer);
             if info.track || (resizable && !shared) {
                 return Ok(false);
@@ -662,9 +657,10 @@ pub(crate) fn view_buffer(i: &mut Interp, ptr: usize) -> Value {
     // lifetime are installed. Subarrays and later getters share it.
     let bytes = i.array_buffers[&(Rc::as_ptr(&buffer) as usize)].len();
     i.gc_pin(&buffer);
-    buffer.borrow_mut().exotic = Exotic::ArrayBuffer;
-    set_internal(&buffer, "__abMaxByteLength", Value::Num(bytes as f64));
-    set_internal(&buffer, "__abResizable", Value::Bool(false));
+    buffer.borrow_mut().exotic = Exotic::ArrayBuffer {
+        max_byte_length: bytes,
+        resizable: false,
+    };
     i.typed_arrays.publish(ptr, buffer.clone());
     Value::Obj(buffer)
 }
@@ -3126,7 +3122,7 @@ fn builtin_tag(i: &Interp, this: &Value) -> &'static str {
                 "Number"
             } else if matches!(b.exotic, Exotic::StrWrap(_)) {
                 "String"
-            } else if b.props.contains("__date_ms") {
+            } else if matches!(b.exotic, Exotic::Date(_)) {
                 "Date"
             } else if i.regexps.contains_key(&(Rc::as_ptr(o) as usize)) {
                 "RegExp"

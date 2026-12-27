@@ -58,8 +58,12 @@ fn dv_view_len(i: &Interp, buf: usize, off: usize, len: usize, track: bool) -> O
     }
 }
 fn dv_buffer_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    dv_info(i, &this)?;
-    ab(i.get_member(&this, "__dv_buffer"))
+    if let Some(object) = this.as_obj() {
+        if let Exotic::DataView(buffer) = &object.borrow().exotic {
+            return Ok(Value::Obj(buffer.clone()));
+        }
+    }
+    Err(i.make_error("TypeError", "not a DataView"))
 }
 fn dv_bytelength_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let (buf, off, len, track) = dv_info(i, &this)?;
@@ -253,15 +257,13 @@ pub(super) fn install_dataview(it: &mut Interp) {
         if !i.constructing {
             return Err(i.make_error("TypeError", "DataView constructor requires 'new'"));
         }
-        // An ArrayBuffer object is identified by its [[ArrayBufferData]] slot (the internal
-        // `__abMaxByteLength` marker), which survives detachment — a detached buffer is still an
-        // ArrayBuffer, so ToNumber(byteOffset) must run before the detached check throws.
-        let (bv, bp) = match arg(a, 0) {
-            Value::Obj(o) if o.borrow().props.contains("__abMaxByteLength") => {
-                (Value::Obj(o.clone()), Rc::as_ptr(&o) as usize)
-            }
+        // The buffer's brand survives detachment, so offset coercion still runs first.
+        let buffer = match arg(a, 0) {
+            Value::Obj(o) if o.borrow().buffer_limits().is_some() => o,
             _ => return Err(i.make_error("TypeError", "DataView requires an ArrayBuffer")),
         };
+        let bp = Rc::as_ptr(&buffer) as usize;
+        let (_, resizable) = buffer.borrow().buffer_limits().unwrap();
         // ToIndex(byteOffset) may run user code that detaches/resizes the buffer.
         let offset = match arg(a, 1) {
             Value::Undefined => 0,
@@ -281,8 +283,6 @@ pub(super) fn install_dataview(it: &mut Interp) {
         if offset > buflen {
             return Err(i.make_error("RangeError", "DataView byteOffset is out of bounds"));
         }
-        let rv = ab(i.get_member(&bv, "resizable"))?;
-        let resizable = i.to_boolean(&rv);
         if let Some(l) = len_arg {
             if offset + l > buflen {
                 return Err(i.make_error("RangeError", "DataView byteLength is out of bounds"));
@@ -313,9 +313,7 @@ pub(super) fn install_dataview(it: &mut Interp) {
         let p = Rc::as_ptr(&obj) as usize;
         i.gc_pin(&obj);
         i.data_views.insert(p, (bp, offset, len, track));
-        // buffer/byteOffset/byteLength are accessor getters on the prototype, not own properties;
-        // only the buffer object itself is kept (hidden) for the `buffer` getter.
-        set_internal(&obj, "__dv_buffer", arg(a, 0));
+        obj.borrow_mut().exotic = Exotic::DataView(buffer);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(

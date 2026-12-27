@@ -1,12 +1,13 @@
 //! `Intl.Collator` (a locale-independent case-aware comparison; option surface complete).
 
+use super::set_slot;
 use super::service::{
     brand_slot, collation_language, get_option, install_matching_locales, instance_proto,
     read_locale_matcher, resolve_matching,
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "Collator", 0, construct);
@@ -18,14 +19,14 @@ pub fn install(it: &mut Interp, ns: &Gc) {
 fn install_compare_getter(it: &mut Interp, proto: &Gc) {
     let g = it.make_native("get compare", 0, |i, this, _| {
         let o = brand_slot(i, &this, "__co")?;
-        if let Some(f) = o.borrow().props.get("__co_bound").map(|p| p.value()) {
+        if let Some(f) = o.borrow().builtin_slot("__co_bound") {
             return Ok(f);
         }
         let f = i.make_native("", 2, |i, that, a| {
             compare(i, &that, &arg(a, 0), &arg(a, 1))
         });
         let bound = crate::intl::numberformat::bind_this(i, Value::Obj(f), this.clone());
-        set_builtin(&o, "__co_bound", bound.clone());
+        set_slot(&o, "__co_bound", bound.clone());
         Ok(bound)
     });
     proto.borrow_mut().props.insert(
@@ -175,15 +176,15 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.Collator")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__co", Value::Bool(true));
-    set_builtin(&obj, "__co_locale", Value::from_string(locale));
-    set_builtin(&obj, "__co_usage", Value::from_string(usage));
-    set_builtin(&obj, "__co_sensitivity", Value::from_string(sensitivity));
-    set_builtin(&obj, "__co_ignorepunct", Value::Bool(ignore_punct));
-    set_builtin(&obj, "__co_numeric", Value::Bool(numeric));
-    set_builtin(&obj, "__co_collation", Value::from_string(collation));
-    set_builtin(&obj, "__co_casefirst", Value::from_string(case_first));
-    set_builtin(
+    set_slot(&obj, "__co", Value::Bool(true));
+    set_slot(&obj, "__co_locale", Value::from_string(locale));
+    set_slot(&obj, "__co_usage", Value::from_string(usage));
+    set_slot(&obj, "__co_sensitivity", Value::from_string(sensitivity));
+    set_slot(&obj, "__co_ignorepunct", Value::Bool(ignore_punct));
+    set_slot(&obj, "__co_numeric", Value::Bool(numeric));
+    set_slot(&obj, "__co_collation", Value::from_string(collation));
+    set_slot(&obj, "__co_casefirst", Value::from_string(case_first));
+    set_slot(
         &obj,
         "__co_letter_order",
         Value::from_string(letter_order.name().to_string()),
@@ -193,16 +194,11 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
 
 fn compare(i: &mut Interp, this: &Value, a: &Value, b: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__co")?;
-    let get = |k: &str| match o.borrow().props.get(k).map(|p| p.value()) {
+    let get = |k: &str| match o.borrow().builtin_slot(k) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     };
-    let getb = |k: &str| {
-        matches!(
-            o.borrow().props.get(k).map(|p| p.value()),
-            Some(Value::Bool(true))
-        )
-    };
+    let getb = |k: &str| matches!(o.borrow().builtin_slot(k), Some(Value::Bool(true)));
     let sa = ab(i.to_string(a))?.to_string();
     let sb = ab(i.to_string(b))?.to_string();
     let order = LetterOrder::from_name(&get("__co_letter_order"));
@@ -752,13 +748,7 @@ fn cmp_primary_numeric(a: &[El], b: &[El]) -> std::cmp::Ordering {
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = brand_slot(i, &this, "__co")?;
-    let get = |k: &str| {
-        o.borrow()
-            .props
-            .get(k)
-            .map(|p| p.value())
-            .unwrap_or(Value::Undefined)
-    };
+    let get = |k: &str| o.borrow().builtin_slot(k).unwrap_or(Value::Undefined);
     let res = i.new_object();
     set_data(&res, "locale", get("__co_locale"));
     set_data(&res, "usage", get("__co_usage"));

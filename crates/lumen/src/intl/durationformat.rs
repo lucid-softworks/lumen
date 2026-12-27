@@ -2,6 +2,7 @@
 //! per-unit number formatting to `Intl.NumberFormat` and list joining to `Intl.ListFormat`, so the
 //! output matches the conformance harness (which drives the same primitives).
 
+use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
 };
@@ -9,7 +10,7 @@ use super::{
     ab, arg, canonicalize_locale_list, get_options_object as coerce_options, make_service,
 };
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 /// (plural, singular, index): years..nanoseconds.
 const UNITS: &[(&str, &str)] = &[
@@ -65,11 +66,11 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.DurationFormat")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__df", Value::Bool(true));
-    set_builtin(&obj, "__df_locale", Value::from_string(resolved_locale));
-    set_builtin(&obj, "__df_style", Value::from_string(base_style.clone()));
-    set_builtin(&obj, "__df_nu", Value::from_string(numbering));
-    set_builtin(
+    set_slot(&obj, "__df", Value::Bool(true));
+    set_slot(&obj, "__df_locale", Value::from_string(resolved_locale));
+    set_slot(&obj, "__df_style", Value::from_string(base_style.clone()));
+    set_slot(&obj, "__df_nu", Value::from_string(numbering));
+    set_slot(
         &obj,
         "__df_nu_option",
         nu_option.map_or(Value::Undefined, Value::from_string),
@@ -151,14 +152,14 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
             }
         }
 
-        set_builtin(
+        set_slot(
             &obj,
-            Box::leak(format!("__df_u_{plural}").into_boxed_str()),
+            &format!("__df_u_{plural}"),
             Value::from_string(style.clone()),
         );
-        set_builtin(
+        set_slot(
             &obj,
-            Box::leak(format!("__df_d_{plural}").into_boxed_str()),
+            &format!("__df_d_{plural}"),
             Value::from_string(display),
         );
         // prevStyle is updated only for hours..microseconds (nanoseconds and the calendar units do
@@ -185,7 +186,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         }
     };
     if let Some(f) = frac {
-        set_builtin(&obj, "__df_frac", Value::Num(f as f64));
+        set_slot(&obj, "__df_frac", Value::Num(f as f64));
     }
     Ok(Value::Obj(obj))
 }
@@ -361,7 +362,7 @@ fn read_duration(i: &mut Interp, v: &Value) -> Result<[f64; 10], Value> {
 }
 
 fn get_str(o: &Gc, k: &str) -> String {
-    match o.borrow().props.get(k).map(|p| p.value()) {
+    match o.borrow().builtin_slot(k) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     }
@@ -413,8 +414,8 @@ fn partition(
     let locale = get_str(&o, "__df_locale");
     let base_style = get_str(&o, "__df_style");
     // The user's option, not the resolved system: a default must not look like a request.
-    let nu_option = o.borrow().props.get("__df_nu_option").map(|p| p.value());
-    let frac_digits = match o.borrow().props.get("__df_frac").map(|p| p.value()) {
+    let nu_option = o.borrow().builtin_slot("__df_nu_option");
+    let frac_digits = match o.borrow().builtin_slot("__df_frac") {
         Some(Value::Num(n)) => Some(n as u32),
         _ => None,
     };
@@ -680,13 +681,7 @@ fn fractional_value(vals: &[f64; 10], exp: i32) -> f64 {
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = brand_slot(i, &this, "__df")?;
-    let get = |k: &str| {
-        o.borrow()
-            .props
-            .get(k)
-            .map(|p| p.value())
-            .unwrap_or(Value::Undefined)
-    };
+    let get = |k: &str| o.borrow().builtin_slot(k).unwrap_or(Value::Undefined);
     let res = i.new_object();
     set_data(&res, "locale", get("__df_locale"));
     set_data(&res, "numberingSystem", get("__df_nu"));
@@ -704,7 +699,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
             get(&format!("__df_d_{plural}")),
         );
     }
-    if o.borrow().props.contains("__df_frac") {
+    if o.borrow().has_builtin_slot("__df_frac") {
         set_data(&res, "fractionalDigits", get("__df_frac"));
     }
     Ok(Value::Obj(res))
