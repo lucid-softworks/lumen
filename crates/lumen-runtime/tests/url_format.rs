@@ -50,6 +50,7 @@ fn format_normalizes_legacy_url_strings() {
         ["a b", "a%20b"],
         ["http://example.com", "http://example.com/"],
         ["http://a b/c", "http://a/%20b/c"],
+        ["http://u s@example.com/a", "http://u%20s@example.com/a"],
         [" HTTP://EXAMPLE.com/a b?q=c d#e f ", "http://example.com/a%20b?q=c%20d#e%20f"],
         ["http://a.com\\b", "http://a.com/b"],
         ["a\\b?x\\y#z\\w", "a/b?x%5Cy#z%5Cw"],
@@ -62,6 +63,9 @@ fn format_normalizes_legacy_url_strings() {
         assert.strictEqual(url.format(url.parse(input)), expected, input);
       }
       assert.strictEqual(url.parse("http://a b/c").hostname, "a");
+      const userinfo = url.parse("http://u s@example.com/a");
+      assert.strictEqual(userinfo.hostname, "example.com");
+      assert.strictEqual(userinfo.auth, "u s");
     "##);
 }
 

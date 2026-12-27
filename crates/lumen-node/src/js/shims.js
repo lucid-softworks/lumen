@@ -386,9 +386,11 @@
         : -1;
       if (authorityStart >= 0) {
         const authority = rest.slice(authorityStart).split(/[/?#]/, 1)[0];
-        const unsafe = authority.search(/[\t\n\r "'<>`^{}|]/);
+        const at = authority.lastIndexOf("@");
+        const hostStart = at >= 0 ? at + 1 : 0;
+        const unsafe = authority.slice(hostStart).search(/[\t\n\r "'<>`^{}|]/);
         if (unsafe >= 0) {
-          const pathStart = authorityStart + unsafe;
+          const pathStart = authorityStart + hostStart + unsafe;
           rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
         }
       }
