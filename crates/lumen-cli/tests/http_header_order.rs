@@ -49,7 +49,7 @@ server.listen(0, '127.0.0.1', () => {
   socket.on('data', part => { wire += part; }).on('close', () => {
     console.log(names(wire.toLowerCase().split('\r\n').map(line => line.split(':')[0])));
     http.get('http://127.0.0.1:' + port, res => {
-      console.log(names(res.rawHeaders.filter((_, i) => i % 2 === 0)));
+      console.log(names(res.rawHeaders.filter((_, i) => i % 2 === 0).map(name => name.toLowerCase())));
       res.resume();
       server.close();
     });

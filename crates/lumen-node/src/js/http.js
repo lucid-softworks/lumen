@@ -37,10 +37,10 @@ const singleHeaders = new Set([
 
 function copyIncomingHeaders(message, headers, joinDuplicates) {
   const fields = headers._map;
-  for (const [name, { value, values }] of fields) {
+  for (const [name, { name: rawName, value, values }] of fields) {
     if (name === "set-cookie") message.headers[name] = [...values];
     else message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
-    for (const item of values) message.rawHeaders.push(name, item);
+    for (const item of values) message.rawHeaders.push(rawName, item);
   }
 }
 
@@ -146,6 +146,7 @@ class ServerResponse extends Writable {
     return h ? h.value : undefined;
   }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
+  getRawHeaderNames() { return [...this._headers.values()].map((h) => h.name); }
   getHeaders() {
     const out = Object.create(null);
     for (const h of this._headers.values()) out[h.name.toLowerCase()] = h.value;
@@ -455,6 +456,7 @@ class OutgoingMessage extends Writable {
   setHeader(name, value) { validateHeaderName(name); validateHeaderValue(name, value); this._headers.set(String(name).toLowerCase(), { name: String(name), value }); return this; }
   getHeader(name) { const h = this._headers.get(String(name).toLowerCase()); return h ? h.value : undefined; }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
+  getRawHeaderNames() { return [...this._headers.values()].map((h) => h.name); }
   getHeaders() { const out = Object.create(null); for (const h of this._headers.values()) out[h.name.toLowerCase()] = h.value; return out; }
   hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
   removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
