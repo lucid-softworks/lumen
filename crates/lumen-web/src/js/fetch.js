@@ -677,6 +677,17 @@ class Response {
     if (!r.headers.has("content-type")) r.headers.set("content-type", "application/json");
     return r;
   }
+  static redirect(url, status = 302) {
+    if (arguments.length === 0) {
+      throw new TypeError("Response.redirect: 1 argument required, but 0 found.");
+    }
+    const location = new URL(String(url)).href;
+    status = Number(status) & 0xffff;
+    if (![301, 302, 303, 307, 308].includes(status)) {
+      throw new RangeError(`Invalid status code ${status}`);
+    }
+    return new Response(null, { status, headers: { location } });
+  }
   static error() {
     const r = new Response(null, { status: 200 });
     r.status = 0;
