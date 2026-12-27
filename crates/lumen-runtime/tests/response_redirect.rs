@@ -24,6 +24,24 @@ fn response_redirect_sets_the_location_and_checks_the_status() {
         check(redirect("/relative", 200), "TypeError");
         check(redirect(), "TypeError");
         check(Response.redirect.length, 1);
+
+        const failure = (action) => {
+            try { action(); } catch (error) { return `${error.name}: ${error.message}`; }
+        };
+        const original = Response.redirect("https://a");
+        for (const response of [original, original.clone()]) {
+            const { headers } = response;
+            check(failure(() => headers.set("location", "https://b")), "TypeError: immutable");
+            check(failure(() => headers.append("location", "https://b")), "TypeError: immutable");
+            check(failure(() => headers.delete("location")), "TypeError: immutable");
+            check(headers.get("location"), "https://a/");
+        }
+        check(failure(() => Response.error().headers.set("a", "b")), "TypeError: immutable");
+        // Copies can be changed.
+        for (const { headers } of [{ headers: new Headers(original.headers) }, new Response(null, original)]) {
+            headers.set("location", "https://b");
+            check(headers.get("location"), "https://b");
+        }
     "#;
     Runtime::new()
         .eval_module(source, "response_redirect.mjs")

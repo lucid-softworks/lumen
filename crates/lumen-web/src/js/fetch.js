@@ -102,6 +102,16 @@ function headerWirePairs(fields, separateCookies) {
   return pairs;
 }
 
+// The headers of a redirect or error response can't be changed.
+const immutableHeaders = new WeakSet();
+function withImmutableHeaders(response) {
+  immutableHeaders.add(response.headers);
+  return response;
+}
+function checkHeadersMutable(headers) {
+  if (immutableHeaders.has(headers)) throw new TypeError("immutable");
+}
+
 class Headers {
   constructor(init) {
     uncloneableObjects.add(this);
@@ -117,6 +127,7 @@ class Headers {
     name = String(name);
     validateHeaderNameString(name);
     value = normalizeHeaderValue(value);
+    checkHeadersMutable(this);
     const key = name.toLowerCase();
     const existing = this._map.get(key);
     const values = existing ? [...existing.values, value] : [value];
@@ -127,7 +138,9 @@ class Headers {
     });
   }
   delete(name) {
-    if (this._map.delete(normalizeHeaderName(name))) sortedHeaderNames.delete(this._map);
+    name = normalizeHeaderName(name);
+    checkHeadersMutable(this);
+    if (this._map.delete(name)) sortedHeaderNames.delete(this._map);
   }
   get(name) {
     const hit = this._map.get(normalizeHeaderName(name));
@@ -144,6 +157,7 @@ class Headers {
     name = String(name);
     validateHeaderNameString(name);
     value = normalizeHeaderValue(value);
+    checkHeadersMutable(this);
     this._map.set(name.toLowerCase(), { name, value, values: [value] });
   }
   forEach(fn, thisArg) {
@@ -670,7 +684,7 @@ class Response {
     }
     r.url = this.url;
     r.redirected = this.redirected;
-    return r;
+    return immutableHeaders.has(this.headers) ? withImmutableHeaders(r) : r;
   }
   static json(data, init) {
     const r = new Response(JSON.stringify(data), init);
@@ -686,13 +700,13 @@ class Response {
     if (![301, 302, 303, 307, 308].includes(status)) {
       throw new RangeError(`Invalid status code ${status}`);
     }
-    return new Response(null, { status, headers: { location } });
+    return withImmutableHeaders(new Response(null, { status, headers: { location } }));
   }
   static error() {
     const r = new Response(null, { status: 200 });
     r.status = 0;
     r.type = "error";
-    return r;
+    return withImmutableHeaders(r);
   }
 }
 bodyMixin(Response.prototype);
