@@ -19,7 +19,9 @@ class Channel {
 
   subscribe(onMessage) {
     if (typeof onMessage !== "function") {
-      throw new TypeError('The "onMessage" argument must be of type function');
+      throw Object.assign(new TypeError('The "subscription" argument must be of type function'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
     }
     this._subscribers.push(onMessage);
   }
@@ -67,7 +69,16 @@ class Channel {
   }
 }
 
+function validateChannelName(name) {
+  if (typeof name !== "string" && typeof name !== "symbol") {
+    throw Object.assign(new TypeError('The "channel" argument must be one of type string or symbol'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+}
+
 function channel(name) {
+  validateChannelName(name);
   let ch = channels.get(name);
   if (ch === undefined) {
     ch = new Channel(name);
@@ -86,6 +97,7 @@ function subscribe(name, onMessage) {
 }
 
 function unsubscribe(name, onMessage) {
+  validateChannelName(name);
   const ch = channels.get(name);
   if (ch === undefined) return false;
   return ch.unsubscribe(onMessage);
