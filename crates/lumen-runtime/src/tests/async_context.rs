@@ -148,10 +148,11 @@ fn async_resources_and_hooks_match_node() {
         assert.equal(bound.asyncResource, child);
         parent.emitDestroy().emitDestroy();
         child.emitDestroy();
-        setTimeout(() => {
+        // A timer can expire before Node dispatches the pending destroy hooks.
+        setImmediate(() => {
             hook.disable();
             console.log(JSON.stringify(events));
-        }, 5);
+        });
     "#,
     );
 }
