@@ -489,11 +489,14 @@ defineMethods(Server, class extends NetServer {
     }
 
     const out = res._output ?? await new Promise(resolve => { res._resolveDone = resolve; });
-    return new Response(out.body.length ? out.body : null, {
-      status: out.status,
+    // writeHead() accepts a status up to 999, but the Response constructor stops at 599.
+    const response = new Response(out.body.length ? out.body : null, {
+      status: out.status > 599 ? 200 : out.status,
       statusText: out.statusText,
       headers: out.headers,
     });
+    response.status = out.status;
+    return response;
   }
 
   close(cb) {

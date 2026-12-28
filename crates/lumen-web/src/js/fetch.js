@@ -652,6 +652,14 @@ Object.defineProperty(Request.prototype, "redirect", { enumerable: true });
 Object.defineProperty(Request.prototype, "signal", { enumerable: true });
 bodyMixin(Request.prototype);
 
+// The constructor accepts only 200 to 599, but a server can send any status up to 999.
+function receivedResponse(body, init) {
+  if (!(init.status > 599)) return new Response(body, init);
+  const response = new Response(body, { ...init, status: 200 });
+  response.status = init.status;
+  return response;
+}
+
 class Response {
   constructor(body = null, init = {}) {
     uncloneableObjects.add(this);
@@ -688,7 +696,7 @@ class Response {
     if (this[kConsumed]) throw new TypeError("cannot clone a used Response");
     if (this.type === "error" && this.status === 0) return Response.error();
     this._materialize();
-    const r = new Response(this._bodyBytes, {
+    const r = receivedResponse(this._bodyBytes, {
       status: this.status,
       statusText: this.statusText,
       headers: this.headers,
@@ -854,7 +862,7 @@ function fetch(input, init = {}) {
             try {
               const headers = new Headers();
               for (let i = 0; i < raw.length; i += 2) headers.append(decode(raw[i]), decode(raw[i + 1]));
-              response = new Response(null, { status, statusText, headers });
+              response = receivedResponse(null, { status, statusText, headers });
               response.url = request.url;
             } catch (error) { fail(error); }
             return true;
@@ -909,7 +917,7 @@ function fetch(input, init = {}) {
       bodyBytes,
       (raw) => {
         if (settled) return; // aborted first
-        const response = new Response(null, {
+        const response = receivedResponse(null, {
           status: raw.status,
           statusText: raw.statusText,
           headers: raw.headers,
