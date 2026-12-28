@@ -2579,12 +2579,7 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
-                // Fused loops repeat inside the region without visiting the header poll.
-                if ilayout.interruptible {
-                    a.jmp(pcs[*target as usize]);
-                    continue;
-                }
-                if (*target as usize) <= pc {
+                if !ilayout.interruptible && (*target as usize) <= pc {
                     // mov rax, [r12 + JIT_CTX_INTERRUPT_OFF]; cmp byte ptr [rax], 0; jne interrupt
                     a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
                     a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
@@ -2601,11 +2596,18 @@ fn emit_code(
                     &pcs,
                     *target as usize,
                     pc,
+                    ilayout.interruptible,
                     prop_probes.map(|p| p[5]),
                     prop_probes.map(|p| p[6]),
                     &mut scalar_read_stub,
                     &mut typed_store_stub,
                 ) {
+                    // Only the bounded numeric lowering can return to a controlled
+                    // header poll. Other regions may loop internally without a poll.
+                    if ilayout.interruptible {
+                        a.jmp(pcs[*target as usize]);
+                        continue;
+                    }
                     if *target as usize >= region_end
                         && prop_probes.is_some_and(|p| {
                             scalar::region::emit(
