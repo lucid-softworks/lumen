@@ -126,6 +126,7 @@ class TracingChannel {
   }
 
   traceSync(fn, context = {}, thisArg, ...args) {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
     this.start.publish(context);
     try {
       const result = Reflect.apply(fn, thisArg, args);
@@ -141,6 +142,7 @@ class TracingChannel {
   }
 
   tracePromise(fn, context = {}, thisArg, ...args) {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
     this.start.publish(context);
     let promise;
     try {
