@@ -5977,8 +5977,10 @@ impl Interp {
         // intrinsics, lexical environment and private host values as one graph component. If
         // any of its anchors is reachable (e.g. an escaped child function), marking below
         // retains the entire realm so cross-realm calls and host primitives remain valid.
-        let mut realm_anchors = crate::fasthash::FastMap::<usize, usize>::default();
-        let mut realm_scopes = crate::fasthash::FastMap::<usize, usize>::default();
+        // Borrow anchors without adding strong roots. Recording the actual objects and
+        // scope slots lets each marking round inspect only retired realm state.
+        let mut realm_anchors = Vec::new();
+        let mut realm_scopes = Vec::new();
         for &id in &self.retired_realms {
             let Some(realm) = self.realms.get(&id) else {
                 continue;
@@ -5986,33 +5988,33 @@ impl Interp {
             for object in realm.object_roots() {
                 let b = object.borrow();
                 b.gc_internal.set(b.gc_internal.get() + 1);
-                realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                realm_anchors.push((object, id));
             }
             let env_id = Rc::as_ptr(&realm.global_env) as usize;
             if let Some(&k) = sidx.get(&env_id) {
                 s_internal[k] += 1;
+                realm_scopes.push((k, id));
             }
-            realm_scopes.insert(env_id, id);
             for value in self.module_values(id) {
                 if let Value::Obj(object) = value {
                     let b = object.borrow();
                     b.gc_internal.set(b.gc_internal.get() + 1);
-                    realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                    realm_anchors.push((object, id));
                 }
             }
             for record in self.module_recs.values_in(id) {
                 let ptr = Rc::as_ptr(record.env()) as usize;
                 if let Some(&k) = sidx.get(&ptr) {
                     s_internal[k] += 1;
+                    realm_scopes.push((k, id));
                 }
-                realm_scopes.insert(ptr, id);
             }
             if let Some(values) = self.realm_host_roots.get(&id) {
                 for value in values.values() {
                     if let Value::Obj(object) = value {
                         let b = object.borrow();
                         b.gc_internal.set(b.gc_internal.get() + 1);
-                        realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                        realm_anchors.push((object, id));
                     }
                 }
             }
@@ -6022,7 +6024,7 @@ impl Interp {
                 if let Value::Obj(object) = value {
                     let b = object.borrow();
                     b.gc_internal.set(b.gc_internal.get() + 1);
-                    realm_anchors.insert(Rc::as_ptr(object) as usize, *id);
+                    realm_anchors.push((object, *id));
                 }
             }
         }
@@ -6168,18 +6170,13 @@ impl Interp {
                 // The ordinary graph queues may have newly reached an anchor or global scope.
                 // Expand each retired realm once, before processing those queues. No cloned roots
                 // are retained during the root-count phase above.
-                let reached: Vec<_> = live
+                let reached: Vec<_> = realm_anchors
                     .iter()
-                    .filter(|o| o.borrow().gc_marked())
-                    .filter_map(|o| realm_anchors.get(&(Rc::as_ptr(o) as usize)).copied())
+                    .filter_map(|&(object, id)| object.borrow().gc_marked().then_some(id))
                     .chain(
-                        scopes
+                        realm_scopes
                             .iter()
-                            .enumerate()
-                            .filter(|(k, _)| s_mark[*k])
-                            .filter_map(|(_, e)| {
-                                realm_scopes.get(&(Rc::as_ptr(e) as usize)).copied()
-                            }),
+                            .filter_map(|&(slot, id)| s_mark[slot].then_some(id)),
                     )
                     .filter(|id| !reached_realms.contains(id))
                     .collect();
@@ -10777,6 +10774,52 @@ mod gc_tests {
             i.realm_resource_for_host::<u32>(&child).as_deref(),
             Some(&4)
         );
+    }
+
+    #[test]
+    fn retired_realms_trace_only_reachable_anchors() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let first = i.create_realm();
+        let second = i.create_realm();
+        let keep = Rc::new(1);
+        let release = Rc::new(2);
+        let retained = Rc::downgrade(&keep);
+        let discarded = Rc::downgrade(&release);
+        i.set_realm_resource_for_host(&first, keep);
+        i.set_realm_resource_for_host(&second, release);
+        // An ordinary object reaches its realm through Object.prototype.
+        let escaped = i.eval_in_realm(&first, "({ answer: 42 })").ok().unwrap();
+        i.retire_realm_for_host(&first);
+        i.retire_realm_for_host(&second);
+        drop((first, second));
+        i.gc_collect();
+        assert!(retained.upgrade().is_some());
+        assert!(discarded.upgrade().is_none());
+        drop(escaped);
+        i.gc_collect();
+        assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn shared_host_anchor_keeps_both_retired_realms_alive() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let anchor = Value::Obj(i.new_object());
+        let mut resources = Vec::new();
+        for n in 0..2 {
+            let child = i.create_realm();
+            let resource = Rc::new(n);
+            resources.push(Rc::downgrade(&resource));
+            i.set_realm_resource_for_host(&child, resource);
+            i.set_realm_value_for_host(&child, "shared", anchor.clone());
+            i.retire_realm_for_host(&child);
+        }
+        i.gc_collect();
+        assert!(resources.iter().all(|weak| weak.upgrade().is_some()));
+        drop(anchor);
+        i.gc_collect();
+        assert!(resources.iter().all(|weak| weak.upgrade().is_none()));
     }
 
     #[test]
