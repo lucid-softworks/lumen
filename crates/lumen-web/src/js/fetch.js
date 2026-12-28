@@ -695,8 +695,9 @@ class Response {
     if (arguments.length === 0) {
       throw new TypeError("Response.redirect: 1 argument required, but 0 found.");
     }
-    const location = new URL(String(url)).href;
+    url = `${url}`;
     status = Number(status) & 0xffff;
+    const location = new URL(url).href;
     if (![301, 302, 303, 307, 308].includes(status)) {
       throw new RangeError(`Invalid status code ${status}`);
     }
