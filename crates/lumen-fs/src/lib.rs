@@ -130,23 +130,25 @@ fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
 fn op_read_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(Value::from_string(
+        Ok(bytes) => Ok(Value::from_string(lumen_host::scalar_to_engine_string(
             String::from_utf8_lossy(&bytes).into_owned(),
-        )),
+        ))),
         Err(e) => Err(io_error(ctx, "readFileSync", &path, e)),
     }
 }
 
 fn op_write_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
-    std::fs::write(&path, data).map_err(|e| io_error(ctx, "writeFileSync", &path, e))?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data);
+    std::fs::write(&path, data.as_bytes()).map_err(|e| io_error(ctx, "writeFileSync", &path, e))?;
     Ok(Value::Undefined)
 }
 
 fn op_append_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data);
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -775,7 +777,8 @@ fn op_read_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 /// `(path, data, resolve, reject)`.
 fn op_write_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data).into_owned();
     let (resolve, reject) = settle_args(ctx, &args[1..], "__fs_async.write")?;
     let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "FSREQPROMISE")?;
     let spawn = spawn_handle(ctx);
@@ -807,7 +810,9 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
         .downcast::<Result<String, String>>()
         .expect("read payload")
     {
-        Ok(text) => Ok(vec![Value::from_string(text)]),
+        Ok(text) => Ok(vec![Value::from_string(
+            lumen_host::scalar_to_engine_string(text),
+        )]),
         Err(message) => Err(ctx.make_error("Error", message)),
     }
 }

@@ -295,6 +295,17 @@ fn resolve(
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).
 pub(crate) fn js_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, false)
+}
+
+// JSON text is data, not compiler source or native-path metadata. Escape
+// real scalars in the engine's surrogate-escape range in this synthetic
+// string literal so the JS lexer canonicalizes them before JSON.parse.
+fn json_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, true)
+}
+
+fn js_string_literal_impl(text: &str, json: bool) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('"');
     for c in text.chars() {
@@ -307,6 +318,9 @@ pub(crate) fn js_string_literal(text: &str) -> String {
             '\u{2029}' => lit.push_str("\\u2029"),
             c if (c as u32) < 0x20 => {
                 lit.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c if json && (c as u32) >= 0x10F800 => {
+                lit.push_str(&format!("\\u{{{:x}}}", c as u32));
             }
             c => lit.push(c),
         }
@@ -521,7 +535,7 @@ fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
             // pollution vector), where JSON.parse creates a plain own data property — the same
             // semantics as a `with { type: "json" }` import.
             let text = std::fs::read_to_string(file).ok()?;
-            format!("export default JSON.parse({});", js_string_literal(&text))
+            format!("export default JSON.parse({});", json_string_literal(&text))
         }
         "wasm" => wasm_source(&std::fs::read(file).ok()?),
         "mjs" | "mts" => std::fs::read_to_string(file).ok()?,

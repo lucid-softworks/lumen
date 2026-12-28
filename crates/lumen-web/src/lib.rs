@@ -167,6 +167,7 @@ pub fn extension() -> Extension {
                 "__url",
                 ops![
                     "parse" (2) => op_url_parse,
+                    "usvString" (1) => op_url_usv_string,
                     "decodeFormComponent" (1) => op_decode_form_component,
                 ],
             ),
@@ -292,13 +293,7 @@ fn op_is_proxy(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
 }
 
 fn scalar_text(s: &str) -> std::borrow::Cow<'_, str> {
-    // Lumen stores surrogate code units in the U+10F800..U+10FFFF range.
-    // Keep the direct byte path unless the input can contain that escape.
-    if s.as_bytes().contains(&0xf4) {
-        std::borrow::Cow::Owned(String::from_utf16_lossy(&lumen_host::string_utf16_units(s)))
-    } else {
-        std::borrow::Cow::Borrowed(s)
-    }
+    lumen_host::engine_to_scalar_string(s)
 }
 
 fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -349,7 +344,7 @@ fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let value = Value::from_string(text);
+    let value = scalar_text_value(text);
     if stream {
         Ok(ctx.make_array(vec![value, pending]))
     } else {
@@ -357,16 +352,35 @@ fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     }
 }
 
+/// Encode external Unicode scalar text as a JavaScript string. The engine's
+/// plane-16 surrogate-escape range must store real scalars as UTF-16 pairs.
+fn scalar_text_value(text: String) -> Value {
+    Value::from_string(lumen_host::scalar_to_engine_string(text))
+}
+
 // ---- url ----
+
+/// Convert the engine's UTF-16 string representation to Unicode scalar values.
+fn url_scalar_string(s: &str) -> String {
+    scalar_text(s).into_owned()
+}
+
+/// USVString conversion for the URL glue. Return an engine string, so valid
+/// supplementary characters in its internal surrogate-escape range round-trip.
+fn op_url_usv_string(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    if !s.as_bytes().contains(&0xf4) {
+        return Ok(Value::str(s));
+    }
+    Ok(scalar_text_value(url_scalar_string(&s)))
+}
 
 /// `(input, base?)` -> component object. Throws TypeError, as the URL constructor must.
 fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let input = ctx
-        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
-        .to_string();
+    let input = url_scalar_string(&ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?);
     let base = match args.get(1) {
         None | Some(Value::Undefined) => None,
-        Some(v) => Some(ctx.coerce_string(v)?.to_string()),
+        Some(v) => Some(url_scalar_string(&ctx.coerce_string(v)?)),
     };
     let u = url::parse(&input, base.as_deref())
         .map_err(|e| ctx.make_error("TypeError", format!("URL: {e}")))?;
@@ -387,7 +401,8 @@ fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         ("href", href),
         ("origin", origin),
     ] {
-        let _ = ctx.set_member(&obj, k, Value::from_string(v));
+        // The file parser deliberately retains raw scalar components.
+        let _ = ctx.set_member(&obj, k, scalar_text_value(v));
     }
     Ok(obj)
 }
@@ -402,11 +417,7 @@ fn op_decode_form_component(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<V
     }
 
     // Cross the engine's surrogate-escape boundary only for plane-16 text.
-    let mut bytes = if raw.contains(&0xf4) {
-        String::from_utf16_lossy(&lumen_host::string_utf16_units(&input)).into_bytes()
-    } else {
-        raw.to_vec()
-    };
+    let mut bytes = scalar_text(&input).into_owned().into_bytes();
     let (mut read, mut write) = (0, 0);
     while read < bytes.len() {
         let mut byte = bytes[read];
@@ -427,11 +438,7 @@ fn op_decode_form_component(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<V
     bytes.truncate(write);
     let text = String::from_utf8(bytes)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    if text.as_bytes().contains(&0xf4) {
-        let units: Vec<_> = text.encode_utf16().collect();
-        return Ok(Value::from_string(lumen_host::string_from_utf16(&units)));
-    }
-    Ok(Value::from_string(text))
+    Ok(scalar_text_value(text))
 }
 
 // ---- crypto ----

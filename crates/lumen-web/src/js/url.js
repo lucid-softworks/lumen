@@ -1,6 +1,9 @@
 // URL + URLSearchParams over the native parser. Setters recompose + reparse, so every
 // mutation goes through the same validation as the constructor.
 
+// Web IDL USVString is ToString followed by replacing unpaired surrogate units.
+const urlUSVString = (v) => __url.usvString(v);
+
 function formDecode(s) {
   const out = [];
   if (s.startsWith("?")) s = s.slice(1);
@@ -44,13 +47,21 @@ class URLSearchParams {
     this._list = [];
     this._onchange = null;
     if (typeof init === "string") {
-      this._list = formDecode(init);
+      this._list = formDecode(urlUSVString(init));
     } else if (init instanceof URLSearchParams) {
       this._list = init._list.map((p) => [...p]);
     } else if (init && (typeof init === "object" || typeof init === "function")) {
       const iterator = init[Symbol.iterator];
       if (iterator == null) {
-        for (const k of Object.keys(init)) this._list.push([k, String(init[k])]);
+        // Record conversion collapses keys that become equal after USVString
+        // conversion, retaining the first insertion position and last value.
+        const record = new Map();
+        for (const k of Reflect.ownKeys(init)) {
+          if (!Object.getOwnPropertyDescriptor(init, k)?.enumerable) continue;
+          const name = urlUSVString(k);
+          record.set(name, urlUSVString(init[k]));
+        }
+        this._list = Array.from(record);
       } else {
         // Reuse the retrieved method with its original receiver.
         const entries = { [Symbol.iterator]: () => Reflect.apply(iterator, init, []) };
@@ -58,7 +69,7 @@ class URLSearchParams {
           const tuple = [];
           if (pair !== null && (typeof pair === "object" || typeof pair === "function")) {
             // Convert each item before advancing the iterator, which can mutate it.
-            for (const item of pair) tuple.push(String(item));
+            for (const item of pair) tuple.push(urlUSVString(item));
           }
           if (tuple.length !== 2) {
             throw new TypeError("URLSearchParams: each init pair needs exactly two items");
@@ -68,7 +79,7 @@ class URLSearchParams {
       }
     } else {
       // The USVString branch uses ToString, which throws for Symbols.
-      this._list = formDecode(`${init}`);
+      this._list = formDecode(urlUSVString(init));
     }
   }
   _changed() {
@@ -78,37 +89,38 @@ class URLSearchParams {
     this._list = formDecode(search);
   }
   append(name, value) {
-    this._list.push([String(name), String(value)]);
+    this._list.push([urlUSVString(name), urlUSVString(value)]);
     this._changed();
   }
   delete(name, value = undefined) {
-    name = String(name);
-    if (value !== undefined) value = String(value);
+    name = urlUSVString(name);
+    if (value !== undefined) value = urlUSVString(value);
     this._list = this._list.filter(([k, v]) => k !== name || (value !== undefined && v !== value));
     this._changed();
   }
   get(name) {
-    name = String(name);
+    name = urlUSVString(name);
     const hit = this._list.find(([k]) => k === name);
     return hit ? hit[1] : null;
   }
   getAll(name) {
-    name = String(name);
+    name = urlUSVString(name);
     return this._list.filter(([k]) => k === name).map(([, v]) => v);
   }
   has(name, value = undefined) {
-    name = String(name);
-    if (value !== undefined) value = String(value);
+    name = urlUSVString(name);
+    if (value !== undefined) value = urlUSVString(value);
     return this._list.some(([k, v]) => k === name && (value === undefined || v === value));
   }
   set(name, value) {
-    name = String(name);
+    name = urlUSVString(name);
+    value = urlUSVString(value);
     const i = this._list.findIndex(([k]) => k === name);
     if (i >= 0) {
-      this._list[i][1] = String(value);
+      this._list[i][1] = value;
       this._list = this._list.filter(([k], j) => k !== name || j <= i);
     } else {
-      this._list.push([name, String(value)]);
+      this._list.push([name, value]);
     }
     this._changed();
   }
@@ -146,9 +158,9 @@ class URLSearchParams {
 // The schemes whose paths treat a backslash as a slash.
 const SPECIAL_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "file"]);
 
-const urlSetterText = (v) => String(v).toWellFormed().replace(/[\t\n\r]/g, "");
+const urlSetterText = (v) => urlUSVString(v).replace(/[\t\n\r]/g, "");
 const encodeUserinfo = (v) =>
-  String(v).toWellFormed().replace(/[^!$%&'()*+,\-.\w~]/gu, encodeURIComponent);
+  urlUSVString(v).replace(/[^!$%&'()*+,\-.\w~]/gu, encodeURIComponent);
 // The digits at the start of the text, or undefined when they are no port number.
 function portDigits(text) {
   const digits = /^[0-9]+/.exec(text)?.[0];
@@ -177,7 +189,7 @@ class URL {
   }
   constructor(input, base) {
     uncloneableObjects.add(this);
-    this._c = __url.parse(String(input), base === undefined ? undefined : String(base));
+    this._c = __url.parse(input, base);
     this._searchParams = null;
   }
   _recompose(patch) {
@@ -203,7 +215,7 @@ class URL {
     return this._c.href;
   }
   set href(v) {
-    this._c = __url.parse(String(v), undefined);
+    this._c = __url.parse(v, undefined);
     if (this._searchParams) this._searchParams._reset(this._c.query);
   }
   get origin() {
@@ -283,11 +295,11 @@ class URL {
     return this._c.path;
   }
   set pathname(v) {
-    v = String(v);
+    v = urlUSVString(v);
     const { scheme, hasAuthority, path } = this._c;
     // An opaque path (`mailto:a@b`) cannot be replaced.
     if (!hasAuthority && !path.startsWith("/")) return;
-    v = v.toWellFormed().replace(/[\t\n\r]/g, "");
+    v = v.replace(/[\t\n\r]/g, "");
     if (SPECIAL_SCHEMES.has(scheme)) v = v.replace(/\\/g, "/");
     // The value is only ever a path, so whatever could end it early is encoded: `?`, `#`, and the spaces that parsing
     // the new URL would trim. These are all the characters that a path can't hold. Existing escapes are kept.
@@ -298,14 +310,14 @@ class URL {
     return this._c.query.length > 1 ? this._c.query : "";
   }
   set search(v) {
-    v = String(v);
+    v = urlUSVString(v);
     this._recompose({ query: v === "" || v.startsWith("?") ? v : `?${v}` });
   }
   get hash() {
     return this._c.fragment.length > 1 ? this._c.fragment : "";
   }
   set hash(v) {
-    v = String(v);
+    v = urlUSVString(v);
     this._recompose({ fragment: v === "" || v.startsWith("#") ? v : `#${v}` });
   }
   get searchParams() {
@@ -330,6 +342,8 @@ class URL {
     return this.href;
   }
   static canParse(input, base) {
+    input = urlUSVString(input);
+    if (base !== undefined) base = urlUSVString(base);
     try {
       new URL(input, base);
       return true;
@@ -338,6 +352,8 @@ class URL {
     }
   }
   static parse(input, base) {
+    input = urlUSVString(input);
+    if (base !== undefined) base = urlUSVString(base);
     try {
       return new URL(input, base);
     } catch {

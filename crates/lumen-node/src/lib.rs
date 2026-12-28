@@ -76,6 +76,7 @@ pub fn extension() -> Extension {
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
                     "readText" (1) => op_read_text,
+                    "readJsonText" (1) => op_read_json_text,
                     "readBytes" (1) => op_read_bytes,
                     "readBytesAsync" (3) => op_read_bytes_async,
                     "realpath" (1) => op_realpath,
@@ -367,6 +368,16 @@ fn op_read_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     let p = arg_path(ctx, args)?;
     match std::fs::read_to_string(&p) {
         Ok(s) => Ok(Value::from_string(s)),
+        Err(e) => Err(ctx.make_error("Error", format!("cannot read '{p}': {e}"))),
+    }
+}
+
+/// JSON file contents enter the JavaScript string representation, unlike source text
+/// used by the compiler or package metadata used by the native-path resolver.
+fn op_read_json_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let p = arg_path(ctx, args)?;
+    match std::fs::read_to_string(&p) {
+        Ok(s) => Ok(Value::from_string(lumen_host::scalar_to_engine_string(s))),
         Err(e) => Err(ctx.make_error("Error", format!("cannot read '{p}': {e}"))),
     }
 }
