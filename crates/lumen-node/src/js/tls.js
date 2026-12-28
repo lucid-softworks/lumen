@@ -221,8 +221,9 @@
     return options.socket ? new TLSSocket()._upgrade(options.socket, options, callback) : new TLSSocket()._connect(options, callback);
   }
 
-  class SecureContext {
-    constructor(options = {}) { this.context = { ...options }; }
+  function SecureContext(options = {}) {
+    if (!(this instanceof SecureContext)) return new SecureContext(options);
+    this.context = { ...options };
   }
   function createSecureContext(options) { return new SecureContext(options); }
 
