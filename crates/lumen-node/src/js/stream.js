@@ -218,6 +218,14 @@ defineMethods(Writable, class extends Stream {
   write(chunk, encoding, cb) {
     if (typeof encoding === "function") { cb = encoding; encoding = null; }
     const state = this._writableState;
+    // Validate the chunk before checking terminal state or mutating the queue.
+    // Null is reserved for end-of-stream even for object-mode writers.
+    if (chunk === null) {
+      throw Object.assign(new TypeError("May not write null values to stream"), { code: "ERR_STREAM_NULL_VALUES" });
+    }
+    if (!state.objectMode && typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
+      throw Object.assign(new TypeError(`The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(chunk)}`), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     if (state.cancelFileWrites && state.destroyed) {
       if (cb) queueMicrotask(() => cb(destroyedWriteError(state)));
       return false;

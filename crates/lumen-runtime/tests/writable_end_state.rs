@@ -49,3 +49,11 @@ fn failed_or_destroyed_streams_settle_every_end_callback() {
         include_str!("fixtures/writable_end_state/failures.mjs"),
     );
 }
+
+#[test]
+fn writable_rejects_invalid_chunks_before_queue_admission() {
+    run(
+        "chunk_validation.mjs",
+        include_str!("fixtures/writable_end_state/chunk_validation.mjs"),
+    );
+}
