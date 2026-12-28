@@ -175,12 +175,20 @@ function formatNumeric(value, numericSeparator) {
   return integer + fraction + suffix;
 }
 
+const boxedPrototypes = [Number, String, Boolean, Symbol, BigInt].map((type) => type.prototype);
+
+// The built-in class that boxes `primitive`. Asking a box for its tag could run a getter.
+function boxedType(primitive) {
+  const type = typeof primitive;
+  return type === "bigint" ? "BigInt" : type[0].toUpperCase() + type.slice(1);
+}
+
 // `[Number: 1]` for a boxed primitive, with the class name when it isn't the built-in one. Undefined for
 // anything else, and for a built-in prototype: Number.prototype is a box too, but prints as an object.
 function formatBoxed(value, options) {
   const primitive = boxedValue(value);
-  if (primitive === undefined || dataProperty(value, "constructor")?.prototype === value) return;
-  const type = tagOf(Object(primitive));
+  if (primitive === undefined || boxedPrototypes.includes(value)) return;
+  const type = boxedType(primitive);
   const name = Object.getPrototypeOf(value) === null ? "null prototype" : constructorName(value);
   return `[${type}${name && name !== type ? ` (${name})` : ""}: ${formatValue(primitive, options)}]`;
 }
@@ -282,11 +290,13 @@ function formatValue(value, options, seen, depth) {
       keys = keys.concat(symbols.filter((key) => Object.prototype.propertyIsEnumerable.call(value, key)));
     }
     if (boxed !== undefined) {
+      const primitive = boxedValue(value);
       // The characters of a String object are already in its label.
-      const { length } = Object(boxedValue(value));
-      if (length > 0) keys = keys.filter((key) => !(typeof key === "string" && isArrayIndex(key) && Number(key) < length));
+      if (typeof primitive === "string") {
+        keys = keys.filter((key) => !(typeof key === "string" && isArrayIndex(key) && Number(key) < primitive.length));
+      }
       if (keys.length === 0) return boxed;
-      if (truncated) return nullProto ? `[${tagOf(Object(boxedValue(value)))}: null prototype]` : `[${constructorName(value) || "Object"}]`;
+      if (truncated) return nullProto ? `[${boxedType(primitive)}: null prototype]` : `[${constructorName(value) || "Object"}]`;
     }
     // Keep the null-prototype marker even when the recursion depth is exhausted. Empty
     // objects still print their braces; objects with visible properties print just the marker.
