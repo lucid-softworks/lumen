@@ -100,4 +100,14 @@ const os = {
   devNull: __osInfo.platform === "win32" ? "\\\\.\\nul" : "/dev/null",
 };
 
+// Node also supports coercing scalar getters, e.g. String(os.platform).
+// Call the getter at conversion time so memory and uptime stay live.
+for (const getter of [
+  os.arch, os.availableParallelism, os.endianness, os.freemem, os.homedir,
+  os.hostname, os.machine, os.platform, os.release, os.tmpdir, os.totalmem,
+  os.type, os.uptime, os.version,
+]) {
+  getter[Symbol.toPrimitive] = () => getter();
+}
+
 __builtins.set("os", os);
