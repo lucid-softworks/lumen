@@ -117,6 +117,7 @@ fn writable_normalizes_chunks_before_queuing_writes() {
         batch.cork();
         batch.write("é");
         batch.write("4142", "hex");
+        batch.write("€", "utf-16le");
         batch.write(Buffer.from("C"));
         batch.end(new Uint8Array([0, 68, 69]).subarray(1));
     "#;
@@ -126,7 +127,7 @@ fn writable_normalizes_chunks_before_queuing_writes() {
     let verify = r#"
         assert.deepEqual(events, [
             ["c3a9", "buffer"], ["ff", "buffer"], ["text", "utf8"], ["a", "buffer"], ["object", "hex"],
-            ["e9", "buffer"], ["4142", "buffer"], ["43", "buffer"], ["4445", "buffer"]
+            ["e9", "buffer"], ["4142", "buffer"], ["ac20", "buffer"], ["43", "buffer"], ["4445", "buffer"]
         ]);
     "#;
     if let Completion::Throw { name, message } = runtime.eval(verify).unwrap() {
