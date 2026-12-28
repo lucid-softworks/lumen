@@ -37,9 +37,7 @@ function request(path) {
         assert.strictEqual(error, undefined);
       } else if (path === "/compat-ending") {
         assert.strictEqual(headers[":status"], 200);
-        // Node dispatches synchronously, while Lumen can still have the
-        // pre-destruction write queued. No bytes added after destroy may pass.
-        assert.ok(data === "" || data === "done");
+        assert.strictEqual(data, "done");
         assert.strictEqual(stream.rstCode, 0);
         assert.strictEqual(error, undefined);
       } else if (path === "/ending") {
@@ -52,9 +50,19 @@ function request(path) {
         assert.strictEqual(stream.rstCode, 0);
         assert.strictEqual(error, undefined);
       } else if (path === "/pending-end") {
-        // Node can dispatch the earlier end chunk before destruction, while
-        // Lumen defers writable dispatch. Neither can send anything else.
-        assert.ok(data === "" || data === "pending");
+        assert.strictEqual(headers[":status"], 200);
+        assert.strictEqual(data, "pending");
+        assert.strictEqual(stream.rstCode, 0);
+        assert.strictEqual(error, undefined);
+      } else if (["/active-end", "/active-write", "/active-raw-end", "/active-two", "/active-raw-two",
+          "/wrapped-active"].includes(path)) {
+        assert.strictEqual(headers[":status"], 200);
+        assert.strictEqual(data, "a");
+        assert.strictEqual(stream.rstCode, 0);
+        assert.strictEqual(error, undefined);
+      } else if (["/wrapped-destroy", "/wrapped-abort", "/wrapped-only"].includes(path)) {
+        assert.strictEqual(headers[":status"], 200);
+        assert.strictEqual(data, "");
         assert.strictEqual(stream.rstCode, 0);
         assert.strictEqual(error, undefined);
       } else {
@@ -156,10 +164,12 @@ let trailerSent = false;
   for (const path of ["/plain", "/error", "/queued", "/raw-callback", "/compat-callback", "/pending-end",
     "/late-end", "/late-end-error", "/abort", "/abort-custom", "/manual-abort", "/closed-error", "/ending", "/finished",
     "/compat-finish", "/compat-ending", "/raw-ended-error", "/raw-not-ended-error",
+    "/active-end", "/active-write", "/active-raw-end", "/active-two", "/active-raw-two",
+    "/wrapped-destroy", "/wrapped-abort", "/wrapped-only", "/wrapped-active",
     "/trailer", "/after-trailer", "/live"]) await request(path);
   assert.strictEqual(trailerSent, true);
   await rawTrailerSequence();
   clearTimeout(timeout);
-  console.log("http2 destroyed streams: 21 + raw trailer sequence");
+  console.log("http2 destroyed streams: 30 + raw trailer sequence");
   client.close();
 })();

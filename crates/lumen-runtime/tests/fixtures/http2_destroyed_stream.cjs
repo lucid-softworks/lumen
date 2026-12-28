@@ -147,6 +147,51 @@ const server = http2.createServer((req, res) => {
     }
     return;
   }
+  // Preserve the body already admitted to the active uncorked write, but
+  // never dispatch the second pending chunk or a still-corked chunk on reset.
+  if (["/active-end", "/active-write", "/active-raw-end", "/active-two", "/active-raw-two",
+      "/wrapped-destroy", "/wrapped-abort", "/wrapped-only", "/wrapped-active"].includes(req.url)) {
+    const path = req.url;
+    const callbacks = [];
+    let responseClose = 0, responseFinish = 0, streamClose = 0;
+    const callback = error => callbacks.push(error?.code || "ok");
+    res.on("close", () => { responseClose++; });
+    res.on("finish", () => { responseFinish++; });
+    stream.on("close", () => {
+      streamClose++;
+      setTimeout(() => {
+        const expected = path === "/active-end" ? ""
+          : path === "/active-raw-end" ? "ERR_STREAM_DESTROYED"
+          : path === "/active-two" || path === "/active-raw-two" ? "ok,ERR_STREAM_DESTROYED"
+          : path === "/wrapped-destroy" || path === "/wrapped-abort" || path === "/wrapped-only"
+            ? "ERR_STREAM_DESTROYED" : "ok";
+        assert.strictEqual(callbacks.join(","), expected);
+        assert.strictEqual(responseClose, 1);
+        assert.strictEqual(responseFinish, 1);
+        assert.strictEqual(streamClose, 1);
+        console.log("destroyed", path);
+      }, 20);
+    });
+    if (path === "/active-end") res.end("a", callback);
+    else if (path === "/active-write" || path === "/wrapped-active") res.write("a", callback);
+    else if (path === "/active-raw-end") {
+      stream.respond();
+      stream.end("a", callback);
+    } else if (path === "/active-two" || path === "/active-raw-two") {
+      const output = path === "/active-two" ? res : stream;
+      if (output === stream) stream.respond();
+      output.write("a", callback);
+      output.write("b", callback);
+    } else {
+      res.cork();
+      res.write("a", callback);
+    }
+    if (path === "/wrapped-abort") req.on("aborted", () => { res.destroy(); res.uncork(); });
+    if (path === "/wrapped-destroy" || path === "/wrapped-only" || path === "/wrapped-active") res.destroy();
+    if (path !== "/wrapped-only") stream.destroy();
+    if (path === "/wrapped-destroy" || path === "/wrapped-only") res.uncork();
+    return;
+  }
   // Once a write callback runs, destroying from within it must not settle that
   // same callback again. The already-sent bytes remain on the wire.
   if (req.url === "/raw-callback" || req.url === "/compat-callback") {
@@ -166,7 +211,8 @@ const server = http2.createServer((req, res) => {
     output.write("before", error => {
       assert.ifError(error);
       callbackCount++;
-      stream.destroy();
+      if (req.url === "/compat-callback") res.destroy();
+      else stream.destroy();
       afterDestroy = true;
       res.end("after");
     });

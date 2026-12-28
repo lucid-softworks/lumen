@@ -372,11 +372,19 @@ function connect(authority, options, listener) {
   return new ClientHttp2Session(authority, options || {}, listener);
 }
 
-// HTTP/2 destruction cancels only its own writable queue. The transport has
-// already accepted any dispatched DATA; pending/corked chunks must never run
-// after the reset. Null callbacks/lengths also make an in-flight completion inert.
+// Send only the active admitted write before resetting. Pending or still
+// corked writes must never reach the peer. _sendData writes synchronously;
+// its completion is deferred and dispatchWrite prevents a second submission.
+function dispatchHttp2Active(state) {
+  const entry = state?.active;
+  if (entry && entry.kind !== "finish" && !entry.dispatched) state.dispatch();
+}
+
+// HTTP/2 destruction cancels only its own writable queue. A dispatched DATA
+// callback succeeds on a normal reset; pending/corked callbacks are rejected.
 function cancelHttp2Writes(owner, error) {
   const state = owner._writableState;
+  if (state.cancelHttp2Writes) return;
   const entries = (state.active ? [state.active] : [])
     .concat(state.pending.slice(state.pendingIndex), state.corkBuffer);
   state.active = null;
@@ -391,19 +399,23 @@ function cancelHttp2Writes(owner, error) {
   owner.writable = false;
   state.errored = error || null;
   const canceled = error || Object.assign(new Error("Cannot write to a destroyed stream"), {code: "ERR_STREAM_DESTROYED"});
-  const reject = entry => {
+  const liveTransport = owner instanceof ServerHttp2Stream ? !owner.session.destroyed : !owner.stream.session.destroyed;
+  const reject = (entry, dispatched) => {
     if (entry.kind === "finish") return; // end callbacks are tracked separately.
     const callback = entry.cb;
     entry.cb = null;
     entry.length = 0;
-    if (callback) queueMicrotask(() => callback(canceled));
+    if (callback) queueMicrotask(() => callback(dispatched && liveTransport && !error ? undefined : canceled));
   };
   for (const entry of entries) {
-    if (entry.kind === "batch") entry.batch.forEach(reject);
-    else reject(entry);
+    if (entry.kind === "batch") {
+      for (const item of entry.batch) reject(item, entry.dispatched);
+    } else reject(entry, entry.dispatched);
   }
-  for (const callback of state.endCallbacks.splice(0))
-    queueMicrotask(() => callback(canceled));
+  const endCallbacks = state.endCallbacks.splice(0);
+  if (owner instanceof ServerHttp2Stream) {
+    for (const callback of endCallbacks) queueMicrotask(() => callback(canceled));
+  }
 }
 
 class Http2AbortError extends Error {
@@ -584,6 +596,12 @@ class ServerHttp2Stream extends Duplex {
 
   destroy(error) {
     if (this.destroyed) return this;
+    if (!this.closed && !this.session.destroyed) {
+      dispatchHttp2Active(compatibilityWritableStates.get(this));
+      if (this.destroyed) return this; // User code may reenter during dispatch.
+      if (!this.closed && !this.session.destroyed) dispatchHttp2Active(this._writableState);
+      if (this.destroyed) return this;
+    }
     this.destroyed = true;
     this._readableState.destroyed = true;
     this._readableState.buffer = [];
@@ -927,8 +945,14 @@ class Http2ServerResponse extends Writable {
     if (!this._writableState.ended) this._sendHeaders();
     return super.end(chunk, encoding, callback);
   }
+  destroy(error) {
+    if (this.stream.destroyed) this._cancelDestroyedWrites();
+    else this.stream.destroy(error);
+    return this;
+  }
   _cancelDestroyedWrites() {
-    if (!this._writableState.destroyed) cancelHttp2Writes(this, this.stream._writableState.errored);
+    if (!this._writableState.cancelHttp2Writes)
+      cancelHttp2Writes(this, this.stream._writableState.errored);
   }
   _finishDestroyed(callback) {
     if (this._destroyedFinished) {

@@ -407,6 +407,10 @@ function queueWrite(stream, entry) {
 }
 function dispatchWrite(stream, entry) {
   const state = stream._writableState;
+  // A transport may dispatch the active entry early before resetting. Its
+  // already queued dispatch microtask must not submit that entry again.
+  if (entry.dispatched) return;
+  entry.dispatched = true;
   if (entry.kind === "finish") {
     // Let drain notifications queued by the last write run before finish. File
     // writers retain the entry until then so cancellation can settle its callback.

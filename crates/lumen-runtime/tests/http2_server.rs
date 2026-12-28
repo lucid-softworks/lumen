@@ -359,7 +359,7 @@ fn destroyed_server_stream_resets_only_its_own_http2_stream() {
     );
     assert_eq!(
         String::from_utf8_lossy(&child.stdout).trim(),
-        "http2 destroyed streams: 21 + raw trailer sequence"
+        "http2 destroyed streams: 30 + raw trailer sequence"
     );
     let output = String::from_utf8(out.0.borrow().clone()).unwrap();
     let mut events: Vec<_> = output
@@ -372,6 +372,11 @@ fn destroyed_server_stream_resets_only_its_own_http2_stream() {
         [
             "destroyed /abort",
             "destroyed /abort-custom",
+            "destroyed /active-end",
+            "destroyed /active-raw-end",
+            "destroyed /active-raw-two",
+            "destroyed /active-two",
+            "destroyed /active-write",
             "destroyed /closed-error",
             "destroyed /compat-callback",
             "destroyed /compat-ending",
@@ -388,7 +393,11 @@ fn destroyed_server_stream_resets_only_its_own_http2_stream() {
             "destroyed /raw-callback",
             "destroyed /raw-ended-error",
             "destroyed /raw-not-ended-error",
-            "destroyed /trailer"
+            "destroyed /trailer",
+            "destroyed /wrapped-abort",
+            "destroyed /wrapped-active",
+            "destroyed /wrapped-destroy",
+            "destroyed /wrapped-only"
         ]
     );
 }
