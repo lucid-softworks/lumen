@@ -2171,6 +2171,17 @@ fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 
 /// The source text as a JS string literal (escaped).
 pub(crate) fn js_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, false)
+}
+
+// JSON text is data, not compiler source or native-path metadata. Escape
+// real scalars in the engine's surrogate-escape range in this synthetic
+// string literal so the JS lexer canonicalizes them before JSON.parse.
+fn json_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, true)
+}
+
+fn js_string_literal_impl(text: &str, json: bool) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('"');
     for c in text.chars() {
@@ -2184,6 +2195,9 @@ pub(crate) fn js_string_literal(text: &str) -> String {
             c if (c as u32) < 0x20 => {
                 lit.push_str(&format!("\\u{:04x}", c as u32));
             }
+            c if json && (c as u32) >= 0x10F800 => {
+                lit.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             c => lit.push(c),
         }
     }
@@ -2196,7 +2210,7 @@ pub(crate) fn js_string_literal(text: &str) -> String {
 /// the source as-is (an ordinary module).
 pub(crate) fn typed_module_source(text: String, attr_type: Option<&str>) -> String {
     match attr_type {
-        Some("json") => format!("export default JSON.parse({});", js_string_literal(&text)),
+        Some("json") => format!("export default JSON.parse({});", json_string_literal(&text)),
         Some("text") => format!("export default {};", js_string_literal(&text)),
         Some("bytes") => {
             // The text was decoded latin-1 style (char == byte) when non-UTF-8; a UTF-8 source
