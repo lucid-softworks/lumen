@@ -217,7 +217,19 @@ fn skip_blocktype(code: &[u8], ip: &mut usize) -> Result<(), String> {
     Ok(())
 }
 
+// Local indices, branch depths and memory offsets commonly fit in one byte.
+// Inline that case without copying the whole decoding loop into every opcode.
+#[inline]
 fn read_uleb(code: &[u8], ip: &mut usize) -> Result<u64, String> {
+    if let Some(&b @ 0..=127) = code.get(*ip) {
+        *ip += 1;
+        return Ok(u64::from(b));
+    }
+    read_uleb_long(code, ip)
+}
+
+#[inline(never)]
+fn read_uleb_long(code: &[u8], ip: &mut usize) -> Result<u64, String> {
     let mut result = 0u64;
     let mut shift = 0;
     loop {
@@ -231,7 +243,18 @@ fn read_uleb(code: &[u8], ip: &mut usize) -> Result<u64, String> {
     }
 }
 
+#[inline]
 fn read_sleb(code: &[u8], ip: &mut usize) -> Result<i64, String> {
+    if let Some(&b @ 0..=127) = code.get(*ip) {
+        *ip += 1;
+        // Move the seven-bit sign into bit 7 before the arithmetic shift.
+        return Ok(i64::from((b << 1) as i8 >> 1));
+    }
+    read_sleb_long(code, ip)
+}
+
+#[inline(never)]
+fn read_sleb_long(code: &[u8], ip: &mut usize) -> Result<i64, String> {
     let mut result = 0i64;
     let mut shift = 0;
     loop {
@@ -1350,4 +1373,42 @@ pub fn eval_const_expr(code: &[u8], globals: &[Val]) -> Result<Val, String> {
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod immediate_tests {
+    use super::*;
+
+    #[test]
+    fn single_byte_immediates_leave_the_next_opcode_untouched() {
+        for byte in 0..=127 {
+            let code = [0x41, byte, 0x0b];
+            let mut ip = 1;
+            assert_eq!(read_uleb(&code, &mut ip).unwrap(), u64::from(byte));
+            assert_eq!(ip, 2);
+            ip = 1;
+            let expected = i64::from(byte) - if byte >= 64 { 128 } else { 0 };
+            assert_eq!(read_sleb(&code, &mut ip).unwrap(), expected);
+            assert_eq!(ip, 2);
+        }
+    }
+
+    #[test]
+    fn continued_immediates_consume_exactly_the_encoded_bytes() {
+        let code = [0x80, 0x01, 0xbf, 0x7f, 0x80];
+        let mut ip = 0;
+        assert_eq!(read_uleb(&code, &mut ip).unwrap(), 128);
+        assert_eq!(read_sleb(&code, &mut ip).unwrap(), -65);
+        assert_eq!(ip, 4);
+        assert_eq!(
+            read_sleb(&code, &mut ip).unwrap_err(),
+            "wasm: truncated SLEB"
+        );
+        assert_eq!(ip, 5);
+        assert_eq!(
+            read_uleb(&code, &mut ip).unwrap_err(),
+            "wasm: truncated LEB"
+        );
+        assert_eq!(ip, 5);
+    }
 }

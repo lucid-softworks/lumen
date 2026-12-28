@@ -174,13 +174,16 @@ function assertNotFinalized(hash) {
   if (hash._used) throw codedError(Error, "Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
 }
 
-class Hash {
-  constructor(algorithm) {
-    this._reg = resolveHash(algorithm);
-    this._state = this._reg === HASH_REG.sha256 ? __crypto.sha256() : null;
-    this._chunks = this._state ? null : [];
-    this._used = false;
-  }
+function Hash(algorithm) {
+  // Node's Hash always constructs a new object when called without new,
+  // even when the receiver already inherits Hash.prototype.
+  if (!new.target) return new Hash(algorithm);
+  this._reg = resolveHash(algorithm);
+  this._state = this._reg === HASH_REG.sha256 ? __crypto.sha256() : null;
+  this._chunks = this._state ? null : [];
+  this._used = false;
+}
+defineMethods(Hash, class {
   update(data, encoding) {
     assertNotFinalized(this);
     if (this._state) {
@@ -217,15 +220,16 @@ class Hash {
     }
     return h;
   }
-}
+});
 
-class Hmac {
-  constructor(algorithm, key) {
-    this._reg = resolveHash(algorithm);
-    this._key = key instanceof KeyObject ? key._material : toBytes(key);
-    this._chunks = [];
-    this._used = false;
-  }
+function Hmac(algorithm, key) {
+  if (!(this instanceof Hmac)) return new Hmac(algorithm, key);
+  this._reg = resolveHash(algorithm);
+  this._key = key instanceof KeyObject ? key._material : toBytes(key);
+  this._chunks = [];
+  this._used = false;
+}
+defineMethods(Hmac, class {
   update(data, encoding) {
     assertNotFinalized(this);
     this._chunks.push(toBytes(data, encoding));
@@ -243,7 +247,7 @@ class Hmac {
     const digest = Buffer.from(hmacRaw(this._reg, this._key, all));
     return encoding && encoding !== "buffer" ? digest.toString(encoding) : digest;
   }
-}
+});
 
 // ---- one-shot hash (Node 22 crypto.hash) ------------------------------------------------------
 

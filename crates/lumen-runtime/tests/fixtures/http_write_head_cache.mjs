@@ -40,12 +40,22 @@ function expected(mode, direct) {
 for (const mode of modes) {
   const res = new http.ServerResponse({ method: "GET" });
   prepare(res, mode);
-  assert.strictEqual(res.writeHead(201, "Custom", { "X-Direct": "yes" }), res);
+  // Invalid fresh status must fail before changing the reason phrase or cache.
+  assert.throws(() => res.writeHead(99, "Invalid", { "X-Direct": "bad" }),
+    { code: "ERR_HTTP_INVALID_STATUS_CODE" });
+  assert.strictEqual(res.headersSent, false);
+  assert.strictEqual(res.statusCode, 200);
+  checkCache(res, stored(mode), expected(mode, false));
+  assert.strictEqual(res.writeHead(201.9, "Custom", { "X-Direct": "yes" }), res);
   assert.strictEqual(res.headersSent, true);
   assert.throws(() => res.setHeader("Late", "no"));
   assert.throws(() => res.writeHead(202), { code: "ERR_HTTP_HEADERS_SENT" });
   assert.throws(() => res.writeHead(202, { "X-Late": "no" }), { code: "ERR_HTTP_HEADERS_SENT" });
+  assert.throws(() => res.writeHead(99, "Invalid", { "X-Direct": "bad" }),
+    { code: "ERR_HTTP_HEADERS_SENT" });
+  assert.throws(() => res.writeHeader(99), { code: "ERR_HTTP_HEADERS_SENT" });
   assert.strictEqual(res.statusCode, 201);
+  assert.strictEqual(res.statusMessage, "Custom");
   checkCache(res, stored(mode), expected(mode, true));
 }
 for (const mode of modes) {

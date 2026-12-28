@@ -760,8 +760,7 @@ fn own_property_record(i: &mut Interp, o: &Gc, key: &str) -> Result<Option<Prope
             return ab(res).map(Some);
         }
     }
-    let prop = o.borrow().props.get(key).cloned();
-    Ok(prop)
+    Ok(i.own_property(o, key))
 }
 
 pub(crate) fn proxy_gopd_value(
@@ -999,7 +998,7 @@ fn proxy_define_property_input(
     // Invariants relative to the target's existing property and extensibility.
     let setting_config_false = matches!(pd.configurable, Some(false));
     if let Value::Obj(t) = target {
-        let tprop = t.borrow().props.get(key).cloned();
+        let tprop = i.own_property(t, key);
         let extensible = t.borrow().extensible;
         match tprop {
             None => {
@@ -1525,6 +1524,9 @@ pub(crate) fn reflect_ordinary_get(
                 TaIndex::Exotic => return Ok(Value::Undefined),
                 TaIndex::Ordinary => {}
             }
+        }
+        if let Some(value) = i.activation_property(&obj, key) {
+            return Ok(value);
         }
         let own = obj.borrow().props.get(key).cloned();
         match own {
@@ -3632,10 +3634,20 @@ fn promise_any_reject(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, V
     }
     Ok(Value::Undefined)
 }
+// Keep existing strings borrowed from the call arguments. Coercion of other
+// keys can execute user code, so do it at the original operation's step.
+fn property_key_arg<'a>(
+    i: &mut Interp,
+    args: &'a [Value],
+    index: usize,
+) -> Result<std::borrow::Cow<'a, str>, Value> {
+    ab(i.property_key_view(args.get(index).unwrap_or(&Value::Undefined)))
+}
+
 fn install_object(it: &mut Interp) {
     let op = it.object_proto.clone();
     it.def_method(&op, "hasOwnProperty", 1, |i, this, args| {
-        let key = ab(i.to_property_key(&arg(args, 0)))?;
+        let key = property_key_arg(i, args, 0)?;
         let o = to_object_arg(i, this, "Object.prototype.hasOwnProperty")?;
         Ok(Value::Bool(has_own_property(i, &o, &key)?))
     });
@@ -3661,7 +3673,7 @@ fn install_object(it: &mut Interp) {
         set_data(&desc, if is_get { "get" } else { "set" }, f);
         set_data(&desc, "enumerable", Value::Bool(true));
         set_data(&desc, "configurable", Value::Bool(true));
-        let key = ab(i.to_property_key(&arg(args, 0)))?;
+        let key = property_key_arg(i, args, 0)?;
         let ov = Value::Obj(o.clone());
         let ok = if let Some((t, h)) = proxy_pair(i, &ov) {
             ab(proxy_define_property(i, &t, &h, &key, &Value::Obj(desc)))?
@@ -3685,7 +3697,7 @@ fn install_object(it: &mut Interp) {
             "__lookupSetter__"
         };
         let o = to_object_arg(i, this.clone(), name)?;
-        let key = ab(i.to_property_key(&arg(args, 0)))?;
+        let key = property_key_arg(i, args, 0)?;
         let mut cur = Value::Obj(o);
         loop {
             // [[GetOwnProperty]] goes through a proxy's trap, propagating abrupt completions.
@@ -3747,7 +3759,7 @@ fn install_object(it: &mut Interp) {
         }
     });
     it.def_method(&op, "propertyIsEnumerable", 1, |i, this, args| {
-        let key = ab(i.to_property_key(&arg(args, 0)))?;
+        let key = property_key_arg(i, args, 0)?;
         let o = to_object_arg(i, this, "Object.prototype.propertyIsEnumerable")?;
         // Typed array elements are enumerable even when the buffer is immutable.
         if let Some(info) = ta_info(i, &o) {
@@ -4065,7 +4077,7 @@ fn install_object(it: &mut Interp) {
                 return Err(i.make_error("TypeError", "Object.defineProperty called on non-object"));
             }
         };
-        let key = ab(i.to_property_key(&arg(args, 1)))?;
+        let key = property_key_arg(i, args, 1)?;
         let holder = Value::Obj(o);
         if !ab(define_property_from_object(i, &holder, &key, &arg(args, 2)))? {
             let message = if proxy_pair(i, &holder).is_some() {
@@ -4080,7 +4092,7 @@ fn install_object(it: &mut Interp) {
     it.def_method(&ctor, "getOwnPropertyDescriptor", 2, |i, _this, args| {
         // ToObject coerces a primitive target (and throws for null/undefined).
         let o = to_object_arg(i, arg(args, 0), "Object.getOwnPropertyDescriptor")?;
-        let key = ab(i.to_property_key(&arg(args, 1)))?;
+        let key = property_key_arg(i, args, 1)?;
         ab(i.defer_trigger(&o, Some(&key)))?;
         if Interp::is_private_key(&key) {
             return Ok(Value::Undefined); // private-name slot is not an own property
@@ -4111,7 +4123,7 @@ fn install_object(it: &mut Interp) {
             let prop = if ta.is_some() {
                 own_property_record(i, &o, &key)?
             } else {
-                o.borrow().props.get(&key).cloned()
+                i.own_property(&o, &key)
             };
             if let Some(p) = prop {
                 let d = descriptor_from_prop(i, p);
@@ -4262,7 +4274,7 @@ pub(crate) fn nf_object_has_own(
     args: &[Value],
 ) -> Result<Value, Value> {
     let o = to_object_arg(i, arg(args, 0), "Object.hasOwn")?;
-    let key = ab(i.to_property_key(&arg(args, 1)))?;
+    let key = property_key_arg(i, args, 1)?;
     Ok(Value::Bool(has_own_property(i, &o, &key)?))
 }
 
@@ -4748,7 +4760,7 @@ fn define_own_property_ordinary(
             return Ok(false);
         }
     }
-    let existing = o.borrow().props.get(key).cloned();
+    let existing = i.own_property(o, key);
 
     let mut cur = match existing {
         None => {
@@ -4810,6 +4822,10 @@ fn define_own_property_ordinary(
                 }
             }
         }
+    }
+    if !cur.configurable() && !cur.accessor() && !cur.writable() {
+        // Nothing can change. A function's `arguments` and `caller` must keep their placeholder.
+        return Ok(true);
     }
     // Apply the present fields.
     if d.is_accessor() {

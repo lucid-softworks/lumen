@@ -187,3 +187,59 @@ fn secure_server_negotiates_h2_with_node_client() {
         ["alpn h2", "body secure:/secure"]
     );
 }
+
+#[test]
+fn compat_response_guards_headers_after_send() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let mut runtime = Runtime::new();
+    let out = Captured::default();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(Captured::default()),
+    });
+    let port = start_server(
+        &mut runtime,
+        include_str!("fixtures/http2_headers_sent.cjs"),
+    );
+    let client = std::thread::spawn(move || {
+        Command::new("node")
+            .args([
+                "-e",
+                include_str!("fixtures/http2_headers_sent_client.cjs"),
+                &port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    });
+    runtime.run_to_completion();
+    let child = client.join().unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&child.stdout).trim(),
+        "http2 headers sent: 7"
+    );
+    let output = String::from_utf8(out.0.borrow().clone()).unwrap();
+    let mut guards: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("guards "))
+        .collect();
+    guards.sort_unstable();
+    assert_eq!(
+        guards,
+        [
+            "guards /cork",
+            "guards /end",
+            "guards /flush",
+            "guards /head",
+            "guards /invalid",
+            "guards /stream",
+            "guards /write",
+        ]
+    );
+}
