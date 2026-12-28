@@ -45,3 +45,13 @@ fn direct_write_head_preserves_private_pre_send_hook_additions() {
         )
         .unwrap();
 }
+
+#[test]
+fn direct_write_head_validates_exactly_the_serialized_values() {
+    Runtime::new()
+        .eval_module(
+            include_str!("fixtures/http_write_head_coercion.mjs"),
+            "http_write_head_coercion.mjs",
+        )
+        .unwrap();
+}

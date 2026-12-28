@@ -186,8 +186,14 @@ defineMethods(ServerResponse, class extends Writable {
         return;
       }
       validateHeaderName(name);
-      validateHeaderValue(name, value);
-      appendHeaderPairs(direct, name, value);
+      // Serialize each direct value once, then validate exactly those bytes.
+      // Unlike the progressive cache, this path must not retain caller-owned
+      // objects or invoke a stateful conversion again when emitting headers.
+      for (const item of Array.isArray(value) ? value : [value]) {
+        const text = item === undefined ? item : `${item}`;
+        validateHeaderValue(name, text);
+        direct.push([name, text]);
+      }
     };
     if (headers) {
       if (Array.isArray(headers)) {
