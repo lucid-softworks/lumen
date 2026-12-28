@@ -84,7 +84,8 @@ function addUpgradeHeader(headers, name, value, joinDuplicates) {
 }
 
 // A response given a socket through assignSocket() frames HTTP/1.1 itself and writes to that
-// socket. Server responses never do: Lumen.serve frames their collected body.
+// socket. Server responses never do: Lumen.serve frames their collected body. Any other response
+// renders its head at writeHead(), as in Node, even while it has no socket yet.
 const NO_BYTES = new Uint8Array(0);
 const LAST_CHUNK = Buffer.from("0\r\n\r\n");
 const CRLF = Buffer.from("\r\n");
@@ -266,7 +267,7 @@ defineMethods(ServerResponse, class extends Writable {
     if (!this.headersSent) this.writeHead(this.statusCode);
   }
   writeHead(statusCode, statusMessage, headers) {
-    if (this._wire && this._header) {
+    if (this._header) {
       const err = new Error("Cannot write headers after they are sent to the client");
       err.code = "ERR_HTTP_HEADERS_SENT";
       throw err;
@@ -303,7 +304,7 @@ defineMethods(ServerResponse, class extends Writable {
     }
     // 'header' listeners (on-headers) fire here, before we mark them sent.
     this.emit("__writeHead");
-    if (this._wire) renderHead(this);
+    if (this._wire || !this._served) renderHead(this);
     this.headersSent = true;
     return this;
   }
@@ -377,8 +378,10 @@ defineMethods(ServerResponse, class extends Writable {
   // the caller can end or detach it next.
   write(chunk, encoding, cb) {
     this._wrote = true;
-    if (!this._wire || this._writableState.ended) return super.write(chunk, encoding, cb);
-    this._implicitHeader();
+    if (this._writableState.ended) return super.write(chunk, encoding, cb);
+    // The Writable may queue this chunk, so fix the head now.
+    if (this._wire || !this._served) this._implicitHeader();
+    if (!this._wire) return super.write(chunk, encoding, cb);
     if (typeof encoding === "function") { cb = encoding; encoding = undefined; }
     if (!this._hasBody) {
       if (cb) queueMicrotask(cb);
@@ -396,8 +399,8 @@ defineMethods(ServerResponse, class extends Writable {
       this._soleChunk = chunk ?? "";
       this._soleEncoding = encoding;
     }
+    if (this._wire || !this._served) this._implicitHeader();
     if (this._wire) {
-      this._implicitHeader();
       this._sendEnd(chunk, encoding);
       chunk = undefined;
     }
@@ -538,6 +541,7 @@ defineMethods(Server, class extends NetServer {
       return;
     }
     const res = new ServerResponse(req);
+    res._served = true;
 
     // Feed the (already buffered) request body into the Readable, then EOF.
     const bodyBuf = request.method === "GET" || request.method === "HEAD"
