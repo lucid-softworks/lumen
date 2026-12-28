@@ -646,16 +646,51 @@ class Http2ServerResponse extends Writable {
     super({});
     this.stream = stream;
     this.statusCode = 200;
-    this.headersSent = false;
     this._headers = {};
   }
-  setHeader(name, value) { this._headers[String(name).toLowerCase()] = value; }
+  get headersSent() { return this.stream.headersSent; }
+  _checkHeadersMutable() {
+    if (this.headersSent) {
+      const error = new Error("Response has already been initiated.");
+      error.code = "ERR_HTTP2_HEADERS_SENT";
+      throw error;
+    }
+  }
+  _mutableHeaderName(name) {
+    if (typeof name !== "string") {
+      const error = new TypeError("Header name must be a string");
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    this._checkHeadersMutable();
+    return name.toLowerCase();
+  }
+  setHeader(name, value) { this._headers[this._mutableHeaderName(name)] = value; }
   getHeader(name) { return this._headers[String(name).toLowerCase()]; }
   getHeaders() { return { ...this._headers }; }
   hasHeader(name) { return String(name).toLowerCase() in this._headers; }
-  removeHeader(name) { delete this._headers[String(name).toLowerCase()]; }
-  writeHead(statusCode, headers) { this.statusCode = statusCode; if (headers) Object.assign(this._headers, headers); this._sendHeaders(); return this; }
-  _sendHeaders() { if (!this.headersSent) { this.headersSent = true; this.stream.respond({ ":status": this.statusCode, ...this._headers }); } }
+  removeHeader(name) { delete this._headers[this._mutableHeaderName(name)]; }
+  writeHead(statusCode, headers) {
+    if (this.stream.closed || this.stream.destroyed) return this;
+    this._checkHeadersMutable();
+    this.statusCode = statusCode;
+    if (headers) Object.assign(this._headers, headers);
+    this._sendHeaders();
+    return this;
+  }
+  flushHeaders() { this._sendHeaders(); }
+  _sendHeaders() {
+    if (!this.headersSent && !this.stream.closed && !this.stream.destroyed)
+      this.stream.respond({ ":status": this.statusCode, ...this._headers });
+  }
+  write(chunk, encoding, callback) {
+    if (!this._writableState.ended) this._sendHeaders();
+    return super.write(chunk, encoding, callback);
+  }
+  end(chunk, encoding, callback) {
+    if (!this._writableState.ended) this._sendHeaders();
+    return super.end(chunk, encoding, callback);
+  }
   _write(chunk, encoding, callback) { this._sendHeaders(); this.stream._write(chunk, encoding, callback); }
   _final(callback) { this._sendHeaders(); this.stream._final(callback); }
 }
