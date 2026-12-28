@@ -1006,12 +1006,13 @@ __builtins.set("tty", {
       configurable: true,
       get() {
         const Transform = __builtins.get("stream").Transform;
-        const cls = class extends Transform {
-          constructor(options) {
-            super(options);
-            this._chunks = [];
-            this._codecOptions = options;
-          }
+        function Codec(options) {
+          if (!(this instanceof Codec)) return new Codec(options);
+          Transform.call(this, options);
+          this._chunks = [];
+          this._codecOptions = options;
+        }
+        defineMethods(Codec, class extends Transform {
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
             next();
@@ -1024,7 +1025,10 @@ __builtins.set("tty", {
               done(e);
             }
           }
-        };
+        });
+        // Node's Zstd streams are classes, which reject a call without `new`.
+        const cls = className.startsWith("Zstd") ? class extends Codec {} : Codec;
+        Object.defineProperty(cls, "name", { value: className });
         Object.defineProperty(zlib, className, {
           value: cls,
           enumerable: true,

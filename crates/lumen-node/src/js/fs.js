@@ -1137,32 +1137,33 @@ function normalizeStreamOpts(options) {
   return options || {};
 }
 
-class ReadStream extends StreamMod.Readable {
-  constructor(path, options) {
-    const o = normalizeStreamOpts(options);
-    super({ encoding: o.encoding, highWaterMark: o.highWaterMark });
-    this.path = path;
-    this.flags = o.flags || "r";
-    this.bytesRead = 0;
-    this.pos = o.start;
-    this._end = o.end == null ? Infinity : o.end;
-    this._chunk = o.highWaterMark || 65536;
-    this._autoClose = o.autoClose !== false;
-    this._ownFd = o.fd == null;
-    try {
-      this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-    } catch (e) {
-      this.fd = null;
-      process.nextTick(() => this.emit("error", e));
-      return;
-    }
-    process.nextTick(() => {
-      if (this.fd == null) return;
-      this.emit("open", this.fd);
-      this.emit("ready");
-      this._pump();
-    });
+function ReadStream(path, options) {
+  if (!(this instanceof ReadStream)) return new ReadStream(path, options);
+  const o = normalizeStreamOpts(options);
+  StreamMod.Readable.call(this, { encoding: o.encoding, highWaterMark: o.highWaterMark });
+  this.path = path;
+  this.flags = o.flags || "r";
+  this.bytesRead = 0;
+  this.pos = o.start;
+  this._end = o.end == null ? Infinity : o.end;
+  this._chunk = o.highWaterMark || 65536;
+  this._autoClose = o.autoClose !== false;
+  this._ownFd = o.fd == null;
+  try {
+    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
+  } catch (e) {
+    this.fd = null;
+    process.nextTick(() => this.emit("error", e));
+    return;
   }
+  process.nextTick(() => {
+    if (this.fd == null) return;
+    this.emit("open", this.fd);
+    this.emit("ready");
+    this._pump();
+  });
+}
+defineMethods(ReadStream, class extends StreamMod.Readable {
   _pump() {
     try {
       // Without start, use the shared cursor and count end from the first byte read.
@@ -1193,35 +1194,36 @@ class ReadStream extends StreamMod.Readable {
     if (cb) this.once("close", cb);
     if (this.fd != null && this._ownFd) { try { nodeFs.closeSync(this.fd); } catch {} this.fd = null; }
   }
-}
+});
 
-class WriteStream extends StreamMod.Writable {
-  constructor(path, options) {
-    const o = normalizeStreamOpts(options);
-    super({ defaultEncoding: o.encoding });
-    this._writableState.cancelFileWrites = true;
-    this.path = path;
-    this.flags = o.flags || "w";
-    this.bytesWritten = 0;
-    this.pos = o.start;
-    this._autoClose = o.autoClose !== false;
-    this._ownFd = o.fd == null;
-    try {
-      this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-    } catch (e) {
-      this.fd = null;
-      process.nextTick(() => this.emit("error", e));
-      return;
-    }
-    this.on("finish", () => {
-      if (this._autoClose) this.destroy();
-    });
-    process.nextTick(() => {
-      if (this.fd == null || this._writableState.destroyed) return;
-      this.emit("open", this.fd);
-      if (!this._writableState.destroyed) this.emit("ready");
-    });
+function WriteStream(path, options) {
+  if (!(this instanceof WriteStream)) return new WriteStream(path, options);
+  const o = normalizeStreamOpts(options);
+  StreamMod.Writable.call(this, { defaultEncoding: o.encoding });
+  this._writableState.cancelFileWrites = true;
+  this.path = path;
+  this.flags = o.flags || "w";
+  this.bytesWritten = 0;
+  this.pos = o.start;
+  this._autoClose = o.autoClose !== false;
+  this._ownFd = o.fd == null;
+  try {
+    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
+  } catch (e) {
+    this.fd = null;
+    process.nextTick(() => this.emit("error", e));
+    return;
   }
+  this.on("finish", () => {
+    if (this._autoClose) this.destroy();
+  });
+  process.nextTick(() => {
+    if (this.fd == null || this._writableState.destroyed) return;
+    this.emit("open", this.fd);
+    if (!this._writableState.destroyed) this.emit("ready");
+  });
+}
+defineMethods(WriteStream, class extends StreamMod.Writable {
   _write(chunk, encoding, cb) {
     try {
       const buf = toBuffer(chunk, encoding);
@@ -1251,7 +1253,7 @@ class WriteStream extends StreamMod.Writable {
     if (cb) this.once("close", cb);
     this.end();
   }
-}
+});
 
 nodeFs.createReadStream = function (path, options) { return new ReadStream(path, options); };
 nodeFs.createWriteStream = function (path, options) { return new WriteStream(path, options); };
