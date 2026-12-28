@@ -24,7 +24,7 @@ const __servers = new Map(); // serverId -> { handler, onError, resolveFinished 
 // Response.error() has status 0 and cannot be written to an HTTP connection.
 function __isHttpResponse(response) {
   return response instanceof Response && Number.isInteger(response.status)
-    && response.status >= 100 && response.status <= 599;
+    && response.status >= 100 && response.status <= 999;
 }
 
 // Runs when request.signal is first read. The client can already be gone by then.
