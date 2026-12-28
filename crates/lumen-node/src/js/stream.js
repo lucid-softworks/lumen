@@ -121,7 +121,12 @@ defineMethods(Readable, class extends Stream {
       }
     });
     if (opts.end !== false) this.on("end", () => dest.end());
-    this.on("error", (err) => { if (dest.destroy) dest.destroy(err); });
+    this.on("error", (err) => {
+      // Once a compatibility response genuinely finished, stopping its
+      // upstream must not reset the already completed HTTP/2 response.
+      if (dest.destroy && !(http2CompatibilityDestinations.has(dest) && dest._writableState.finished))
+        dest.destroy(err);
+    });
     if (dest.emit) dest.emit("pipe", this);
     return dest;
   }
@@ -179,13 +184,19 @@ function flow(stream) {
   maybeEmitEnd(stream);
 }
 
+// endEmitted is set before queueing the event. The actual delivery boundary
+// matters to compatibility HTTP/2 pipeline teardown with a queued EOF.
+const deliveredReadableEnds = new WeakSet();
 function maybeEmitEnd(stream) {
   const state = stream._readableState;
   if (state.ended && !state.endEmitted && state.buffer.length === 0 && state.flowing !== false) {
     state.endEmitted = true;
     state.flowing = false;
     stream.readable = false;
-    queueMicrotask(() => stream.emit("end"));
+    queueMicrotask(() => {
+      deliveredReadableEnds.add(state);
+      stream.emit("end");
+    });
   }
 }
 
@@ -628,10 +639,13 @@ function runPipeline(args, cb, drainOutput) {
 
   const nodes = [];
   let done = false;
+  let cleanupDestination = () => {};
+  let completedCompatibilityDestination;
   const finish = (err) => {
     if (done) return;
     done = true;
-    if (err) for (const n of nodes) if (isNodeStream(n) && !isDestroyed(n)) n.destroy(err);
+    cleanupDestination();
+    if (err) for (const n of nodes) if (isNodeStream(n) && !isDestroyed(n) && n !== completedCompatibilityDestination) n.destroy(err);
     queueMicrotask(() => cb(err || null));
   };
 
@@ -663,7 +677,35 @@ function runPipeline(args, cb, drainOutput) {
   }
 
   for (const n of nodes) if (isNodeStream(n)) n.on("error", (e) => finish(e));
-  if (current) finished(current, (err) => finish(err));
+  if (current) {
+    const destination = http2CompatibilityDestinations.get(current);
+    if (destination) {
+      // The compatibility adapter emits finish even when a reset interrupts
+      // the response. Standalone finished(response) observes that event, but
+      // pipeline must also verify that every upstream readable completed.
+      const sources = nodes.slice(0, -1).filter(node => node._readableState);
+      const ended = new Set(sources.filter(node => deliveredReadableEnds.has(node._readableState)));
+      const listeners = sources.map(node => {
+        const listener = () => ended.add(node);
+        node.prependListener("end", listener);
+        return [node, listener];
+      });
+      let resetBeforeEnd = false;
+      const allEnded = () => sources.every(node => ended.has(node));
+      const onReset = () => { if (!allEnded()) resetBeforeEnd = true; };
+      destination.resetObservers.add(onReset);
+      cleanupDestination = () => {
+        destination.resetObservers.delete(onReset);
+        for (const [node, listener] of listeners) node.removeListener("end", listener);
+      };
+      finished(current, err => {
+        if (!err && current._writableState.finished) completedCompatibilityDestination = current;
+        finish(err || (resetBeforeEnd || !allEnded() ? prematureClose() : null));
+      });
+    } else {
+      finished(current, (err) => finish(err));
+    }
+  }
   return current || nodes[nodes.length - 1];
 }
 

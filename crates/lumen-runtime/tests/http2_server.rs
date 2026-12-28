@@ -563,3 +563,70 @@ fn destroy_preserves_shared_http2_admission_and_peer_reset() {
         ]
     );
 }
+
+#[test]
+fn compatibility_pipeline_reports_source_errors_and_premature_destination_close() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let mut runtime = Runtime::new();
+    let out = Captured::default();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(Captured::default()),
+    });
+    let port = start_server(
+        &mut runtime,
+        include_str!("fixtures/http2_pipeline_destroy.cjs"),
+    );
+    let client = std::thread::spawn(move || {
+        Command::new("node")
+            .args([
+                "-e",
+                include_str!("fixtures/http2_pipeline_destroy_client.cjs"),
+                &port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    });
+    runtime.run_to_completion();
+    let child = client.join().unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&child.stdout).trim(),
+        "http2 pipeline destruction: 18"
+    );
+    let output = String::from_utf8(out.0.borrow().clone()).unwrap();
+    let mut events: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("pipeline "))
+        .collect();
+    events.sort_unstable();
+    assert_eq!(
+        events,
+        [
+            "pipeline /already-ended",
+            "pipeline /manual-raw",
+            "pipeline /manual-response",
+            "pipeline /normal",
+            "pipeline /normal-iterable",
+            "pipeline /normal-transform",
+            "pipeline /open-iterable",
+            "pipeline /prequeued",
+            "pipeline /raw-error",
+            "pipeline /raw-listener",
+            "pipeline /response-end",
+            "pipeline /response-error",
+            "pipeline /response-plain",
+            "pipeline /source-end-handler",
+            "pipeline /source-end-later",
+            "pipeline /source-eof-reset",
+            "pipeline /source-error",
+            "pipeline /source-error-transform",
+        ]
+    );
+}

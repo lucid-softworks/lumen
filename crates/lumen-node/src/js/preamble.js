@@ -153,6 +153,8 @@ const __builtins = new Map();
 const transportAbortHandlers = new WeakMap();
 // HTTP/2 raw/compat writable queues share a private admission counter.
 const http2WriteAdmissions = new WeakMap();
+// Actual server-owned compatibility responses may emit finish on a reset.
+const http2CompatibilityDestinations = new WeakMap();
 
 // Internal dependencies still use the full registry. Filter public lookups only.
 const __allowedBuiltins = globalThis.__lumenAllowedBuiltins === undefined
