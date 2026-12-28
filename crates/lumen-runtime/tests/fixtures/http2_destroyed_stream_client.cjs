@@ -30,9 +30,16 @@ function request(path) {
         assert.strictEqual(headers[":status"], 200);
         assert.strictEqual(data, "hpack");
         assert.strictEqual(error, undefined);
-      } else if (path === "/finished") {
+      } else if (path === "/finished" || path === "/compat-finish") {
         assert.strictEqual(headers[":status"], 200);
         assert.strictEqual(data, "done");
+        assert.strictEqual(stream.rstCode, 0);
+        assert.strictEqual(error, undefined);
+      } else if (path === "/compat-ending") {
+        assert.strictEqual(headers[":status"], 200);
+        // Node dispatches synchronously, while Lumen can still have the
+        // pre-destruction write queued. No bytes added after destroy may pass.
+        assert.ok(data === "" || data === "done");
         assert.strictEqual(stream.rstCode, 0);
         assert.strictEqual(error, undefined);
       } else if (path === "/ending") {
@@ -54,7 +61,7 @@ function request(path) {
         assert.strictEqual(headers, undefined);
         assert.strictEqual(data, "");
         const code = path === "/abort" || path === "/abort-custom" ? 8
-          : ["/error", "/late-end-error", "/manual-abort"].includes(path) ? 2 : 0;
+          : ["/error", "/late-end-error", "/manual-abort", "/raw-ended-error", "/raw-not-ended-error"].includes(path) ? 2 : 0;
         assert.strictEqual(stream.rstCode, code);
         assert.strictEqual(error?.code, code === 2 ? "ERR_HTTP2_STREAM_ERROR" : undefined);
       }
@@ -148,10 +155,11 @@ let trailerSent = false;
 (async () => {
   for (const path of ["/plain", "/error", "/queued", "/raw-callback", "/compat-callback", "/pending-end",
     "/late-end", "/late-end-error", "/abort", "/abort-custom", "/manual-abort", "/closed-error", "/ending", "/finished",
+    "/compat-finish", "/compat-ending", "/raw-ended-error", "/raw-not-ended-error",
     "/trailer", "/after-trailer", "/live"]) await request(path);
   assert.strictEqual(trailerSent, true);
   await rawTrailerSequence();
   clearTimeout(timeout);
-  console.log("http2 destroyed streams: 17 + raw trailer sequence");
+  console.log("http2 destroyed streams: 21 + raw trailer sequence");
   client.close();
 })();

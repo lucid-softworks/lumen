@@ -102,6 +102,51 @@ const server = http2.createServer((req, res) => {
     } else stream.destroy(expectError ? ordinary : undefined);
     return;
   }
+  // Compatibility end delegates to the raw _final without raw writable state.
+  // Cleanup from its finish listener must not report a request abort.
+  if (["/compat-finish", "/compat-ending", "/raw-ended-error", "/raw-not-ended-error"].includes(req.url)) {
+    const path = req.url;
+    const expectedError = path.startsWith("/raw-") ? new Error("explicit lifecycle failure") : undefined;
+    const events = [];
+    let requestAborts = 0, responseFinishes = 0, responseCloses = 0, callbackCount = 0;
+    req.on("aborted", () => { requestAborts++; });
+    stream.on("aborted", () => events.push("aborted"));
+    stream.on("error", error => {
+      assert.strictEqual(error, expectedError);
+      events.push("error");
+    });
+    res.on("finish", () => {
+      responseFinishes++;
+      if (path === "/compat-finish") stream.destroy();
+    });
+    res.on("close", () => { responseCloses++; });
+    stream.on("close", () => {
+      events.push("close");
+      setTimeout(() => {
+        const expectedEvents = path === "/raw-not-ended-error" ? "aborted,error,close"
+          : path === "/raw-ended-error" ? "error,close" : "close";
+        assert.strictEqual(events.join(","), expectedEvents);
+        assert.strictEqual(requestAborts, path === "/raw-not-ended-error" ? 1 : 0);
+        assert.strictEqual(responseFinishes, 1);
+        assert.strictEqual(responseCloses, 1);
+        assert.strictEqual(callbackCount, path === "/raw-ended-error" ? 1 : 0);
+        console.log("destroyed", path);
+      }, 20);
+    });
+    if (path === "/compat-finish") res.end("done");
+    else if (path === "/compat-ending") {
+      res.end("done");
+      stream.destroy();
+    } else {
+      if (path === "/raw-ended-error") stream.end();
+      stream.destroy(expectedError);
+      assert.strictEqual(res.end(error => {
+        assert.ifError(error);
+        callbackCount++;
+      }), res);
+    }
+    return;
+  }
   // Once a write callback runs, destroying from within it must not settle that
   // same callback again. The already-sent bytes remain on the wire.
   if (req.url === "/raw-callback" || req.url === "/compat-callback") {

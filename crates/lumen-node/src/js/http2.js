@@ -429,6 +429,10 @@ function rejectedHttp2Write(stream, callback) {
   return false;
 }
 
+// The compatibility response owns a separate writable queue in Lumen.
+// Keep its lifecycle private and independent of the raw public flags.
+const compatibilityWritableStates = new WeakMap();
+
 class ServerHttp2Stream extends Duplex {
   constructor(session, id, headers) {
     super({});
@@ -596,7 +600,8 @@ class ServerHttp2Stream extends Duplex {
       this.session._writeFrame(3, 0, this.id, payload);
       this.session._streams.delete(this.id);
       this._queueClose();
-      if (!this._writableState.ended) this.emit("aborted");
+      if (!this._writableState.ended && !compatibilityWritableStates.get(this)?.ended)
+        this.emit("aborted");
     }
     if (!error) this._writableState.ended = true;
     return this;
@@ -913,7 +918,8 @@ class Http2ServerResponse extends Writable {
           ? queueMicrotask(() => callback()) : this.once("close", callback);
       } else {
         this._writableState.ended = true;
-        this._finishDestroyed(this.stream._writableState.errored && !this._destroyedFinished
+        const raw = this.stream._writableState;
+        this._finishDestroyed(raw.errored && !raw.ended && !this._destroyedFinished
           ? undefined : callback);
       }
       return this;
@@ -967,7 +973,10 @@ class Http2Server extends EventEmitter {
   }
   _emitRequest(stream, headers, rawHeaders) {
     if (!this.listenerCount("request")) return;
-    this.emit("request", new Http2ServerRequest(stream, headers, rawHeaders), new Http2ServerResponse(stream));
+    const request = new Http2ServerRequest(stream, headers, rawHeaders);
+    const response = new Http2ServerResponse(stream);
+    compatibilityWritableStates.set(stream, response._writableState);
+    this.emit("request", request, response);
   }
   address() { return this._server && this._server.address(); }
   close(callback) { if (!this._server) { if (callback) queueMicrotask(callback); return this; } this._server.close(callback); return this; }

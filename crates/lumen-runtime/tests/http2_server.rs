@@ -359,7 +359,7 @@ fn destroyed_server_stream_resets_only_its_own_http2_stream() {
     );
     assert_eq!(
         String::from_utf8_lossy(&child.stdout).trim(),
-        "http2 destroyed streams: 17 + raw trailer sequence"
+        "http2 destroyed streams: 21 + raw trailer sequence"
     );
     let output = String::from_utf8(out.0.borrow().clone()).unwrap();
     let mut events: Vec<_> = output
@@ -374,6 +374,8 @@ fn destroyed_server_stream_resets_only_its_own_http2_stream() {
             "destroyed /abort-custom",
             "destroyed /closed-error",
             "destroyed /compat-callback",
+            "destroyed /compat-ending",
+            "destroyed /compat-finish",
             "destroyed /ending",
             "destroyed /error",
             "destroyed /finished",
@@ -384,7 +386,65 @@ fn destroyed_server_stream_resets_only_its_own_http2_stream() {
             "destroyed /plain",
             "destroyed /queued",
             "destroyed /raw-callback",
+            "destroyed /raw-ended-error",
+            "destroyed /raw-not-ended-error",
             "destroyed /trailer"
         ]
     );
+}
+
+#[test]
+fn official_compat_response_controls_abort_lifecycle_despite_extra_wrappers() {
+    let mut runtime = Runtime::new();
+    // Lumen's public constructor permits an extra compatibility wrapper.
+    // Only the actual server-owned request response may govern abort state.
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const h = require("node:http2");
+        const events = [];
+        const extra = new WeakMap();
+        const server = h.createServer((request, response) => {
+            const stream = response.stream;
+            const path = request.url;
+            assert.ok(extra.has(stream));
+            request.on("aborted", () => events.push(path + ":request-aborted"));
+            stream.on("aborted", () => events.push(path + ":stream-aborted"));
+            stream.on("close", () => events.push(path + ":closed"));
+            if (path === "/completed") {
+                response.on("finish", () => stream.destroy());
+                response.end("done");
+            } else {
+                // A separate manually constructed wrapper ending cannot
+                // suppress abort while the official response is still open.
+                extra.get(stream).end();
+                stream.destroy();
+            }
+        });
+        server.on("stream", stream => {
+            extra.set(stream, new h.Http2ServerResponse(stream));
+        });
+        server.listen(0, "127.0.0.1");
+        const client = h.connect("http://127.0.0.1:" + server.address().port);
+        let count = 0;
+        for (const path of ["/completed", "/open"]) {
+            const req = client.request({":path": path});
+            let body = "";
+            req.on("data", chunk => { body += chunk; });
+            req.on("close", () => {
+                assert.strictEqual(body, path === "/completed" ? "done" : "");
+                if (++count === 2) { client.close(); server.close(); }
+            });
+            req.end();
+        }
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    match runtime.eval("events.sort().join(',')").unwrap() {
+        Completion::Value(events) => assert_eq!(
+            events,
+            "/completed:closed,/open:closed,/open:request-aborted,/open:stream-aborted"
+        ),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
 }
