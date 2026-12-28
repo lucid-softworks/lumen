@@ -163,7 +163,13 @@ pub fn extension() -> Extension {
                     "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
                 ],
             ),
-            ("__url", ops!["parse" (2) => op_url_parse]),
+            (
+                "__url",
+                ops![
+                    "parse" (2) => op_url_parse,
+                    "decodeFormComponent" (1) => op_decode_form_component,
+                ],
+            ),
             ("__http", ops!["request" (6) => op_http_request]),
             (
                 "__http_server",
@@ -380,6 +386,48 @@ fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         let _ = ctx.set_member(&obj, k, Value::from_string(v));
     }
     Ok(obj)
+}
+
+/// Form decoding preserves stray percent signs and replaces invalid UTF-8.
+/// Only a literal '+' is a space, so handle it before decoding escapes.
+fn op_decode_form_component(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let input = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let raw = input.as_bytes();
+    if !raw.iter().any(|b| matches!(b, b'%' | b'+' | 0xf4)) {
+        return Ok(Value::str(input));
+    }
+
+    // Cross the engine's surrogate-escape boundary only for plane-16 text.
+    let mut bytes = if raw.contains(&0xf4) {
+        String::from_utf16_lossy(&lumen_host::string_utf16_units(&input)).into_bytes()
+    } else {
+        raw.to_vec()
+    };
+    let (mut read, mut write) = (0, 0);
+    while read < bytes.len() {
+        let mut byte = bytes[read];
+        read += 1;
+        if byte == b'+' {
+            byte = b' ';
+        } else if byte == b'%' && read + 1 < bytes.len() {
+            let hi = (bytes[read] as char).to_digit(16);
+            let lo = (bytes[read + 1] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                byte = (hi * 16 + lo) as u8;
+                read += 2;
+            }
+        }
+        bytes[write] = byte;
+        write += 1;
+    }
+    bytes.truncate(write);
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    if text.as_bytes().contains(&0xf4) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        return Ok(Value::from_string(lumen_host::string_from_utf16(&units)));
+    }
+    Ok(Value::from_string(text))
 }
 
 // ---- crypto ----
