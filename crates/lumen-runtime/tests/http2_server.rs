@@ -273,3 +273,54 @@ fn compat_response_rejects_null_header_values_before_mutation() {
         "http2 null header guards: 2"
     );
 }
+
+#[test]
+fn compat_response_rejects_live_null_chunks_without_queueing_them() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let mut runtime = Runtime::new();
+    let out = Captured::default();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(Captured::default()),
+    });
+    let port = start_server(&mut runtime, include_str!("fixtures/http2_null_chunk.cjs"));
+    let client = std::thread::spawn(move || {
+        Command::new("node")
+            .args([
+                "-e",
+                include_str!("fixtures/http2_null_chunk_client.cjs"),
+                &port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    });
+    runtime.run_to_completion();
+    let child = client.join().unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&child.stdout).trim(),
+        "http2 null chunk guards: 5"
+    );
+    let output = String::from_utf8(out.0.borrow().clone()).unwrap();
+    let mut finished: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("finished "))
+        .collect();
+    finished.sort_unstable();
+    assert_eq!(
+        finished,
+        [
+            "finished /cork",
+            "finished /end-null",
+            "finished /fresh",
+            "finished /head",
+            "finished /write",
+        ]
+    );
+}

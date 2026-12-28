@@ -759,7 +759,16 @@ class Http2ServerResponse extends Writable {
       this.stream.respond({ ":status": this.statusCode, ...this._headers });
   }
   write(chunk, encoding, callback) {
-    if (!this._writableState.ended) this._sendHeaders();
+    if (!this._writableState.ended) {
+      this._sendHeaders();
+      // Like Node, commit the compatibility head before rejecting a null
+      // chunk. Do not enqueue it or invoke its callback.
+      if (chunk === null) {
+        const error = new TypeError("May not write null values to stream");
+        error.code = "ERR_STREAM_NULL_VALUES";
+        throw error;
+      }
+    }
     return super.write(chunk, encoding, callback);
   }
   end(chunk, encoding, callback) {
