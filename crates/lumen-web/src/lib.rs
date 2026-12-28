@@ -341,12 +341,24 @@ fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     } else {
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    let value = Value::from_string(text);
+    let value = scalar_text_value(text);
     if stream {
         Ok(ctx.make_array(vec![value, pending]))
     } else {
         Ok(value)
     }
+}
+
+/// Encode external Unicode scalar text as a JavaScript string. The engine's
+/// plane-16 surrogate-escape range must store real scalars as UTF-16 pairs.
+fn scalar_text_value(text: String) -> Value {
+    let text = if text.as_bytes().contains(&0xf4) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        lumen_host::string_from_utf16(&units)
+    } else {
+        text
+    };
+    Value::from_string(text)
 }
 
 // ---- url ----
@@ -367,9 +379,7 @@ fn op_url_usv_string(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Valu
     if !s.as_bytes().contains(&0xf4) {
         return Ok(Value::str(s));
     }
-    let scalar = url_scalar_string(&s);
-    let units: Vec<_> = scalar.encode_utf16().collect();
-    Ok(Value::from_string(lumen_host::string_from_utf16(&units)))
+    Ok(scalar_text_value(url_scalar_string(&s)))
 }
 
 /// `(input, base?)` -> component object. Throws TypeError, as the URL constructor must.
@@ -398,16 +408,8 @@ fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         ("href", href),
         ("origin", origin),
     ] {
-        // The file parser deliberately retains raw scalar components. The engine
-        // reserves part of plane 16 for surrogate escapes, so re-encode those
-        // scalars as their UTF-16 pairs before returning the component to JS.
-        let v = if v.as_bytes().contains(&0xf4) {
-            let units: Vec<_> = v.encode_utf16().collect();
-            lumen_host::string_from_utf16(&units)
-        } else {
-            v
-        };
-        let _ = ctx.set_member(&obj, k, Value::from_string(v));
+        // The file parser deliberately retains raw scalar components.
+        let _ = ctx.set_member(&obj, k, scalar_text_value(v));
     }
     Ok(obj)
 }

@@ -36,6 +36,41 @@ for (const ch of ["\u{10f7ff}", "\u{10f800}", "\u{10fc00}", "\u{10ffff}"]) {
     assert.equal(q.searchParams.get("a"), ch);
 }
 
+// Decoded external UTF-8 must enter the same engine string representation as literals.
+const decoderCases = [
+    ["\u{10f7ff}", [0xf4, 0x8f, 0x9f, 0xbf], "%F4%8F%9F%BF"],
+    ["\u{10f800}", [0xf4, 0x8f, 0xa0, 0x80], "%F4%8F%A0%80"],
+    ["\u{10fc00}", [0xf4, 0x8f, 0xb0, 0x80], "%F4%8F%B0%80"],
+    ["\u{10ffff}", [0xf4, 0x8f, 0xbf, 0xbf], "%F4%8F%BF%BF"],
+];
+for (const [character, raw, percent] of decoderCases) {
+    const bytes = Uint8Array.from(raw);
+    for (const fatal of [false, true]) {
+        const decoder = new TextDecoder("utf-8", { fatal });
+        const decoded = decoder.decode(bytes);
+        assert.equal(decoded, character);
+        assert.equal(decoded.length, 2);
+        assert.equal(new URL(root + decoded).href, root + percent);
+        assert.deepEqual([...new TextEncoder().encode(decoded)], raw);
+        for (let split = 0; split <= bytes.length; split++) {
+            const stream = { stream: true };
+            const first = decoder.decode(bytes.subarray(0, split), stream);
+            const last = decoder.decode(bytes.subarray(split), stream);
+            assert.equal(first + last + decoder.decode(), character);
+        }
+    }
+    const responseText = await new Response(bytes).text();
+    assert.equal(responseText, character);
+    assert.equal(new Request(root + responseText).url, root + percent);
+    assert.equal(await new Request(root, { method: "POST", body: bytes }).text(), character);
+    assert.equal(await new Blob([bytes]).text(), character);
+}
+const encodedWithBom = Uint8Array.of(0xef, 0xbb, 0xbf, 0xf4, 0x8f, 0xbf, 0xbf);
+assert.equal(new TextDecoder().decode(encodedWithBom), privateUse);
+assert.equal(new TextDecoder("utf-8", { ignoreBOM: true }).decode(encodedWithBom), "\ufeff" + privateUse);
+assert.throws(() => new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.of(0xf4, 0x90, 0x80, 0x80)), TypeError);
+assert.equal(new TextDecoder().decode(Uint8Array.of(0xf4, 0x90, 0x80, 0x80)), replacement.repeat(4));
+
 let u = new URL(root);
 const linked = u.searchParams;
 u.href = root + mixed;
