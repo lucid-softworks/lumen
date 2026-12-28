@@ -29,6 +29,44 @@ fn start_server(runtime: &mut Runtime, source: &str) -> u16 {
 }
 
 #[test]
+fn invalid_response_status_leaves_the_stream_open_for_a_retry() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { ServerHttp2Stream, Http2ServerResponse } = require("node:http2");
+        for (const compat of [false, true]) {
+          const sent = [];
+          const session = {
+            localSettings: { initialWindowSize: 65535 },
+            _sendHeaders(id, fields) { sent.push(fields); },
+          };
+          const stream = new ServerHttp2Stream(session, 1, {});
+          const res = new Http2ServerResponse(stream);
+          const send = code => compat ? res.writeHead(code) : stream.respond({ ":status": code });
+          for (const code of [-1, 100, 199, 600, "601"]) {
+            assert.throws(() => send(code), {
+              name: "RangeError",
+              code: "ERR_HTTP2_STATUS_INVALID",
+              message: "Invalid status code: " + code,
+            });
+            assert.strictEqual(res.headersSent, false);
+            assert.strictEqual(stream.sentHeaders, undefined);
+            assert.strictEqual(sent.length, 0);
+          }
+          const valid = compat ? 599 : 200;
+          send(String(valid));
+          assert.strictEqual(res.headersSent, true);
+          assert.strictEqual(stream.sentHeaders[":status"], valid);
+          assert.deepStrictEqual(sent, [[[":status", String(valid)]]]);
+        }
+    "#;
+    match runtime.eval(source).expect("source parses") {
+        Completion::Value(_) => {}
+        Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
+    }
+}
+
+#[test]
 fn server_handles_multiplexed_node_requests() {
     if Command::new("node").arg("--version").output().is_err() {
         return;

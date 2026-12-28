@@ -466,7 +466,14 @@ class ServerHttp2Stream extends Duplex {
     if (this.destroyed) throw invalidHttp2Stream();
     if (this.headersSent) throw new Error("Response headers already sent");
     const normalized = { ...headers };
-    if (normalized[":status"] === undefined) normalized[":status"] = 200;
+    // Node coerces the final status to an integer and defaults zero to 200.
+    const status = (normalized[":status"] | 0) || 200;
+    if (status < 200 || status > 599) {
+      const error = new RangeError(`Invalid status code: ${status}`);
+      error.code = "ERR_HTTP2_STATUS_INVALID";
+      throw error;
+    }
+    normalized[":status"] = status;
     const prepared = codec.prepareHeaders(normalized);
     this.sentHeaders = normalized;
     this.headersSent = true;
