@@ -151,11 +151,23 @@ impl Props {
     }
 
     pub(crate) fn has_drop_children(&self) -> bool {
+        if self.elems.0.is_some() {
+            return true;
+        }
+        // Small eager records often contain only primitives. Dropping those
+        // fields directly cannot recurse into another JS object. Check the
+        // actual accessor storage, including partially converted descriptors.
+        // Never materialize deferred entries just to discard them.
+        if self.entries.len() <= 2 && self.eager_storage() {
+            return self.entries.iter().any(|(_, p)| {
+                p.packed.tag() == super::PACK_OBJ || p.meta & !super::PROP_FLAG_MASK != 0
+            });
+        }
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         let has_entries = self.entries.has_drop_children();
         #[cfg(not(any(target_arch = "x86_64", lumen_arm64)))]
         let has_entries = !self.entries.is_empty();
-        has_entries || self.elems.0.is_some()
+        has_entries
     }
 
     pub(crate) fn new() -> Props {
@@ -293,4 +305,44 @@ impl Props {
             0
         }
     }
+}
+
+#[test]
+fn small_records_defer_only_potentially_recursive_drops() {
+    use crate::value::Object;
+
+    let mut props = Props::new();
+    props.insert_data("id", Value::Num(1.0));
+    props.insert_data("label", Value::from_string("leaf".into()));
+    assert!(!props.has_drop_children());
+
+    let child = Object::new(None);
+    let weak = Rc::downgrade(&child);
+    props.insert_data("label", Value::Obj(child.clone()));
+    assert!(props.has_drop_children());
+    props.insert(
+        "label",
+        Property::accessor_prop(Some(Value::Obj(child)), None, true, true),
+    );
+    assert!(props.has_drop_children());
+    drop(props);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn deep_records_still_drop_iteratively() {
+    use crate::value::Object;
+
+    let mut root = Object::new(None);
+    let leaf = Rc::downgrade(&root);
+    for _ in 0..20_000 {
+        let parent = Object::new(None);
+        parent
+            .borrow_mut()
+            .props
+            .insert_data("child", Value::Obj(root));
+        root = parent;
+    }
+    drop(root);
+    assert!(leaf.upgrade().is_none());
 }

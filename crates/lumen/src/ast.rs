@@ -545,6 +545,12 @@ impl Function {
         !(self.is_strict || self.is_arrow || self.is_method || self.is_generator || self.is_async)
     }
 
+    /// An arrow can share ordinary call machinery only when nothing in it
+    /// observes the surrounding function's lexical call state.
+    pub(crate) fn observes_lexical_call_state(&self) -> bool {
+        self.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME) != 0
+    }
+
     /// What this function's own activation must provide: whether the body (or a nested arrow, or a
     /// possible direct `eval`) can observe `arguments`, `new.target`, or `this`. Ordinary nested
     /// functions are opaque (they get their own); arrows are transparent. Conservative on the

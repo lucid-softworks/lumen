@@ -321,6 +321,47 @@ mod tests {
         );
     }
 
+    #[cfg(lumen_x64)]
+    #[test]
+    fn mixed_call_site_inlines_arrow_and_rechecks_its_identity() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        let control = crate::execution::ExecutionControl::default();
+        let _budget = control.enter(std::time::Duration::from_secs(20));
+        engine.interp.set_execution_control(control);
+        let source = r#"
+            function increment(x) { return x + 1; }
+            let factor = 2;
+            const ops = [increment, x => x * factor];
+            function invoke(i, x) { return ops[i](x); }
+            function lexical(bias) { return x => x + this.y + arguments[0]; }
+            function drive() {
+                for (let i = 0; i < 1000; ++i) {
+                    if (invoke(i % 2, i) !== (i % 2 ? i * 2 : i + 1)) throw 'warm';
+                }
+                factor = 3;
+                if (invoke(1, 4) !== 12) throw 'stale binding';
+                ops[1] = lexical.call({y: 7}, 9);
+                if (invoke(1, 4) !== 20) throw 'lexical receiver or arguments';
+                if (invoke(0, 4) !== 5) throw 'ordinary target';
+            }
+            drive(); 'passed'
+        "#;
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "passed"),
+            Completion::Throw { name, message } => panic!("{name}: {message}"),
+        }
+        let global = engine.interp.global.borrow();
+        let invoke = global.props.get("invoke").unwrap().value();
+        let object = invoke.as_obj().unwrap().borrow();
+        let Callable::User(user) = &object.call else {
+            panic!("expected user function")
+        };
+        let chunk = user.func.code2.get().and_then(Option::as_ref).unwrap();
+        assert_eq!(chunk.inline_targets.len(), 2);
+    }
+
     #[cfg(lumen_jit)]
     #[test]
     fn nested_calls_keep_large_bodies_in_the_direct_caller() {

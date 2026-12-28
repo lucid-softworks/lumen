@@ -398,8 +398,13 @@ fn eligible<'a>(
     max_ops: usize,
     same_global: bool,
 ) -> Result<&'a Rc<Chunk>, &'static str> {
-    if f.is_arrow || f.is_async || f.is_generator || f.is_strict != caller.is_strict {
-        return Err("arrow/strictness");
+    if f.is_async || f.is_generator || f.is_strict != caller.is_strict {
+        return Err("async/generator/strictness");
+    }
+    // A splice binds a dynamic receiver. Admit cached arrows only when
+    // lexical call state is unobservable, even via eval or a nested arrow.
+    if f.is_arrow && f.observes_lexical_call_state() {
+        return Err("lexical call state");
     }
     if f.params.iter().any(|p| {
         p.rest || p.default.is_some() || !matches!(p.pattern, crate::ast::Pattern::Ident(_))

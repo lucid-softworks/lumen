@@ -3844,7 +3844,7 @@ impl Interp {
                 // The walk has released all object borrows. Invoke the live
                 // getter with the original receiver, without a second lookup.
                 if let Some(getter) = getter {
-                    return self.call(getter, base.clone(), &[]);
+                    return self.call_accessor(getter, base.clone(), &[]);
                 }
             }
             // Primitive receivers: named non-index reads (`"x".replace`, `(1).toFixed`) resolve
@@ -4251,8 +4251,8 @@ impl Interp {
     }
 
     /// `obj.name = v` write with a per-site inline cache (bytecode `SetProp`/`SetPropDrop`). The
-    /// fast path overwrites an existing own writable data property (OrdinarySet's winning case,
-    /// correct regardless of the prototype chain); everything else defers to full `[[Set]]`.
+    /// fast path updates data properties or invokes a resolved setter with the original
+    /// receiver. Other writes defer to full `[[Set]]`.
     pub(crate) fn set_prop_ic(
         &mut self,
         base: &Value,
@@ -4261,16 +4261,18 @@ impl Interp {
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Result<(), Abrupt> {
         if let Value::Obj(o) = base {
-            if self.try_ic_set(o, name, &mut v, cache) {
+            let mut setter = None;
+            if self.try_ic_set(o, name, &mut v, cache, &mut setter) {
+                return Ok(());
+            }
+            if let Some(setter) = setter {
+                self.call_accessor(setter, base.clone(), &[v])?;
                 return Ok(());
             }
         }
         self.set_member(base, name, v)
     }
 
-    /// The `SetProp` inline-cache fast path; `false` means "take the slow path". Writes cache
-    /// own slots only (`depth` 0): an own writable data property wins OrdinarySet regardless of
-    /// the prototype chain.
     /// The fused `obj.k += v` fast path (`bytecode::Op::AppendProp`): when the property still
     /// holds the exact string the compound read produced (`lval` — nothing replaced it while the
     /// RHS evaluated), both sides are strings, and the slot is an own writable data property on a
@@ -4341,12 +4343,15 @@ impl Interp {
         (state.recv_shape == shape && Rc::ptr_eq(key, name)).then_some(*state)
     }
 
+    /// On success the data store has consumed `v`. On a miss the caller invokes any
+    /// resolved setter or takes the generic path, with `v` unchanged in both cases.
     fn try_ic_set(
         &mut self,
         o: &Gc,
         name: &Rc<str>,
         v: &mut Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
+        setter: &mut Option<Value>,
     ) -> bool {
         let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::None) {
@@ -4410,8 +4415,15 @@ impl Interp {
         match b.props.slot_of(name) {
             Some(slot) => {
                 let p = &b.props.entry_at(slot).unwrap().1;
-                if p.accessor() || !p.writable() {
-                    return false; // setter, or non-writable (strict-throw) — slow path
+                if p.accessor() {
+                    // Return the live setter without publishing a data IC. Invoke it only
+                    // after dropping the receiver borrow. Getter-only stores still need
+                    // the ordinary strictness check.
+                    *setter = p.setter().cloned();
+                    return false;
+                }
+                if !p.writable() {
+                    return false;
                 }
                 let shape = b.props.shape();
                 b.props
@@ -4435,7 +4447,7 @@ impl Interp {
                 self.stub_insert(name, st);
                 true
             }
-            None => self.try_ic_create(o, b, name, v, cache),
+            None => self.try_ic_create(b, name, v, cache, setter),
         }
     }
 
@@ -4446,11 +4458,11 @@ impl Interp {
     /// receiver's live borrow (the receiver is already known ordinary, `Exotic::None`).
     fn try_ic_create(
         &mut self,
-        _o: &Gc,
         mut b: std::cell::RefMut<'_, crate::value::Object>,
         name: &Rc<str>,
         v: &mut Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
+        setter: &mut Option<Value>,
     ) -> bool {
         use crate::bytecode::{IcState, IC_CREATE};
         // Index-like names belong to the dense-element machinery — generic path.
@@ -4492,7 +4504,11 @@ impl Interp {
                 }
                 if let Some(slot) = hb.props.slot_of(name) {
                     let inherited = &hb.props.entry_at(slot).unwrap().1;
-                    if inherited.accessor() || !inherited.writable() {
+                    if inherited.accessor() {
+                        *setter = inherited.setter().cloned();
+                        return false;
+                    }
+                    if !inherited.writable() {
                         return false;
                     }
                     hb.props.mark_proto();
@@ -4817,7 +4833,7 @@ impl Interp {
                         return Ok(value);
                     }
                     return match p.get {
-                        Some(getter) => self.call(getter, receiver.clone(), &[]),
+                        Some(getter) => self.call_accessor(getter, receiver.clone(), &[]),
                         None => Ok(Value::Undefined),
                     };
                 }
@@ -5197,7 +5213,7 @@ impl Interp {
                 if p.accessor() {
                     return match p.setter().cloned() {
                         Some(setter) => {
-                            self.call(setter, receiver.clone(), &[value])?;
+                            self.call_accessor(setter, receiver.clone(), &[value])?;
                             Ok(true)
                         }
                         None => {
@@ -6445,6 +6461,18 @@ impl Interp {
     pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
         self.enter_call()?;
         let result = self.call_inner(callee, this, args);
+        self.finish_call(result)
+    }
+
+    /// Keep the normal call boundary, including cancellation, collection and tail calls.
+    /// Inspect live descriptors' callees only after polling, without holding a receiver borrow.
+    fn call_accessor(&mut self, callee: Value, this: Value, args: &[Value]) -> Completion {
+        self.enter_call()?;
+        let result = if let Some(value) = self.try_field_accessor(&callee, &this, args) {
+            Ok(value)
+        } else {
+            self.call_inner(callee, this, args)
+        };
         self.finish_call(result)
     }
 
@@ -8447,7 +8475,7 @@ impl Interp {
             && !f.params[0].rest
             && f.params[0].default.is_none()
             && matches!(f.params[0].pattern, Pattern::Ident(_))
-            && f.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME) == 0
+            && !f.observes_lexical_call_state()
             && f.is_strict == self.strict
             && f.is_strict == self.tco_ok
     }
@@ -8501,8 +8529,7 @@ impl Interp {
         if func.is_arrow
             && (!cfg!(target_arch = "x86_64")
                 || func.is_async
-                || func.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME)
-                    != 0)
+                || func.observes_lexical_call_state())
         {
             return None;
         }
@@ -10970,15 +10997,23 @@ mod gc_tests {
             .insert("FIRST", Property::plain(Value::Num(2.0)));
         let name: Rc<str> = Rc::from("first");
         let first = empty_property_cache();
-        assert!(engine
-            .interp
-            .try_ic_set(&object, &name, &mut Value::Num(3.0), &first[0]));
+        assert!(engine.interp.try_ic_set(
+            &object,
+            &name,
+            &mut Value::Num(3.0),
+            &first[0],
+            &mut None
+        ));
         assert_eq!(Rc::strong_count(&name), 2);
         let name: Rc<str> = Rc::from("FIRST");
         let second = empty_property_cache();
-        assert!(engine
-            .interp
-            .try_ic_set(&object, &name, &mut Value::Num(4.0), &second[0]));
+        assert!(engine.interp.try_ic_set(
+            &object,
+            &name,
+            &mut Value::Num(4.0),
+            &second[0],
+            &mut None
+        ));
         let object = object.borrow();
         assert!(
             matches!(object.props.get("first").unwrap().value(), Value::Num(3.0)),
