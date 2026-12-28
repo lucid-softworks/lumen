@@ -229,6 +229,8 @@ defineMethods(Writable, class extends Stream {
     const length = state.objectMode ? 1 : (chunk && chunk.length !== undefined ? chunk.length : Buffer.byteLength(String(chunk), encoding || "utf8"));
     state.length += length;
     const entry = { kind: "write", chunk, encoding, cb, length };
+    const admission = http2WriteAdmissions.get(state);
+    if (admission) entry.admission = admission.next++;
     if (state.corked) state.corkBuffer.push(entry); else queueWrite(this, entry);
     if (state.length >= state.highWaterMark) state.needDrain = true;
     return !state.needDrain;
@@ -463,6 +465,7 @@ function completeWrite(stream, entry, error) {
   state.length -= entry.length;
   const cb = entry.cb;
   entry.cb = null;
+  if (entry.admission !== undefined) entry.completed = true;
   if (state.cancelFileWrites) {
     if (error && !state.destroyed) stream.destroy(error);
     if (cb) cb(error);

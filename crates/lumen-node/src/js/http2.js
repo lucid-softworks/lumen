@@ -375,47 +375,83 @@ function connect(authority, options, listener) {
 // Send only the active admitted write before resetting. Pending or still
 // corked writes must never reach the peer. _sendData writes synchronously;
 // its completion is deferred and dispatchWrite prevents a second submission.
-function dispatchHttp2Active(state) {
-  const entry = state?.active;
-  if (entry && entry.kind !== "finish" && !entry.dispatched) state.dispatch();
+function dispatchHttp2Active(...states) {
+  // The two public writable surfaces address the same HTTP/2 stream. The
+  // first unresolved write owns the admitted prefix, even if still corked.
+  let first, owner, pendingEntry;
+  for (const state of states) {
+    if (!state) continue;
+    const firstWrite = entry => entry?.kind === "batch"
+      ? entry.batch.find(item => !item.completed) : entry?.kind === "write" && !entry.completed ? entry : undefined;
+    // The finishing write remains active during its own user callback.
+    // It no longer owns the admitted prefix, but pending entries still do.
+    const active = firstWrite(state.active);
+    const pending = active ? undefined : state.pending[state.pendingIndex];
+    const entry = active || firstWrite(pending);
+    const corked = state.corkBuffer[0];
+    const candidate = !entry || (corked && corked.admission < entry.admission) ? corked : entry;
+    if (candidate && (!first || candidate.admission < first.admission)) {
+      first = candidate;
+      owner = state;
+      pendingEntry = candidate === entry ? pending : undefined;
+    }
+  }
+  if (!first) return;
+  if (pendingEntry) {
+    // Destruction is about to clear the queues. Promote exactly the admitted
+    // next entry while the previous completion callback is still on-stack.
+    owner.pending[owner.pendingIndex++] = undefined;
+    if (owner.pendingIndex === owner.pending.length)
+      owner.pending.length = owner.pendingIndex = 0;
+    owner.active = pendingEntry;
+  }
+  if ((owner.active === first || owner.active?.batch?.includes(first)) && !owner.active.dispatched)
+    owner.dispatch();
 }
 
-// HTTP/2 destruction cancels only its own writable queue. A dispatched DATA
-// callback succeeds on a normal reset; pending/corked callbacks are rejected.
-function cancelHttp2Writes(owner, error) {
-  const state = owner._writableState;
-  if (state.cancelHttp2Writes) return;
-  const entries = (state.active ? [state.active] : [])
-    .concat(state.pending.slice(state.pendingIndex), state.corkBuffer);
-  state.active = null;
-  state.pending = [];
-  state.pendingIndex = 0;
-  state.corkBuffer = [];
-  state.corked = 0;
-  state.length = 0;
-  state.needDrain = false;
-  state.destroyed = true;
-  state.cancelHttp2Writes = true;
-  owner.writable = false;
-  state.errored = error || null;
+// HTTP/2 destruction cancels only its own writable queues. A dispatched DATA
+// callback succeeds on a normal reset; Node reports the destruction error
+// instead when an error reset occurs before that callback settles.
+function cancelHttp2Writes(owners, error) {
+  const writes = [], endCallbacks = [];
   const canceled = error || Object.assign(new Error("Cannot write to a destroyed stream"), {code: "ERR_STREAM_DESTROYED"});
-  const liveTransport = owner instanceof ServerHttp2Stream ? !owner.session.destroyed : !owner.stream.session.destroyed;
-  const reject = (entry, dispatched) => {
-    if (entry.kind === "finish") return; // end callbacks are tracked separately.
-    const callback = entry.cb;
-    entry.cb = null;
-    entry.length = 0;
-    if (callback) queueMicrotask(() => callback(dispatched && liveTransport && !error ? undefined : canceled));
-  };
-  for (const entry of entries) {
-    if (entry.kind === "batch") {
-      for (const item of entry.batch) reject(item, entry.dispatched);
-    } else reject(entry, entry.dispatched);
+  for (const owner of owners) {
+    if (!owner) continue;
+    const state = owner._writableState;
+    if (state.cancelHttp2Writes) continue;
+    const entries = (state.active ? [state.active] : [])
+      .concat(state.pending.slice(state.pendingIndex), state.corkBuffer);
+    state.active = null;
+    state.pending = [];
+    state.pendingIndex = 0;
+    state.corkBuffer = [];
+    state.corked = 0;
+    state.length = 0;
+    state.needDrain = false;
+    state.destroyed = true;
+    state.cancelHttp2Writes = true;
+    owner.writable = false;
+    state.errored = error || null;
+    const liveTransport = owner instanceof ServerHttp2Stream ? !owner.session.destroyed : !owner.stream.session.destroyed;
+    const reject = (entry, dispatched) => {
+      if (entry.kind === "finish") return; // end callbacks are tracked separately.
+      const callback = entry.cb;
+      entry.cb = null;
+      entry.length = 0;
+      if (callback) writes.push({callback, admission: entry.admission,
+        error: dispatched && liveTransport && !error ? undefined : canceled});
+    };
+    for (const entry of entries) {
+      if (entry.kind === "batch") {
+        for (const item of entry.batch) reject(item, entry.dispatched);
+      } else reject(entry, entry.dispatched);
+    }
+    const callbacks = state.endCallbacks.splice(0);
+    if (owner instanceof ServerHttp2Stream) endCallbacks.push(...callbacks);
   }
-  const endCallbacks = state.endCallbacks.splice(0);
-  if (owner instanceof ServerHttp2Stream) {
-    for (const callback of endCallbacks) queueMicrotask(() => callback(canceled));
-  }
+  writes.sort((a, b) => (a.admission ?? 0) - (b.admission ?? 0));
+  for (const write of writes) queueMicrotask(() => write.callback(write.error));
+  for (const callback of endCallbacks) queueMicrotask(() => callback(canceled));
 }
 
 class Http2AbortError extends Error {
@@ -443,7 +479,7 @@ function rejectedHttp2Write(stream, callback) {
 
 // The compatibility response owns a separate writable queue in Lumen.
 // Keep its lifecycle private and independent of the raw public flags.
-const compatibilityWritableStates = new WeakMap();
+const compatibilityResponses = new WeakMap();
 
 class ServerHttp2Stream extends Duplex {
   constructor(session, id, headers) {
@@ -458,6 +494,7 @@ class ServerHttp2Stream extends Duplex {
     this.destroyed = false;
     this.rstCode = 0;
     transportAbortHandlers.set(this, reason => this.destroy(new Http2AbortError(reason)));
+    http2WriteAdmissions.set(this._writableState, {next: 0});
   }
 
   get state() { return { localWindowSize: this._localWindowSize }; }
@@ -603,18 +640,17 @@ class ServerHttp2Stream extends Duplex {
 
   destroy(error) {
     if (this.destroyed) return this;
+    const response = compatibilityResponses.get(this);
     if (!this.closed && !this.session.destroyed) {
-      dispatchHttp2Active(compatibilityWritableStates.get(this));
+      dispatchHttp2Active(this._writableState, response?._writableState);
       if (this.destroyed) return this; // User code may reenter during dispatch.
-      if (!this.closed && !this.session.destroyed) dispatchHttp2Active(this._writableState);
-      if (this.destroyed) return this;
     }
     this.destroyed = true;
     this._readableState.destroyed = true;
     this._readableState.buffer = [];
     this._readableState.length = 0;
     this.readable = false;
-    cancelHttp2Writes(this, error);
+    cancelHttp2Writes([this, response], error);
     const wasClosed = this.closed;
     if (!wasClosed) {
       this.closed = true;
@@ -625,7 +661,7 @@ class ServerHttp2Stream extends Duplex {
       this.session._writeFrame(3, 0, this.id, payload);
       this.session._streams.delete(this.id);
       this._queueClose();
-      if (!this._writableState.ended && !compatibilityWritableStates.get(this)?.ended)
+      if (!this._writableState.ended && !response?._writableState.ended)
         this.emit("aborted");
     }
     if (!error) this._writableState.ended = true;
@@ -744,8 +780,10 @@ class ServerHttp2Session extends EventEmitter {
       if (frame.flags & 1) serverStream._remoteEnd();
     } else if (frame.type === 3) {
       serverStream.rstCode = frame.payload.readUInt32BE(0);
-      serverStream.emit("aborted");
+      // Commit the peer's reset before user listeners can reenter destroy.
       serverStream._close();
+      try { serverStream.emit("aborted"); }
+      finally { serverStream.destroy(); }
     }
   }
 
@@ -806,6 +844,7 @@ class Http2ServerResponse extends Writable {
     this.statusCode = 200;
     this._headers = Object.create(null);
     this._destroyedFinished = false;
+    transportAbortHandlers.set(this, reason => this.destroy(new Http2AbortError(reason)));
     stream.on("aborted", () => {
       if (stream.destroyed) this._cancelDestroyedWrites();
     });
@@ -959,7 +998,7 @@ class Http2ServerResponse extends Writable {
   }
   _cancelDestroyedWrites() {
     if (!this._writableState.cancelHttp2Writes)
-      cancelHttp2Writes(this, this.stream._writableState.errored);
+      cancelHttp2Writes([this], this.stream._writableState.errored);
   }
   _finishDestroyed(callback) {
     if (this._destroyedFinished) {
@@ -1006,7 +1045,8 @@ class Http2Server extends EventEmitter {
     if (!this.listenerCount("request")) return;
     const request = new Http2ServerRequest(stream, headers, rawHeaders);
     const response = new Http2ServerResponse(stream);
-    compatibilityWritableStates.set(stream, response._writableState);
+    compatibilityResponses.set(stream, response);
+    http2WriteAdmissions.set(response._writableState, http2WriteAdmissions.get(stream._writableState));
     this.emit("request", request, response);
   }
   address() { return this._server && this._server.address(); }
