@@ -15,13 +15,24 @@ function systemError(syscall, info) {
   err.info = { errno: info.errno, code, message: desc, syscall };
   return err;
 }
-function validatePid(pid, name) {
-  if (typeof pid !== "number" || !Number.isInteger(pid)) {
-    const e = new TypeError(`The "${name}" argument must be of type number. Received ${typeof pid}`);
+function validateInteger(value, name, min, max) {
+  if (typeof value !== "number") {
+    const e = new TypeError(`The "${name}" argument must be of type number. Received ${typeof value}`);
     e.code = "ERR_INVALID_ARG_TYPE";
     throw e;
   }
-  return pid;
+  const integer = Number.isInteger(value);
+  if (!integer || value < min || value > max) {
+    const expected = integer ? `>= ${min} && <= ${max}` : "an integer";
+    const e = new RangeError(`The value of "${name}" is out of range. It must be ${expected}. Received ${value}`);
+    e.code = "ERR_OUT_OF_RANGE";
+    throw e;
+  }
+  return value;
+}
+
+function validatePid(pid) {
+  return validateInteger(pid, "pid", -2147483648, 2147483647);
 }
 
 const os = {
@@ -57,25 +68,16 @@ const os = {
   // returns the value/undefined on success, or { errno, code } on failure, which we wrap in Node's
   // ERR_SYSTEM_ERROR exactly as libuv does.
   getPriority: (pid = 0) => {
-    const r = __os.getPriority(validatePid(pid, "pid"));
+    const r = __os.getPriority(validatePid(pid));
     if (r && typeof r === "object") throw systemError("uv_os_getpriority", r);
     return r;
   },
   setPriority: (...args) => {
     // Node: setPriority(priority) or setPriority(pid, priority).
     let pid = 0, priority;
-    if (args.length >= 2) { pid = validatePid(args[0], "pid"); priority = args[1]; }
+    if (args.length >= 2) { pid = validatePid(args[0]); priority = args[1]; }
     else priority = args[0];
-    if (typeof priority !== "number" || !Number.isInteger(priority)) {
-      const e = new TypeError(`The "priority" argument must be of type number. Received ${typeof priority}`);
-      e.code = "ERR_INVALID_ARG_TYPE";
-      throw e;
-    }
-    if (priority < -20 || priority > 19) {
-      const e = new RangeError(`The value of "priority" is out of range. It must be >= -20 && <= 19. Received ${priority}`);
-      e.code = "ERR_OUT_OF_RANGE";
-      throw e;
-    }
+    validateInteger(priority, "priority", -20, 19);
     const r = __os.setPriority(pid, priority);
     if (r && typeof r === "object") throw systemError("uv_os_setpriority", r);
   },
