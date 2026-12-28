@@ -358,8 +358,11 @@
     for (const k of Object.keys(obj)) {
       const ek = encode(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(item))}`);
-      else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
+      if (Array.isArray(v)) {
+        // A custom encoder can change the array while we read it.
+        const length = v.length;
+        for (let i = 0; i < length; i++) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v[i]))}`);
+      } else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
