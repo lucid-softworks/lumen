@@ -200,6 +200,8 @@ function ServerResponse(req) {
   this.finished = false;
   this.sendDate = true;
   this._headers = new Map(); // lower-name -> { name, value }
+  this._hasHeaderCache = false;
+  this._directHeaders = null;
   this._chunks = [];
   this.socket = req ? req.socket : {};
   this.connection = this.socket;
@@ -214,6 +216,7 @@ defineMethods(ServerResponse, class extends Writable {
     validateHeaderName(name);
     validateHeaderValue(name, value);
     this._headers.set(String(name).toLowerCase(), { name: String(name), value });
+    this._hasHeaderCache = true;
     return this;
   }
   getHeader(name) {
@@ -239,12 +242,41 @@ defineMethods(ServerResponse, class extends Writable {
     if (!this.headersSent) this.writeHead(this.statusCode);
   }
   writeHead(statusCode, statusMessage, headers) {
-    this.statusCode = statusCode;
+    checkHeadersMutable(this);
+    // Node checks the coerced integer but reports the original value on failure.
+    const code = statusCode | 0;
+    if (code < 100 || code > 999) {
+      const err = new RangeError(__builtins.get("util").format("Invalid status code: %s", statusCode));
+      err.code = "ERR_HTTP_INVALID_STATUS_CODE";
+      throw err;
+    }
+    this.statusCode = code;
     if (typeof statusMessage === "string") this.statusMessage = statusMessage;
     else {
-      if (!this.statusMessage) this.statusMessage = STATUS_CODES[statusCode] || "unknown";
+      if (!this.statusMessage) this.statusMessage = STATUS_CODES[code] || "unknown";
       headers = statusMessage;
     }
+    // Node only exposes writeHead fields through getHeader after the
+    // progressive API has created a cache (even if it is now empty).
+    // The direct path still validates and emits the fields, but never
+    // inserts them into that cache. Keep partial failures local as well.
+    const direct = !this._hasHeaderCache && headers ? [] : null;
+    const writeField = (name, value, append) => {
+      if (!direct) {
+        if (append) this.appendHeader(name, value);
+        else this.setHeader(name, value);
+        return;
+      }
+      validateHeaderName(name);
+      // Serialize each direct value once, then validate exactly those bytes.
+      // Unlike the progressive cache, this path must not retain caller-owned
+      // objects or invoke a stateful conversion again when emitting headers.
+      for (const item of Array.isArray(value) ? value : [value]) {
+        const text = item === undefined ? item : `${item}`;
+        validateHeaderValue(name, text);
+        direct.push([name, text]);
+      }
+    };
     if (headers) {
       if (Array.isArray(headers)) {
         if (Array.isArray(headers[0])) {
@@ -252,25 +284,24 @@ defineMethods(ServerResponse, class extends Writable {
           for (const [name, value] of headers) {
             validateHeaderName(name);
             const key = name.toLowerCase();
-            if (seen.has(key)) this.appendHeader(name, value);
-            else this.setHeader(name, value);
+            writeField(name, value, seen.has(key));
             seen.add(key);
           }
         } else {
           const seen = new Set();
           for (let i = 0; i < headers.length; i += 2) {
             const key = String(headers[i]).toLowerCase();
-            if (seen.has(key)) this.appendHeader(headers[i], headers[i + 1]);
-            else this.setHeader(headers[i], headers[i + 1]);
+            writeField(headers[i], headers[i + 1], seen.has(key));
             seen.add(key);
           }
         }
       } else {
-        for (const k of Object.keys(headers)) this.setHeader(k, headers[k]);
+        for (const k of Object.keys(headers)) writeField(k, headers[k], false);
       }
     }
     // 'header' listeners (on-headers) fire here, before we mark them sent.
     this.emit("__writeHead");
+    this._directHeaders = direct;
     this.headersSent = true;
     return this;
   }
@@ -293,15 +324,23 @@ defineMethods(ServerResponse, class extends Writable {
   addTrailers(headers) { addTrailers(this, headers); }
   setTimeout(ms, callback) { return setSocketTimeout(this, ms, callback); }
 
-  _write(chunk, encoding, cb) {
+  // Validate the status while the request handler can still catch the error.
+  // Writable queues _write and _final, which would throw after the handler returns.
+  write(chunk, encoding, cb) {
     this._implicitHeader();
+    return super.write(chunk, encoding, cb);
+  }
+  end(chunk, encoding, cb) {
+    this._implicitHeader();
+    return super.end(chunk, encoding, cb);
+  }
+  _write(chunk, encoding, cb) {
     if (chunk != null && chunk.length !== 0) {
       this._chunks.push(chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), encoding || "utf8"));
     }
     cb();
   }
   _final(cb) {
-    this._implicitHeader();
     this.finished = true;
     // Snapshot caller-owned bytes before finish listeners can mutate them.
     // A single write needs no iterator, length pass or concatenation.
@@ -309,24 +348,36 @@ defineMethods(ServerResponse, class extends Writable {
       ? Buffer.from(this._chunks[0])
       : Buffer.concat(this._chunks);
     // Hand the collected response to the Lumen.serve bridge.
+    // A private pre-send hook may still have added progressive fields.
+    // Preserve those additions and let them replace any conflicting direct
+    // fields, just as a hook could override them before this split.
+    let headers = this._directHeaders;
+    if (headers === null) headers = headerPairs(this._headers);
+    else if (this._headers.size) {
+      headers = headers.filter(([name]) => !this._headers.has(name.toLowerCase()))
+        .concat(headerPairs(this._headers));
+    }
     this._output = {
       status: this.statusCode,
       statusText: this.statusMessage,
-      headers: this._headers.size ? headerPairs(this._headers) : undefined,
+      headers: headers.length ? headers : undefined,
       body,
     };
     if (this._resolveDone) this._resolveDone(this._output);
     cb();
   }
 });
+ServerResponse.prototype.writeHeader = ServerResponse.prototype.writeHead;
 
-// Flatten the header map to [name, value] pairs, expanding array values (e.g. multiple Set-Cookie).
+// Expand array values (e.g. multiple Set-Cookie) without collapsing direct fields.
+function appendHeaderPairs(pairs, name, value) {
+  if (Array.isArray(value)) for (const v of value) pairs.push([name, String(v)]);
+  else pairs.push([name, String(value)]);
+}
+
 function headerPairs(map) {
   const pairs = [];
-  for (const { name, value } of map.values()) {
-    if (Array.isArray(value)) for (const v of value) pairs.push([name, String(v)]);
-    else pairs.push([name, String(value)]);
-  }
+  for (const { name, value } of map.values()) appendHeaderPairs(pairs, name, value);
   return pairs;
 }
 

@@ -165,7 +165,11 @@ pub fn extension() -> Extension {
             ),
             (
                 "__url",
-                ops!["parse" (2) => op_url_parse, "usvString" (1) => op_url_usv_string],
+                ops![
+                    "parse" (2) => op_url_parse,
+                    "usvString" (1) => op_url_usv_string,
+                    "decodeFormComponent" (1) => op_decode_form_component,
+                ],
             ),
             ("__http", ops!["request" (6) => op_http_request]),
             (
@@ -177,6 +181,7 @@ pub fn extension() -> Extension {
                     "close" (1) => server::op_server_close,
                     "closeConnections" (1) => server::op_server_close_connections,
                     "detach" (1) => server::op_server_detach,
+                    "watch" (2) => server::op_server_watch,
                     "version" (0) => server::op_server_version,
                 ],
             ),
@@ -287,15 +292,13 @@ fn op_is_proxy(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     ))
 }
 
+fn scalar_text(s: &str) -> std::borrow::Cow<'_, str> {
+    lumen_host::engine_to_scalar_string(s)
+}
+
 fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
-    // Lumen stores surrogate code units in the U+10F800..U+10FFFF range.
-    // Keep the direct byte path unless the input can contain that escape.
-    if s.as_bytes().contains(&0xf4) {
-        let scalars = String::from_utf16_lossy(&lumen_host::string_utf16_units(&s));
-        return ctx.make_uint8array(scalars.as_bytes());
-    }
-    ctx.make_uint8array(s.as_bytes())
+    ctx.make_uint8array(scalar_text(&s).as_bytes())
 }
 
 /// Retain only a possible unfinished scalar. Invalid prefixes must be
@@ -359,7 +362,7 @@ fn scalar_text_value(text: String) -> Value {
 
 /// Convert the engine's UTF-16 string representation to Unicode scalar values.
 fn url_scalar_string(s: &str) -> String {
-    lumen_host::engine_to_scalar_string(s).into_owned()
+    scalar_text(s).into_owned()
 }
 
 /// USVString conversion for the URL glue. Return an engine string, so valid
@@ -402,6 +405,40 @@ fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         let _ = ctx.set_member(&obj, k, scalar_text_value(v));
     }
     Ok(obj)
+}
+
+/// Form decoding preserves stray percent signs and replaces invalid UTF-8.
+/// Only a literal '+' is a space, so handle it before decoding escapes.
+fn op_decode_form_component(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let input = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    let raw = input.as_bytes();
+    if !raw.iter().any(|b| matches!(b, b'%' | b'+' | 0xf4)) {
+        return Ok(Value::str(input));
+    }
+
+    // Cross the engine's surrogate-escape boundary only for plane-16 text.
+    let mut bytes = scalar_text(&input).into_owned().into_bytes();
+    let (mut read, mut write) = (0, 0);
+    while read < bytes.len() {
+        let mut byte = bytes[read];
+        read += 1;
+        if byte == b'+' {
+            byte = b' ';
+        } else if byte == b'%' && read + 1 < bytes.len() {
+            let hi = (bytes[read] as char).to_digit(16);
+            let lo = (bytes[read + 1] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                byte = (hi * 16 + lo) as u8;
+                read += 2;
+            }
+        }
+        bytes[write] = byte;
+        write += 1;
+    }
+    bytes.truncate(write);
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok(scalar_text_value(text))
 }
 
 // ---- crypto ----

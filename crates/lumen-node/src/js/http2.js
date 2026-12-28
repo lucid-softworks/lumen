@@ -200,14 +200,16 @@ class ClientHttp2Session extends EventEmitter {
 
   request(headers = {}, options = {}) {
     if (this.closed || this.destroyed) throw new Error("HTTP/2 session is closed");
-    const id = this._nextStreamId;
-    this._nextStreamId += 2;
     const normalized = { ...headers };
     if (normalized[":method"] === undefined) normalized[":method"] = "GET";
     if (normalized[":path"] === undefined) normalized[":path"] = "/";
     if (normalized[":scheme"] === undefined) normalized[":scheme"] = this.encrypted ? "https" : "http";
     if (normalized[":authority"] === undefined) normalized[":authority"] = new URL(this.origin).host;
+    const prepared = codec.prepareHeaders(normalized);
+    const id = this._nextStreamId;
+    this._nextStreamId += 2;
     const clientStream = new ClientHttp2Stream(this, id, normalized, options);
+    clientStream._preparedHeaders = prepared;
     this._streams.set(id, clientStream);
     this._waiting.set(id, clientStream);
     this._drainRequests();
@@ -223,7 +225,9 @@ class ClientHttp2Session extends EventEmitter {
       this._waiting.delete(id);
       const data = stream._queuedData;
       stream._queuedData = null;
-      this._sendHeaders(id, stream.sentHeaders, stream._headersEnded);
+      const prepared = stream._preparedHeaders || stream.sentHeaders;
+      stream._preparedHeaders = null;
+      this._sendHeaders(id, prepared, stream._headersEnded);
       for (const part of data) this._sendData(id, part.bytes, part.endStream, part.callback);
     }
   }
@@ -308,9 +312,10 @@ class ClientHttp2Session extends EventEmitter {
       if (!this._continuation || this._continuation.streamId !== frame.streamId) throw new Error("invalid HTTP/2 CONTINUATION sequence");
       this._continuation.chunks.push(frame.payload);
       if (frame.flags & 4) {
-        const headers = this._hpack.decode(Buffer.concat(this._continuation.chunks));
+        const rawHeaders = [];
+        const headers = this._hpack.decode(Buffer.concat(this._continuation.chunks), rawHeaders);
         this._continuation = null;
-        clientStream.emit(clientStream._responded ? "trailers" : "response", headers, frame.flags);
+        clientStream.emit(clientStream._responded ? "trailers" : "response", headers, frame.flags, rawHeaders);
         clientStream._responded = true;
       }
       if (frame.flags & 1) clientStream._finish();
@@ -387,9 +392,10 @@ class ServerHttp2Stream extends Duplex {
     if (this.headersSent) throw new Error("Response headers already sent");
     const normalized = { ...headers };
     if (normalized[":status"] === undefined) normalized[":status"] = 200;
+    const prepared = codec.prepareHeaders(normalized);
     this.sentHeaders = normalized;
     this.headersSent = true;
-    this.session._sendHeaders(this.id, normalized, !!options.endStream);
+    this.session._sendHeaders(this.id, prepared, !!options.endStream);
     return this;
   }
 
@@ -467,7 +473,7 @@ class ServerHttp2Stream extends Duplex {
     });
   }
 
-  additionalHeaders(headers) { this.session._sendHeaders(this.id, headers, false); }
+  additionalHeaders(headers) { this.session._sendHeaders(this.id, codec.prepareHeaders(headers), false); }
 
   _write(chunk, encoding, callback) {
     if (!this.headersSent) this.respond();
@@ -564,16 +570,17 @@ class ServerHttp2Session extends EventEmitter {
       if (!this._continuation || this._continuation.streamId !== frame.streamId) throw new Error("invalid HTTP/2 CONTINUATION sequence");
       this._continuation.chunks.push(frame.payload);
       if (frame.flags & 4) {
-        const headers = this._hpack.decode(Buffer.concat(this._continuation.chunks));
+        const rawHeaders = [];
+        const headers = this._hpack.decode(Buffer.concat(this._continuation.chunks), rawHeaders);
         const endStream = this._continuation.endStream;
         this._continuation = null;
         let serverStream = this._streams.get(frame.streamId);
         if (!serverStream) {
           serverStream = new ServerHttp2Stream(this, frame.streamId, headers);
           this._streams.set(frame.streamId, serverStream);
-          this.server.emit("stream", serverStream, headers, frame.flags, {});
-          this.server._emitRequest(serverStream, headers);
-        } else serverStream.emit("trailers", headers, frame.flags);
+          this.server.emit("stream", serverStream, headers, frame.flags, rawHeaders);
+          this.server._emitRequest(serverStream, headers, rawHeaders);
+        } else serverStream.emit("trailers", headers, frame.flags, rawHeaders);
         if (endStream) serverStream._remoteEnd();
       }
       return;
@@ -627,11 +634,11 @@ class ServerHttp2Session extends EventEmitter {
 }
 
 class Http2ServerRequest extends Readable {
-  constructor(stream, headers) {
+  constructor(stream, headers, rawHeaders = []) {
     super({});
     this.stream = stream;
     this.headers = headers;
-    this.rawHeaders = Object.entries(headers).flat();
+    this.rawHeaders = rawHeaders;
     this.method = headers[":method"];
     this.url = headers[":path"];
     this.authority = headers[":authority"];
@@ -641,21 +648,133 @@ class Http2ServerRequest extends Readable {
     stream.on("aborted", () => this.emit("aborted"));
   }
 }
+const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 class Http2ServerResponse extends Writable {
   constructor(stream) {
     super({});
     this.stream = stream;
     this.statusCode = 200;
-    this.headersSent = false;
-    this._headers = {};
+    this._headers = Object.create(null);
   }
-  setHeader(name, value) { this._headers[String(name).toLowerCase()] = value; }
-  getHeader(name) { return this._headers[String(name).toLowerCase()]; }
-  getHeaders() { return { ...this._headers }; }
-  hasHeader(name) { return String(name).toLowerCase() in this._headers; }
-  removeHeader(name) { delete this._headers[String(name).toLowerCase()]; }
-  writeHead(statusCode, headers) { this.statusCode = statusCode; if (headers) Object.assign(this._headers, headers); this._sendHeaders(); return this; }
-  _sendHeaders() { if (!this.headersSent) { this.headersSent = true; this.stream.respond({ ":status": this.statusCode, ...this._headers }); } }
+  get headersSent() { return this.stream.headersSent; }
+  _checkHeadersMutable() {
+    if (this.headersSent) {
+      const error = new Error("Response has already been initiated.");
+      error.code = "ERR_HTTP2_HEADERS_SENT";
+      throw error;
+    }
+  }
+  _headerName(name) {
+    if (typeof name !== "string") {
+      const error = new TypeError("Header name must be a string");
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    return name.trim().toLowerCase();
+  }
+  _mutableHeaderName(name) {
+    const lower = this._headerName(name);
+    this._checkHeadersMutable();
+    return lower;
+  }
+  _validatedHeader(name, value) {
+    const lower = this._mutableHeaderName(name);
+    if (lower.startsWith(":")) {
+      const error = new TypeError("Cannot set HTTP/2 pseudo-headers.");
+      error.code = "ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED";
+      throw error;
+    }
+    if (!HTTP_TOKEN.test(lower)) {
+      const error = new TypeError(`Header name must be a valid HTTP token ["${lower}"]`);
+      error.code = "ERR_INVALID_HTTP_TOKEN";
+      throw error;
+    }
+    if (value === undefined || value === null) {
+      const error = new TypeError(`Invalid value "${value}" for header "${lower}"`);
+      error.code = "ERR_HTTP2_INVALID_HEADER_VALUE";
+      throw error;
+    }
+    return lower;
+  }
+  setHeader(name, value) {
+    const key = this._validatedHeader(name, value);
+    this._headers[key] = value;
+  }
+  appendHeader(name, value) {
+    const key = this._validatedHeader(name, value);
+    if (!Object.hasOwn(this._headers, key)) {
+      this._headers[key] = value;
+    } else {
+      const current = this._headers[key];
+      this._headers[key] = Array.isArray(current) ? current.concat(value) : [current].concat(value);
+    }
+  }
+  getHeader(name) { return this._headers[this._headerName(name)]; }
+  getHeaderNames() { return Object.keys(this._headers); }
+  getHeaders() { return Object.assign(Object.create(null), this._headers); }
+  hasHeader(name) { return Object.hasOwn(this._headers, this._headerName(name)); }
+  removeHeader(name) { delete this._headers[this._mutableHeaderName(name)]; }
+  writeHead(statusCode, statusMessage, headers) {
+    if (this.stream.closed || this.stream.destroyed) return this;
+    this._checkHeadersMutable();
+    if (typeof statusMessage !== "string" && headers === undefined) headers = statusMessage;
+    if (Array.isArray(headers)) {
+      const seen = new Set();
+      if (headers.length > 0 && Array.isArray(headers[0])) {
+        for (const entry of headers) {
+          if (!Array.isArray(entry) || entry.length !== 2) {
+            const error = new TypeError("Headers array must contain [name, value] tuples or flat name/value pairs");
+            error.code = "ERR_INVALID_ARG_VALUE";
+            throw error;
+          }
+          const [name, value] = entry;
+          const key = this._headerName(name);
+          if (seen.has(key)) this.appendHeader(name, value);
+          else { this.setHeader(name, value); seen.add(key); }
+        }
+      } else {
+        if (headers.length % 2 !== 0) {
+          const error = new TypeError("Raw headers array must have an even length");
+          error.code = "ERR_INVALID_ARG_VALUE";
+          throw error;
+        }
+        for (let i = 0; i < headers.length; i += 2) {
+          const name = headers[i], value = headers[i + 1];
+          const key = this._headerName(name);
+          if (seen.has(key)) this.appendHeader(name, value);
+          else { this.setHeader(name, value); seen.add(key); }
+        }
+      }
+    } else if (typeof headers === "object" && headers !== null) {
+      for (const key of Object.keys(headers)) this.setHeader(key, headers[key]);
+    }
+    this.statusCode = statusCode;
+    this._sendHeaders();
+    return this;
+  }
+  flushHeaders() { this._sendHeaders(); }
+  _sendHeaders() {
+    if (!this.headersSent && !this.stream.closed && !this.stream.destroyed)
+      this.stream.respond({ ":status": this.statusCode, ...this._headers });
+  }
+  write(chunk, encoding, callback) {
+    if (!this._writableState.ended) {
+      this._sendHeaders();
+      // Like Node, commit the compatibility head before rejecting a null
+      // chunk. Do not enqueue it or invoke its callback.
+      if (chunk === null) {
+        const error = new TypeError("May not write null values to stream");
+        error.code = "ERR_STREAM_NULL_VALUES";
+        throw error;
+      }
+    }
+    return super.write(chunk, encoding, callback);
+  }
+  end(chunk, encoding, callback) {
+    if (!this._writableState.ended) this._sendHeaders();
+    return super.end(chunk, encoding, callback);
+  }
   _write(chunk, encoding, callback) { this._sendHeaders(); this.stream._write(chunk, encoding, callback); }
   _final(callback) { this._sendHeaders(); this.stream._final(callback); }
 }
@@ -679,9 +798,9 @@ class Http2Server extends EventEmitter {
     this._server.listen(...args);
     return this;
   }
-  _emitRequest(stream, headers) {
+  _emitRequest(stream, headers, rawHeaders) {
     if (!this.listenerCount("request")) return;
-    this.emit("request", new Http2ServerRequest(stream, headers), new Http2ServerResponse(stream));
+    this.emit("request", new Http2ServerRequest(stream, headers, rawHeaders), new Http2ServerResponse(stream));
   }
   address() { return this._server && this._server.address(); }
   close(callback) { if (!this._server) { if (callback) queueMicrotask(callback); return this; } this._server.close(callback); return this; }
