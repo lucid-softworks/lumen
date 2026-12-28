@@ -40,9 +40,20 @@ fn inspect_shows_the_primitive_inside_a_boxed_value() {
 
         check(util.format('%s %O', Object('s'), Object(4)), "[String: 's'] [Number: 4]");
 
+        // The built-in prototypes hold a primitive too, but print as objects.
+        for (const { prototype } of [Number, String, Boolean]) check(util.inspect(prototype).includes(':'), false);
+
         // Neither a patched prototype nor a getter runs.
+        const get = () => { throw Error('getter ran'); };
+        const { defineProperty } = Object;
         Number.prototype.valueOf = () => { throw Error('valueOf ran'); };
-        check(util.inspect(Object.defineProperty(Object(7), 'constructor', { get() { throw Error('getter ran'); } })), '[Number: 7]');
+        check(util.inspect(defineProperty(Object(7), 'constructor', { get })), '[Number: 7]');
+        check(util.inspect(defineProperty(Object(7), 'constructor', { value: { get prototype() { return get(); } } })), '[Number: 7]');
+        defineProperty(Number.prototype, 'length', { get });
+        defineProperty(Number.prototype, Symbol.toStringTag, { get });
+        check(util.inspect(Object(7)), '[Number: 7]');
+        check(util.inspect(assign(Object(7), { x: 1 })), '[Number: 7] { x: 1 }');
+        check(util.inspect({ a: setPrototypeOf(assign(Object(7), { x: 1 }), null) }, { depth: 0 }), '{ a: [Number: null prototype] }');
     "#;
     if let Completion::Throw { name, message } = Runtime::new().eval(source).unwrap() {
         panic!("{name}: {message}");
