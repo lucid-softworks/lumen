@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.21](https://github.com/lucid-softworks/lumen/compare/v0.1.20...v0.1.21) - 2026-12-28
+
+### Fixed
+
+- *(engine)* give sloppy functions own arguments and caller ([#1235](https://github.com/lucid-softworks/lumen/pull/1235))
+- *(node)* support callable hash, hmac, stats and secure context constructors ([#1438](https://github.com/lucid-softworks/lumen/pull/1438))
+- *(node)* add Writable end-state properties and write-after-end error code ([#1432](https://github.com/lucid-softworks/lumen/pull/1432))
+- *(node)* allow tls, fs, dgram, tty, child_process, readline and zlib constructors to be called without new ([#1426](https://github.com/lucid-softworks/lumen/pull/1426))
+- *(node)* add ServerResponse informational and trailer methods ([#1421](https://github.com/lucid-softworks/lumen/pull/1421))
+- *(web)* preserve served requests on client half-close ([#1360](https://github.com/lucid-softworks/lumen/pull/1360))
+- *(fetch)* convert redirect status before URL parsing ([#1387](https://github.com/lucid-softworks/lumen/pull/1387))
+
+### Performance
+
+- *(engine)* trace retired realm anchors without rescanning the heap ([#1478](https://github.com/lucid-softworks/lumen/pull/1478))
+- *(engine)* borrow string keys and accelerate ordinary Reflect.get reads ([#1477](https://github.com/lucid-softworks/lumen/pull/1477))
+- *(engine)* speed up controlled loops, accessors and object updates ([#1472](https://github.com/lucid-softworks/lumen/pull/1472))
+- *(engine)* move typed array bytes in place for copyWithin ([#1381](https://github.com/lucid-softworks/lumen/pull/1381))
+- *(web)* inline single-byte WebAssembly immediates ([#1443](https://github.com/lucid-softworks/lumen/pull/1443))
+
 ## [0.1.20](https://github.com/lucid-softworks/lumen/compare/v0.1.19...v0.1.20) - 2026-12-28
 
 ### Added
