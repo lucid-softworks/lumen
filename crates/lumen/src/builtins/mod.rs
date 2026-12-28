@@ -9725,27 +9725,16 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "toLowerCase", 0, |i, this, _| {
         Ok(Value::from_string(this_string(i, &this)?.to_lowercase()))
     });
-    // lumen strings are valid UTF-8, so they're always well-formed.
     it.def_method(&sp, "isWellFormed", 0, |i, this, _| {
         let s = this_string(i, &this)?;
         Ok(Value::Bool(!crate::jstr::has_lone_surrogate(&s)))
     });
     it.def_method(&sp, "toWellFormed", 0, |i, this, _| {
         let s = this_string(i, &this)?;
-        if !crate::jstr::has_lone_surrogate(&s) {
-            return Ok(Value::Str(s));
-        }
-        let fixed: String = s
-            .chars()
-            .map(|c| {
-                if crate::jstr::smuggled(c).is_some() {
-                    '\u{FFFD}'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        Ok(Value::from_string(fixed))
+        Ok(match crate::jstr::replace_lone_surrogates(&s) {
+            Some(fixed) => Value::from_string(fixed),
+            None => Value::Str(s),
+        })
     });
     it.def_method(&sp, "trim", 0, |i, this, _| {
         Ok(Value::from_string(
