@@ -638,6 +638,7 @@ function runPipeline(args, cb, drainOutput) {
   }
 
   const nodes = [];
+  let latestGeneratorOutput = 0;
   let done = false;
   let cleanupDestination = () => {};
   let completedCompatibilityDestination;
@@ -667,6 +668,7 @@ function runPipeline(args, cb, drainOutput) {
         break;
       }
       current = Readable.from(result);
+      latestGeneratorOutput = nodes.length;
       // Promise callers cannot consume the returned readable, so drain it for finished().
       if (isLast && drainOutput) current.resume();
       nodes.push(current);
@@ -676,7 +678,10 @@ function runPipeline(args, cb, drainOutput) {
         // The compatibility adapter emits finish even when a reset interrupts
         // the response. Standalone finished(response) observes that event, but
         // pipeline must also verify that every upstream readable completed.
-        const sources = nodes.filter(node => node._readableState);
+        // A generator may intentionally return early, closing its input
+        // without emitting end. Require actual EOF on the adapted output and
+        // downstream transforms, not the generator's consumed input.
+        const sources = nodes.slice(latestGeneratorOutput).filter(node => node._readableState);
         const ended = new Set(sources.filter(node => deliveredReadableEnds.has(node._readableState)));
         const listeners = sources.map(node => {
           const listener = () => ended.add(node);

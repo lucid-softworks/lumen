@@ -598,7 +598,7 @@ fn compatibility_pipeline_reports_source_errors_and_premature_destination_close(
     );
     assert_eq!(
         String::from_utf8_lossy(&child.stdout).trim(),
-        "http2 pipeline destruction: 26"
+        "http2 pipeline destruction: 31"
     );
     let output = String::from_utf8(out.0.borrow().clone()).unwrap();
     let mut events: Vec<_> = output
@@ -611,9 +611,14 @@ fn compatibility_pipeline_reports_source_errors_and_premature_destination_close(
         [
             "pipeline /already-ended",
             "pipeline /ended-before-reset",
+            "pipeline /generator-source-error",
+            "pipeline /generator-throw",
+            "pipeline /manual-before-after",
             "pipeline /manual-raw",
             "pipeline /manual-response",
             "pipeline /normal",
+            "pipeline /normal-generator",
+            "pipeline /normal-generator-transform",
             "pipeline /normal-iterable",
             "pipeline /normal-transform",
             "pipeline /open-iterable",
