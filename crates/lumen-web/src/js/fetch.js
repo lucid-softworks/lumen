@@ -15,11 +15,6 @@ function normalizeHeaderName(name) {
 }
 
 const headerFields = new WeakMap();
-const immutableHeaders = new WeakSet();
-
-function checkMutableHeaders(headers) {
-  if (immutableHeaders.has(headers)) throw new TypeError("immutable headers");
-}
 
 // Convert a headers init to a list of string entries, reading each member of it once.
 function headerEntries(init) {
@@ -107,6 +102,16 @@ function headerWirePairs(fields, separateCookies) {
   return pairs;
 }
 
+// The headers of a redirect or error response can't be changed.
+const immutableHeaders = new WeakSet();
+function withImmutableHeaders(response) {
+  immutableHeaders.add(response.headers);
+  return response;
+}
+function checkHeadersMutable(headers) {
+  if (immutableHeaders.has(headers)) throw new TypeError("immutable");
+}
+
 class Headers {
   constructor(init) {
     uncloneableObjects.add(this);
@@ -119,10 +124,10 @@ class Headers {
     }
   }
   append(name, value) {
-    checkMutableHeaders(this);
     name = String(name);
     validateHeaderNameString(name);
     value = normalizeHeaderValue(value);
+    checkHeadersMutable(this);
     const key = name.toLowerCase();
     const existing = this._map.get(key);
     const values = existing ? [...existing.values, value] : [value];
@@ -133,8 +138,9 @@ class Headers {
     });
   }
   delete(name) {
-    checkMutableHeaders(this);
-    if (this._map.delete(normalizeHeaderName(name))) sortedHeaderNames.delete(this._map);
+    name = normalizeHeaderName(name);
+    checkHeadersMutable(this);
+    if (this._map.delete(name)) sortedHeaderNames.delete(this._map);
   }
   get(name) {
     const hit = this._map.get(normalizeHeaderName(name));
@@ -148,10 +154,10 @@ class Headers {
     return this._map.has(normalizeHeaderName(name));
   }
   set(name, value) {
-    checkMutableHeaders(this);
     name = String(name);
     validateHeaderNameString(name);
     value = normalizeHeaderValue(value);
+    checkHeadersMutable(this);
     this._map.set(name.toLowerCase(), { name, value, values: [value] });
   }
   forEach(fn, thisArg) {
@@ -630,8 +636,6 @@ Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 Object.defineProperty(Request.prototype, "redirect", { enumerable: true });
 bodyMixin(Request.prototype);
 
-const redirectStatuses = [301, 302, 303, 307, 308];
-
 class Response {
   constructor(body = null, init = {}) {
     uncloneableObjects.add(this);
@@ -680,29 +684,29 @@ class Response {
     }
     r.url = this.url;
     r.redirected = this.redirected;
-    if (immutableHeaders.has(this.headers)) immutableHeaders.add(r.headers);
-    return r;
-  }
-  static redirect(url, status = 302) {
-    const input = `${url}`.toWellFormed();
-    // Web IDL unsigned short conversion truncates and wraps modulo 65536.
-    status = +status & 0xffff;
-    const location = new URL(input).href;
-    if (!redirectStatuses.includes(status)) throw new RangeError("invalid redirect status");
-    const response = new Response(null, { status, headers: { location } });
-    immutableHeaders.add(response.headers);
-    return response;
+    return immutableHeaders.has(this.headers) ? withImmutableHeaders(r) : r;
   }
   static json(data, init) {
     const r = new Response(JSON.stringify(data), init);
     if (!r.headers.has("content-type")) r.headers.set("content-type", "application/json");
     return r;
   }
+  static redirect(url, status = 302) {
+    if (arguments.length === 0) {
+      throw new TypeError("Response.redirect: 1 argument required, but 0 found.");
+    }
+    status = Number(status) & 0xffff;
+    const location = new URL(String(url)).href;
+    if (![301, 302, 303, 307, 308].includes(status)) {
+      throw new RangeError(`Invalid status code ${status}`);
+    }
+    return withImmutableHeaders(new Response(null, { status, headers: { location } }));
+  }
   static error() {
     const r = new Response(null, { status: 200 });
     r.status = 0;
     r.type = "error";
-    return r;
+    return withImmutableHeaders(r);
   }
 }
 bodyMixin(Response.prototype);
@@ -824,7 +828,7 @@ function fetch(input, init = {}) {
           onHeaders(status, raw, resume, statusText) {
             if (settled) return false;
             if (status < 200) return true;
-            if (redirect === "error" && redirectStatuses.includes(status)) {
+            if (redirect === "error" && [301, 302, 303, 307, 308].includes(status)) {
               const cause = new Error("unexpected redirect");
               fail(cause);
               if (cancelDispatch) cancelDispatch(cause);

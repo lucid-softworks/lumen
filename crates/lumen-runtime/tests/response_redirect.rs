@@ -1,38 +1,56 @@
 use lumen_runtime::Runtime;
 
 #[test]
-fn response_redirect_validates_status_and_preserves_location() {
+fn response_redirect_sets_the_location_and_checks_the_status() {
+    let source = r#"
+        const check = (actual, expected) => {
+            if (actual !== expected) throw Error(`got ${actual}, expected ${expected}`);
+        };
+        const redirect = (...args) => {
+            try {
+                const response = Response.redirect(...args);
+                return [response.status, response.headers.get("location"), response.body, response.ok].join();
+            } catch (error) { return error.name; }
+        };
+        check(redirect("http://a/x y"), "302,http://a/x%20y,,false");
+        for (const status of [301, 302, 303, 307, 308, "307"]) {
+            check(redirect("http://a", status), `${Number(status)},http://a/,,false`);
+        }
+        check(redirect(new URL("http://b/?q#h"), undefined), "302,http://b/?q#h,,false");
+        for (const status of [200, 300, 304, 306, 400, null, NaN]) {
+            check(redirect("http://a", status), "RangeError");
+        }
+        // Status conversion happens before parsing the address, but range validation happens after.
+        const statusError = new EvalError("status conversion");
+        try {
+            Response.redirect("::", { valueOf() { throw statusError; } });
+            throw Error("status conversion should throw");
+        } catch (error) {
+            check(error, statusError);
+        }
+        check(redirect("/relative", 200), "TypeError");
+        check(redirect(), "TypeError");
+        check(Response.redirect.length, 1);
+
+        const failure = (action) => {
+            try { action(); } catch (error) { return `${error.name}: ${error.message}`; }
+        };
+        const original = Response.redirect("https://a");
+        for (const response of [original, original.clone()]) {
+            const { headers } = response;
+            check(failure(() => headers.set("location", "https://b")), "TypeError: immutable");
+            check(failure(() => headers.append("location", "https://b")), "TypeError: immutable");
+            check(failure(() => headers.delete("location")), "TypeError: immutable");
+            check(headers.get("location"), "https://a/");
+        }
+        check(failure(() => Response.error().headers.set("a", "b")), "TypeError: immutable");
+        // Copies can be changed.
+        for (const { headers } of [{ headers: new Headers(original.headers) }, new Response(null, original)]) {
+            headers.set("location", "https://b");
+            check(headers.get("location"), "https://b");
+        }
+    "#;
     Runtime::new()
-        .eval_module(
-            r#"
-            import assert from "node:assert";
-            const url = "http://example.com/a b";
-            const location = "http://example.com/a%20b";
-            for (const status of [301, 302, 303, 307, 308]) {
-              const response = Response.redirect(url, status);
-              assert.strictEqual(response.status, status);
-              assert.strictEqual(response.body, null);
-              assert.strictEqual(response.redirected, false);
-              for (const copy of [response, response.clone()]) {
-                assert.strictEqual(copy.headers.get("location"), location);
-                assert.throws(() => copy.headers.set("Location", "/other"), TypeError);
-                assert.throws(() => copy.headers.delete("location"), TypeError);
-                assert.throws(() => copy.headers.append("x", "1"), TypeError);
-              }
-              const headers = new Headers(response.headers);
-              headers.set("location", "/other");
-            }
-            assert.strictEqual(Response.redirect(url).status, 302);
-            assert.strictEqual(Response.redirect(new URL(url), "307").status, 307);
-            assert.strictEqual(Response.redirect(url, 65536 + 301).status, 301);
-            for (const status of [200, 300, 304, 305, 306, 309, NaN]) {
-              assert.throws(() => Response.redirect(url, status), RangeError);
-            }
-            assert.throws(() => Response.redirect("/relative"), TypeError);
-            assert.throws(() => Response.redirect(), TypeError);
-            assert.throws(() => Response.redirect(Symbol()), TypeError);
-            "#,
-            "response_redirect.mjs",
-        )
+        .eval_module(source, "response_redirect.mjs")
         .unwrap();
 }

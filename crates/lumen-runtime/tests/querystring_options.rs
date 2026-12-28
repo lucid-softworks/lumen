@@ -9,6 +9,18 @@ fn querystring_honors_default_separators_and_options() {
             if (actual !== expected) throw Error(`got ${actual}, expected ${expected}`);
         };
 
+        const values = ["x", "y"];
+        values[Symbol.iterator] = null;
+        check(qs.stringify({ a: values }), '"a=x&a=y"');
+
+        const items = ["first", "second"];
+        check(qs.stringify({ a: items }, "&", "=", {
+            encodeURIComponent(s) {
+                if (s === "first") items.pop();
+                return s;
+            },
+        }), '"a=first&a="');
+
         // An empty separator means the default one.
         check(qs.parse("a=1&b=2", null, null), '{"a":"1","b":"2"}');
         check(qs.parse("a=1&b=2", "", ""), '{"a":"1","b":"2"}');

@@ -1198,13 +1198,12 @@ class ReadStream extends StreamMod.Readable {
 class WriteStream extends StreamMod.Writable {
   constructor(path, options) {
     const o = normalizeStreamOpts(options);
-    super();
+    super({ defaultEncoding: o.encoding });
     this._writableState.cancelFileWrites = true;
     this.path = path;
     this.flags = o.flags || "w";
     this.bytesWritten = 0;
     this.pos = o.start;
-    this._encoding = o.encoding || "utf8";
     this._autoClose = o.autoClose !== false;
     this._ownFd = o.fd == null;
     try {
@@ -1225,7 +1224,7 @@ class WriteStream extends StreamMod.Writable {
   }
   _write(chunk, encoding, cb) {
     try {
-      const buf = toBuffer(chunk, encoding || this._encoding);
+      const buf = toBuffer(chunk, encoding);
       if (this._writableState.destroyed) {
         cb(this._destroyedWriteError());
         return;

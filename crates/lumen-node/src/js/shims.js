@@ -358,8 +358,11 @@
     for (const k of Object.keys(obj)) {
       const ek = encode(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(item))}`);
-      else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
+      if (Array.isArray(v)) {
+        // A custom encoder can change the array while we read it.
+        const length = v.length;
+        for (let i = 0; i < length; i++) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v[i]))}`);
+      } else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
@@ -400,7 +403,37 @@
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
     const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
-    let rest = String(urlStr);
+    let rest = String(urlStr).trim();
+    // Backslashes are path separators only before the query or fragment.
+    const boundary = rest.search(/[?#]/);
+    const end = boundary < 0 ? rest.length : boundary;
+    rest = rest.slice(0, end).replace(/\\/g, "/") + rest.slice(end);
+    if (!/^javascript:/i.test(rest)) {
+      // A character that cannot belong to the authority starts the path. Preserve it there so
+      // escaping does not accidentally turn it into a valid hostname character.
+      const protocol = /^([a-z0-9.+-]+:)/i.exec(rest);
+      const authorityStart = protocol && rest.startsWith("//", protocol[1].length)
+        ? protocol[1].length + 2
+        : -1;
+      if (authorityStart >= 0) {
+        const authoritySuffix = rest.slice(authorityStart);
+        const authorityBoundary = authoritySuffix.search(/[/?#]/);
+        const authorityEnd = authorityBoundary < 0 ? rest.length : authorityStart + authorityBoundary;
+        // Node discards ASCII tabs and newlines in the authority instead of treating them as a
+        // path boundary. Remove them before looking for characters that really end the host.
+        const authority = rest.slice(authorityStart, authorityEnd).replace(/[\t\n\r]/g, "");
+        rest = rest.slice(0, authorityStart) + authority + rest.slice(authorityEnd);
+        const at = authority.lastIndexOf("@");
+        const hostStart = at >= 0 ? at + 1 : 0;
+        const unsafe = authority.slice(hostStart).search(/[ "'<>`^{}|]/);
+        if (unsafe >= 0) {
+          const pathStart = authorityStart + hostStart + unsafe;
+          rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
+        }
+      }
+      // Escape only the unsafe legacy URL characters, preserving existing escapes.
+      rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
+    }
 
     const hashIdx = rest.indexOf("#");
     if (hashIdx >= 0) { url.hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
@@ -421,7 +454,7 @@
       const bracketed = host.startsWith("[");
       const endBracket = bracketed ? host.indexOf("]") : -1;
       const colon = bracketed ? endBracket + 1 : host.indexOf(":");
-      const name = colon < 0 ? host : host.slice(0, colon);
+      const name = (colon < 0 ? host : host.slice(0, colon)).toLowerCase();
       const suffix = colon < 0 ? "" : host.slice(colon);
       if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
         const error = new TypeError("Invalid port in url");
@@ -430,7 +463,8 @@
       }
       url.port = suffix.length > 1 ? suffix.slice(1) : null;
       url.hostname = bracketed ? name.slice(1, -1) : name;
-      url.host = name + (url.port === null ? "" : suffix);
+      if (!bracketed) url.hostname = punycode.toASCII(url.hostname);
+      url.host = (bracketed ? name : url.hostname) + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
@@ -438,7 +472,7 @@
     else url.pathname = rest;
     if (url.search) url.query = parseQueryString ? querystring.parse(url.search.slice(1)) : url.search.slice(1);
     else url.query = parseQueryString ? Object.create(null) : null;
-    if (url.pathname === "" && url.host) url.pathname = "/";
+    if (url.pathname === "" && url.host && slashedProtocol.test(url.protocol)) url.pathname = "/";
     url.path = url.pathname + (url.search || "");
     return url;
   }
@@ -463,7 +497,7 @@
   }
 
   function format(urlObj, options) {
-    if (typeof urlObj === "string") return urlObj;
+    if (typeof urlObj === "string") urlObj = legacyParse(urlObj);
     if (typeof urlObj !== "object" || urlObj === null) throw invalidArgType('The "urlObject" argument must be one of type object or string.');
     if (urlObj instanceof URL) return formatURL(urlObj, options);
     let protocol = String(urlObj.protocol || "");
@@ -654,8 +688,14 @@
       return strict ? Object.is(a, b) : a == b;
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date && b instanceof Date) return dateGetTime.call(a) === dateGetTime.call(b);
-    if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+    if (a instanceof Date || b instanceof Date) {
+      if (!(a instanceof Date && b instanceof Date)) return false;
+      if (!Object.is(dateGetTime.call(a), dateGetTime.call(b))) return false;
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+      if (!(a instanceof RegExp && b instanceof RegExp)) return false;
+      if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
+    }
     // Track only active pairs. A rejected candidate must leave no matches
     // behind, and a cycle must return to the same pair on both sides.
     seen ??= { left: new Map(), right: new Map() };
@@ -746,8 +786,20 @@
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
-  const match = (str, re, m) => { if (!re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "match" }); };
-  const doesNotMatch = (str, re, m) => { if (re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "doesNotMatch" }); };
+  const regexpTest = Function.prototype.call.bind(RegExp.prototype.test);
+  function checkMatch(str, re, message, operator) {
+    if (!(re instanceof RegExp)) {
+      throw Object.assign(new TypeError('The "regexp" argument must be an instance of RegExp'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    if (typeof str === "string" && regexpTest(re, str) === (operator === "match")) return;
+    if (message instanceof Error) throw message;
+    if (message === undefined && typeof str !== "string") message = 'The "string" argument must be of type string';
+    throw new AssertionError({ message, actual: str, expected: re, operator });
+  }
+  const match = (str, re, m) => checkMatch(str, re, m, "match");
+  const doesNotMatch = (str, re, m) => checkMatch(str, re, m, "doesNotMatch");
 
   // Does a caught error satisfy `expected` (a constructor, RegExp, validation fn, or object of
   // properties to deep-match)?
@@ -886,17 +938,35 @@
   // A function constructor, NOT a class: iconv-lite inherits via `StringDecoder.call(this, enc)`
   // + `Child.prototype = StringDecoder.prototype`, which a class constructor rejects ("cannot be
   // invoked without new").
+  const encodingNames = new Map([
+    ["utf8", "utf8"], ["utf-8", "utf8"],
+    ["utf16le", "utf16le"], ["utf-16le", "utf16le"], ["ucs2", "utf16le"], ["ucs-2", "utf16le"],
+    ["latin1", "latin1"], ["binary", "latin1"], ["ascii", "ascii"],
+    ["hex", "hex"], ["base64", "base64"], ["base64url", "base64url"],
+  ]);
   function StringDecoder(encoding) {
-    this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
+    // Only a missing or empty encoding means UTF-8. Other falsy values are unknown encodings.
+    const name = encoding == null || encoding === "" ? "utf8" : String(encoding);
+    this.encoding = encodingNames.get(name.toLowerCase());
+    if (this.encoding === undefined) {
+      throw Object.assign(new TypeError(`Unknown encoding: ${name}`), { code: "ERR_UNKNOWN_ENCODING" });
+    }
     this._utf8 = this.encoding === "utf8";
     if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
-    this._utf16 = ["utf16le", "ucs2"].includes(this.encoding);
+    this._utf16 = this.encoding === "utf16le";
     this._unit = this._utf16 ? 2 : this.encoding.startsWith("base64") ? 3 : 1;
     this._pending = Buffer.alloc(0);
   }
   StringDecoder.prototype.write = function (buffer) {
+    // A string is already decoded.
+    if (typeof buffer === "string") return buffer;
+    if (!ArrayBuffer.isView(buffer)) {
+      throw Object.assign(new TypeError(
+        `The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(buffer)}`
+      ), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
-    const bytes = Buffer.from(buffer);
+    const bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
     if (this._unit === 1) return bytes.toString(this.encoding);
     const data = this._pending.length ? Buffer.concat([this._pending, bytes]) : bytes;
     let end = data.length - (data.length % this._unit);
@@ -906,8 +976,7 @@
     return data.toString(this.encoding, 0, end);
   };
   StringDecoder.prototype.end = function (buffer) {
-    let out = "";
-    if (buffer && buffer.length) out += this.write(buffer);
+    const out = buffer === undefined ? "" : this.write(buffer);
     if (this._utf8) return out + this._dec.decode();
     // Base64 pads what is left; half of a UTF-16 code unit can't be decoded and is dropped.
     const left = this._pending;

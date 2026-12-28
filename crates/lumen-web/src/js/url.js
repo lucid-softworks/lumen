@@ -154,6 +154,15 @@ class URLSearchParams {
 // The schemes whose paths treat a backslash as a slash.
 const SPECIAL_SCHEMES = new Set(["http", "https", "ws", "wss", "ftp", "file"]);
 
+const urlSetterText = (v) => String(v).toWellFormed().replace(/[\t\n\r]/g, "");
+const encodeUserinfo = (v) =>
+  String(v).toWellFormed().replace(/[^!$%&'()*+,\-.\w~]/gu, encodeURIComponent);
+// The digits at the start of the text, or undefined when they are no port number.
+function portDigits(text) {
+  const digits = /^[0-9]+/.exec(text)?.[0];
+  return digits !== undefined && Number(digits) <= 65535 ? digits : undefined;
+}
+
 // Object URLs are scoped to the creating realm. Revoking a URL only
 // removes the lookup, leaving responses already created from it intact.
 const objectURLs = new Map();
@@ -211,33 +220,72 @@ class URL {
   get protocol() {
     return `${this._c.scheme}:`;
   }
+  // The setters ignore a value that doesn't fit, they never throw for it.
+  set protocol(v) {
+    const match = /^([a-z][a-z0-9+.-]*)(?::|$)/i.exec(urlSetterText(v));
+    if (!match) return;
+    const scheme = match[1].toLowerCase();
+    const { scheme: current, host, port, username, password } = this._c;
+    if (SPECIAL_SCHEMES.has(scheme) !== SPECIAL_SCHEMES.has(current)) return;
+    if (scheme === "file" && (username || password || port)) return;
+    if (current === "file" && host === "") return;
+    this._recompose({ scheme });
+  }
   get username() {
     return this._c.username;
+  }
+  set username(v) {
+    v = encodeUserinfo(v);
+    if (this._c.host && this._c.scheme !== "file") this._recompose({ username: v });
   }
   get password() {
     return this._c.password;
   }
+  set password(v) {
+    v = encodeUserinfo(v);
+    if (this._c.host && this._c.scheme !== "file") this._recompose({ password: v });
+  }
   get host() {
     return this._c.port === "" ? this._c.host : `${this._c.host}:${this._c.port}`;
+  }
+  set host(v) {
+    this._setHost(v, true);
+  }
+  _setHost(v, withPort) {
+    v = urlSetterText(v);
+    const c = this._c;
+    if (!c.hasAuthority && !c.path.startsWith("/")) return;
+    const special = SPECIAL_SCHEMES.has(c.scheme);
+    // The host ends where a path, a query or a fragment would start.
+    const [authority] = v.split(special ? /[/?#\\]/ : /[/?#]/, 1);
+    const match = /^(\[[^\]]*\]|[^:]*)(?::(.*))?$/s.exec(authority);
+    if (!match || match[1].includes("@")) return;
+    const [, host, port] = match;
+    if (port !== undefined && (!withPort || host === "" || c.scheme === "file")) return;
+    if (host === "" && (c.username || c.password || c.port || (special && c.scheme !== "file"))) return;
+    const patch = { host, hasAuthority: true };
+    const number = port && portDigits(port);
+    if (number) patch.port = number;
+    try {
+      this._recompose(patch);
+    } catch {
+      // Not a valid host.
+    }
   }
   get hostname() {
     return this._c.host;
   }
   set hostname(v) {
-    const host = String(v);
-    const c = this._c;
-    if (!c.hasAuthority && !c.path.startsWith("/")) return;
-    if (host === "" && (c.username || c.password || c.port ||
-        (c.scheme !== "file" && SPECIAL_SCHEMES.has(c.scheme)))) return;
-    this._recompose({ host, hasAuthority: true });
+    this._setHost(v, false);
   }
   get port() {
     return this._c.port;
   }
   set port(v) {
-    const port = String(v);
+    v = urlSetterText(v);
     if (!this._c.host || this._c.scheme === "file") return;
-    this._recompose({ port });
+    const port = v === "" ? v : portDigits(v);
+    if (port !== undefined) this._recompose({ port });
   }
   get pathname() {
     return this._c.path;

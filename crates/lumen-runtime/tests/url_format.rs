@@ -42,6 +42,36 @@ fn format_adds_the_separators_an_object_leaves_out() {
 }
 
 #[test]
+fn format_normalizes_legacy_url_strings() {
+    run(r##"
+      const assert = require("node:assert");
+      const url = require("node:url");
+      for (const [input, expected] of [
+        ["a b", "a%20b"],
+        ["http://example.com", "http://example.com/"],
+        ["http://a b/c", "http://a/%20b/c"],
+        ["http://exa\tmple.com/a", "http://example.com/a"],
+        ["http://u s@example.com/a", "http://u%20s@example.com/a"],
+        [" HTTP://EXAMPLE.com/a b?q=c d#e f ", "http://example.com/a%20b?q=c%20d#e%20f"],
+        ["http://a.com\\b", "http://a.com/b"],
+        ["a\\b?x\\y#z\\w", "a/b?x%5Cy#z%5Cw"],
+        ["https://u:p@EXAMPLE.com:00443/a%20b", "https://u:p@example.com:00443/a%20b"],
+        ["http://[::1]:80?x", "http://[::1]:80/?x"],
+        ["//EXAMPLE.com/a b", "//EXAMPLE.com/a%20b"],
+        ["javascript:alert(1 2)", "javascript:alert(1 2)"],
+      ]) {
+        assert.strictEqual(url.format(input), expected, input);
+        assert.strictEqual(url.format(url.parse(input)), expected, input);
+      }
+      assert.strictEqual(url.parse("http://a b/c").hostname, "a");
+      assert.strictEqual(url.parse("http://exa\tmple.com/a").hostname, "example.com");
+      const userinfo = url.parse("http://u s@example.com/a");
+      assert.strictEqual(userinfo.hostname, "example.com");
+      assert.strictEqual(userinfo.auth, "u s");
+    "##);
+}
+
+#[test]
 fn format_applies_options_to_url_objects() {
     run(r##"
       const assert = require("node:assert");

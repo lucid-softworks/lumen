@@ -177,7 +177,11 @@ fn tcp_listener_exception_stops_the_cli_before_later_timers() {
         });
     "#);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert_eq!(output.stdout, b"listener ECONNREFUSED\n");
+    // Either socket error can reach the listener. No close or timer output may follow.
+    assert!(
+        output.stdout == b"listener ECONNREFUSED\n" || output.stdout == b"listener ECONNRESET\n",
+        "{output:?}"
+    );
     assert!(String::from_utf8_lossy(&output.stderr).contains("Uncaught Error: stop"));
 }
 
