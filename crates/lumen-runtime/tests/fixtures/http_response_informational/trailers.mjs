@@ -17,6 +17,15 @@ for (const make of [response, () => new http.OutgoingMessage()]) {
     message.addTrailers({ "X-B": "2" });
     assert.strictEqual(message._trailer, "X-B: 2\r\n");
 
+    // Each line is converted once, so the text stored is the text that was checked.
+    const values = [stateful(), stateful(), stateful(), stateful()];
+    const [plain, single, repeated, paired] = values;
+    message.addTrailers({ "X-Plain": plain, "X-One": [single], "X-Many": [repeated, "2"] });
+    assert.strictEqual(message._trailer, "X-Plain: first\r\nX-One: first\r\nX-Many: first\r\nX-Many: 2\r\n");
+    message.addTrailers([["X-Pair", paired]]);
+    assert.strictEqual(message._trailer, "X-Pair: first\r\n");
+    assert.deepStrictEqual(values.map(value => value.conversions), [1, 1, 1, 1]);
+
     for (const [trailers, code] of [
         [{ "bad name": "1" }, "ERR_INVALID_HTTP_TOKEN"],
         [{ "": "1" }, "ERR_INVALID_HTTP_TOKEN"],

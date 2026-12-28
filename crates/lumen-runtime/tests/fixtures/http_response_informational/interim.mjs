@@ -29,6 +29,19 @@ for (const [hints, fields] of [
     assert.ok(called);
 }
 
+// Each value is converted once, so the text written is the text that was checked.
+{
+    const link = stateful("</first>", "</second>");
+    const plain = stateful();
+    const item = stateful();
+    const { res, socket } = assigned();
+    res.writeEarlyHints({ link: [link], "x-one": plain, "x-many": [item] });
+    await tick();
+    assert.deepStrictEqual(socket.writes,
+        ["HTTP/1.1 103 Early Hints\r\nLink: </first>\r\nx-one: first\r\nx-many: first\r\n\r\n"]);
+    assert.deepStrictEqual([link, plain, item].map(value => value.conversions), [1, 1, 1]);
+}
+
 // Without a link there is nothing to send, and the callback is not called.
 for (const hints of [{}, { link: null }, { link: [] }, { "x-id": "1" }]) {
     const { res, socket } = assigned();
@@ -45,6 +58,7 @@ for (const [hints, code] of [
     [{ link: 5 }, "ERR_INVALID_ARG_VALUE"],
     [{ link: "a.css" }, "ERR_INVALID_ARG_VALUE"],
     [{ link: ["</a>", "b"] }, "ERR_INVALID_ARG_VALUE"],
+    [{ link: [, "</a>"] }, "ERR_INVALID_ARG_VALUE"],
     [{ link: '</a>; rel="preload' }, "ERR_INVALID_ARG_VALUE"],
     [{ link: "</a>\r\nx: y" }, "ERR_INVALID_ARG_VALUE"],
     [{ link: "</\u0100>" }, "ERR_INVALID_CHAR"],

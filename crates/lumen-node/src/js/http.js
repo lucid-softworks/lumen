@@ -121,8 +121,10 @@ function appendHeader(message, name, value) {
 // Node's validateLinkHeaderValue().
 const LINK_VALUE = /^(?:<[^>\r\n]*>)(?:\s*;\s*[^;"\s]+(?:=(")?[^;"\s]*\1)?)*$/;
 function linkHeaderValue(link) {
-  const links = typeof link === "string" ? [link] : link;
-  if (!Array.isArray(links) || !links.every((value) => LINK_VALUE.test(value))) {
+  // Convert each link once, so the text joined is the text that was checked.
+  let links = typeof link === "string" ? [link] : undefined;
+  if (Array.isArray(link)) links = Array.from(link, (value) => `${value}`);
+  if (!links?.every((value) => LINK_VALUE.test(value))) {
     const err = new TypeError("hints must be an array or string of format \"</styles.css>; rel=preload; as=style\"");
     err.code = "ERR_INVALID_ARG_VALUE";
     throw err;
@@ -141,8 +143,10 @@ function writeInformation(res, status, fields, callback) {
   let head = `HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\n`;
   for (const [name, value] of Object.entries(fields)) {
     validateHeaderName(name);
-    validateHeaderValue(name, value);
-    head += `${name}: ${value}\r\n`;
+    // Convert once: the text checked is the text written. undefined keeps its own error.
+    const text = value === undefined ? value : `${value}`;
+    validateHeaderValue(name, text);
+    head += `${name}: ${text}\r\n`;
   }
   head += "\r\n";
   if (res._served) {
@@ -168,12 +172,13 @@ function addTrailers(message, headers) {
     let lines = [value];
     if (Array.isArray(value)) lines = value.length > 1 ? value : [value.join("; ")];
     for (const line of lines) {
-      if (INVALID_HEADER_CHAR.test(line)) {
+      const text = `${line}`;
+      if (INVALID_HEADER_CHAR.test(text)) {
         const err = new TypeError(`Invalid character in trailer content ["${field}"]`);
         err.code = "ERR_INVALID_CHAR";
         throw err;
       }
-      message._trailer += `${field}: ${line}\r\n`;
+      message._trailer += `${field}: ${text}\r\n`;
     }
   }
 }

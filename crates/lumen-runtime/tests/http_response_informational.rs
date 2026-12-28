@@ -1,6 +1,7 @@
 use lumen_runtime::Runtime;
 
 // Each fixture also runs under Node 26.8.1: `cat prelude.mjs <name>.mjs | node --input-type=module`.
+// Except the converted-once cases in interim.mjs and trailers.mjs: Node converts those values twice.
 fn run(name: &str, fixture: &str) {
     let source = format!(
         "{}\n{fixture}",

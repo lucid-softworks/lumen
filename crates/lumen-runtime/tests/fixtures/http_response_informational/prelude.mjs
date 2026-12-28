@@ -34,4 +34,10 @@ function assigned(socket = fakeSocket()) {
     return { res, socket };
 }
 
+// A value whose text changes after its first conversion, and which counts them.
+function stateful(first = "first", second = "second") {
+    const value = { conversions: 0, toString() { return ++value.conversions === 1 ? first : second; } };
+    return value;
+}
+
 const tick = () => new Promise(resolve => setImmediate(resolve));
