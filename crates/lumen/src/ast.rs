@@ -539,6 +539,12 @@ pub(crate) const SCAN_EAGER_LOOP: u8 = 64;
 pub(crate) const SCAN_HOME: u8 = 32;
 
 impl Function {
+    /// Web engines give these functions own `arguments` and `caller` properties. The
+    /// specification forbids both on every other kind (ECMA-262, Forbidden Extensions).
+    pub(crate) fn has_activation_properties(&self) -> bool {
+        !(self.is_strict || self.is_arrow || self.is_method || self.is_generator || self.is_async)
+    }
+
     /// What this function's own activation must provide: whether the body (or a nested arrow, or a
     /// possible direct `eval`) can observe `arguments`, `new.target`, or `this`. Ordinary nested
     /// functions are opaque (they get their own); arrows are transparent. Conservative on the
