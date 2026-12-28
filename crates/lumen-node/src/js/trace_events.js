@@ -50,9 +50,21 @@ class Tracing {
 }
 
 function createTracing(options) {
-  const input = options && options.categories;
-  if (!ArrayIsArray(input) || input.length === 0) {
-    throw new TypeError('The "options.categories" property must be a non-empty array');
+  if (options === null || typeof options !== "object" || ArrayIsArray(options)) {
+    throw Object.assign(new TypeError('The "options" argument must be of type object'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  const input = options.categories;
+  if (!ArrayIsArray(input)) {
+    throw Object.assign(new TypeError('The "options.categories" property must be an instance of Array'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  if (input.length === 0) {
+    throw Object.assign(new TypeError("At least one category is required"), {
+      code: "ERR_TRACE_EVENTS_CATEGORY_REQUIRED",
+    });
   }
   const categories = ArrayPrototypeSlice(input);
   for (let i = 0; i < categories.length; i++) {
