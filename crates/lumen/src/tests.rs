@@ -21870,3 +21870,68 @@ fn typed_array_prototype_stops_canonical_numeric_lookup_before_proxy() {
         }
     }
 }
+
+#[test]
+fn property_checks_preserve_key_coercion_and_proxy_receivers() {
+    assert_eq!(
+        run(r#"
+        const sym = Symbol("key");
+        const log = [];
+        const key = { [Symbol.toPrimitive](hint) { log.push(hint); return sym; } };
+        const target = { get [sym]() { return this.value; }, undefined: 1 };
+        const proxy = new Proxy(target, {
+            get(t, k, r) { log.push(k === sym); return Reflect.get(t, k, r); }
+        });
+        const values = [
+            Reflect.get(proxy, key, {value: 42}),
+            key in target, Object.hasOwn(target, key),
+            Reflect.has(target, key), Reflect.get(target),
+            Reflect.deleteProperty(target, key), Reflect.has(target, sym)
+        ];
+        values.join() + "|" + log.join()
+        "#),
+        "42,true,true,true,1,true,false|string,true,string,string,string,string"
+    );
+}
+
+#[test]
+fn reflection_borrows_string_arguments_without_copying() {
+    let mut engine = Engine::new();
+    let key = crate::value::Value::str("someProperty");
+    assert!(matches!(
+        engine.interp.property_key_view(&key),
+        Ok(std::borrow::Cow::Borrowed("someProperty"))
+    ));
+    assert_eq!(
+        run(r#"
+            let key = "original";
+            let o = { get original() { key = "next"; return 42; } };
+            const a = Reflect.get(o, key);
+            Object.defineProperty(o, key, {value: 7});
+            [a, Object.getOwnPropertyDescriptor(o, key).value,
+             Reflect.has(o, "original"), o.hasOwnProperty(key)].join()
+        "#),
+        "42,7,true,true"
+    );
+}
+
+#[test]
+fn reflect_get_checks_live_descriptors_after_coercion() {
+    assert_eq!(
+        run(r#"
+        const parent = { x: 1 };
+        const target = Object.create(parent);
+        const receiver = { x: 9 };
+        const before = Reflect.get(target, "x", receiver);
+        const key = { toString() {
+            Object.defineProperty(parent, "x", { get() { return this.x; } });
+            return "x";
+        }};
+        const after = Reflect.get(target, key, receiver);
+        const proxy = new Proxy({}, { get(t, k, r) { return r.x + 1; } });
+        Object.setPrototypeOf(target, proxy);
+        [before, after, Reflect.get(target, "x", receiver)].join()
+        "#),
+        "1,9,10"
+    );
+}
