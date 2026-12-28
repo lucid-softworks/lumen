@@ -212,7 +212,7 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
         const { EventEmitter } = require("node:events");
         const emit = EventEmitter.prototype.emit;
         const descriptor = Object.getOwnPropertyDescriptor(EventEmitter.prototype, "emit");
-        if (emit.name !== "emit" || emit.length !== 1 || descriptor.enumerable ||
+        if (emit.name !== "emit" || emit.length !== 1 || !descriptor.enumerable ||
             !descriptor.writable || !descriptor.configurable) throw Error("descriptor");
         const symbol = Symbol("data");
         const table = Object.create(null);
@@ -254,6 +254,56 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
             "true"
         ]
     );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_emitter_prototype_methods_are_enumerable() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const EventEmitter = require("node:events");
+        const proto = EventEmitter.prototype;
+        const methods = [
+            "setMaxListeners",
+            "getMaxListeners",
+            "addListener",
+            "on",
+            "prependListener",
+            "once",
+            "prependOnceListener",
+            "removeListener",
+            "off",
+            "removeAllListeners",
+            "listeners",
+            "rawListeners",
+            "listenerCount",
+            "eventNames",
+            "emit",
+        ];
+        const ctorDesc = Object.getOwnPropertyDescriptor(proto, "constructor");
+        if (ctorDesc.enumerable) throw Error("constructor enumerable");
+        const target = Object.assign({}, proto);
+        if (Object.prototype.hasOwnProperty.call(target, "constructor")) {
+            throw Error("constructor copied");
+        }
+        for (const name of methods) {
+            const desc = Object.getOwnPropertyDescriptor(proto, name);
+            if (!desc || !desc.enumerable || !desc.writable || !desc.configurable) {
+                throw Error("bad descriptor: " + name);
+            }
+            if (typeof target[name] !== "function") {
+                throw Error("missing copied method: " + name);
+            }
+        }
+        const seen = [];
+        target.on("ping", (v) => seen.push(v));
+        target.emit("ping", 42);
+        console.log(typeof target.on, typeof target.emit, seen.join(","));
+        "#,
+    );
+    assert_eq!(out.lines(), ["function function 42"]);
     assert!(err.lines().is_empty());
 }
 
