@@ -1,0 +1,157 @@
+// Once the head is sent, a response rejects every header write, as in Node.
+import assert from "node:assert";
+import http from "node:http";
+
+const sent = (verb) => ({
+  code: "ERR_HTTP_HEADERS_SENT",
+  message: `Cannot ${verb} headers after they are sent to the client`,
+});
+const badName = { name: "TypeError", code: "ERR_INVALID_ARG_TYPE" };
+
+function assertSealed(res) {
+  for (const [verb, call] of [
+    ["write", () => res.writeHead(200)],
+    ["write", () => res.writeHead(500, "No", { "x-late": "1" })],
+    ["write", () => res.writeHead(200, [["x-late", "1"]])],
+    ["write", () => res.writeHead(200, ["x-late", "1"])],
+    ["write", () => res.writeHead(99)],
+    ["set", () => res.setHeader("x-late", "1")],
+    ["set", () => res.setHeader("bad name", "1")],
+    ["set", () => res.setHeader("x-late", undefined)],
+    ["set", () => res.setHeaders(new Map([["x-late", "1"]]))],
+    ["set", () => res.setHeaders(new Map())],
+    ["set", () => res.setHeaders({})],
+    ["append", () => res.appendHeader("x-kept", "2")],
+    ["append", () => res.appendHeader("x-late", "1")],
+    ["append", () => res.appendHeader("bad name", "1")],
+    ["remove", () => res.removeHeader("x-kept")],
+    ["remove", () => res.removeHeader("x-missing")],
+  ]) assert.throws(call, sent(verb), String(call));
+  assert.equal(res.getHeader("x-kept"), "1");
+  assert.equal(res.hasHeader("x-late"), false);
+}
+
+// The argument type is checked before the header state.
+function assertNameTypes(message) {
+  for (const name of [undefined, null, 5, ["x-kept"]]) {
+    assert.throws(() => message.removeHeader(name), badName);
+    assert.throws(() => message.getHeader(name), badName);
+    assert.throws(() => message.hasHeader(name), badName);
+  }
+}
+
+// Each way of sending the head, with the status and body the client must get.
+const senders = {
+  writeHead: [(res) => res.writeHead(201), 201, ""],
+  write: [(res) => res.write("a"), 200, "a"],
+  corkedWrite: [(res) => { res.cork(); res.write("a"); }, 200, "a"],
+  flushHeaders: [(res) => res.flushHeaders(), 200, ""],
+  end: [(res) => res.end(), 200, ""],
+  endChunk: [(res) => res.end("b"), 200, "b"],
+};
+
+// What the request handler saw, reported to the client side of the test.
+let failure, finished;
+const server = http.createServer((req, res) => {
+  finished = new Promise((resolve) => res.on("finish", () => resolve(req.socket._httpMessage)));
+  try {
+    assert.equal(req.socket._httpMessage, res);
+    assertNameTypes(res);
+    res.setHeader("x-kept", "1");
+    const cookies = ["a=1"];
+    res.setHeader("set-cookie", cookies);
+    if (req.url === "/recover") {
+      // A rejected writeHead() sends nothing, so the response can still be changed.
+      assert.throws(() => res.writeHead(200, { "bad name": "1" }), { code: "ERR_INVALID_HTTP_TOKEN" });
+      assert.equal(res.headersSent, false);
+      res.removeHeader("x-kept");
+      res.writeHead(202, { "x-kept": "1" });
+      res.end();
+    } else {
+      const [send, status] = senders[req.url.slice(1)];
+      send(res);
+      assert.equal(res.headersSent, true);
+      assertSealed(res);
+      assertNameTypes(res);
+      assert.equal(res.statusCode, status);
+      // Assigning the status line late is allowed, and changes nothing on the wire.
+      res.statusCode = 500;
+      res.statusMessage = "Late";
+      // Nor does changing an array that was passed to setHeader().
+      cookies.push("late=1");
+      res.flushHeaders();
+      res.end();
+      assertSealed(res);
+    }
+  } catch (error) {
+    failure = error;
+    res.end();
+  }
+});
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const options = { host: "127.0.0.1", port: server.address().port, agent: false };
+const handled = async () => {
+  if (failure) throw failure;
+  assert.equal(await finished, null);
+};
+const read = (req) => new Promise((resolve, reject) => {
+  req.on("error", reject);
+  req.on("response", (res) => {
+    let body = "";
+    res.on("data", (chunk) => (body += chunk));
+    res.on("end", () => resolve({ res, body }));
+  });
+});
+
+try {
+  for (const [path, status, body] of [
+    ...Object.entries(senders).map(([name, [, status, body]]) => [name, status, body]),
+    ["recover", 202, ""],
+  ]) {
+    const reply = await read(http.get({ ...options, path: "/" + path }));
+    await handled();
+    assert.equal(reply.res.statusCode, status, path);
+    assert.notEqual(reply.res.statusMessage, "Late", path);
+    assert.equal(reply.res.headers["x-kept"], "1", path);
+    assert.equal(reply.res.headers["x-late"], undefined, path);
+    assert.deepStrictEqual(reply.res.headers["set-cookie"], ["a=1"], path);
+    assert.equal(reply.body, body, path);
+  }
+
+  // A client request shares the header methods.
+  for (const send of [(req) => req.flushHeaders(), (req) => req.write("x"), (req) => req.end()]) {
+    const req = http.request({ ...options, method: "POST", path: "/writeHead" });
+    const reply = read(req);
+    req.setHeader("x-kept", "1");
+    assertNameTypes(req);
+    send(req);
+    for (const [verb, call] of [
+      ["set", () => req.setHeader("x-late", "1")],
+      ["set", () => req.setHeaders(new Map([["x-late", "1"]]))],
+      ["append", () => req.appendHeader("x-kept", "2")],
+      ["remove", () => req.removeHeader("x-kept")],
+    ]) assert.throws(call, sent(verb), String(call));
+    assert.equal(req.getHeader("x-kept"), "1");
+    req.end();
+    await reply;
+    await handled();
+  }
+
+  // An Upgrade request adds its Host header while it is being sent.
+  const upgraded = new Promise((resolve) => server.once("upgrade", (req, socket) => {
+    socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
+    resolve(req.headers.host);
+  }));
+  const req = http.request({ ...options, headers: { Connection: "Upgrade", Upgrade: "x" } });
+  const switched = new Promise((resolve, reject) => {
+    req.on("error", reject);
+    req.on("upgrade", (_res, socket) => { socket.destroy(); resolve(); });
+  });
+  req.end();
+  await switched;
+  assert.equal(await upgraded, `127.0.0.1:${options.port}`);
+} finally {
+  server.close();
+}
+console.log("ok");
