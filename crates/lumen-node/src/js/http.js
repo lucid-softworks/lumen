@@ -815,7 +815,6 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
 
   // Fetch cannot expose the raw socket, so these Node affordances throw honestly.
   flushHeaders() { this.headersSent = true; }
-  get writableEnded() { return this.writableFinished; }
 });
 ClientRequest._defaultProtocol = "http:";
 
