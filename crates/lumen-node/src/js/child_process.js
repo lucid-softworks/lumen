@@ -104,55 +104,55 @@ function makeWritable(childId, ipc = false) {
   return pipeHandle(stream, childId, ipc ? 4 : 0);
 }
 
-class ChildProcess extends EventEmitter {
-  constructor(childId, pid, stdio, onIpcMessage, ipcFd, advanced) {
-    super();
-    this._id = childId;
-    this.pid = pid;
-    this.killed = false;
-    this.exitCode = null;
-    this.signalCode = null;
-    this.connected = false;
-    // Public construction has no native handle, pipes or lifecycle events.
-    if (childId === undefined) return;
-    this.stdin = stdio[0] === "pipe" ? makeWritable(childId) : null;
-    this.stdout = stdio[1] === "pipe" ? makeReadable(childId, 1, onIpcMessage) : null;
-    this.stderr = stdio[2] === "pipe" ? makeReadable(childId, 2) : null;
-    this.stdio = [this.stdin, this.stdout, this.stderr];
-    this._advanced = advanced;
-    this.connected = !!onIpcMessage || ipcFd >= 0;
-    this._channel = ipcFd >= 0 ? makeWritable(childId, true) : this.stdin;
-    let disconnected;
-    if (ipcFd >= 0) {
-      while (this.stdio.length <= ipcFd) this.stdio.push(null);
-      disconnected = readChannel(this, childId).catch(err => this.emit("error", err))
-        .then(() => this.disconnect());
-    } else if (onIpcMessage) {
-      disconnected = this.stdout._ipcDone.then(() => this.disconnect());
-    }
-    // Capture the original pipes before user code can replace the public streams.
-    // IPC on stdout is already covered by disconnected.
-    const pipes = [this.stdout?._pumpDone, this.stderr?._pumpDone, disconnected];
-    queueMicrotask(() => this.emit("spawn"));
-    new Promise((resolve, reject) =>
-      __child.wait(childId, (code, signal) => resolve([code, signal]), reject)).then(
-      ([code, signal]) => {
-        this.exitCode = code;
-        const signals = __builtins.get("os").constants.signals;
-        this.signalCode = signal == null ? null : Object.keys(signals).find(key => signals[key] === signal) ?? null;
-        this.emit("exit", code, this.signalCode);
-        // Writable.destroy queues close once, ahead of the child's close.
-        if (this.stdin) this.stdin.destroy();
-        // The child can exit while another process still holds a pipe writer.
-        // Wait for native EOF even when nobody consumes the readable stream.
-        Promise.all(pipes).then(
-          () => this.emit("close", code, this.signalCode),
-          (err) => this.emit("error", err),
-        );
-      },
-      (err) => this.emit("error", err),
-    );
+function ChildProcess(childId, pid, stdio, onIpcMessage, ipcFd, advanced) {
+  EventEmitter.init.call(this);
+  this._id = childId;
+  this.pid = pid;
+  this.killed = false;
+  this.exitCode = null;
+  this.signalCode = null;
+  this.connected = false;
+  // Public construction has no native handle, pipes or lifecycle events.
+  if (childId === undefined) return;
+  this.stdin = stdio[0] === "pipe" ? makeWritable(childId) : null;
+  this.stdout = stdio[1] === "pipe" ? makeReadable(childId, 1, onIpcMessage) : null;
+  this.stderr = stdio[2] === "pipe" ? makeReadable(childId, 2) : null;
+  this.stdio = [this.stdin, this.stdout, this.stderr];
+  this._advanced = advanced;
+  this.connected = !!onIpcMessage || ipcFd >= 0;
+  this._channel = ipcFd >= 0 ? makeWritable(childId, true) : this.stdin;
+  let disconnected;
+  if (ipcFd >= 0) {
+    while (this.stdio.length <= ipcFd) this.stdio.push(null);
+    disconnected = readChannel(this, childId).catch(err => this.emit("error", err))
+      .then(() => this.disconnect());
+  } else if (onIpcMessage) {
+    disconnected = this.stdout._ipcDone.then(() => this.disconnect());
   }
+  // Capture the original pipes before user code can replace the public streams.
+  // IPC on stdout is already covered by disconnected.
+  const pipes = [this.stdout?._pumpDone, this.stderr?._pumpDone, disconnected];
+  queueMicrotask(() => this.emit("spawn"));
+  new Promise((resolve, reject) =>
+    __child.wait(childId, (code, signal) => resolve([code, signal]), reject)).then(
+    ([code, signal]) => {
+      this.exitCode = code;
+      const signals = __builtins.get("os").constants.signals;
+      this.signalCode = signal == null ? null : Object.keys(signals).find(key => signals[key] === signal) ?? null;
+      this.emit("exit", code, this.signalCode);
+      // Writable.destroy queues close once, ahead of the child's close.
+      if (this.stdin) this.stdin.destroy();
+      // The child can exit while another process still holds a pipe writer.
+      // Wait for native EOF even when nobody consumes the readable stream.
+      Promise.all(pipes).then(
+        () => this.emit("close", code, this.signalCode),
+        (err) => this.emit("error", err),
+      );
+    },
+    (err) => this.emit("error", err),
+  );
+}
+defineMethods(ChildProcess, class extends EventEmitter {
   kill(signal) {
     if (this._id === undefined) return false;
     const signals = __builtins.get("os").constants.signals;
@@ -208,7 +208,7 @@ class ChildProcess extends EventEmitter {
     if (this._channel) this._channel.end();
     queueMicrotask(() => this.emit("disconnect"));
   }
-}
+});
 
 async function readChannel(child, id) {
   let pending = Buffer.alloc(0);
