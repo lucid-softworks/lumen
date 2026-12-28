@@ -110,6 +110,8 @@
   };
 
   function setTimeoutP(delay = 1, value, options = {}) {
+    try { options = timerOptions(options); }
+    catch (error) { return Promise.reject(error); }
     const signal = options.signal;
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) { reject(timerAbortError(signal)); return; }
@@ -124,6 +126,8 @@
   }
 
   function setImmediateP(value, options = {}) {
+    try { options = timerOptions(options); }
+    catch (error) { return Promise.reject(error); }
     const signal = options.signal;
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) { reject(timerAbortError(signal)); return; }
@@ -138,12 +142,29 @@
   }
 
   async function* setIntervalP(delay = 1, value, options = {}) {
+    options = timerOptions(options);
     const signal = options.signal;
     if (signal && signal.aborted) throw timerAbortError(signal);
     while (true) {
       await setTimeoutP(delay, undefined, { signal, ref: options.ref });
       yield value;
     }
+  }
+
+  function timerOptions(options) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw Object.assign(new TypeError('The "options" argument must be of type object'), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    const { signal, ref } = options;
+    if (signal !== undefined && (signal === null || typeof signal !== "object" || !("aborted" in signal))) {
+      throw Object.assign(new TypeError('The "options.signal" property must be an instance of AbortSignal'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    if (ref !== undefined && typeof ref !== "boolean") {
+      throw Object.assign(new TypeError('The "options.ref" property must be of type boolean'), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    return { signal, ref };
   }
 
   const scheduler = {
