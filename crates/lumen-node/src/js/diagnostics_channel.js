@@ -169,26 +169,32 @@ class TracingChannel {
     );
   }
 
-  traceCallback(fn, position, context = {}, thisArg, ...args) {
+  traceCallback(fn, position = -1, context = {}, thisArg, ...args) {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
+    const index = Math.trunc(position) || 0;
+    const slot = index < 0 ? args.length + index : index;
+    const callback = args[slot];
+    if (typeof callback !== "function") {
+      throw Object.assign(new TypeError('The "callback" argument must be of type function'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
     this.start.publish(context);
     const self = this;
-    const callback = args[position];
-    if (typeof callback === "function") {
-      args[position] = function wrapped(err, ...rest) {
-        if (err) {
-          context.error = err;
-          self.error.publish(context);
-        } else {
-          context.result = rest[0];
-        }
-        self.asyncStart.publish(context);
-        try {
-          return Reflect.apply(callback, this, arguments);
-        } finally {
-          self.asyncEnd.publish(context);
-        }
-      };
-    }
+    args[slot] = function wrapped(err, ...rest) {
+      if (err) {
+        context.error = err;
+        self.error.publish(context);
+      } else {
+        context.result = rest[0];
+      }
+      self.asyncStart.publish(context);
+      try {
+        Reflect.apply(callback, this, arguments);
+      } finally {
+        self.asyncEnd.publish(context);
+      }
+    };
     try {
       return Reflect.apply(fn, thisArg, args);
     } catch (err) {
