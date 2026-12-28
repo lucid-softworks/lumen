@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const high = "\ud800", low = "\udfff", replacement = "\ufffd";
 const astral = "\ud83d\ude00";
@@ -21,6 +22,19 @@ assert.equal(URL.canParse("relative"), false);
 assert.equal(URL.parse("relative"), null);
 assert.equal(new URL(root + astral).href, root + "%F0%9F%98%80");
 assert.equal(new URL(root + privateUse).href, root + "%F4%8F%BF%BF");
+
+// File URLs retain raw scalar components internally instead of percent-encoding them.
+for (const ch of ["\u{10f7ff}", "\u{10f800}", "\u{10fc00}", "\u{10ffff}"]) {
+    const file = process.platform === "win32" ? "C:\\tmp\\" + ch : "/tmp/" + ch;
+    const u = pathToFileURL(file);
+    assert.equal(fileURLToPath(u), file);
+    u.hash = "next";
+    assert.equal(fileURLToPath(u), file);
+    const q = new URL("file:///tmp/x?a=" + ch);
+    assert.equal(q.searchParams.get("a"), ch);
+    q.hash = "next";
+    assert.equal(q.searchParams.get("a"), ch);
+}
 
 let u = new URL(root);
 const linked = u.searchParams;

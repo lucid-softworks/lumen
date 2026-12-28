@@ -398,6 +398,15 @@ fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         ("href", href),
         ("origin", origin),
     ] {
+        // The file parser deliberately retains raw scalar components. The engine
+        // reserves part of plane 16 for surrogate escapes, so re-encode those
+        // scalars as their UTF-16 pairs before returning the component to JS.
+        let v = if v.as_bytes().contains(&0xf4) {
+            let units: Vec<_> = v.encode_utf16().collect();
+            lumen_host::string_from_utf16(&units)
+        } else {
+            v
+        };
         let _ = ctx.set_member(&obj, k, Value::from_string(v));
     }
     Ok(obj)
