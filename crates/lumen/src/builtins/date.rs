@@ -415,10 +415,34 @@ fn us_zone(name: &str) -> Option<i64> {
     Some(standard + name.ends_with("dt") as i64)
 }
 
+// Legacy month/day/year dates use the same midnight as the numeric
+// constructor. Require the whole date so malformed suffixes never disappear.
+fn parse_slash_date(s: &str) -> Option<f64> {
+    fn number(s: &str, width: std::ops::RangeInclusive<usize>) -> Option<i64> {
+        if !width.contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let (month, rest) = s.trim().split_once('/')?;
+    let (day, year) = rest.split_once('/')?;
+    let month = number(month, 1..=2)?;
+    let day = number(day, 1..=2)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let year = match number(year, 4..=4)? {
+        y @ 0..=49 => y + 2000,
+        y @ 50..=99 => y + 1900,
+        y => y,
+    };
+    Some(time_clip(parts_to_ms(year, month - 1, day, 0, 0, 0, 0)))
+}
+
 fn parse(s: &str) -> f64 {
     let v = parse_iso(s);
     if v.is_nan() {
-        parse_rfc(s)
+        parse_slash_date(s).unwrap_or_else(|| parse_rfc(s))
     } else {
         v
     }
