@@ -243,3 +243,33 @@ fn compat_response_guards_headers_after_send() {
         ]
     );
 }
+
+#[test]
+fn compat_response_rejects_null_header_values_before_mutation() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let mut runtime = Runtime::new();
+    let port = start_server(&mut runtime, include_str!("fixtures/http2_null_header.cjs"));
+    let client = std::thread::spawn(move || {
+        Command::new("node")
+            .args([
+                "-e",
+                include_str!("fixtures/http2_null_header_client.cjs"),
+                &port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    });
+    runtime.run_to_completion();
+    let child = client.join().unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&child.stdout).trim(),
+        "http2 null header guards: 2"
+    );
+}

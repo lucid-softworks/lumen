@@ -672,7 +672,18 @@ class Http2ServerResponse extends Writable {
     this._checkHeadersMutable();
     return name.toLowerCase();
   }
-  setHeader(name, value) { this._headers[this._mutableHeaderName(name)] = value; }
+  _validateHeaderValue(name, value) {
+    if (value === null) {
+      const error = new TypeError(`Invalid value "null" for header "${name}"`);
+      error.code = "ERR_HTTP2_INVALID_HEADER_VALUE";
+      throw error;
+    }
+  }
+  setHeader(name, value) {
+    name = this._mutableHeaderName(name);
+    this._validateHeaderValue(name, value);
+    this._headers[name] = value;
+  }
   getHeader(name) { return this._headers[String(name).toLowerCase()]; }
   getHeaders() { return { ...this._headers }; }
   hasHeader(name) { return String(name).toLowerCase() in this._headers; }
@@ -680,8 +691,17 @@ class Http2ServerResponse extends Writable {
   writeHead(statusCode, headers) {
     if (this.stream.closed || this.stream.destroyed) return this;
     this._checkHeadersMutable();
+    // Compatibility writeHead applies fields in order. Invalid fields must not
+    // be stored or commit the status, but earlier valid fields remain available.
+    if (headers) {
+      for (const name of Reflect.ownKeys(Object(headers))) {
+        if (!Object.prototype.propertyIsEnumerable.call(headers, name)) continue;
+        const value = headers[name];
+        if (typeof name === "string") this._validateHeaderValue(name.toLowerCase(), value);
+        this._headers[name] = value;
+      }
+    }
     this.statusCode = statusCode;
-    if (headers) Object.assign(this._headers, headers);
     this._sendHeaders();
     return this;
   }
