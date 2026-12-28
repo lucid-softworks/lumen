@@ -654,8 +654,14 @@
       return strict ? Object.is(a, b) : a == b;
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date && b instanceof Date) return dateGetTime.call(a) === dateGetTime.call(b);
-    if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+    if (a instanceof Date || b instanceof Date) {
+      if (!(a instanceof Date && b instanceof Date)) return false;
+      if (!Object.is(dateGetTime.call(a), dateGetTime.call(b))) return false;
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+      if (!(a instanceof RegExp && b instanceof RegExp)) return false;
+      if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
+    }
     // Track only active pairs. A rejected candidate must leave no matches
     // behind, and a cycle must return to the same pair on both sides.
     seen ??= { left: new Map(), right: new Map() };
