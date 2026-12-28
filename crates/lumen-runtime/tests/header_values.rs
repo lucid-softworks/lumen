@@ -73,6 +73,33 @@ fn node_http_and_servers_keep_values_on_one_line() {
 }
 
 #[test]
+fn response_headers_keep_insertion_order_on_the_wire() {
+    run(r#"
+        import http from "node:http";
+        import net from "node:net";
+        const server = http.createServer((request, response) => {
+          response.setHeader("Zeta", "old");
+          response.setHeader("Alpha", "a");
+          response.setHeader("Zeta", "z");
+          response.end();
+        });
+        await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+        try {
+          const text = await new Promise((resolve, reject) => {
+            let data = "";
+            const socket = net.connect(server.address().port, "127.0.0.1", () =>
+              socket.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
+            socket.on("data", chunk => { data += chunk; });
+            socket.on("close", () => resolve(data)).on("error", reject);
+          });
+          if (!/\r\nzeta: z\r\nalpha: a\r\n/i.test(text)) throw Error(text);
+        } finally {
+          server.close();
+        }
+    "#);
+}
+
+#[test]
 fn writehead_list_replaces_a_queued_header_on_the_wire() {
     run(r#"
         import http from "node:http";
@@ -94,7 +121,7 @@ fn writehead_list_replaces_a_queued_header_on_the_wire() {
         // An open server keeps the runtime alive, which would turn a failure into a hang.
         try {
           const text = await exchange(server.address().port);
-          if (!/\r\nx-test: one\r\nx-test: two\r\n/.test(text) || /old/.test(text)) {
+          if (!/\r\nX-Test: one\r\nX-Test: two\r\n/.test(text) || /old/.test(text)) {
             throw Error(JSON.stringify(text));
           }
         } finally {

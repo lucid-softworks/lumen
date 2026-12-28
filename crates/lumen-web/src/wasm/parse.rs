@@ -287,7 +287,8 @@ pub fn decode(data: &[u8]) -> Result<Rc<Module>, String> {
     }
 
     let mut m = Module::default();
-    let mut last_section = 0u8;
+    let mut last_order = 0;
+    let mut data_count = None;
     while !r.eof() {
         let id = r.byte()?;
         let size = r.u32()? as usize;
@@ -295,12 +296,18 @@ pub fn decode(data: &[u8]) -> Result<Rc<Module>, String> {
         if end > r.data.len() {
             return Err("wasm: section overruns input".into());
         }
-        // Section ordering (custom sections, id 0, may appear anywhere and are ignored).
+        // DataCount (12) precedes Code (10) and Data (11) in the binary
+        // format. Custom sections can appear anywhere without advancing order.
         if id != 0 {
-            if id <= last_section {
+            let order = match id {
+                12 => 10,
+                10 | 11 => id + 1,
+                _ => id,
+            };
+            if order <= last_order {
                 return Err("wasm: sections out of order".into());
             }
-            last_section = id;
+            last_order = order;
         }
         match id {
             0 => {
@@ -327,14 +334,15 @@ pub fn decode(data: &[u8]) -> Result<Rc<Module>, String> {
             9 => decode_elems(&mut r, &mut m)?,
             10 => decode_code(&mut r, &mut m)?,
             11 => decode_data(&mut r, &mut m)?,
-            12 => {
-                r.u32()?;
-            } // DataCount section — advisory, skip
+            12 => data_count = Some(r.u32()? as usize),
             other => return Err(format!("wasm: unknown section id {other}")),
         }
         if r.pos != end {
             return Err(format!("wasm: section {id} size mismatch"));
         }
+    }
+    if data_count.is_some_and(|count| count != m.data.len()) {
+        return Err("wasm: data count does not match data section".into());
     }
     Ok(Rc::new(m))
 }

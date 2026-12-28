@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'crates/**'
+      - '!crates/*/CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
@@ -28,8 +29,12 @@ jobs:
         github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - name: Install OpenSSL 3.5 for Windows x64

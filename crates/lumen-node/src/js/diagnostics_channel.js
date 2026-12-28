@@ -14,7 +14,7 @@ class Channel {
   }
 
   get hasSubscribers() {
-    return this._subscribers.length > 0;
+    return this._subscribers.length > 0 || this._stores.size > 0;
   }
 
   subscribe(onMessage) {
@@ -55,11 +55,13 @@ class Channel {
 
   runStores(context, fn, thisArg, ...args) {
     // Apply each bound store's context for the duration of fn.
-    let run = () => Reflect.apply(fn, thisArg, args);
+    let run = () => {
+      this.publish(context);
+      return Reflect.apply(fn, thisArg, args);
+    };
     for (const [store, transform] of this._stores) {
-      const value = transform ? transform(context) : context;
       const inner = run;
-      run = () => store.run(value, inner);
+      run = () => store.run(transform ? transform(context) : context, inner);
     }
     return run();
   }

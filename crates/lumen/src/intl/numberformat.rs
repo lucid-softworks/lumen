@@ -1,5 +1,6 @@
 //! `Intl.NumberFormat` (standard notation; decimal/percent/currency/unit; English grouping).
 
+use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_matching_locales, instance_proto, number_format_language,
     read_locale_matcher,
@@ -8,7 +9,7 @@ use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::bigint::JsBigInt;
 use crate::eval::Hint;
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "NumberFormat", 0, construct);
@@ -177,13 +178,13 @@ fn install_format_getter(it: &mut Interp, proto: &Gc) {
     let g = it.make_native("get format", 0, |i, this, _| {
         let o = instance_unwrap(i, &this)?;
         // Cache a bound function on the instance so repeated reads return the same object.
-        if let Some(f) = o.borrow().props.get("__nf_boundformat").map(|p| p.value()) {
+        if let Some(f) = o.borrow().builtin_slot("__nf_boundformat") {
             return Ok(f);
         }
         let f = i.make_native("", 1, |i, that, a| format_number(i, &that, &arg(a, 0)));
         // Bind `this` = the (possibly unwrapped) NumberFormat instance.
         let bound = crate::intl::numberformat::bind_this(i, Value::Obj(f), Value::Obj(o.clone()));
-        set_builtin(&o, "__nf_boundformat", bound.clone());
+        set_slot(&o, "__nf_boundformat", bound.clone());
         Ok(bound)
     });
     proto.borrow_mut().props.insert(
@@ -387,53 +388,53 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.NumberFormat")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__nf", Value::Bool(true));
-    set_builtin(&obj, "__nf_locale", Value::from_string(resolved_locale));
-    set_builtin(&obj, "__nf_nu", Value::from_string(numbering));
-    set_builtin(
+    set_slot(&obj, "__nf", Value::Bool(true));
+    set_slot(&obj, "__nf_locale", Value::from_string(resolved_locale));
+    set_slot(&obj, "__nf_nu", Value::from_string(numbering));
+    set_slot(
         &obj,
         "__nf_roundingincrement",
         Value::Num(rounding_increment as f64),
     );
-    set_builtin(
+    set_slot(
         &obj,
         "__nf_roundingpriority",
         Value::from_string(rounding_priority),
     );
-    set_builtin(&obj, "__nf_trailingzero", Value::from_string(trailing_zero));
-    set_builtin(&obj, "__nf_style", Value::from_string(style));
+    set_slot(&obj, "__nf_trailingzero", Value::from_string(trailing_zero));
+    set_slot(&obj, "__nf_style", Value::from_string(style));
     if let Some(c) = currency.filter(|_| get_str(&obj, "__nf_style") == "currency") {
-        set_builtin(&obj, "__nf_currency", Value::from_string(c.to_uppercase()));
-        set_builtin(
+        set_slot(&obj, "__nf_currency", Value::from_string(c.to_uppercase()));
+        set_slot(
             &obj,
             "__nf_currencydisplay",
             Value::from_string(currency_display),
         );
-        set_builtin(&obj, "__nf_currencysign", Value::from_string(currency_sign));
+        set_slot(&obj, "__nf_currencysign", Value::from_string(currency_sign));
     }
     if let Some(u) = unit {
-        set_builtin(&obj, "__nf_unit", Value::from_string(u));
-        set_builtin(&obj, "__nf_unitdisplay", Value::from_string(unit_display));
+        set_slot(&obj, "__nf_unit", Value::from_string(u));
+        set_slot(&obj, "__nf_unitdisplay", Value::from_string(unit_display));
     }
-    set_builtin(&obj, "__nf_minint", Value::Num(digits.min_int as f64));
-    set_builtin(&obj, "__nf_minfrac", Value::Num(digits.min_frac as f64));
-    set_builtin(&obj, "__nf_maxfrac", Value::Num(digits.max_frac as f64));
+    set_slot(&obj, "__nf_minint", Value::Num(digits.min_int as f64));
+    set_slot(&obj, "__nf_minfrac", Value::Num(digits.min_frac as f64));
+    set_slot(&obj, "__nf_maxfrac", Value::Num(digits.max_frac as f64));
     if let Some(v) = digits.min_sig {
-        set_builtin(&obj, "__nf_minsig", Value::Num(v as f64));
+        set_slot(&obj, "__nf_minsig", Value::Num(v as f64));
     }
     if let Some(v) = digits.max_sig {
-        set_builtin(&obj, "__nf_maxsig", Value::Num(v as f64));
+        set_slot(&obj, "__nf_maxsig", Value::Num(v as f64));
     }
-    set_builtin(&obj, "__nf_notation", Value::from_string(notation));
-    set_builtin(
+    set_slot(&obj, "__nf_notation", Value::from_string(notation));
+    set_slot(
         &obj,
         "__nf_compactdisplay",
         Value::from_string(compact_display),
     );
-    set_builtin(&obj, "__nf_grouping", use_grouping);
-    set_builtin(&obj, "__nf_signdisplay", Value::from_string(sign_display));
-    set_builtin(&obj, "__nf_roundingmode", Value::from_string(rounding_mode));
-    set_builtin(&obj, "__nf_roundingtype", Value::str(digits.rounding_type));
+    set_slot(&obj, "__nf_grouping", use_grouping);
+    set_slot(&obj, "__nf_signdisplay", Value::from_string(sign_display));
+    set_slot(&obj, "__nf_roundingmode", Value::from_string(rounding_mode));
+    set_slot(&obj, "__nf_roundingtype", Value::str(digits.rounding_type));
     // Legacy "ChainNumberFormat" (see datetimeformat.rs).
     if !i.constructing {
         if let Some(chained) = crate::intl::legacy_chain(i, &t, "Intl.NumberFormat", &obj) {
@@ -699,13 +700,13 @@ fn instance_unwrap(i: &mut Interp, this: &Value) -> Result<Gc, Value> {
 }
 
 pub(super) fn get_str(o: &Gc, k: &str) -> String {
-    match o.borrow().props.get(k).map(|p| p.value()) {
+    match o.borrow().builtin_slot(k) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     }
 }
 fn get_num(o: &Gc, k: &str) -> Option<u32> {
-    match o.borrow().props.get(k).map(|p| p.value()) {
+    match o.borrow().builtin_slot(k) {
         Some(Value::Num(n)) => Some(n as u32),
         _ => None,
     }
@@ -1266,9 +1267,7 @@ fn assemble_with_affixes(
         && frac_part.as_deref().unwrap_or("").chars().all(|c| c == '0');
     let grouping = o
         .borrow()
-        .props
-        .get("__nf_grouping")
-        .map(|p| p.value())
+        .builtin_slot("__nf_grouping")
         .unwrap_or(Value::str("auto"));
     // Locale number symbols (decimal separator, grouping separator + sizes).
     let locale = get_str(o, "__nf_locale");
@@ -2284,7 +2283,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     let o = instance_unwrap(i, &this)?;
     let res = i.new_object();
     let put = |i: &mut Interp, res: &Gc, k: &str, slot: &str| {
-        if let Some(v) = o.borrow().props.get(slot).map(|p| p.value()) {
+        if let Some(v) = o.borrow().builtin_slot(slot) {
             set_data(res, k, v);
         }
         let _ = i;
@@ -2302,7 +2301,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         // Spec key order: fraction digits, then significant digits. Under a *Precision rounding
         // type (e.g. the compact-notation default) BOTH pairs are present.
         let rtype = get_str(&o, "__nf_roundingtype");
-        let has_sig = o.borrow().props.contains("__nf_minsig");
+        let has_sig = o.borrow().has_builtin_slot("__nf_minsig");
         if !has_sig || rtype.contains("Precision") {
             put(i, &res, "minimumFractionDigits", "__nf_minfrac");
             put(i, &res, "maximumFractionDigits", "__nf_maxfrac");
@@ -2317,15 +2316,12 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         &res,
         "useGrouping",
         o.borrow()
-            .props
-            .get("__nf_grouping")
-            .map(|p| p.value())
+            .builtin_slot("__nf_grouping")
             .unwrap_or(Value::str("auto")),
     );
     put(i, &res, "notation", "__nf_notation");
     // compactDisplay only appears when notation is compact.
-    if matches!(o.borrow().props.get("__nf_notation").map(|p| p.value()), Some(Value::Str(s)) if &*s == "compact")
-    {
+    if matches!(o.borrow().builtin_slot("__nf_notation"), Some(Value::Str(s)) if &*s == "compact") {
         put(i, &res, "compactDisplay", "__nf_compactdisplay");
     }
     put(i, &res, "signDisplay", "__nf_signdisplay");

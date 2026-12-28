@@ -6,17 +6,22 @@
 
 const EventEmitter = __builtins.get("events");
 
-class Stream extends EventEmitter {}
+function Stream(opts) {
+  EventEmitter.init.call(this, opts);
+}
+defineMethods(Stream, class extends EventEmitter {});
 
-class Readable extends Stream {
-  constructor(opts = {}) {
-    super();
-    const objectMode = !!(opts.objectMode || opts.readableObjectMode);
-    this._readableState = { flowing: null, ended: false, endEmitted: false, buffer: [], length: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), encoding: null, destroyed: false, reading: false, errored: null };
-    this.readable = true;
-    if (opts.encoding) this.setEncoding(opts.encoding);
-    if (typeof opts.read === "function") this._read = opts.read;
-  }
+function Readable(opts) {
+  if (!(this instanceof Readable)) return new Readable(opts);
+  if (opts === undefined) opts = {};
+  Stream.call(this);
+  const objectMode = !!(opts.objectMode || opts.readableObjectMode);
+  this._readableState = { flowing: null, ended: false, endEmitted: false, buffer: [], length: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), encoding: null, destroyed: false, reading: false, errored: null };
+  this.readable = true;
+  if (opts.encoding) this.setEncoding(opts.encoding);
+  if (typeof opts.read === "function") this._read = opts.read;
+}
+defineMethods(Readable, class extends Stream {
   _read() {}
   get readableDidRead() { return !!this._readableState.dataEmitted; }
   get readableLength() { return this._readableState.length; }
@@ -161,7 +166,7 @@ class Readable extends Stream {
       [Symbol.asyncIterator]() { return this; },
     };
   }
-}
+});
 
 function flow(stream) {
   const state = stream._readableState;
@@ -184,15 +189,17 @@ function maybeEmitEnd(stream) {
   }
 }
 
-class Writable extends Stream {
-  constructor(opts = {}) {
-    super();
-    this._writableState = writableState(this, opts);
-    this.writable = true;
-    if (typeof opts.write === "function") this._write = opts.write;
-    if (typeof opts.writev === "function") this._writev = opts.writev;
-    if (typeof opts.final === "function") this._final = opts.final;
-  }
+function Writable(opts) {
+  if (!(this instanceof Writable)) return new Writable(opts);
+  if (opts === undefined) opts = {};
+  Stream.call(this);
+  this._writableState = writableState(this, opts);
+  this.writable = true;
+  if (typeof opts.write === "function") this._write = opts.write;
+  if (typeof opts.writev === "function") this._writev = opts.writev;
+  if (typeof opts.final === "function") this._final = opts.final;
+}
+defineMethods(Writable, class extends Stream {
   _write(chunk, encoding, cb) { cb(); }
 
   _destroyedWriteError() { return destroyedWriteError(this._writableState); }
@@ -208,6 +215,17 @@ class Writable extends Stream {
       const err = new Error("write after end");
       if (cb) queueMicrotask(() => cb(err)); else this.emit("error", err);
       return false;
+    }
+    if (!state.objectMode) {
+      const decode = typeof chunk === "string" && state.decodeStrings;
+      if (!encoding) encoding = state.defaultEncoding;
+      else if (decode || encoding !== "buffer") checkedEncoding(encoding);
+      if (decode) {
+        chunk = Buffer.from(chunk, encoding);
+      } else if (ArrayBuffer.isView(chunk) && !Buffer.isBuffer(chunk)) {
+        chunk = _uint8ArrayToBuffer(chunk);
+      }
+      if (Buffer.isBuffer(chunk)) encoding = "buffer";
     }
     const length = state.objectMode ? 1 : (chunk && chunk.length !== undefined ? chunk.length : Buffer.byteLength(String(chunk), encoding || "utf8"));
     state.length += length;
@@ -265,7 +283,10 @@ class Writable extends Stream {
     if (state.corked) state.corked--;
     if (!state.corked && state.corkBuffer.length) this._queueBatch(state.corkBuffer.splice(0));
   }
-  setDefaultEncoding() { return this; }
+  setDefaultEncoding(encoding) {
+    this._writableState.defaultEncoding = checkedEncoding(encoding).toLowerCase();
+    return this;
+  }
   get writableCorked() { return this._writableState.corked; }
   get writableLength() { return this._writableState.length; }
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
@@ -281,7 +302,7 @@ class Writable extends Stream {
     else queueMicrotask(() => { if (err) this.emit("error", err); this.emit("close"); });
     return this;
   }
-}
+});
 
 function destroyedWriteError(state) {
   return state.errored || Object.assign(new Error("Cannot write to a destroyed stream"), { code: "ERR_STREAM_DESTROYED" });
@@ -320,9 +341,18 @@ function finishFileDestroy(stream, state, originalError) {
   });
 }
 
+function checkedEncoding(encoding) {
+  if (!Buffer.isEncoding(encoding)) {
+    throw Object.assign(new TypeError(`Unknown encoding: ${encoding}`), { code: "ERR_UNKNOWN_ENCODING" });
+  }
+  return encoding;
+}
+
 function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
   const state = { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
+  state.decodeStrings = opts.decodeStrings !== false;
+  state.defaultEncoding = opts.defaultEncoding ? checkedEncoding(opts.defaultEncoding) : "utf8";
   // Only the completion callback must be distinct for each write. A late
   // callback for an earlier write must not complete the current one.
   state.dispatch = () => {
@@ -410,7 +440,17 @@ function completeWrite(stream, entry, error) {
 }
 
 // Duplex: readable + writable. Compose by inheriting Readable and copying Writable's methods.
-class Duplex extends Readable {
+function Duplex(opts) {
+  if (!(this instanceof Duplex)) return new Duplex(opts);
+  if (opts === undefined) opts = {};
+  Readable.call(this, opts);
+  this._writableState = writableState(this, opts);
+  this.writable = true;
+  if (typeof opts.write === "function") this._write = opts.write;
+  if (typeof opts.writev === "function") this._writev = opts.writev;
+  if (typeof opts.final === "function") this._final = opts.final;
+}
+defineMethods(Duplex, class extends Readable {
   _resetForReconnect() {
     const {encoding, highWaterMark} = this._readableState;
     this._readableState = new Readable({encoding, highWaterMark})._readableState;
@@ -418,15 +458,7 @@ class Duplex extends Readable {
     this._writableState = writableState(this, {highWaterMark: this._writableState.highWaterMark});
     this.readable = this.writable = true;
   }
-  constructor(opts = {}) {
-    super(opts);
-    this._writableState = writableState(this, opts);
-    this.writable = true;
-    if (typeof opts.write === "function") this._write = opts.write;
-    if (typeof opts.writev === "function") this._writev = opts.writev;
-    if (typeof opts.final === "function") this._final = opts.final;
-  }
-}
+});
 for (const m of ["_write", "write", "_queueBatch", "end", "cork", "uncork", "setDefaultEncoding"]) {
   Duplex.prototype[m] = Writable.prototype[m];
 }
@@ -434,12 +466,14 @@ for (const name of ["writableLength", "writableHighWaterMark", "writableObjectMo
   Object.defineProperty(Duplex.prototype, name, Object.getOwnPropertyDescriptor(Writable.prototype, name));
 }
 
-class Transform extends Duplex {
-  constructor(opts = {}) {
-    super(opts);
-    if (typeof opts.transform === "function") this._transform = opts.transform;
-    if (typeof opts.flush === "function") this._flush = opts.flush;
-  }
+function Transform(opts) {
+  if (!(this instanceof Transform)) return new Transform(opts);
+  if (opts === undefined) opts = {};
+  Duplex.call(this, opts);
+  if (typeof opts.transform === "function") this._transform = opts.transform;
+  if (typeof opts.flush === "function") this._flush = opts.flush;
+}
+defineMethods(Transform, class extends Duplex {
   _transform(chunk, encoding, cb) { cb(null, chunk); }
   _write(chunk, encoding, cb) {
     this._transform(chunk, encoding, (err, data) => {
@@ -452,11 +486,15 @@ class Transform extends Duplex {
     if (this._flush) this._flush((err, data) => { if (data != null) this.push(data); this.push(null); cb(err); });
     else { this.push(null); cb(); }
   }
-}
+});
 
-class PassThrough extends Transform {
-  _transform(chunk, encoding, cb) { cb(null, chunk); }
+function PassThrough(opts) {
+  if (!(this instanceof PassThrough)) return new PassThrough(opts);
+  Transform.call(this, opts);
 }
+defineMethods(PassThrough, class extends Transform {
+  _transform(chunk, encoding, cb) { cb(null, chunk); }
+});
 
 // Readable.from(iterable) — async or sync.
 Readable.from = function (iterable, opts) {

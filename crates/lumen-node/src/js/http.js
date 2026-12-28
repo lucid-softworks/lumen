@@ -13,6 +13,7 @@
 const EventEmitter = __builtins.get("events");
 const stream = __builtins.get("stream");
 const { Readable, Writable } = stream;
+const NetServer = __builtins.get("net").Server;
 
 const STATUS_CODES = {
   100: "Continue", 101: "Switching Protocols", 102: "Processing", 103: "Early Hints",
@@ -37,31 +38,30 @@ const singleHeaders = new Set([
 
 function copyIncomingHeaders(message, headers, joinDuplicates) {
   const fields = headers._map;
-  for (const name of [...fields.keys()].sort()) {
-    const { value, values } = fields.get(name);
+  for (const [name, { name: rawName, value, values }] of fields) {
     if (name === "set-cookie") message.headers[name] = [...values];
     else message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
-    for (const item of values) message.rawHeaders.push(name, item);
+    for (const item of values) message.rawHeaders.push(rawName, item);
   }
 }
 
-class IncomingMessage extends Readable {
-  constructor(socket) {
-    super();
-    this.httpVersion = "1.1";
-    this.httpVersionMajor = 1;
-    this.httpVersionMinor = 1;
-    this.method = null;
-    this.url = "";
-    this.headers = {};
-    this.rawHeaders = [];
-    this.trailers = {};
-    this.rawTrailers = [];
-    this.aborted = false;
-    this.complete = false;
-    this.socket = socket || { remoteAddress: undefined, remotePort: undefined, encrypted: false };
-    this.connection = this.socket;
-  }
+function IncomingMessage(socket) {
+  Readable.call(this);
+  this.httpVersion = "1.1";
+  this.httpVersionMajor = 1;
+  this.httpVersionMinor = 1;
+  this.method = null;
+  this.url = "";
+  this.headers = {};
+  this.rawHeaders = [];
+  this.trailers = {};
+  this.rawTrailers = [];
+  this.aborted = false;
+  this.complete = false;
+  this.socket = socket || { remoteAddress: undefined, remotePort: undefined, encrypted: false };
+  this.connection = this.socket;
+}
+defineMethods(IncomingMessage, class extends Readable {
   get headersDistinct() {
     if (this._distinct !== undefined) return this._distinct;
     const result = Object.create(null);
@@ -74,7 +74,7 @@ class IncomingMessage extends Readable {
   set headersDistinct(value) { this._distinct = value; }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
   destroy(err) { this.aborted = true; return super.destroy(err); }
-}
+});
 
 // Upgrade replies arrive one raw field at a time.
 function addUpgradeHeader(headers, name, value, joinDuplicates) {
@@ -117,24 +117,23 @@ function appendHeader(message, name, value) {
   return message;
 }
 
-class ServerResponse extends Writable {
-  constructor(req) {
-    super();
-    this.req = req;
-    this.statusCode = 200;
-    this.statusMessage = undefined;
-    this.headersSent = false;
-    this.finished = false;
-    this.sendDate = true;
-    this._headers = new Map(); // lower-name -> { name, value }
-    this._chunks = [];
-    this.socket = req ? req.socket : {};
-    this.connection = this.socket;
-    // Synchronous end() needs no promise or extra microtask.
-    this._output = null;
-    this._resolveDone = null;
-  }
-
+function ServerResponse(req) {
+  Writable.call(this);
+  this.req = req;
+  this.statusCode = 200;
+  this.statusMessage = undefined;
+  this.headersSent = false;
+  this.finished = false;
+  this.sendDate = true;
+  this._headers = new Map(); // lower-name -> { name, value }
+  this._chunks = [];
+  this.socket = req ? req.socket : {};
+  this.connection = this.socket;
+  // Synchronous end() needs no promise or extra microtask.
+  this._output = null;
+  this._resolveDone = null;
+}
+defineMethods(ServerResponse, class extends Writable {
   setHeader(name, value) {
     if (this.headersSent) throw new Error("Cannot set headers after they are sent to the client");
     validateHeaderName(name);
@@ -147,6 +146,7 @@ class ServerResponse extends Writable {
     return h ? h.value : undefined;
   }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
+  getRawHeaderNames() { return [...this._headers.values()].map((h) => h.name); }
   getHeaders() {
     const out = Object.create(null);
     for (const h of this._headers.values()) out[h.name.toLowerCase()] = h.value;
@@ -228,7 +228,7 @@ class ServerResponse extends Writable {
     if (this._resolveDone) this._resolveDone(this._output);
     cb();
   }
-}
+});
 
 // Flatten the header map to [name, value] pairs, expanding array values (e.g. multiple Set-Cookie).
 function headerPairs(map) {
@@ -240,16 +240,17 @@ function headerPairs(map) {
   return pairs;
 }
 
-class Server extends __builtins.get("net").Server {
-  constructor(opts, handler) {
-    if (typeof opts === "function") { handler = opts; opts = {}; }
-    super(opts);
-    if (handler) this.on("request", handler);
-    this._joinDuplicateHeaders = opts?.joinDuplicateHeaders === true;
-    this._lumen = null;
-    this.listening = false;
-  }
-
+function Server(opts, handler) {
+  if (!(this instanceof Server)) return new Server(opts, handler);
+  if (typeof opts === "function") { handler = opts; opts = {}; }
+  NetServer.call(this, opts);
+  this.address_ = null;
+  if (handler) this.on("request", handler);
+  this._joinDuplicateHeaders = opts?.joinDuplicateHeaders === true;
+  this._lumen = null;
+  this.listening = false;
+}
+defineMethods(Server, class extends NetServer {
   listen(...args) {
     // Node signatures: listen(port[, host][, backlog][, cb]) / listen(options[, cb]).
     let port = 0, host = "0.0.0.0", cb;
@@ -368,8 +369,7 @@ class Server extends __builtins.get("net").Server {
   }
   closeAllConnections() { if (this._lumen) this._lumen.closeAllConnections(); }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
-  address_ = null;
-}
+});
 
 function createServer(opts, handler) {
   return new Server(opts, handler);
@@ -442,78 +442,79 @@ function validateHeaderValue(name, value) {
 // above is self-contained (to avoid perturbing the working server path), so OutgoingMessage is a
 // standalone base exported for the class surface / instanceof checks. ClientRequest drives an
 // outbound request, which needs a socket lumen doesn't expose — constructing it throws honestly.
-class OutgoingMessage extends Writable {
-  constructor() {
-    super();
-    this.headersSent = false;
-    this.finished = false;
-    this.sendDate = true;
-    this._headers = new Map();
-  }
+function OutgoingMessage() {
+  Writable.call(this);
+  this.headersSent = false;
+  this.finished = false;
+  this.sendDate = true;
+  this._headers = new Map();
+}
+defineMethods(OutgoingMessage, class extends Writable {
   setHeaders(fields) { return setHeaders(this, fields); }
   appendHeader(name, value) { return appendHeader(this, name, value); }
 
   setHeader(name, value) { validateHeaderName(name); validateHeaderValue(name, value); this._headers.set(String(name).toLowerCase(), { name: String(name), value }); return this; }
   getHeader(name) { const h = this._headers.get(String(name).toLowerCase()); return h ? h.value : undefined; }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
+  getRawHeaderNames() { return [...this._headers.values()].map((h) => h.name); }
   getHeaders() { const out = Object.create(null); for (const h of this._headers.values()) out[h.name.toLowerCase()] = h.value; return out; }
   hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
   removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
-}
-class ClientRequest extends OutgoingMessage {
-  constructor(input, options, cb) {
-    super();
-    const opts = normalizeClientArgs(input, options, cb, (new.target && new.target._defaultProtocol) || "http:");
-    // fetch cannot delegate connection setup to an Agent. Never bypass
-    // a caller's routing policy by silently falling back to a direct socket.
-    const agent = opts.agent;
-    if (agent != null && agent !== false &&
-        (!plainAgents.has(agent) || agent.createConnection !== defaultCreateConnection ||
-         agent.addRequest !== undefined || agent.connect !== undefined || agent.options?.createConnection)) {
-      const error = new TypeError("Custom HTTP agents are not supported by this transport");
-      error.code = "ERR_HTTP_AGENT_UNSUPPORTED";
-      throw error;
-    }
-    this.protocol = opts.protocol;
-    this.method = String(opts.method || "GET").toUpperCase();
-    this.path = opts.path || "/";
-    this.host = opts.hostname || opts.host || "localhost";
-    const defaultPort = this.protocol === "https:" ? 443 : 80;
-    this.port = opts.port != null ? Number(opts.port) : defaultPort;
-    this._opts = opts;
-    this._bodyChunks = [];
-    this.aborted = false;
-    this.reusedSocket = false;
-    this._controller = new AbortController();
-    this._timeoutMs = typeof opts.timeout === "number" ? opts.timeout : undefined;
-    this._timer = null;
-    this.res = null;
-    // Minimal socket surface (Node code inspects a few fields); connecting/timeout are cosmetic.
-    this.socket = { remoteAddress: this.host, remotePort: this.port, encrypted: this.protocol === "https:", destroyed: false };
-    this.connection = this.socket;
+});
 
-    if (opts.headers) {
-      for (const k of Object.keys(opts.headers)) {
-        if (opts.headers[k] !== undefined) this.setHeader(k, opts.headers[k]);
-      }
-    }
-    if (opts.auth && !this.hasHeader("authorization")) {
-      this.setHeader("Authorization", "Basic " + Buffer.from(String(opts.auth)).toString("base64"));
-    }
-    if (opts._cb) this.once("response", opts._cb);
-
-    // An AbortSignal in the options aborts the in-flight request (WHATWG semantics).
-    const sig = opts.signal;
-    if (sig && typeof sig.addEventListener === "function") {
-      if (sig.aborted) queueMicrotask(() => this.destroy(sig.reason));
-      else sig.addEventListener("abort", () => this.destroy(sig.reason), { once: true });
-    }
-    // Node's socket inactivity timeout: fire 'timeout' if the reply hasn't arrived. It does NOT
-    // abort the request — the listener decides (Node behaviour).
-    if (this._timeoutMs !== undefined) this.setTimeout(this._timeoutMs);
+function ClientRequest(input, options, cb) {
+  OutgoingMessage.call(this);
+  const opts = normalizeClientArgs(input, options, cb, (new.target && new.target._defaultProtocol) || "http:");
+  // fetch cannot delegate connection setup to an Agent. Never bypass
+  // a caller's routing policy by silently falling back to a direct socket.
+  const agent = opts.agent;
+  if (agent != null && agent !== false &&
+      (!plainAgents.has(agent) || agent.createConnection !== defaultCreateConnection ||
+       agent.addRequest !== undefined || agent.connect !== undefined || agent.options?.createConnection)) {
+    const error = new TypeError("Custom HTTP agents are not supported by this transport");
+    error.code = "ERR_HTTP_AGENT_UNSUPPORTED";
+    throw error;
   }
+  this.protocol = opts.protocol;
+  this.method = String(opts.method || "GET").toUpperCase();
+  this.path = opts.path || "/";
+  this.host = opts.hostname || opts.host || "localhost";
+  const defaultPort = this.protocol === "https:" ? 443 : 80;
+  this.port = opts.port != null ? Number(opts.port) : defaultPort;
+  this._opts = opts;
+  this._bodyChunks = [];
+  this.aborted = false;
+  this.reusedSocket = false;
+  this._controller = new AbortController();
+  this._timeoutMs = typeof opts.timeout === "number" ? opts.timeout : undefined;
+  this._timer = null;
+  this.res = null;
+  // Minimal socket surface (Node code inspects a few fields); connecting/timeout are cosmetic.
+  this.socket = { remoteAddress: this.host, remotePort: this.port, encrypted: this.protocol === "https:", destroyed: false };
+  this.connection = this.socket;
 
+  if (opts.headers) {
+    for (const k of Object.keys(opts.headers)) {
+      if (opts.headers[k] !== undefined) this.setHeader(k, opts.headers[k]);
+    }
+  }
+  if (opts.auth && !this.hasHeader("authorization")) {
+    this.setHeader("Authorization", "Basic " + Buffer.from(String(opts.auth)).toString("base64"));
+  }
+  if (opts._cb) this.once("response", opts._cb);
+
+  // An AbortSignal in the options aborts the in-flight request (WHATWG semantics).
+  const sig = opts.signal;
+  if (sig && typeof sig.addEventListener === "function") {
+    if (sig.aborted) queueMicrotask(() => this.destroy(sig.reason));
+    else sig.addEventListener("abort", () => this.destroy(sig.reason), { once: true });
+  }
+  // Node's socket inactivity timeout: fire 'timeout' if the reply hasn't arrived. It does NOT
+  // abort the request — the listener decides (Node behaviour).
+  if (this._timeoutMs !== undefined) this.setTimeout(this._timeoutMs);
+}
+defineMethods(ClientRequest, class extends OutgoingMessage {
   setTimeout(ms, cb) {
     this._timeoutMs = ms;
     if (cb) this.once("timeout", cb);
@@ -553,12 +554,18 @@ class ClientRequest extends OutgoingMessage {
       ? this._opts.createConnection({ ...this._opts, host: address, port: this.port })
       : __builtins.get("net").connect(this.port, address);
     this.socket = this.connection = this._upgradeSocket = socket;
-    const fail = error => this.destroy(error);
+    let receive;
+    const detach = () => {
+      if (receive) socket.removeListener("data", receive);
+      socket.removeListener("end", ended);
+      socket.removeListener("error", fail);
+    };
+    const fail = error => { detach(); this.destroy(error); };
     const ended = () => fail(new Error("Socket closed before upgrade"));
     socket.once("error", fail);
     socket.once("end", ended);
     let bytes = Buffer.alloc(0);
-    const receive = chunk => {
+    receive = chunk => {
       bytes = Buffer.concat([bytes, chunk]);
       const header = bytes.subarray(0, 16388).toString("latin1");
       const end = header.indexOf("\r\n\r\n");
@@ -571,17 +578,26 @@ class ClientRequest extends OutgoingMessage {
       const res = new IncomingMessage(socket);
       res.statusCode = Number(status[1]);
       res.statusMessage = status[2].trim();
+      let hasContentLength = false;
       for (const line of lines) {
         const colon = line.indexOf(":");
         if (colon < 1) return fail(new Error("Invalid HTTP header"));
         const name = line.slice(0, colon), value = line.slice(colon + 1).trim();
+        const lower = name.toLowerCase();
+        if (lower === "content-length") {
+          if (hasContentLength) {
+            return fail(Object.assign(new Error("Parse Error: Duplicate Content-Length"), {
+              code: "HPE_UNEXPECTED_CONTENT_LENGTH",
+              reason: "Duplicate Content-Length",
+            }));
+          }
+          hasContentLength = true;
+        }
         res.rawHeaders.push(name, value);
-        addUpgradeHeader(res.headers, name.toLowerCase(), value, this._opts.joinDuplicateHeaders);
+        addUpgradeHeader(res.headers, lower, value, this._opts.joinDuplicateHeaders);
       }
       this._clearTimer();
-      socket.removeListener("data", receive);
-      socket.removeListener("end", ended);
-      socket.removeListener("error", fail);
+      detach();
       this._upgradeSocket = null;
       const head = bytes.subarray(end + 4);
       if (res.statusCode === 101) {
@@ -708,7 +724,7 @@ class ClientRequest extends OutgoingMessage {
   // Fetch cannot expose the raw socket, so these Node affordances throw honestly.
   flushHeaders() { this.headersSent = true; }
   get writableEnded() { return this.writableFinished; }
-}
+});
 ClientRequest._defaultProtocol = "http:";
 
 // http.request(url|options[,options][,cb]) — build a ClientRequest. Not auto-ended (the caller
@@ -748,24 +764,26 @@ function setMaxIdleHTTPParsers(_max) { /* no-op: lumen keeps no HTTP parser free
 // runs over fetch(), which manages its own connections. Documented as a no-op (Node users pass an
 // Agent for keep-alive/socket tuning; none of that is observable through fetch, so it's ignored).
 const plainAgents = new WeakSet();
-class Agent extends EventEmitter {
-  constructor(options = {}) {
-    super();
-    this.options = { ...options };
-    if (new.target === Agent) plainAgents.add(this);
-    this.maxSockets = options.maxSockets ?? Infinity;
-    this.maxFreeSockets = options.maxFreeSockets ?? 256;
-    this.keepAlive = options.keepAlive ?? false;
-    this.sockets = {};
-    this.freeSockets = {};
-    this.requests = {};
-    this.protocol = "http:";
-  }
+function Agent(options) {
+  if (!(this instanceof Agent)) return new Agent(options);
+  if (options === undefined) options = {};
+  EventEmitter.init.call(this);
+  this.options = { ...options };
+  if (new.target === Agent) plainAgents.add(this);
+  this.maxSockets = options.maxSockets ?? Infinity;
+  this.maxFreeSockets = options.maxFreeSockets ?? 256;
+  this.keepAlive = options.keepAlive ?? false;
+  this.sockets = {};
+  this.freeSockets = {};
+  this.requests = {};
+  this.protocol = "http:";
+}
+defineMethods(Agent, class extends EventEmitter {
   // No real socket pool exists (fetch owns connections); raw socket creation isn't available.
   createConnection() { notSupportedOverFetch("Agent.createConnection (raw sockets)"); }
   getName() { return "localhost:"; }
   destroy() {}
-}
+});
 const defaultCreateConnection = Agent.prototype.createConnection;
 const globalAgent = new Agent();
 

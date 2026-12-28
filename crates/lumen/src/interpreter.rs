@@ -1308,7 +1308,7 @@ pub struct Interp {
     pub(crate) new_target: Value,
     /// The `new.target` to install for the next constructor invocation (set by `construct`).
     pub(crate) pending_new_target: Value,
-    /// The `$262.IsHTMLDDA` objects, one per realm (emulate `document.all`): typeof "undefined",
+    /// Host `document.all` and test harness `$262.IsHTMLDDA` objects: typeof "undefined",
     /// falsy, and loosely equal to undefined/null, despite being callable Objects.
     pub(crate) htmldda: Vec<Gc>,
     /// The caller's realm during a cross-realm [[Construct]]: the spec pops the callee context
@@ -2687,7 +2687,7 @@ impl Interp {
     }
 
     pub fn is_array_buffer(&self, v: &Value) -> bool {
-        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer))
+        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
     }
 
     /// Store a private host intrinsic with the lifetime of its realm. Retired realms and
@@ -3890,10 +3890,14 @@ impl Interp {
         // exotic-provided and never live in `entries`, and StrWrap maps are NOT `elem_mode`,
         // so named entries stay shape-pinned — a named non-index IC over one is as sound as
         // over an ordinary object.
-        // Iterator helper slots are not properties, so those objects read like ordinary ones.
+        // Iterator slots are not properties, so those objects read like ordinary ones.
         matches!(
             b.exotic,
-            Exotic::None | Exotic::Array | Exotic::StrWrap(_) | Exotic::IteratorHelper(_)
+            Exotic::None
+                | Exotic::Array
+                | Exotic::StrWrap(_)
+                | Exotic::IteratorHelper(_)
+                | Exotic::ArrayIterator(_)
         ) && b.ic_plain.get()
     }
 
@@ -4888,7 +4892,28 @@ impl Interp {
         }
     }
 
-    /// Whether `v` is the [[IsHTMLDDA]] object.
+    /// Give a callable (including a callable proxy) the legacy `document.all`
+    /// conversions. Register the final exposed identity before publishing it.
+    /// Repeated calls are harmless. Returns false for non-callable values.
+    #[cfg(feature = "embed")]
+    pub fn mark_html_dda_for_host(&mut self, value: &Value) -> bool {
+        if !value.is_callable() {
+            return false;
+        }
+        if !self.is_htmldda(value) {
+            self.register_html_dda(value.as_obj().unwrap().clone());
+        }
+        true
+    }
+
+    pub(crate) fn register_html_dda(&mut self, object: Gc) {
+        // The JIT fast paths for ordinary objects assume truthiness and
+        // non-nullish loose equality. Force checked conversions instead.
+        object.borrow().ic_plain.set(false);
+        self.htmldda.push(object);
+    }
+
+    /// Whether `v` is an [[IsHTMLDDA]] object.
     pub(crate) fn is_htmldda(&self, v: &Value) -> bool {
         match v {
             Value::Obj(o) => self.htmldda.iter().any(|d| Rc::ptr_eq(o, d)),

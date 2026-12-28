@@ -297,15 +297,38 @@
   }
   const qsEscape = (s) => encodeURIComponent(s);
 
-  function parse(str, sep = "&", eq = "=") {
+  // A custom decoder sees every key and value that isn't empty, with '+' already turned into %20.
+  function customDecoder(decode) {
+    return (s) => {
+      if (s === "") return s;
+      s = s.replace(/\+/g, "%20");
+      try {
+        return decode(s);
+      } catch {
+        return querystring.unescape(s, true);
+      }
+    };
+  }
+
+  function parse(str, sep, eq, options) {
     const obj = Object.create(null);
     if (typeof str !== "string" || str.length === 0) return obj;
-    for (const part of str.split(sep)) {
+    sep = sep ? String(sep) : "&";
+    eq = eq ? String(eq) : "=";
+    const custom = options?.decodeURIComponent;
+    const unescape = typeof custom === "function" ? custom : querystring.unescape;
+    const decode = unescape === qsUnescape ? decodeFormComponent : customDecoder(unescape);
+    // Empty parts count towards the limit, and a value that isn't a positive integer lifts it.
+    const maxKeys = typeof options?.maxKeys === "number" ? options.maxKeys : 1000;
+    const limit = maxKeys > 0 && Number.isInteger(maxKeys) ? maxKeys : Infinity;
+    const parts = str.split(sep);
+    if (parts.length > limit) parts.length = limit;
+    for (const part of parts) {
       if (part === "") continue;
       const idx = part.indexOf(eq);
       let k, v;
-      if (idx < 0) { k = decodeFormComponent(part); v = ""; }
-      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length), true); }
+      if (idx < 0) { k = decode(part); v = ""; }
+      else { k = decode(part.slice(0, idx)); v = decode(part.slice(idx + eq.length), true); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
@@ -325,14 +348,21 @@
     }
   }
 
-  function stringify(obj, sep = "&", eq = "=") {
+  function stringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== "object") return "";
+    sep = sep || "&";
+    eq = eq || "=";
+    const custom = options?.encodeURIComponent;
+    const encode = typeof custom === "function" ? custom : querystring.escape;
     const pairs = [];
     for (const k of Object.keys(obj)) {
-      const ek = qsEscape(k);
+      const ek = encode(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(item))}`);
-      else pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(v))}`);
+      if (Array.isArray(v)) {
+        // A custom encoder can change the array while we read it.
+        const length = v.length;
+        for (let i = 0; i < length; i++) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v[i]))}`);
+      } else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
@@ -358,7 +388,8 @@
     return out.slice(0, n);
   }
 
-  __builtins.set("querystring", { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer });
+  const querystring = { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer };
+  __builtins.set("querystring", querystring);
 }
 
 // ---- node:url ---------------------------------------------------------------------------------
@@ -385,10 +416,16 @@
         ? protocol[1].length + 2
         : -1;
       if (authorityStart >= 0) {
-        const authority = rest.slice(authorityStart).split(/[/?#]/, 1)[0];
+        const authoritySuffix = rest.slice(authorityStart);
+        const authorityBoundary = authoritySuffix.search(/[/?#]/);
+        const authorityEnd = authorityBoundary < 0 ? rest.length : authorityStart + authorityBoundary;
+        // Node discards ASCII tabs and newlines in the authority instead of treating them as a
+        // path boundary. Remove them before looking for characters that really end the host.
+        const authority = rest.slice(authorityStart, authorityEnd).replace(/[\t\n\r]/g, "");
+        rest = rest.slice(0, authorityStart) + authority + rest.slice(authorityEnd);
         const at = authority.lastIndexOf("@");
         const hostStart = at >= 0 ? at + 1 : 0;
-        const unsafe = authority.slice(hostStart).search(/[\t\n\r "'<>`^{}|]/);
+        const unsafe = authority.slice(hostStart).search(/[ "'<>`^{}|]/);
         if (unsafe >= 0) {
           const pathStart = authorityStart + hostStart + unsafe;
           rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
@@ -651,8 +688,14 @@
       return strict ? Object.is(a, b) : a == b;
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date && b instanceof Date) return dateGetTime.call(a) === dateGetTime.call(b);
-    if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+    if (a instanceof Date || b instanceof Date) {
+      if (!(a instanceof Date && b instanceof Date)) return false;
+      if (!Object.is(dateGetTime.call(a), dateGetTime.call(b))) return false;
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+      if (!(a instanceof RegExp && b instanceof RegExp)) return false;
+      if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
+    }
     // Track only active pairs. A rejected candidate must leave no matches
     // behind, and a cycle must return to the same pair on both sides.
     seen ??= { left: new Map(), right: new Map() };
@@ -743,8 +786,20 @@
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
-  const match = (str, re, m) => { if (!re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "match" }); };
-  const doesNotMatch = (str, re, m) => { if (re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "doesNotMatch" }); };
+  const regexpTest = Function.prototype.call.bind(RegExp.prototype.test);
+  function checkMatch(str, re, message, operator) {
+    if (!(re instanceof RegExp)) {
+      throw Object.assign(new TypeError('The "regexp" argument must be an instance of RegExp'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    if (typeof str === "string" && regexpTest(re, str) === (operator === "match")) return;
+    if (message instanceof Error) throw message;
+    if (message === undefined && typeof str !== "string") message = 'The "string" argument must be of type string';
+    throw new AssertionError({ message, actual: str, expected: re, operator });
+  }
+  const match = (str, re, m) => checkMatch(str, re, m, "match");
+  const doesNotMatch = (str, re, m) => checkMatch(str, re, m, "doesNotMatch");
 
   // Does a caught error satisfy `expected` (a constructor, RegExp, validation fn, or object of
   // properties to deep-match)?
@@ -883,17 +938,35 @@
   // A function constructor, NOT a class: iconv-lite inherits via `StringDecoder.call(this, enc)`
   // + `Child.prototype = StringDecoder.prototype`, which a class constructor rejects ("cannot be
   // invoked without new").
+  const encodingNames = new Map([
+    ["utf8", "utf8"], ["utf-8", "utf8"],
+    ["utf16le", "utf16le"], ["utf-16le", "utf16le"], ["ucs2", "utf16le"], ["ucs-2", "utf16le"],
+    ["latin1", "latin1"], ["binary", "latin1"], ["ascii", "ascii"],
+    ["hex", "hex"], ["base64", "base64"], ["base64url", "base64url"],
+  ]);
   function StringDecoder(encoding) {
-    this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
+    // Only a missing or empty encoding means UTF-8. Other falsy values are unknown encodings.
+    const name = encoding == null || encoding === "" ? "utf8" : String(encoding);
+    this.encoding = encodingNames.get(name.toLowerCase());
+    if (this.encoding === undefined) {
+      throw Object.assign(new TypeError(`Unknown encoding: ${name}`), { code: "ERR_UNKNOWN_ENCODING" });
+    }
     this._utf8 = this.encoding === "utf8";
     if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
-    this._utf16 = ["utf16le", "ucs2"].includes(this.encoding);
+    this._utf16 = this.encoding === "utf16le";
     this._unit = this._utf16 ? 2 : this.encoding.startsWith("base64") ? 3 : 1;
     this._pending = Buffer.alloc(0);
   }
   StringDecoder.prototype.write = function (buffer) {
+    // A string is already decoded.
+    if (typeof buffer === "string") return buffer;
+    if (!ArrayBuffer.isView(buffer)) {
+      throw Object.assign(new TypeError(
+        `The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(buffer)}`
+      ), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
-    const bytes = Buffer.from(buffer);
+    const bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
     if (this._unit === 1) return bytes.toString(this.encoding);
     const data = this._pending.length ? Buffer.concat([this._pending, bytes]) : bytes;
     let end = data.length - (data.length % this._unit);
@@ -903,8 +976,7 @@
     return data.toString(this.encoding, 0, end);
   };
   StringDecoder.prototype.end = function (buffer) {
-    let out = "";
-    if (buffer && buffer.length) out += this.write(buffer);
+    const out = buffer === undefined ? "" : this.write(buffer);
     if (this._utf8) return out + this._dec.decode();
     // Base64 pads what is left; half of a UTF-16 code unit can't be decoded and is dropped.
     const left = this._pending;

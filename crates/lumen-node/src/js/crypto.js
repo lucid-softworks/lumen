@@ -170,6 +170,10 @@ function hmacRaw(reg, keyBytes, dataBytes) {
 
 // ---- Hash / Hmac classes ----------------------------------------------------------------------
 
+function assertNotFinalized(hash) {
+  if (hash._used) throw codedError(Error, "Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
+}
+
 class Hash {
   constructor(algorithm) {
     this._reg = resolveHash(algorithm);
@@ -178,8 +182,8 @@ class Hash {
     this._used = false;
   }
   update(data, encoding) {
+    assertNotFinalized(this);
     if (this._state) {
-      if (this._used) throw new Error("Digest already called");
       const utf8 = typeof data === "string" && (!encoding || encoding === "utf8" || encoding === "utf-8");
       this._state(utf8 ? data : toBytes(data, encoding));
     } else {
@@ -196,16 +200,16 @@ class Hash {
     return all;
   }
   digest(encoding) {
-    if (this._used) throw new Error("Digest already called");
+    assertNotFinalized(this);
     this._used = true;
     const digest = this._state ? this._state(null, Buffer.prototype) : Buffer.from(this._reg.fn(this._bytes()));
     return encoding && encoding !== "buffer" ? digest.toString(encoding) : digest;
   }
   copy() {
+    assertNotFinalized(this);
     const h = new Hash("md5");
     h._reg = this._reg;
     if (this._state) {
-      if (this._used) throw new Error("Digest already called");
       h._state = this._state();
       h._chunks = null;
     } else {
@@ -223,11 +227,13 @@ class Hmac {
     this._used = false;
   }
   update(data, encoding) {
+    assertNotFinalized(this);
     this._chunks.push(toBytes(data, encoding));
     return this;
   }
   digest(encoding) {
-    if (this._used) throw new Error("Digest already called");
+    // Unlike Hash, a second digest() is an empty result in Node, not an error.
+    if (this._used) return encoding && encoding !== "buffer" ? "" : Buffer.alloc(0);
     this._used = true;
     let total = 0;
     for (const c of this._chunks) total += c.length;
@@ -320,46 +326,73 @@ function fillRandom(view) {
   }
 }
 
+const MAX_RANDOM_BYTES = 2 ** 31 - 1;
+
+// Checks a count of elements and returns it as a count of bytes that fits between `offset` and `length`.
+function randomByteCount(name, value, elementSize, offset, length) {
+  if (typeof value !== "number") throw numberTypeError(value, name);
+  const max = name === "offset" ? Math.min(length, MAX_RANDOM_BYTES) : MAX_RANDOM_BYTES;
+  value *= elementSize;
+  if (!(value >= 0 && value <= max)) throw rangeError(name, `>= 0 && <= ${max}`, value);
+  if (value + offset > length) throw rangeError("size + offset", `<= ${length}`, value + offset);
+  return value >>> 0;
+}
+
+function assertRandomCallback(cb) {
+  if (typeof cb !== "function") {
+    throw codedError(TypeError, `The "callback" argument must be of type function. Received ${describeReceived(cb)}`, "ERR_INVALID_ARG_TYPE");
+  }
+}
+
+// The part of `buf` to fill. `offset` and `size` count elements, as in Node.
+function randomFillTarget(buf, offset, size) {
+  const view = ArrayBuffer.isView(buf);
+  if (!view && !(buf instanceof ArrayBuffer) && !(buf instanceof SharedArrayBuffer)) {
+    throw codedError(TypeError, `The "buf" argument must be an instance of ArrayBuffer or ArrayBufferView. Received ${describeReceived(buf)}`, "ERR_INVALID_ARG_TYPE");
+  }
+  const elementSize = buf.BYTES_PER_ELEMENT || 1;
+  const start = randomByteCount("offset", offset, elementSize, 0, buf.byteLength);
+  const count = size === undefined ? buf.byteLength - start
+    : randomByteCount("size", size, elementSize, start, buf.byteLength);
+  return view ? new Uint8Array(buf.buffer, buf.byteOffset + start, count) : new Uint8Array(buf, start, count);
+}
+
 function randomBytes(size, cb) {
+  size = randomByteCount("size", size, 1, 0, Infinity);
+  if (cb !== undefined) assertRandomCallback(cb);
   const buf = Buffer.alloc(size);
   fillRandom(buf);
   if (cb) { queueMicrotask(() => cb(null, buf)); return; }
   return buf;
 }
 
-function randomFillSync(buf, offset, size) {
-  const view = ArrayBuffer.isView(buf)
-    ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-    : new Uint8Array(buf);
-  const off = offset === undefined ? 0 : offset;
-  const sz = size === undefined ? view.length - off : size;
-  const rnd = randomBytes(sz);
-  view.set(rnd, off);
+function randomFillSync(buf, offset = 0, size) {
+  const target = randomFillTarget(buf, offset, size);
+  target.set(randomBytes(target.length));
   return buf;
 }
 
 function randomFill(buf, offset, size, cb) {
-  if (typeof offset === "function") { cb = offset; offset = undefined; size = undefined; }
+  if (typeof offset === "function") { cb = offset; offset = 0; size = undefined; }
   else if (typeof size === "function") { cb = size; size = undefined; }
-  if (typeof cb !== "function") throw new TypeError("callback must be a function");
-  let err;
-  try { randomFillSync(buf, offset, size); } catch (e) { err = e; }
-  queueMicrotask(() => (err ? cb(err) : cb(null, buf)));
+  assertRandomCallback(cb);
+  randomFillSync(buf, offset, size);
+  queueMicrotask(() => cb(null, buf));
 }
 
-function randomInt(...args) {
-  let cb;
-  if (typeof args[args.length - 1] === "function") cb = args.pop();
-  let min, max;
-  if (args.length === 1) { min = 0; max = args[0]; }
-  else { min = args[0]; max = args[1]; }
-  if (!Number.isSafeInteger(min) || !Number.isSafeInteger(max)) {
-    throw new RangeError("randomInt: min and max must be safe integers");
+function randomInt(min, max, cb) {
+  const onlyMax = max === undefined || typeof max === "function";
+  if (onlyMax) { cb = max; max = min; min = 0; }
+  if (cb !== undefined) assertRandomCallback(cb);
+  for (const [name, value] of [["min", min], ["max", max]]) {
+    if (!Number.isSafeInteger(value)) {
+      throw codedError(TypeError, `The "${name}" argument must be a safe integer. Received ${describeReceived(value)}`, "ERR_INVALID_ARG_TYPE");
+    }
   }
+  if (max <= min) throw rangeError("max", `greater than the value of "min" (${min})`, max);
   const range = max - min;
-  if (range <= 0) {
-    throw new RangeError('The value of "max" is out of range. It must be greater than the value of "min".');
-  }
+  const limit = 2 ** 48 - 1;
+  if (range > limit) throw rangeError(onlyMax ? "max" : "max - min", `<= ${limit}`, range);
   const draw = () => {
     const bits = Math.ceil(Math.log2(range));
     const bytes = Math.max(1, Math.ceil(bits / 8));

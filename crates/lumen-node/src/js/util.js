@@ -4,9 +4,9 @@
 // and error messages need.
 
 function inherits(ctor, superCtor) {
-  if (ctor === undefined || ctor === null) throw new TypeError('The "ctor" argument must be a function');
-  if (superCtor === undefined || superCtor === null) throw new TypeError('The "superCtor" argument must be a function');
-  if (superCtor.prototype === undefined) throw new TypeError('The "superCtor.prototype" property must not be undefined');
+  if (ctor === undefined || ctor === null) throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "ctor" argument must be a function');
+  if (superCtor === undefined || superCtor === null) throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "superCtor" argument must be a function');
+  if (superCtor.prototype === undefined) throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "superCtor.prototype" property must not be undefined');
   Object.defineProperty(ctor, "super_", { value: superCtor, writable: true, configurable: true });
   Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
 }
@@ -378,7 +378,7 @@ function markPromisified(fn) {
 }
 
 function promisify(original) {
-  if (typeof original !== "function") throw new TypeError('The "original" argument must be of type function');
+  if (typeof original !== "function") throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "original" argument must be of type function');
   const custom = original[kCustomPromisify];
   if (custom) {
     if (typeof custom !== "function")
@@ -399,9 +399,11 @@ function promisify(original) {
 promisify.custom = kCustomPromisify;
 
 function callbackify(original) {
-  if (typeof original !== "function") throw new TypeError('The "original" argument must be of type function');
+  if (typeof original !== "function") throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "original" argument must be of type function');
   return function (...args) {
     const cb = args.pop();
+    if (typeof cb !== "function")
+      throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "The last argument must be of type function");
     original.apply(this, args).then(
       (value) => queueMicrotask(() => cb(null, value)),
       (err) => queueMicrotask(() => cb(err || new Error("Promise was rejected with a falsy value"))),
@@ -730,10 +732,10 @@ function sameContents(a, b, tag, seen, skipPrototype) {
   if (tag === "Date") {
     const ta = dateGetTime.call(a);
     const tb = dateGetTime.call(b);
-    return ta === tb || (Number.isNaN(ta) && Number.isNaN(tb));
+    if (!Object.is(ta, tb)) return false;
   }
   if (tag === "RegExp") {
-    if (a.source !== b.source || a.flags !== b.flags) return false;
+    if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
   }
   // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
   if (tag !== "Object" && !Object.is(boxedValue(a), boxedValue(b))) return false;

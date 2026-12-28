@@ -54,6 +54,7 @@ mod tests {
     impl Host for NoHost {
         fn call_host(
             &mut self,
+            _store: &mut Store,
             _id: usize,
             _a: &[Val],
             _r: &[parse::ValType],
@@ -126,6 +127,40 @@ mod tests {
     }
 
     #[test]
+    fn branch_after_if_targets_the_enclosing_block_from_either_arm() {
+        // (func (export "f") (param i32) (result i32)
+        //   block
+        //     local.get 0 if (result i32) i32.const 7 else i32.const 9 end
+        //     local.set 0 br 0 unreachable
+        //   end local.get 0)
+        let bytes = [
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f, // (i32) -> i32
+            3, 2, 1, 0, 7, 5, 1, 1, b'f', 0, 0, 10, 24, 1, 22,
+            0, // code, one function, no extra locals
+            0x02, 0x40, 0x20, 0, 0x04, 0x7f, 0x41, 7, 0x05, 0x41, 9, 0x0b, 0x21, 0, 0x0c, 0, 0x00,
+            0x0b, 0x20, 0, 0x0b,
+        ];
+        let (mut store, inst) = instance_of(&bytes);
+        for (condition, expected) in [(1, 7), (0, 9)] {
+            let result = call(&mut store, inst, "f", vec![Val::I32(condition)]);
+            assert_eq!(result[0].i32(), expected);
+        }
+    }
+
+    #[test]
+    fn missing_branch_result_traps_instead_of_panicking() {
+        let bytes = [
+            0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 0x60, 0, 1, 0x7f, // () -> i32
+            3, 2, 1, 0, 7, 5, 1, 1, b'f', 0, 0, 10, 9, 1, 7, 0, 0x02, 0x7f, 0x0c, 0, 0x0b,
+            0x0b, // block (result i32) br 0 end end
+        ];
+        let (mut store, inst) = instance_of(&bytes);
+        let (_, addr) = store.export_addr(inst, "f").unwrap();
+        let error = store.invoke(addr, vec![], &mut NoHost, 0).unwrap_err();
+        assert_eq!(error, "wasm: stack underflow on branch");
+    }
+
+    #[test]
     fn two_instances_share_one_store() {
         // The same module instantiated twice in one store yields independent instances with
         // distinct function addresses, both callable.
@@ -171,6 +206,46 @@ mod tests {
             assert!(!validate(&[header, invalid, sections].concat()));
         }
         assert!(!validate(&[header, &[0, 3, 1, b'x']].concat()));
+    }
+
+    #[test]
+    fn data_count_belongs_between_elements_and_code() {
+        let header = &ADD[..8];
+        let elements: &[u8] = &[9, 1, 0];
+        let count: &[u8] = &[12, 1, 0];
+        let code: &[u8] = &[10, 1, 0];
+        let data: &[u8] = &[11, 1, 0];
+        let custom: &[u8] = &[0, 1, 0];
+        assert!(validate(&[header, count, code].concat()));
+        assert!(validate(
+            &[header, elements, count, custom, code, data].concat()
+        ));
+        assert!(validate(&[header, count, data].concat()));
+        for invalid in [
+            &[count, elements][..],
+            &[code, count],
+            &[data, count],
+            &[data, code],
+            &[count, custom, count],
+            &[count, code, code],
+            &[count, data, data],
+        ] {
+            assert!(
+                !validate(&[header, &invalid.concat()].concat()),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_count_matches_the_number_of_segments() {
+        let header = &ADD[..8];
+        let count: &[u8] = &[12, 1, 1];
+        let passive: &[u8] = &[11, 4, 1, 1, 1, b'x'];
+        let module = decode(&[header, count, passive].concat()).unwrap();
+        assert_eq!(module.data[0].bytes, b"x");
+        assert!(!validate(&[header, count].concat()));
+        assert!(!validate(&[header, &[12, 1, 0], passive].concat()));
     }
 
     #[test]
