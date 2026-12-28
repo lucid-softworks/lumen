@@ -483,6 +483,10 @@ function rejectedHttp2Write(stream, callback) {
 // The compatibility response owns a separate writable queue in Lumen.
 // Keep its lifecycle private and independent of the raw public flags.
 const compatibilityResponses = new WeakMap();
+// Raw close delivery and header END_STREAM are protocol lifecycle facts,
+// independent of the writable queue's public ended/destroyed flags.
+const deliveredServerCloses = new WeakSet();
+const headerEndedServerStreams = new WeakSet();
 
 class ServerHttp2Stream extends Duplex {
   constructor(session, id, headers) {
@@ -518,6 +522,7 @@ class ServerHttp2Stream extends Duplex {
     this.sentHeaders = normalized;
     this.headersSent = true;
     this.session._sendHeaders(this.id, prepared, !!options.endStream);
+    if (options.endStream) headerEndedServerStreams.add(this);
     return this;
   }
 
@@ -669,10 +674,13 @@ class ServerHttp2Stream extends Duplex {
       this.session._writeFrame(3, 0, this.id, payload);
       this.session._streams.delete(this.id);
       this._queueClose();
-      if (!this._writableState.ended && !response?._writableState.ended)
+      if (!headerEndedServerStreams.has(this) && !this._writableState.ended && !response?._writableState.ended)
         this.emit("aborted");
     }
     if (!error) this._writableState.ended = true;
+    // A prior close() may have already delivered the only raw close event.
+    // Finish the actual response independently without replaying raw close.
+    if (response && deliveredServerCloses.has(this)) response._finishDestroyed();
     return this;
   }
 
@@ -684,7 +692,10 @@ class ServerHttp2Stream extends Duplex {
       // recorded error here, before the one already scheduled close event.
       const error = this.destroyed ? this._writableState.errored : undefined;
       try { if (error) this.emit("error", error); }
-      finally { this.emit("close"); }
+      finally {
+        deliveredServerCloses.add(this);
+        this.emit("close");
+      }
     });
   }
   _close() {
@@ -1018,6 +1029,8 @@ class Http2ServerResponse extends Writable {
   destroy(error) {
     if (this.stream.destroyed) this._cancelDestroyedWrites();
     else this.stream.destroy(error);
+    // Also cover already-delivered close for separately constructed wrappers.
+    if (deliveredServerCloses.has(this.stream)) this._finishDestroyed();
     return this;
   }
   _cancelDestroyedWrites() {
