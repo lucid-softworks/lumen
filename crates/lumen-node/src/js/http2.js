@@ -656,6 +656,7 @@ class Http2ServerRequest extends Readable {
   }
 }
 const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+let warnedConnectionHeader = false;
 
 class Http2ServerResponse extends Writable {
   constructor(stream) {
@@ -704,12 +705,27 @@ class Http2ServerResponse extends Writable {
     }
     return lower;
   }
+  _dropConnectionHeader(key) {
+    if (key !== "connection") return false;
+    if (!warnedConnectionHeader) {
+      warnedConnectionHeader = true;
+      if (typeof process !== "undefined" && typeof process.emitWarning === "function") {
+        process.emitWarning(
+          "The provided connection header is not valid, the value will be dropped from the header and will never be in use.",
+          "UnsupportedWarning",
+        );
+      }
+    }
+    return true;
+  }
   setHeader(name, value) {
     const key = this._validatedHeader(name, value);
+    if (this._dropConnectionHeader(key)) return;
     this._headers[key] = value;
   }
   appendHeader(name, value) {
     const key = this._validatedHeader(name, value);
+    if (this._dropConnectionHeader(key)) return;
     if (!Object.hasOwn(this._headers, key)) {
       this._headers[key] = value;
     } else {

@@ -264,3 +264,124 @@ fn in_process_compat_response_handles_append_and_write_head_overrides() {
         panic!("uncaught {name}: {message}");
     }
 }
+
+#[test]
+fn compat_response_drops_connection_header_and_emits_unsupported_warning() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let mut runtime = Runtime::new();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(Captured::default()),
+        err: Box::new(Captured::default()),
+    });
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const http2 = require("node:http2");
+        const warnings = [];
+        process.on("warning", w => warnings.push({ name: w.name, message: w.message }));
+        const server = http2.createServer((req, res) => {
+          if (req.url === "/set") {
+            assert.throws(
+              () => res.setHeader("Connection", undefined),
+              { code: "ERR_HTTP2_INVALID_HEADER_VALUE" },
+            );
+            assert.throws(
+              () => res.appendHeader("Connection", null),
+              { code: "ERR_HTTP2_INVALID_HEADER_VALUE" },
+            );
+            res.setHeader("Connection", "keep-alive");
+            assert.strictEqual(res.hasHeader("connection"), false);
+            assert.strictEqual(res.getHeader("connection"), undefined);
+            res.end("set");
+            assert.throws(
+              () => res.setHeader("Connection", "keep-alive"),
+              { code: "ERR_HTTP2_HEADERS_SENT" },
+            );
+          } else if (req.url === "/append") {
+            res.appendHeader("Connection", "keep-alive");
+            assert.strictEqual(res.hasHeader("connection"), false);
+            assert.strictEqual(res.getHeader("connection"), undefined);
+            res.end("append");
+          } else if (req.url === "/write-obj") {
+            res.writeHead(200, { Connection: "keep-alive", "X-Ok": "1" });
+            assert.strictEqual(res.hasHeader("connection"), false);
+            assert.strictEqual(res.getHeader("connection"), undefined);
+            res.end("obj");
+          } else if (req.url === "/write-tuples") {
+            res.writeHead(200, [["Connection", "keep-alive"], ["Connection", "close"], ["X-Ok", "2"]]);
+            assert.strictEqual(res.hasHeader("connection"), false);
+            assert.strictEqual(res.getHeader("connection"), undefined);
+            res.end("tuples");
+          } else {
+            res.writeHead(200, ["Connection", "keep-alive", "X-Ok", "3"]);
+            assert.strictEqual(res.hasHeader("connection"), false);
+            assert.strictEqual(res.getHeader("connection"), undefined);
+            res.end("flat");
+          }
+        });
+        server.on("session", session => {
+          session.on("close", () => {
+            assert.strictEqual(warnings.length, 1);
+            assert.strictEqual(warnings[0].name, "UnsupportedWarning");
+            assert.strictEqual(
+              warnings[0].message,
+              "The provided connection header is not valid, the value will be dropped from the header and will never be in use.",
+            );
+            server.close();
+          });
+        });
+        server.listen(0, "127.0.0.1");
+        server.address().port;
+    "#;
+    let port = start_server(&mut runtime, source);
+    let client = std::thread::spawn(move || {
+        let client_source = format!(
+            r#"
+            const assert = require("node:assert/strict");
+            const http2 = require("node:http2");
+            const client = http2.connect("http://127.0.0.1:{port}");
+            setTimeout(() => {{ client.destroy(); process.exitCode = 1; }}, 10000).unref();
+            const cases = [
+              ["/set", undefined],
+              ["/append", undefined],
+              ["/write-obj", "1"],
+              ["/write-tuples", "2"],
+              ["/write-flat", "3"],
+            ];
+            let completed = 0;
+            for (const [path, expectedOk] of cases) {{
+              const req = client.request({{ ":path": path }});
+              let headers = null;
+              req.on("response", h => {{ headers = h; }});
+              req.on("error", err => {{ throw err; }});
+              req.resume();
+              req.on("close", () => {{
+                assert.strictEqual(headers[":status"], 200);
+                assert.strictEqual(headers.connection, undefined);
+                assert.strictEqual(headers["x-ok"], expectedOk);
+                assert.strictEqual(req.rstCode, 0);
+                if (++completed === cases.length) {{
+                  console.log("conn-ok", completed);
+                  client.close();
+                }}
+              }});
+              req.end();
+            }}
+            "#
+        );
+        Command::new("node")
+            .args(["-e", &client_source])
+            .output()
+            .unwrap()
+    });
+
+    runtime.run_to_completion();
+    let child = client.join().unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&child.stdout).trim(), "conn-ok 5");
+}
