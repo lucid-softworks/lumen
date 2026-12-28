@@ -294,25 +294,20 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
     // Only interpret flags before the entry point. Keep script arguments intact.
     let mut update_snapshots = false;
     let mut args = std::env::args();
-    // Preserve the legacy executable-path representation used by argv0/execPath.
-    // Canonicalize user arguments, not the executable path passed back to native APIs.
     let argv = args
         .next()
-        .map(Value::from_string)
         .into_iter()
-        .chain(
-            args.skip_while(|arg| {
-                if arg == "--test-update-snapshots" {
-                    update_snapshots = true;
-                    return true;
-                }
-                arg.starts_with("--allow-env=")
-                    || arg.starts_with("--allow-read=")
-                    || arg.starts_with("--tier=")
-                    || arg.starts_with("--tier-threshold=")
-            })
-            .map(|arg| Value::from_string(lumen_host::scalar_to_engine_string(arg))),
-        )
+        .chain(args.skip_while(|arg| {
+            if arg == "--test-update-snapshots" {
+                update_snapshots = true;
+                return true;
+            }
+            arg.starts_with("--allow-env=")
+                || arg.starts_with("--allow-read=")
+                || arg.starts_with("--tier=")
+                || arg.starts_with("--tier-threshold=")
+        }))
+        .map(Value::from_string)
         .collect();
     if update_snapshots {
         let flags = ctx.make_array(vec![Value::str("--test-update-snapshots")]);
@@ -355,8 +350,6 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
 fn op_env_snapshot(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
     let env = Value::Obj(ctx.new_object());
     for (key, value) in std::env::vars() {
-        let key = lumen_host::scalar_to_engine_string(key);
-        let value = lumen_host::scalar_to_engine_string(value);
         let _ = ctx.set_member(&env, &key, Value::from_string(value));
     }
     Ok(env)
@@ -366,17 +359,14 @@ fn op_update_env(_ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     let Some(Value::Str(key)) = args.first() else {
         return Ok(Value::Undefined);
     };
-    let key = lumen_host::engine_to_scalar_string(key.as_str());
+    let key = key.as_str();
     // Invalid environment entries would panic in std::env. Keep them JS-only.
     if !key.is_empty() && !key.contains(['=', '\0']) {
         match args.get(1) {
             Some(Value::Str(value)) if !value.as_str().contains('\0') => {
-                std::env::set_var(
-                    key.as_ref(),
-                    lumen_host::engine_to_scalar_string(value.as_str()).as_ref(),
-                );
+                std::env::set_var(key, value.as_str());
             }
-            None => std::env::remove_var(key.as_ref()),
+            None => std::env::remove_var(key),
             _ => {}
         }
     }
