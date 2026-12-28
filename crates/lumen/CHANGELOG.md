@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.22](https://github.com/lucid-softworks/lumen/compare/v0.1.21...v0.1.22) - 2026-12-28
+
+### Fixed
+
+- *(engine)* parse legacy month/day/year dates at midnight ([#1502](https://github.com/lucid-softworks/lumen/pull/1502))
+- *(engine)* preserve valid surrogate pairs in String.prototype.toWellFormed ([#1491](https://github.com/lucid-softworks/lumen/pull/1491))
+- *(node)* validate HTTP/2 response status before sending headers ([#1498](https://github.com/lucid-softworks/lumen/pull/1498))
+- *(node)* reject null HTTP/2 compatibility response chunks ([#1493](https://github.com/lucid-softworks/lumen/pull/1493))
+- *(node)* add Http2ServerResponse appendHeader and case-insensitive writeHead ([#1489](https://github.com/lucid-softworks/lumen/pull/1489))
+- *(node)* reject null HTTP/2 response header values ([#1490](https://github.com/lucid-softworks/lumen/pull/1490))
+- *(node)* keep direct writeHead fields out of the header cache ([#1437](https://github.com/lucid-softworks/lumen/pull/1437))
+- *(web)* preserve Unicode scalar values in WebSocket frames ([#1495](https://github.com/lucid-softworks/lumen/pull/1495))
+- *(web)* decode valid URLSearchParams escapes alongside malformed input ([#1492](https://github.com/lucid-softworks/lumen/pull/1492))
+
 ## [0.1.21](https://github.com/lucid-softworks/lumen/compare/v0.1.20...v0.1.21) - 2026-12-28
 
 ### Fixed
