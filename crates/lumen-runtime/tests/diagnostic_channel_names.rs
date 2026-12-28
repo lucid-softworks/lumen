@@ -16,7 +16,10 @@ fn diagnostic_channel_names() {
             invalid(() => dc.unsubscribe(name, listener));
             if (dc.hasSubscribers(name)) throw Error("unexpected subscription");
         }
-        for (const name of ["test-channel", Symbol("test-channel")]) {
+        const symbol = Symbol("test-channel");
+        if (dc.channel(symbol) === dc.channel(Symbol("test-channel")) ||
+            dc.channel(symbol) === dc.channel("test-channel")) throw Error("channel names collided");
+        for (const name of ["test-channel", symbol]) {
             const channel = dc.channel(name);
             invalid(() => channel.subscribe(null));
             invalid(() => dc.subscribe(name, 42));
