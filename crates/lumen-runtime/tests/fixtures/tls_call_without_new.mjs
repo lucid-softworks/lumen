@@ -13,6 +13,14 @@ function LegacyServer(options, listener) {
 }
 inherits(LegacyServer, tls.Server);
 
+// A shallow copy of a server carries no ticket key buffer.
+const keyed = new LegacyServer({});
+keyed.setTicketKeys(Buffer.alloc(48, 1));
+const copy = Object.assign({}, keyed);
+for (const key of Reflect.ownKeys(copy)) {
+  assert.ok(!Buffer.isBuffer(copy[key]), `the copy exposes ${String(key)}`);
+}
+
 // The certificate comes from the openssl command. Skip the check without it.
 function certificate() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-tls-"));

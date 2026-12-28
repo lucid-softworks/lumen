@@ -225,12 +225,19 @@
   }
   function createSecureContext(options) { return new SecureContext(options); }
 
-  const kTicketKeys = Symbol("ticketKeys");
-  const kCustomKeys = Symbol("customKeys");
+  // Ticket state is private to the server that was constructed. A copy or an heir has none.
+  const { WeakMap, WeakMapPrototypeGet, WeakMapPrototypeSet } = primordials;
+  const ticketStates = new WeakMap();
+  function ticketState(server) {
+    const state = WeakMapPrototypeGet(ticketStates, server);
+    if (state === undefined) throw new TypeError("Receiver must be a tls.Server");
+    return state;
+  }
 
   function Server(options, listener) {
     if (!(this instanceof Server)) return new Server(options, listener);
     EventEmitter.init.call(this);
+    WeakMapPrototypeSet(ticketStates, this, { keys: undefined, custom: false });
     if (typeof options === "function") { listener = options; options = {}; }
     this.options = options || {};
     if (this.options.ticketKeys != null) this.setTicketKeys(this.options.ticketKeys);
@@ -242,19 +249,21 @@
   }
   defineMethods(Server, class extends EventEmitter {
     getTicketKeys() {
-      this[kTicketKeys] ??= __builtins.get("crypto").randomBytes(48);
-      return Buffer.from(this[kTicketKeys]);
+      const state = ticketState(this);
+      state.keys ??= __builtins.get("crypto").randomBytes(48);
+      return Buffer.from(state.keys);
     }
     setTicketKeys(keys) {
       if (!Buffer.isBuffer(keys)) throw Object.assign(new TypeError("Ticket keys must be a Buffer"), { code: "ERR_INVALID_ARG_TYPE" });
       if (keys.length !== 48) throw new RangeError("Ticket keys must be 48 bytes");
       if (this.listening) throw new Error("Live TLS ticket key rotation is unsupported");
-      this[kTicketKeys] = Buffer.from(keys);
-      this[kCustomKeys] = true;
+      const state = ticketState(this);
+      state.keys = Buffer.from(keys);
+      state.custom = true;
     }
     listen(...args) {
       // Native accepts currently create independent SSL contexts.
-      if (this[kCustomKeys]) throw new Error("Custom TLS ticket keys are unsupported by the native listener");
+      if (ticketState(this).custom) throw new Error("Custom TLS ticket keys are unsupported by the native listener");
       let port = 0, host = "0.0.0.0", callback;
       if (args[0] && typeof args[0] === "object") {
         port = Number(args[0].port || 0);

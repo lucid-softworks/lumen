@@ -11,6 +11,9 @@ const primordials = (() => {
     SetPrototypeDelete: uncurry(Set.prototype.delete),
     SetPrototypeForEach: uncurry(Set.prototype.forEach),
     TypeError,
+    WeakMap,
+    WeakMapPrototypeGet: uncurry(WeakMap.prototype.get),
+    WeakMapPrototypeSet: uncurry(WeakMap.prototype.set),
   });
 })();
 
