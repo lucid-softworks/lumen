@@ -210,15 +210,23 @@ defineMethods(ServerResponse, class extends Writable {
   writeContinue() {}
   setTimeout(_ms, cb) { if (cb) this.once("timeout", cb); return this; }
 
-  _write(chunk, encoding, cb) {
+  // Validate the status while the request handler can still catch the error.
+  // Writable queues _write and _final, which would throw after the handler returns.
+  write(chunk, encoding, cb) {
     this._implicitHeader();
+    return super.write(chunk, encoding, cb);
+  }
+  end(chunk, encoding, cb) {
+    this._implicitHeader();
+    return super.end(chunk, encoding, cb);
+  }
+  _write(chunk, encoding, cb) {
     if (chunk != null && chunk.length !== 0) {
       this._chunks.push(chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), encoding || "utf8"));
     }
     cb();
   }
   _final(cb) {
-    this._implicitHeader();
     this.finished = true;
     // Snapshot caller-owned bytes before finish listeners can mutate them.
     // A single write needs no iterator, length pass or concatenation.
