@@ -746,8 +746,20 @@
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
-  const match = (str, re, m) => { if (!re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "match" }); };
-  const doesNotMatch = (str, re, m) => { if (re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "doesNotMatch" }); };
+  const regexpTest = Function.prototype.call.bind(RegExp.prototype.test);
+  function checkMatch(str, re, message, operator) {
+    if (!(re instanceof RegExp)) {
+      throw Object.assign(new TypeError('The "regexp" argument must be an instance of RegExp'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    if (typeof str === "string" && regexpTest(re, str) === (operator === "match")) return;
+    if (message instanceof Error) throw message;
+    if (message === undefined && typeof str !== "string") message = 'The "string" argument must be of type string';
+    throw new AssertionError({ message, actual: str, expected: re, operator });
+  }
+  const match = (str, re, m) => checkMatch(str, re, m, "match");
+  const doesNotMatch = (str, re, m) => checkMatch(str, re, m, "doesNotMatch");
 
   // Does a caught error satisfy `expected` (a constructor, RegExp, validation fn, or object of
   // properties to deep-match)?
