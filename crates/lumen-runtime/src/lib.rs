@@ -282,6 +282,13 @@ impl Runtime {
             };
             let (key, source) =
                 ctx.fetch_typed_import_source(specifier.as_str(), parent.as_str(), kind)?;
+            // Hooks observe JSON content as JS strings, not native scalar text.
+            // Keep other source types and the native key unchanged.
+            let source = if kind == Some("json") {
+                lumen_host::scalar_to_engine_string(source)
+            } else {
+                source
+            };
             Ok(ctx.make_array(vec![Value::from_string(key), Value::from_string(source)]))
         });
         engine.define_global("__importSource", 2, |ctx, _, args| {
@@ -293,7 +300,7 @@ impl Runtime {
                 Some(Value::Str(s)) => Some(s.as_str()),
                 _ => None,
             };
-            Ok(ctx.import_typed_source(key.to_string(), source.to_string(), kind))
+            Ok(ctx.import_engine_typed_source(key.to_string(), source.to_string(), kind))
         });
         process::install_data_props(&mut engine);
         deno::install(&mut engine);

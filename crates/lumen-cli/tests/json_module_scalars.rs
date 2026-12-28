@@ -16,9 +16,24 @@ fn raw_json_modules_preserve_scalar_values_across_tiers() {
     std::fs::write(root.join("bom.json"), format!("\u{feff}{json}")).unwrap();
     std::fs::write(root.join("invalid.json"), b"{\"value\":\"\xff\"}").unwrap();
     std::fs::write(root.join("malformed.json"), b"{oops").unwrap();
+    for name in [
+        "hook-default.json",
+        "hook-string.json",
+        "hook-bytes.json",
+        "hook-lone.json",
+        "hook-malformed.json",
+        "hook-cjs-string.json",
+        "hook-cjs-bytes.json",
+    ] {
+        std::fs::write(root.join(name), &json).unwrap();
+    }
     for (name, source) in [
         ("test.cjs", include_str!("fixtures/json_module_scalars.cjs")),
         ("test.mjs", include_str!("fixtures/json_module_scalars.mjs")),
+        (
+            "hooks.cjs",
+            include_str!("fixtures/json_module_hook_scalars.cjs"),
+        ),
         // CJS retains strict file decoding and does not strip BOM (neither
         // behavior is changed by this narrowly scoped scalar fix).
         (
