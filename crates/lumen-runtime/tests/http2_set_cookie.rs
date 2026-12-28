@@ -45,7 +45,10 @@ fn server_emits_separate_set_cookie_and_multi_value_headers_to_node_client() {
             res.setHeader("set-cookie", [dated, "b=2; Path=/; HttpOnly"]);
             res.setHeader("x-multi", ["one", "two"]);
             res.setHeader("x-empty", []);
-            res.setHeader("x-undef", undefined);
+            assert.throws(
+              () => res.setHeader("x-undef", undefined),
+              { code: "ERR_HTTP2_INVALID_HEADER_VALUE" },
+            );
             res.end("multi");
           } else if (req.url === "/compat-single") {
             res.setHeader("set-cookie", "only=1");
@@ -56,7 +59,7 @@ fn server_emits_separate_set_cookie_and_multi_value_headers_to_node_client() {
               { code: "ERR_HTTP2_HEADER_SINGLE_VALUE" },
             );
             assert.strictEqual(res.stream.headersSent, false);
-            res.stream.respond({ "set-cookie": ["s1=1", "s2=2"], ":status": 200 });
+            res.stream.respond({ "set-cookie": ["s1=1", "s2=2"], "x-undef": undefined, ":status": 200 });
             res.stream.end("stream");
           }
         });

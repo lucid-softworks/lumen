@@ -648,12 +648,14 @@ class Http2ServerRequest extends Readable {
     stream.on("aborted", () => this.emit("aborted"));
   }
 }
+const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 class Http2ServerResponse extends Writable {
   constructor(stream) {
     super({});
     this.stream = stream;
     this.statusCode = 200;
-    this._headers = {};
+    this._headers = Object.create(null);
   }
   get headersSent() { return this.stream.headersSent; }
   _checkHeadersMutable() {
@@ -663,43 +665,89 @@ class Http2ServerResponse extends Writable {
       throw error;
     }
   }
-  _mutableHeaderName(name) {
+  _headerName(name) {
     if (typeof name !== "string") {
       const error = new TypeError("Header name must be a string");
       error.code = "ERR_INVALID_ARG_TYPE";
       throw error;
     }
-    this._checkHeadersMutable();
-    return name.toLowerCase();
+    return name.trim().toLowerCase();
   }
-  _validateHeaderValue(name, value) {
-    if (value === null) {
-      const error = new TypeError(`Invalid value "null" for header "${name}"`);
+  _mutableHeaderName(name) {
+    const lower = this._headerName(name);
+    this._checkHeadersMutable();
+    return lower;
+  }
+  _validatedHeader(name, value) {
+    const lower = this._mutableHeaderName(name);
+    if (lower.startsWith(":")) {
+      const error = new TypeError("Cannot set HTTP/2 pseudo-headers.");
+      error.code = "ERR_HTTP2_PSEUDOHEADER_NOT_ALLOWED";
+      throw error;
+    }
+    if (!HTTP_TOKEN.test(lower)) {
+      const error = new TypeError(`Header name must be a valid HTTP token ["${lower}"]`);
+      error.code = "ERR_INVALID_HTTP_TOKEN";
+      throw error;
+    }
+    if (value === undefined || value === null) {
+      const error = new TypeError(`Invalid value "${value}" for header "${lower}"`);
       error.code = "ERR_HTTP2_INVALID_HEADER_VALUE";
       throw error;
     }
+    return lower;
   }
   setHeader(name, value) {
-    name = this._mutableHeaderName(name);
-    this._validateHeaderValue(name, value);
-    this._headers[name] = value;
+    const key = this._validatedHeader(name, value);
+    this._headers[key] = value;
   }
-  getHeader(name) { return this._headers[String(name).toLowerCase()]; }
-  getHeaders() { return { ...this._headers }; }
-  hasHeader(name) { return String(name).toLowerCase() in this._headers; }
+  appendHeader(name, value) {
+    const key = this._validatedHeader(name, value);
+    if (!Object.hasOwn(this._headers, key)) {
+      this._headers[key] = value;
+    } else {
+      const current = this._headers[key];
+      this._headers[key] = Array.isArray(current) ? current.concat(value) : [current].concat(value);
+    }
+  }
+  getHeader(name) { return this._headers[this._headerName(name)]; }
+  getHeaderNames() { return Object.keys(this._headers); }
+  getHeaders() { return Object.assign(Object.create(null), this._headers); }
+  hasHeader(name) { return Object.hasOwn(this._headers, this._headerName(name)); }
   removeHeader(name) { delete this._headers[this._mutableHeaderName(name)]; }
-  writeHead(statusCode, headers) {
+  writeHead(statusCode, statusMessage, headers) {
     if (this.stream.closed || this.stream.destroyed) return this;
     this._checkHeadersMutable();
-    // Compatibility writeHead applies fields in order. Invalid fields must not
-    // be stored or commit the status, but earlier valid fields remain available.
-    if (headers) {
-      for (const name of Reflect.ownKeys(Object(headers))) {
-        if (!Object.prototype.propertyIsEnumerable.call(headers, name)) continue;
-        const value = headers[name];
-        if (typeof name === "string") this._validateHeaderValue(name.toLowerCase(), value);
-        this._headers[name] = value;
+    if (typeof statusMessage !== "string" && headers === undefined) headers = statusMessage;
+    if (Array.isArray(headers)) {
+      const seen = new Set();
+      if (headers.length > 0 && Array.isArray(headers[0])) {
+        for (const entry of headers) {
+          if (!Array.isArray(entry) || entry.length !== 2) {
+            const error = new TypeError("Headers array must contain [name, value] tuples or flat name/value pairs");
+            error.code = "ERR_INVALID_ARG_VALUE";
+            throw error;
+          }
+          const [name, value] = entry;
+          const key = this._headerName(name);
+          if (seen.has(key)) this.appendHeader(name, value);
+          else { this.setHeader(name, value); seen.add(key); }
+        }
+      } else {
+        if (headers.length % 2 !== 0) {
+          const error = new TypeError("Raw headers array must have an even length");
+          error.code = "ERR_INVALID_ARG_VALUE";
+          throw error;
+        }
+        for (let i = 0; i < headers.length; i += 2) {
+          const name = headers[i], value = headers[i + 1];
+          const key = this._headerName(name);
+          if (seen.has(key)) this.appendHeader(name, value);
+          else { this.setHeader(name, value); seen.add(key); }
+        }
       }
+    } else if (typeof headers === "object" && headers !== null) {
+      for (const key of Object.keys(headers)) this.setHeader(key, headers[key]);
     }
     this.statusCode = statusCode;
     this._sendHeaders();
