@@ -570,13 +570,20 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   }
   _final(cb) { this._send(); cb(); }
 
-  // As in ServerResponse, the headers are fixed before write() and end() return.
-  write(chunk, encoding, cb) {
+  // The first write(), flushHeaders() or end() fixes the request line and header fields, as
+  // strings: changing a value array afterwards does not reach the wire. Both transports send
+  // this copy, and they run later.
+  _implicitHeader() {
+    if (this.headersSent) return;
     this.headersSent = true;
+    this._sentHead = { method: this.method, path: this.path, headers: headerPairs(this._headers) };
+  }
+  write(chunk, encoding, cb) {
+    this._implicitHeader();
     return super.write(chunk, encoding, cb);
   }
   end(chunk, encoding, cb) {
-    this.headersSent = true;
+    this._implicitHeader();
     return super.end(chunk, encoding, cb);
   }
 
@@ -584,17 +591,19 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   // socket and any bytes following the 101 headers directly to the caller.
   _sendUpgrade(address) {
     if (this._bodyChunks.length) throw new Error("Upgrade requests with a body are unsupported");
-    if (!HTTP_TOKEN.test(this.method) || /[^\x21-\x7e]/.test(this.path))
+    const { method, path, headers } = this._sentHead;
+    if (!HTTP_TOKEN.test(method) || /[^\x21-\x7e]/.test(path))
       throw new TypeError("Invalid HTTP request line");
     // headersSent is already true, and nothing is on the wire yet.
-    if (!this.hasHeader("host")) this._headers.set("host", { name: "Host", value: this.host + ":" + this.port });
-    let request = this.method + " " + this.path + " HTTP/1.1\r\n";
-    for (const {name, value} of this._headers.values()) {
-      for (const v of Array.isArray(value) ? value : [value]) {
-        const text = String(v);
-        validateHeaderValue(name, text);
-        request += name + ": " + text + "\r\n";
-      }
+    if (!this.hasHeader("host")) {
+      const value = this.host + ":" + this.port;
+      this._headers.set("host", { name: "Host", value });
+      headers.push(["Host", value]);
+    }
+    let request = method + " " + path + " HTTP/1.1\r\n";
+    for (const [name, value] of headers) {
+      validateHeaderValue(name, value);
+      request += name + ": " + value + "\r\n";
     }
     const socket = this._opts.createConnection
       ? this._opts.createConnection({ ...this._opts, host: address, port: this.port })
@@ -681,7 +690,8 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
 
   async _send() {
     if (this.aborted || this.destroyed) return;
-    this.headersSent = true;
+    this._implicitHeader();
+    const { method, path, headers: fields } = this._sentHead;
     let address;
     if (this._opts.lookup || this._opts.blockList) {
       try { address = await this._resolveAddress(); }
@@ -693,14 +703,12 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
       try { this._sendUpgrade(address || this.host); } catch (error) { this.destroy(error); }
       return;
     }
-    const url = `${this.protocol}//${this.host}${this.port ? ":" + this.port : ""}${this.path}`;
+    const url = `${this.protocol}//${this.host}${this.port ? ":" + this.port : ""}${path}`;
     const headers = new Headers();
-    for (const { name, value } of this._headers.values()) {
-      if (CLIENT_SKIP_HEADERS.has(name.toLowerCase())) continue;
-      if (Array.isArray(value)) for (const v of value) headers.append(name, String(v));
-      else headers.set(name, String(value));
+    for (const [name, value] of fields) {
+      if (!CLIENT_SKIP_HEADERS.has(name.toLowerCase())) headers.append(name, value);
     }
-    const noBody = this.method === "GET" || this.method === "HEAD";
+    const noBody = method === "GET" || method === "HEAD";
     let total = 0;
     for (const c of this._bodyChunks) total += c.length;
     const body = noBody || total === 0 ? undefined : Buffer.concat(this._bodyChunks, total);
@@ -708,7 +716,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     let fetchRes;
     try {
       fetchRes = await fetch(url, {
-        method: this.method,
+        method,
         headers,
         body,
         signal: this._controller.signal,
@@ -728,7 +736,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     res.statusCode = fetchRes.status;
     res.statusMessage = fetchRes.statusText || STATUS_CODES[fetchRes.status] || "";
     res.url = url;
-    res.method = this.method;
+    res.method = method;
     copyIncomingHeaders(res, fetchRes.headers, this._opts.joinDuplicateHeaders);
 
     this.res = res;
@@ -768,7 +776,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   }
 
   // Fetch cannot expose the raw socket, so these Node affordances throw honestly.
-  flushHeaders() { this.headersSent = true; }
+  flushHeaders() { this._implicitHeader(); }
   get writableEnded() { return this.writableFinished; }
 });
 ClientRequest._defaultProtocol = "http:";

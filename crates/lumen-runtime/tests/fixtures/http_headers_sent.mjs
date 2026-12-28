@@ -53,6 +53,9 @@ const senders = {
 // What the request handler saw, reported to the client side of the test.
 let failure, finished;
 const server = http.createServer((req, res) => {
+  // Reports the request as it arrived. "/late" is a path assigned too late to be sent.
+  if (req.url === "/echo" || req.url === "/late")
+    return res.end(`${req.method} ${req.url} ${req.headers["x-test"]}`);
   finished = new Promise((resolve) => res.on("finish", () => resolve(req.socket._httpMessage)));
   try {
     assert.equal(req.socket._httpMessage, res);
@@ -138,19 +141,50 @@ try {
     await handled();
   }
 
-  // An Upgrade request adds its Host header while it is being sent.
-  const upgraded = new Promise((resolve) => server.once("upgrade", (req, socket) => {
-    socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
-    resolve(req.headers.host);
-  }));
-  const req = http.request({ ...options, headers: { Connection: "Upgrade", Upgrade: "x" } });
-  const switched = new Promise((resolve, reject) => {
-    req.on("error", reject);
-    req.on("upgrade", (_res, socket) => { socket.destroy(); resolve(); });
-  });
-  req.end();
-  await switched;
-  assert.equal(await upgraded, `127.0.0.1:${options.port}`);
+  // The first write(), flushHeaders() or end() fixes what a client request sends. Changing a
+  // header's value array or the request line afterwards does not reach the wire.
+  const change = (req, values) => {
+    values.push("late");
+    req.method = "PUT";
+    req.path = "/late";
+  };
+  const fixers = {
+    write: ["POST", (req) => req.write("x")],
+    flushHeaders: ["POST", (req) => req.flushHeaders()],
+    end: ["GET", (req) => req.end()],
+  };
+  for (const [name, [method, send]] of Object.entries(fixers)) {
+    const values = ["first"];
+    const req = http.request({ ...options, method, path: "/echo" });
+    const reply = read(req);
+    req.setHeader("X-Test", values);
+    send(req);
+    change(req, values);
+    if (name !== "end") req.end();
+    assert.equal((await reply).body, `${method} /echo first`, name);
+  }
+
+  // An Upgrade request takes another transport, and adds its own Host header. write() is
+  // left out because an Upgrade request with a body is not supported.
+  for (const name of ["flushHeaders", "end"]) {
+    const upgraded = new Promise((resolve) => server.once("upgrade", (req, socket) => {
+      socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
+      resolve([req.method, req.url, req.headers.host, req.headers["x-test"]]);
+    }));
+    const values = ["first"];
+    const req = http.request({ ...options, path: "/echo", headers: { Connection: "Upgrade", Upgrade: "x" } });
+    const switched = new Promise((resolve, reject) => {
+      req.on("error", reject);
+      req.on("upgrade", (_res, socket) => { socket.destroy(); resolve(); });
+      req.on("response", (res) => reject(new Error(`no upgrade: ${res.statusCode}`)));
+    });
+    req.setHeader("X-Test", values);
+    fixers[name][1](req);
+    change(req, values);
+    if (name !== "end") req.end();
+    await switched;
+    assert.deepStrictEqual(await upgraded, ["GET", "/echo", `127.0.0.1:${options.port}`, "first"], name);
+  }
 } finally {
   server.close();
 }
