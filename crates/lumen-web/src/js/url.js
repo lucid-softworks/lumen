@@ -10,15 +10,7 @@ function formDecode(s) {
     const eq = part.indexOf("=");
     const rawK = eq >= 0 ? part.slice(0, eq) : part;
     const rawV = eq >= 0 ? part.slice(eq + 1) : "";
-    const dec = (x) => {
-      x = x.replace(/\+/g, " ");
-      try {
-        return decodeURIComponent(x);
-      } catch {
-        return x; // stray %: keep verbatim rather than throw (form parsing never throws)
-      }
-    };
-    out.push([dec(rawK), dec(rawV)]);
+    out.push([__url.decodeFormComponent(rawK), __url.decodeFormComponent(rawV)]);
   }
   return out;
 }

@@ -167,7 +167,7 @@ const server = http2.createServer((req, res) => {
     // Callbacks dispatched after the close event must also have run by this point.
     setTimeout(() => {
       assert.strictEqual(events.join(","), reason ? "aborted,error,close" : "aborted,close");
-      assert.strictEqual(callbacks.sort().join(","), req.url === "/error" ? "raw,write" : "end,raw,write");
+      assert.strictEqual(callbacks.sort().join(","), req.url === "/error" ? "ended-null,raw,write" : "end,ended-null,raw,write");
       assert.strictEqual(queued, req.url === "/queued" ? 1 : 0);
       console.log("destroyed", req.url);
     }, 20);
@@ -202,12 +202,20 @@ const server = http2.createServer((req, res) => {
   res.flushHeaders();
   assert.strictEqual(res.headersSent, false);
   assert.strictEqual(res.statusCode, 200);
+  // The merged null-chunk validation still wins before the compatibility
+  // response has ended, without initiating a header on a destroyed stream.
+  assert.throws(() => res.write(null, () => { throw Error("null callback"); }), {code: "ERR_STREAM_NULL_VALUES"});
+  assert.strictEqual(res.headersSent, false);
   assert.strictEqual(res.write("after", error => {
     assert.strictEqual(error.code, rejected);
     callbacks.push("write");
   }), false);
   assert.strictEqual(res.end("after", () => callbacks.push("end")), res);
   assert.strictEqual(res.writableEnded, true);
+  assert.strictEqual(res.write(null, error => {
+    assert.strictEqual(error.code, "ERR_STREAM_WRITE_AFTER_END");
+    callbacks.push("ended-null");
+  }), false);
   assert.strictEqual(stream.write("raw", error => {
     assert.strictEqual(error.code, rejected);
     callbacks.push("raw");
