@@ -84,6 +84,7 @@ pub fn extension() -> Extension {
                     "proxyTarget" (1) => op_proxy_target,
                     "isProxy" (1) => op_is_proxy,
                     "isArrayBuffer" (1) => op_is_array_buffer,
+                    "boxedPrimitive" (1) => op_boxed_primitive,
                     "vmRun" (6) => |ctx, _, args| {
                         let [Value::Str(code), proxy, sandbox, names, hook, global, ..] = args else {
                             return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
@@ -300,6 +301,13 @@ fn op_is_array_buffer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Val
     Ok(Value::Bool(ctx.is_array_buffer(
         args.first().unwrap_or(&Value::Undefined),
     )))
+}
+
+fn op_boxed_primitive(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|value| ctx.boxed_primitive(value))
+        .unwrap_or(Value::Undefined))
 }
 
 fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
