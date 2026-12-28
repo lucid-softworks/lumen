@@ -10,8 +10,8 @@ const server = http2.createServer((req, res) => {
   let callbackCount = 0, responseErrors = 0, rawErrors = 0;
   let responseFinishes = 0, responseCloses = 0, sourceCloses = 0;
   const manual = route.startsWith("/manual");
-  const sourceError = route === "/source-error" || route === "/source-error-transform";
-  const hasError = sourceError || ["/response-error", "/raw-error", "/manual-response", "/manual-raw", "/raw-listener"].includes(route);
+  const sourceError = route === "/source-error" || route === "/source-error-transform" || route === "/setup-source-error";
+  const hasError = (sourceError && route !== "/setup-source-error") || ["/response-error", "/raw-error", "/manual-response", "/manual-raw", "/raw-listener", "/pre-reset-error-eof"].includes(route) && route !== "/setup-source-error";
   const success = ["/normal", "/normal-transform", "/normal-iterable", "/source-end-handler", "/source-end-later", "/already-ended"].includes(route);
   const openSource = !manual && !success;
   const callback = err => {
@@ -51,6 +51,26 @@ const server = http2.createServer((req, res) => {
     finished(res, callback);
     if (route === "/manual-response") res.destroy(reason);
     else raw.destroy(reason);
+    return;
+  }
+  if (route === "/pre-reset-eof" || route === "/pre-reset-error-eof") {
+    res.destroy(route === "/pre-reset-error-eof" ? reason : undefined);
+    source.push(null);
+  } else if (route === "/pre-reset-open") res.destroy();
+  else if (route === "/setup-reset-eof" || route === "/setup-reset-open" || route === "/setup-source-error") {
+    res.on("pipe", () => {
+      res.destroy();
+      if (route === "/setup-source-error") source.destroy(reason);
+    });
+    if (route === "/setup-reset-eof") source.push(null);
+  } else if (route === "/ended-before-reset" || route === "/setup-ended-reset") {
+    source.resume();
+    source.on("end", () => {
+      if (route === "/ended-before-reset") res.destroy();
+      else res.on("pipe", () => res.destroy());
+      pipeline(source, res, callback);
+    });
+    source.push(null);
     return;
   }
   if (route === "/source-end-handler") source.on("end", () => raw.destroy());

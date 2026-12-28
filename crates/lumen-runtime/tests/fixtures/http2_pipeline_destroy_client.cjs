@@ -7,10 +7,12 @@ client.on("error", error => { throw error; });
   const routes = ["/source-error", "/source-error-transform", "/response-error", "/raw-error",
     "/manual-response", "/manual-raw", "/raw-listener", "/response-plain", "/open-iterable",
     "/response-end", "/source-eof-reset", "/source-end-handler", "/source-end-later", "/prequeued", "/already-ended",
-    "/normal", "/normal-transform", "/normal-iterable"];
+    "/normal", "/normal-transform", "/normal-iterable", "/pre-reset-eof", "/pre-reset-error-eof",
+    "/pre-reset-open", "/setup-reset-eof", "/setup-reset-open", "/setup-source-error",
+    "/ended-before-reset", "/setup-ended-reset"];
   for (const route of routes) await new Promise(resolve => {
     const stream = client.request({":path": route});
-    const hasError = route.includes("error") || route.startsWith("/manual") || route === "/raw-listener";
+    const hasError = (route.includes("error") && route !== "/setup-source-error") || route.startsWith("/manual") || route === "/raw-listener";
     let body = "", error;
     stream.on("error", err => { error = err; });
     stream.on("data", chunk => { body += chunk; });

@@ -641,6 +641,7 @@ function runPipeline(args, cb, drainOutput) {
   let done = false;
   let cleanupDestination = () => {};
   let completedCompatibilityDestination;
+  let observeCompatibilityCompletion;
   const finish = (err) => {
     if (done) return;
     done = true;
@@ -670,6 +671,39 @@ function runPipeline(args, cb, drainOutput) {
       if (isLast && drainOutput) current.resume();
       nodes.push(current);
     } else {
+      const destination = isLast && http2CompatibilityDestinations.get(part);
+      if (destination) {
+        // The compatibility adapter emits finish even when a reset interrupts
+        // the response. Standalone finished(response) observes that event, but
+        // pipeline must also verify that every upstream readable completed.
+        const sources = nodes.filter(node => node._readableState);
+        const ended = new Set(sources.filter(node => deliveredReadableEnds.has(node._readableState)));
+        const listeners = sources.map(node => {
+          const listener = () => ended.add(node);
+          node.prependListener("end", listener);
+          return [node, listener];
+        });
+        let resetBeforeEnd = destination.reset;
+        let settingUp = true;
+        const allEnded = () => sources.every(node => ended.has(node));
+        const onReset = () => { if (settingUp || !allEnded()) resetBeforeEnd = true; };
+        destination.resetObservers.add(onReset);
+        cleanupDestination = () => {
+          destination.resetObservers.delete(onReset);
+          for (const [node, listener] of listeners) node.removeListener("end", listener);
+        };
+        observeCompatibilityCompletion = () => {
+          settingUp = false;
+          finished(part, err => {
+            if (!err && part._writableState.finished) completedCompatibilityDestination = part;
+            // finished() may report a previously recorded destination error
+            // before its synthetic finish; reset-first pipeline semantics
+            // still report premature close. Upstream error listeners invoke
+            // finish directly and preserve their original reason.
+            finish(resetBeforeEnd ? prematureClose() : err || (!allEnded() ? prematureClose() : null));
+          });
+        };
+      }
       current.pipe(part);
       nodes.push(part);
       current = part;
@@ -678,33 +712,8 @@ function runPipeline(args, cb, drainOutput) {
 
   for (const n of nodes) if (isNodeStream(n)) n.on("error", (e) => finish(e));
   if (current) {
-    const destination = http2CompatibilityDestinations.get(current);
-    if (destination) {
-      // The compatibility adapter emits finish even when a reset interrupts
-      // the response. Standalone finished(response) observes that event, but
-      // pipeline must also verify that every upstream readable completed.
-      const sources = nodes.slice(0, -1).filter(node => node._readableState);
-      const ended = new Set(sources.filter(node => deliveredReadableEnds.has(node._readableState)));
-      const listeners = sources.map(node => {
-        const listener = () => ended.add(node);
-        node.prependListener("end", listener);
-        return [node, listener];
-      });
-      let resetBeforeEnd = false;
-      const allEnded = () => sources.every(node => ended.has(node));
-      const onReset = () => { if (!allEnded()) resetBeforeEnd = true; };
-      destination.resetObservers.add(onReset);
-      cleanupDestination = () => {
-        destination.resetObservers.delete(onReset);
-        for (const [node, listener] of listeners) node.removeListener("end", listener);
-      };
-      finished(current, err => {
-        if (!err && current._writableState.finished) completedCompatibilityDestination = current;
-        finish(err || (resetBeforeEnd || !allEnded() ? prematureClose() : null));
-      });
-    } else {
-      finished(current, (err) => finish(err));
-    }
+    if (observeCompatibilityCompletion) observeCompatibilityCompletion();
+    else finished(current, (err) => finish(err));
   }
   return current || nodes[nodes.length - 1];
 }

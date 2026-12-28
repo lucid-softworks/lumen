@@ -643,6 +643,7 @@ class ServerHttp2Stream extends Duplex {
     const response = compatibilityResponses.get(this);
     if (response) {
       const destination = http2CompatibilityDestinations.get(response);
+      destination.reset = true;
       for (const observe of destination.resetObservers) observe();
     }
     if (!this.closed && !this.session.destroyed) {
@@ -1050,7 +1051,7 @@ class Http2Server extends EventEmitter {
     const request = new Http2ServerRequest(stream, headers, rawHeaders);
     const response = new Http2ServerResponse(stream);
     compatibilityResponses.set(stream, response);
-    http2CompatibilityDestinations.set(response, {resetObservers: new Set()});
+    http2CompatibilityDestinations.set(response, {reset: stream.destroyed, resetObservers: new Set()});
     // Node's request/response adapter consumes transport errors without
     // emitting a second error on the response. Raw-only streams remain
     // ordinary EventEmitters; explicit raw listeners still receive errors.
