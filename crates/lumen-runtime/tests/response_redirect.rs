@@ -20,8 +20,21 @@ fn response_redirect_sets_the_location_and_checks_the_status() {
         for (const status of [200, 300, 304, 306, 400, null, NaN]) {
             check(redirect("http://a", status), "RangeError");
         }
-        // Status conversion happens before parsing the address, but range validation happens after.
+        // The address is converted to a string before the status is converted.
+        const urlError = new RangeError("URL conversion");
         const statusError = new EvalError("status conversion");
+        let statusConverted = false;
+        try {
+            Response.redirect(
+                { toString() { throw urlError; } },
+                { valueOf() { statusConverted = true; throw statusError; } },
+            );
+            throw Error("URL conversion should throw");
+        } catch (error) {
+            check(error, urlError);
+            check(statusConverted, false);
+        }
+        // Status conversion happens before parsing the address, but range validation happens after.
         try {
             Response.redirect("::", { valueOf() { throw statusError; } });
             throw Error("status conversion should throw");
