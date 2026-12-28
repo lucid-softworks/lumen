@@ -139,3 +139,31 @@ try {
 } finally {
   fs.rmSync(dir, { recursive: true });
 }
+
+// Node caches public Stats dates as ordinary writable, enumerable and
+// configurable own properties, both for first access and assignment.
+for (const name of ["atime", "mtime", "ctime", "birthtime"]) {
+  const proto = Object.getOwnPropertyDescriptor(Stats.prototype, name);
+  assert.equal(typeof proto.get, "function");
+  assert.equal(typeof proto.set, "function");
+  assert.equal(proto.enumerable, true);
+  assert.equal(proto.configurable, true);
+  for (const action of ["get", "set"]) {
+    const publicStat = new Stats(...values);
+    assert.equal(Object.getOwnPropertyDescriptor(publicStat, name), undefined);
+    assert.equal(Object.keys(publicStat).includes(name), false);
+    assert.equal(Object.hasOwn({ ...publicStat }, name), false);
+    assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(publicStat)), name), false);
+    const date = action === "get" ? publicStat[name] : new Date(5000);
+    if (action === "set") publicStat[name] = date;
+    assert.deepEqual(Object.getOwnPropertyDescriptor(publicStat, name), {
+      value: date, writable: true, enumerable: true, configurable: true,
+    });
+    assert.equal(publicStat[name], date);
+    assert.equal(Object.keys(publicStat).includes(name), true);
+    assert.equal(Object.hasOwn({ ...publicStat }, name), true);
+    assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(publicStat)), name), true);
+    assert.equal(delete publicStat[name], true);
+    assert.equal(Object.getOwnPropertyDescriptor(publicStat, name), undefined);
+  }
+}
