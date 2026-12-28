@@ -730,10 +730,10 @@ function sameContents(a, b, tag, seen, skipPrototype) {
   if (tag === "Date") {
     const ta = dateGetTime.call(a);
     const tb = dateGetTime.call(b);
-    return ta === tb || (Number.isNaN(ta) && Number.isNaN(tb));
+    if (!Object.is(ta, tb)) return false;
   }
   if (tag === "RegExp") {
-    if (a.source !== b.source || a.flags !== b.flags) return false;
+    if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
   }
   // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
   if (tag !== "Object" && !Object.is(boxedValue(a), boxedValue(b))) return false;
