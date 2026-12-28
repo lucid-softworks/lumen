@@ -718,6 +718,8 @@ function _uint8ArrayToBuffer(chunk) { return Buffer.from(chunk.buffer, chunk.byt
 function addAbortSignal(signal, stream) {
   if (!signal || typeof signal.addEventListener !== "function") return stream;
   const abort = () => {
+    const onAbort = transportAbortHandlers.get(stream);
+    if (onAbort) return onAbort(signal.reason);
     let err = signal.reason;
     if (!err) { err = new Error("The operation was aborted"); err.code = "ABORT_ERR"; err.name = "AbortError"; }
     if (typeof stream.destroy === "function") stream.destroy(err);

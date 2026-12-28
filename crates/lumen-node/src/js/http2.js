@@ -406,6 +406,15 @@ function cancelHttp2Writes(owner, error) {
     queueMicrotask(() => callback(canceled));
 }
 
+class Http2AbortError extends Error {
+  constructor(cause) {
+    super("The operation was aborted");
+    this.name = "AbortError";
+    this.code = "ABORT_ERR";
+    this.cause = cause;
+  }
+}
+
 function invalidHttp2Stream() {
   return Object.assign(new Error("The stream has been destroyed"), {code: "ERR_HTTP2_INVALID_STREAM"});
 }
@@ -432,6 +441,7 @@ class ServerHttp2Stream extends Duplex {
     this.closed = false;
     this.destroyed = false;
     this.rstCode = 0;
+    transportAbortHandlers.set(this, reason => this.destroy(new Http2AbortError(reason)));
   }
 
   get state() { return { localWindowSize: this._localWindowSize }; }
@@ -579,27 +589,35 @@ class ServerHttp2Stream extends Duplex {
     const wasClosed = this.closed;
     if (!wasClosed) {
       this.closed = true;
-      this.rstCode = error ? constants.NGHTTP2_INTERNAL_ERROR : constants.NGHTTP2_NO_ERROR;
+      this.rstCode = error instanceof Http2AbortError ? constants.NGHTTP2_CANCEL
+        : error ? constants.NGHTTP2_INTERNAL_ERROR : constants.NGHTTP2_NO_ERROR;
       const payload = Buffer.alloc(4);
       payload.writeUInt32BE(this.rstCode, 0);
       this.session._writeFrame(3, 0, this.id, payload);
       this.session._streams.delete(this.id);
-      queueMicrotask(() => {
-        try { if (error) this.emit("error", error); }
-        finally { this.emit("close"); }
-      });
-      this.emit("aborted");
+      this._queueClose();
+      if (!this._writableState.ended) this.emit("aborted");
     }
     if (!error) this._writableState.ended = true;
     return this;
   }
 
   _remoteEnd() { if (!this.destroyed && !this.readableEnded) this.push(null); }
+
+  _queueClose() {
+    queueMicrotask(() => {
+      // close() can race the first destroy(error) in the same turn. Read its
+      // recorded error here, before the one already scheduled close event.
+      const error = this.destroyed ? this._writableState.errored : undefined;
+      try { if (error) this.emit("error", error); }
+      finally { this.emit("close"); }
+    });
+  }
   _close() {
     if (this.closed) return;
     this.closed = true;
     this.session._streams.delete(this.id);
-    queueMicrotask(() => this.emit("close"));
+    this._queueClose();
   }
 }
 
@@ -618,6 +636,7 @@ class ServerHttp2Session extends EventEmitter {
     this._decoder = new codec.FrameDecoder();
     this._hpack = new codec.Hpack();
     this._streams = new Map();
+    this._lastAcceptedStreamId = 0;
     this._continuation = null;
     this._preface = Buffer.alloc(0);
     socket.on("data", chunk => this._receive(chunk));
@@ -672,6 +691,10 @@ class ServerHttp2Session extends EventEmitter {
         this._continuation = null;
         let serverStream = this._streams.get(frame.streamId);
         if (!serverStream) {
+          // Client stream IDs open monotonically. A lower, removed ID cannot
+          // open again; late trailers still update the shared HPACK table above.
+          if (frame.streamId <= this._lastAcceptedStreamId) return;
+          this._lastAcceptedStreamId = frame.streamId;
           serverStream = new ServerHttp2Stream(this, frame.streamId, headers);
           this._streams.set(frame.streamId, serverStream);
           this.server.emit("stream", serverStream, headers, frame.flags, rawHeaders);
@@ -833,7 +856,8 @@ class Http2ServerResponse extends Writable {
           ? queueMicrotask(() => callback()) : this.once("close", callback);
       } else {
         this._writableState.ended = true;
-        this._finishDestroyed(this.stream._writableState.errored ? undefined : callback);
+        this._finishDestroyed(this.stream._writableState.errored && !this._destroyedFinished
+          ? undefined : callback);
       }
       return this;
     }
@@ -844,7 +868,10 @@ class Http2ServerResponse extends Writable {
     if (!this._writableState.destroyed) cancelHttp2Writes(this, this.stream._writableState.errored);
   }
   _finishDestroyed(callback) {
-    if (this._destroyedFinished) return;
+    if (this._destroyedFinished) {
+      if (callback) queueMicrotask(() => callback());
+      return;
+    }
     this._destroyedFinished = true;
     if (!this._writableState.finished) this.emit("finish");
     if (callback) callback();

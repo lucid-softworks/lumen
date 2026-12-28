@@ -1,14 +1,107 @@
 const assert = require("node:assert/strict");
 const http2 = require("node:http2");
-const {NGHTTP2_NO_ERROR, NGHTTP2_INTERNAL_ERROR} = http2.constants;
+const {NGHTTP2_NO_ERROR, NGHTTP2_INTERNAL_ERROR, NGHTTP2_CANCEL} = http2.constants;
+const {addAbortSignal} = require("node:stream");
+const trailerRequests = new WeakMap();
 
 const server = http2.createServer((req, res) => {
+  // A lower-numbered reset stream must not resurrect as a second request.
+  assert.strictEqual(typeof req.url, "string");
+  if (req.url === "/trailer") {
+    const session = res.stream.session;
+    const count = (trailerRequests.get(session) || 0) + 1;
+    trailerRequests.set(session, count);
+    assert.strictEqual(count, 1);
+    res.stream.destroy();
+    if (req.headers["x-raw-wire"] !== "yes") console.log("destroyed", req.url);
+    return;
+  }
+  if (req.url === "/after-trailer") {
+    assert.strictEqual(trailerRequests.get(res.stream.session), 1);
+    // The same trailer field/value is sent on the next request, allowing
+    // Node's HPACK encoder to reference the table entry from the late trailer.
+    assert.strictEqual(req.headers["x-hpack-trailer"], "repeatable-value-for-dynamic-table");
+    res.end("hpack");
+    return;
+  }
   if (req.url === "/live") {
     res.writeHead(201, {"x-live": "yes"});
     res.end("alive");
     return;
   }
   const stream = res.stream;
+  if (["/late-end", "/late-end-error", "/abort", "/abort-custom", "/manual-abort", "/closed-error", "/ending", "/finished"].includes(req.url)) {
+    const path = req.url;
+    const events = [];
+    let callbacks = 0;
+    let responseFinish = 0, responseClose = 0;
+    const ordinary = path === "/manual-abort"
+      ? Object.assign(new Error("not a signal cancellation"), {name: "AbortError", code: "ABORT_ERR"})
+      : new Error("explicit failure");
+    const controller = new AbortController();
+    const customReason = new Error("custom abort reason");
+    const abort = path === "/abort" || path === "/abort-custom";
+    const expectError = abort || ["/late-end-error", "/manual-abort", "/closed-error"].includes(path);
+    const expectedCode = abort ? NGHTTP2_CANCEL
+      : path === "/late-end-error" || path === "/manual-abort" ? NGHTTP2_INTERNAL_ERROR : NGHTTP2_NO_ERROR;
+    stream.on("aborted", () => events.push("aborted"));
+    stream.on("error", error => {
+      events.push("error");
+      if (abort) {
+        assert.strictEqual(error.name, "AbortError");
+        assert.strictEqual(error.code, "ABORT_ERR");
+        assert.strictEqual(error.cause, controller.signal.reason);
+      } else assert.strictEqual(error, ordinary);
+    });
+    stream.on("close", () => {
+      events.push("close");
+      if (path.startsWith("/late-end")) {
+        setImmediate(() => {
+          assert.strictEqual(res.end(error => {
+            assert.ifError(error);
+            callbacks++;
+          }), res);
+          assert.strictEqual(res.end(error => {
+            assert.ifError(error);
+            callbacks++;
+          }), res);
+        });
+      }
+      setTimeout(() => {
+        const expectedEvents = path === "/closed-error" ? ["error", "close"]
+          : path === "/ending" || path === "/finished" ? ["close"]
+          : expectError ? ["aborted", "error", "close"] : ["aborted", "close"];
+        // Node close() itself may emit aborted before destroy(error); ordinary
+        // close behavior is not changed by this patch. Assert error/close order.
+        assert.strictEqual((path === "/closed-error" ? events.filter(e => e !== "aborted") : events).join(","), expectedEvents.join(","));
+        assert.strictEqual(callbacks, path.startsWith("/late-end") ? 2 : 0);
+        if (path.startsWith("/late-end")) {
+          assert.strictEqual(responseFinish, 1);
+          assert.strictEqual(responseClose, 1);
+        }
+        assert.strictEqual(stream.rstCode, expectedCode);
+        console.log("destroyed", path);
+      }, 20);
+    });
+    res.on("finish", () => { responseFinish++; });
+    res.on("close", () => { responseClose++; });
+    if (abort) {
+      addAbortSignal(controller.signal, stream);
+      if (path === "/abort-custom") controller.abort(customReason);
+      else controller.abort();
+    } else if (path === "/closed-error") {
+      stream.close();
+      stream.destroy(ordinary);
+      stream.destroy(new Error("second destroy must not emit"));
+    } else if (path === "/ending") {
+      stream.end();
+      stream.destroy();
+    } else if (path === "/finished") {
+      stream.on("finish", () => stream.destroy());
+      stream.end("done");
+    } else stream.destroy(expectError ? ordinary : undefined);
+    return;
+  }
   // Once a write callback runs, destroying from within it must not settle that
   // same callback again. The already-sent bytes remain on the wire.
   if (req.url === "/raw-callback" || req.url === "/compat-callback") {
