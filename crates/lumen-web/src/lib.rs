@@ -163,7 +163,10 @@ pub fn extension() -> Extension {
                     "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
                 ],
             ),
-            ("__url", ops!["parse" (2) => op_url_parse]),
+            (
+                "__url",
+                ops!["parse" (2) => op_url_parse, "usvString" (1) => op_url_usv_string],
+            ),
             ("__http", ops!["request" (6) => op_http_request]),
             (
                 "__http_server",
@@ -348,14 +351,33 @@ fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
 
 // ---- url ----
 
+/// Convert the engine's UTF-16 string representation to Unicode scalar values.
+fn url_scalar_string(s: &str) -> String {
+    if s.as_bytes().contains(&0xf4) {
+        String::from_utf16_lossy(&lumen_host::string_utf16_units(s))
+    } else {
+        s.to_owned()
+    }
+}
+
+/// USVString conversion for the URL glue. Return an engine string, so valid
+/// supplementary characters in its internal surrogate-escape range round-trip.
+fn op_url_usv_string(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    if !s.as_bytes().contains(&0xf4) {
+        return Ok(Value::str(s));
+    }
+    let scalar = url_scalar_string(&s);
+    let units: Vec<_> = scalar.encode_utf16().collect();
+    Ok(Value::from_string(lumen_host::string_from_utf16(&units)))
+}
+
 /// `(input, base?)` -> component object. Throws TypeError, as the URL constructor must.
 fn op_url_parse(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let input = ctx
-        .coerce_string(args.first().unwrap_or(&Value::Undefined))?
-        .to_string();
+    let input = url_scalar_string(&ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?);
     let base = match args.get(1) {
         None | Some(Value::Undefined) => None,
-        Some(v) => Some(ctx.coerce_string(v)?.to_string()),
+        Some(v) => Some(url_scalar_string(&ctx.coerce_string(v)?)),
     };
     let u = url::parse(&input, base.as_deref())
         .map_err(|e| ctx.make_error("TypeError", format!("URL: {e}")))?;

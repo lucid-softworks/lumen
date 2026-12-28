@@ -532,7 +532,7 @@ class Request {
       }
       if (signal === undefined) sourceSignal = input.signal;
     } else {
-      this.url = new URL(String(input)).href;
+      this.url = new URL(input).href;
       this.method = init.method ? String(init.method).toUpperCase() : "GET";
       this.headers = new Headers(init.headers);
       initBody(this, init.body);
