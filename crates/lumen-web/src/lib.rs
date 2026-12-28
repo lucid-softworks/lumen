@@ -285,15 +285,19 @@ fn op_is_proxy(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     ))
 }
 
-fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+fn scalar_text(s: &str) -> std::borrow::Cow<'_, str> {
     // Lumen stores surrogate code units in the U+10F800..U+10FFFF range.
     // Keep the direct byte path unless the input can contain that escape.
     if s.as_bytes().contains(&0xf4) {
-        let scalars = String::from_utf16_lossy(&lumen_host::string_utf16_units(&s));
-        return ctx.make_uint8array(scalars.as_bytes());
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&lumen_host::string_utf16_units(s)))
+    } else {
+        std::borrow::Cow::Borrowed(s)
     }
-    ctx.make_uint8array(s.as_bytes())
+}
+
+fn op_encode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = ctx.coerce_string(args.first().unwrap_or(&Value::Undefined))?;
+    ctx.make_uint8array(scalar_text(&s).as_bytes())
 }
 
 /// Retain only a possible unfinished scalar. Invalid prefixes must be

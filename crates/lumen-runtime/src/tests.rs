@@ -2749,6 +2749,43 @@ fn websocket_text_and_binary_round_trip() {
 }
 
 #[test]
+fn websocket_sends_scalar_text_and_close_reasons() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\ud800-\ud83d\ude00-\udc00");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\ufffd-\ud83d\ude00-\ufffd");
+            // 41 replacement characters use exactly the 123 bytes allowed for a reason.
+            const reason = "\ud800".repeat(41);
+            try { ws.close(1000, reason + "x"); } catch (err) { console.log(err.name); }
+            ws.close(1000, reason);
+        };
+        ws.onclose = (e) => console.log(e.code, e.reason === "\ufffd".repeat(41), e.wasClean);
+        "#,
+    );
+    assert_eq!(lines, ["true", "SyntaxError", "1000 true true"]);
+}
+
+#[test]
+fn websocket_preserves_scalars_in_the_surrogate_escape_range() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\u{10f800}");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\u{10f800}");
+            ws.close(1000, "\u{10ffff}");
+        };
+        ws.onclose = (e) => console.log(e.reason === "\u{10ffff}");
+        "#,
+    );
+    assert_eq!(lines, ["true", "true"]);
+}
+
+#[test]
 fn websocket_transparent_ping_pong() {
     // The server pings on connect; the client must answer with a pong transparently (no user
     // event), which the server then reports back as a text message.
