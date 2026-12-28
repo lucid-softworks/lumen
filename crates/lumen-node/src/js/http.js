@@ -164,10 +164,17 @@ defineMethods(ServerResponse, class extends Writable {
     if (!this.headersSent) this.writeHead(this.statusCode);
   }
   writeHead(statusCode, statusMessage, headers) {
-    this.statusCode = statusCode;
+    // Node checks the coerced integer but reports the original value on failure.
+    const code = statusCode | 0;
+    if (code < 100 || code > 999) {
+      const err = new RangeError(__builtins.get("util").format("Invalid status code: %s", statusCode));
+      err.code = "ERR_HTTP_INVALID_STATUS_CODE";
+      throw err;
+    }
+    this.statusCode = code;
     if (typeof statusMessage === "string") this.statusMessage = statusMessage;
     else {
-      if (!this.statusMessage) this.statusMessage = STATUS_CODES[statusCode] || "unknown";
+      if (!this.statusMessage) this.statusMessage = STATUS_CODES[code] || "unknown";
       headers = statusMessage;
     }
     if (headers) {
@@ -229,6 +236,7 @@ defineMethods(ServerResponse, class extends Writable {
     cb();
   }
 });
+ServerResponse.prototype.writeHeader = ServerResponse.prototype.writeHead;
 
 // Flatten the header map to [name, value] pairs, expanding array values (e.g. multiple Set-Cookie).
 function headerPairs(map) {
