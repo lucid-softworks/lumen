@@ -276,8 +276,8 @@ pub(crate) fn op_server_respond(
         _ => return Err(ctx.make_error("TypeError", "respond: bad connection id")),
     };
     let status = match args.get(1) {
-        Some(Value::Num(n)) if *n >= 100.0 && *n <= 599.0 => *n as u16,
-        _ => return Err(ctx.make_error("TypeError", "respond: status must be 100..=599")),
+        Some(Value::Num(n)) if *n >= 100.0 && *n <= 999.0 => *n as u16,
+        _ => return Err(ctx.make_error("TypeError", "respond: status must be 100..=999")),
     };
     let status_text = ctx
         .coerce_string(args.get(2).unwrap_or(&Value::Undefined))?
