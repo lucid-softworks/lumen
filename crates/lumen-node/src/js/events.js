@@ -6,11 +6,13 @@
 
 const kDefaultMaxListeners = 10;
 
-class EventEmitter {
-  constructor(opts) {
-    EventEmitter.init.call(this, opts);
-  }
+// A function, not a class: older packages run it on their own instance with
+// `EventEmitter.call(this)`, which a class constructor rejects.
+function EventEmitter(opts) {
+  EventEmitter.init.call(this, opts);
+}
 
+EventEmitter.prototype = class {
   setMaxListeners(n) {
     if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
       throw new RangeError(`The value of "n" is out of range. Received ${n}`);
@@ -129,7 +131,8 @@ class EventEmitter {
   eventNames() {
     return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : [];
   }
-}
+}.prototype;
+Object.defineProperty(EventEmitter.prototype, "constructor", { value: EventEmitter });
 
 // Native dispatch forwards the original argument slice to each listener.
 function lookupEvent(type) { return this[type]; }
