@@ -1016,8 +1016,7 @@ fn json_parse_string<'a>(
                         if (0xD800..0xDC00).contains(&n) && bytes[*pos..].starts_with(b"\\u") {
                             if let Some(low @ 0xDC00..=0xDFFF) = json_hex(bytes, *pos + 2) {
                                 *pos += 6;
-                                let cp = 0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00);
-                                out.push(char::from_u32(cp).unwrap());
+                                crate::jstr::append_units(&mut out, &[n, low]);
                                 start = *pos;
                                 continue;
                             }
