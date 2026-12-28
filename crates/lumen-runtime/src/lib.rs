@@ -731,10 +731,10 @@ impl Runtime {
         let mut args = std::env::args();
         let argv = args
             .next()
-            .into_iter()
-            .chain(std::iter::once(entry.to_owned()))
-            .chain(args)
             .map(Value::from_string)
+            .into_iter()
+            .chain(std::iter::once(Value::from_string(entry.to_owned())))
+            .chain(args.map(|arg| Value::from_string(lumen_host::scalar_to_engine_string(arg))))
             .collect();
         let global = self.engine.global_this();
         let ctx = self.engine.ctx();

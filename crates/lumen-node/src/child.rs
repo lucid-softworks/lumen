@@ -73,7 +73,8 @@ fn read_string_array(ctx: &mut Ctx, v: &Value) -> Result<Vec<String>, Value> {
         let el = ctx
             .get_member(v, &i.to_string())
             .unwrap_or(Value::Undefined);
-        out.push(ctx.coerce_string(&el)?.to_string());
+        let text = ctx.coerce_string(&el)?;
+        out.push(lumen_host::engine_to_scalar_string(&text).into_owned());
     }
     Ok(out)
 }
@@ -108,9 +109,11 @@ fn apply_environment(ctx: &mut Ctx, command: &mut Command, env_pairs: &Value) ->
                     .unwrap_or(Value::Undefined);
                 let k = ctx.get_member(&pair, "0").unwrap_or(Value::Undefined);
                 let v = ctx.get_member(&pair, "1").unwrap_or(Value::Undefined);
+                let key = ctx.coerce_string(&k)?;
+                let value = ctx.coerce_string(&v)?;
                 command.env(
-                    ctx.coerce_string(&k)?.to_string(),
-                    ctx.coerce_string(&v)?.to_string(),
+                    lumen_host::engine_to_scalar_string(&key).as_ref(),
+                    lumen_host::engine_to_scalar_string(&value).as_ref(),
                 );
             }
         }

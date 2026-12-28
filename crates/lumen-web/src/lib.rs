@@ -352,24 +352,14 @@ fn op_decode(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
 /// Encode external Unicode scalar text as a JavaScript string. The engine's
 /// plane-16 surrogate-escape range must store real scalars as UTF-16 pairs.
 fn scalar_text_value(text: String) -> Value {
-    let text = if text.as_bytes().contains(&0xf4) {
-        let units: Vec<_> = text.encode_utf16().collect();
-        lumen_host::string_from_utf16(&units)
-    } else {
-        text
-    };
-    Value::from_string(text)
+    Value::from_string(lumen_host::scalar_to_engine_string(text))
 }
 
 // ---- url ----
 
 /// Convert the engine's UTF-16 string representation to Unicode scalar values.
 fn url_scalar_string(s: &str) -> String {
-    if s.as_bytes().contains(&0xf4) {
-        String::from_utf16_lossy(&lumen_host::string_utf16_units(s))
-    } else {
-        s.to_owned()
-    }
+    lumen_host::engine_to_scalar_string(s).into_owned()
 }
 
 /// USVString conversion for the URL glue. Return an engine string, so valid
