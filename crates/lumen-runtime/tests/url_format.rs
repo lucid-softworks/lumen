@@ -94,3 +94,36 @@ fn format_applies_options_to_url_objects() {
       assert.throws(() => url.format(input, 1), { code: "ERR_INVALID_ARG_TYPE" });
     "##);
 }
+
+#[test]
+fn parse_returns_the_normalized_href() {
+    run(r##"
+      const assert = require("node:assert");
+      const url = require("node:url");
+      for (const [input, expected] of [
+        ["HTTP://EXAMPLE.com", "http://example.com/"],
+        ["http://x.y?z", "http://x.y/?z"],
+        ["http://x/\\y", "http://x//y"],
+        ["  http://a/b c#d e ", "http://a/b%20c#d%20e"],
+        ["http://u:p s@h/", "http://u:p%20s@h/"],
+        ["http://a@b@c/", "http://a%40b@c/"],
+        ["http://@h/", "http://h/"],
+        ["http://ex.com:/a", "http://ex.com/a"],
+        ["http://[FE80::1]:80/", "http://[fe80::1]:80/"],
+        ["http://é.com/", "http://xn--9ca.com/"],
+        ["file:/a", "file:///a"],
+        ["/a?x#y#z", "/a?x#y#z"],
+        ["a b", "a%20b"],
+        ["mailto:a@b.com", "mailto:a@b.com"],
+        ["javascript:alert(1 2)", "javascript:alert(1 2)"],
+        ["  ", ""],
+        ["", ""],
+      ]) {
+        assert.strictEqual(url.parse(input).href, expected, input);
+        assert.strictEqual(url.parse(input, true).href, expected, input);
+      }
+      assert.strictEqual(url.parse("//EXAMPLE.com/a b").href, "//EXAMPLE.com/a%20b");
+      assert.strictEqual(url.parse("//EXAMPLE.com/a b", false, true).href, "//example.com/a%20b");
+      assert.strictEqual(url.resolveObject("http://a.com/b", "/c d").href, "http://a.com/c%20d");
+    "##);
+}

@@ -402,7 +402,7 @@
   const punycode = __builtins.get("punycode");
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
-    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
+    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: "" };
     let rest = String(urlStr).trim();
     // Backslashes are path separators only before the query or fragment.
     const boundary = rest.search(/[?#]/);
@@ -474,6 +474,7 @@
     else url.query = parseQueryString ? Object.create(null) : null;
     if (url.pathname === "" && url.host && slashedProtocol.test(url.protocol)) url.pathname = "/";
     url.path = url.pathname + (url.search || "");
+    url.href = format(url);
     return url;
   }
 
