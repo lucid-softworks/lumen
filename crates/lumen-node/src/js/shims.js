@@ -886,17 +886,35 @@
   // A function constructor, NOT a class: iconv-lite inherits via `StringDecoder.call(this, enc)`
   // + `Child.prototype = StringDecoder.prototype`, which a class constructor rejects ("cannot be
   // invoked without new").
+  const encodingNames = new Map([
+    ["utf8", "utf8"], ["utf-8", "utf8"],
+    ["utf16le", "utf16le"], ["utf-16le", "utf16le"], ["ucs2", "utf16le"], ["ucs-2", "utf16le"],
+    ["latin1", "latin1"], ["binary", "latin1"], ["ascii", "ascii"],
+    ["hex", "hex"], ["base64", "base64"], ["base64url", "base64url"],
+  ]);
   function StringDecoder(encoding) {
-    this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
+    // Only a missing or empty encoding means UTF-8. Other falsy values are unknown encodings.
+    const name = encoding == null || encoding === "" ? "utf8" : String(encoding);
+    this.encoding = encodingNames.get(name.toLowerCase());
+    if (this.encoding === undefined) {
+      throw Object.assign(new TypeError(`Unknown encoding: ${name}`), { code: "ERR_UNKNOWN_ENCODING" });
+    }
     this._utf8 = this.encoding === "utf8";
     if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
-    this._utf16 = ["utf16le", "ucs2"].includes(this.encoding);
+    this._utf16 = this.encoding === "utf16le";
     this._unit = this._utf16 ? 2 : this.encoding.startsWith("base64") ? 3 : 1;
     this._pending = Buffer.alloc(0);
   }
   StringDecoder.prototype.write = function (buffer) {
+    // A string is already decoded.
+    if (typeof buffer === "string") return buffer;
+    if (!ArrayBuffer.isView(buffer)) {
+      throw Object.assign(new TypeError(
+        `The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(buffer)}`
+      ), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
-    const bytes = Buffer.from(buffer);
+    const bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
     if (this._unit === 1) return bytes.toString(this.encoding);
     const data = this._pending.length ? Buffer.concat([this._pending, bytes]) : bytes;
     let end = data.length - (data.length % this._unit);
@@ -906,8 +924,7 @@
     return data.toString(this.encoding, 0, end);
   };
   StringDecoder.prototype.end = function (buffer) {
-    let out = "";
-    if (buffer && buffer.length) out += this.write(buffer);
+    const out = buffer === undefined ? "" : this.write(buffer);
     if (this._utf8) return out + this._dec.decode();
     // Base64 pads what is left; half of a UTF-16 code unit can't be decoded and is dropped.
     const left = this._pending;
