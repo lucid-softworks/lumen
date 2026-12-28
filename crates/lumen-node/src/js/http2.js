@@ -372,6 +372,54 @@ function connect(authority, options, listener) {
   return new ClientHttp2Session(authority, options || {}, listener);
 }
 
+// HTTP/2 destruction cancels only its own writable queue. The transport has
+// already accepted any dispatched DATA; pending/corked chunks must never run
+// after the reset. Null callbacks/lengths also make an in-flight completion inert.
+function cancelHttp2Writes(owner, error) {
+  const state = owner._writableState;
+  const entries = (state.active ? [state.active] : [])
+    .concat(state.pending.slice(state.pendingIndex), state.corkBuffer);
+  state.active = null;
+  state.pending = [];
+  state.pendingIndex = 0;
+  state.corkBuffer = [];
+  state.corked = 0;
+  state.length = 0;
+  state.needDrain = false;
+  state.destroyed = true;
+  state.cancelHttp2Writes = true;
+  owner.writable = false;
+  state.errored = error || null;
+  const canceled = error || Object.assign(new Error("Cannot write to a destroyed stream"), {code: "ERR_STREAM_DESTROYED"});
+  const reject = entry => {
+    if (entry.kind === "finish") return; // end callbacks are tracked separately.
+    const callback = entry.cb;
+    entry.cb = null;
+    entry.length = 0;
+    if (callback) queueMicrotask(() => callback(canceled));
+  };
+  for (const entry of entries) {
+    if (entry.kind === "batch") entry.batch.forEach(reject);
+    else reject(entry);
+  }
+  for (const callback of state.endCallbacks.splice(0))
+    queueMicrotask(() => callback(canceled));
+}
+
+function invalidHttp2Stream() {
+  return Object.assign(new Error("The stream has been destroyed"), {code: "ERR_HTTP2_INVALID_STREAM"});
+}
+
+function rejectedHttp2Write(stream, callback) {
+  if (callback) {
+    const error = stream._writableState.ended
+      ? Object.assign(new Error("write after end"), {code: "ERR_STREAM_WRITE_AFTER_END"})
+      : Object.assign(new Error("Cannot call write after a stream was destroyed"), {code: "ERR_STREAM_DESTROYED"});
+    queueMicrotask(() => callback(error));
+  }
+  return false;
+}
+
 class ServerHttp2Stream extends Duplex {
   constructor(session, id, headers) {
     super({});
@@ -389,6 +437,7 @@ class ServerHttp2Stream extends Duplex {
   get state() { return { localWindowSize: this._localWindowSize }; }
 
   respond(headers = {}, options = {}) {
+    if (this.destroyed) throw invalidHttp2Stream();
     if (this.headersSent) throw new Error("Response headers already sent");
     const normalized = { ...headers };
     if (normalized[":status"] === undefined) normalized[":status"] = 200;
@@ -410,6 +459,7 @@ class ServerHttp2Stream extends Duplex {
   }
 
   _respondFile(source, headers, options, own) {
+    if (this.destroyed) throw invalidHttp2Stream();
     if (this.headersSent || this._filePending) throw new Error("Response headers already sent");
     const fs = __builtins.get("fs");
     const {offset = 0, length, statCheck, onError} = options;
@@ -473,15 +523,35 @@ class ServerHttp2Stream extends Duplex {
     });
   }
 
-  additionalHeaders(headers) { this.session._sendHeaders(this.id, codec.prepareHeaders(headers), false); }
+  additionalHeaders(headers) {
+    if (this.destroyed) throw invalidHttp2Stream();
+    this.session._sendHeaders(this.id, codec.prepareHeaders(headers), false);
+  }
+
+  write(chunk, encoding, callback) {
+    if (this.destroyed)
+      return rejectedHttp2Write(this, typeof encoding === "function" ? encoding : callback);
+    return super.write(chunk, encoding, callback);
+  }
+
+  end(chunk, encoding, callback) {
+    if (!this.destroyed) return super.end(chunk, encoding, callback);
+    if (typeof chunk === "function") { callback = chunk; chunk = null; }
+    else if (typeof encoding === "function") callback = encoding;
+    if (chunk != null) rejectedHttp2Write(this, callback);
+    else if (callback) queueMicrotask(() => callback());
+    return this;
+  }
 
   _write(chunk, encoding, callback) {
+    if (this.destroyed) return;
     if (!this.headersSent) this.respond();
     const bytes = chunk instanceof Uint8Array ? Buffer.from(chunk) : Buffer.from(String(chunk), encoding || "utf8");
     this.session._sendData(this.id, bytes, false, callback);
   }
 
   _final(callback) {
+    if (this.destroyed) return;
     if (!this.headersSent) this.respond();
     this.session._sendData(this.id, Buffer.alloc(0), true, callback);
   }
@@ -498,7 +568,33 @@ class ServerHttp2Stream extends Duplex {
     return this;
   }
 
-  _remoteEnd() { if (!this.readableEnded) this.push(null); }
+  destroy(error) {
+    if (this.destroyed) return this;
+    this.destroyed = true;
+    this._readableState.destroyed = true;
+    this._readableState.buffer = [];
+    this._readableState.length = 0;
+    this.readable = false;
+    cancelHttp2Writes(this, error);
+    const wasClosed = this.closed;
+    if (!wasClosed) {
+      this.closed = true;
+      this.rstCode = error ? constants.NGHTTP2_INTERNAL_ERROR : constants.NGHTTP2_NO_ERROR;
+      const payload = Buffer.alloc(4);
+      payload.writeUInt32BE(this.rstCode, 0);
+      this.session._writeFrame(3, 0, this.id, payload);
+      this.session._streams.delete(this.id);
+      queueMicrotask(() => {
+        try { if (error) this.emit("error", error); }
+        finally { this.emit("close"); }
+      });
+      this.emit("aborted");
+    }
+    if (!error) this._writableState.ended = true;
+    return this;
+  }
+
+  _remoteEnd() { if (!this.destroyed && !this.readableEnded) this.push(null); }
   _close() {
     if (this.closed) return;
     this.closed = true;
@@ -654,6 +750,16 @@ class Http2ServerResponse extends Writable {
     this.stream = stream;
     this.statusCode = 200;
     this._headers = {};
+    this._destroyedFinished = false;
+    stream.on("aborted", () => {
+      if (stream.destroyed) this._cancelDestroyedWrites();
+    });
+    stream.on("close", () => {
+      if (stream.destroyed) {
+        this._cancelDestroyedWrites();
+        this._finishDestroyed();
+      }
+    });
   }
   get headersSent() { return this.stream.headersSent; }
   _checkHeadersMutable() {
@@ -711,15 +817,49 @@ class Http2ServerResponse extends Writable {
       this.stream.respond({ ":status": this.statusCode, ...this._headers });
   }
   write(chunk, encoding, callback) {
+    if (this.stream.destroyed)
+      return rejectedHttp2Write(this._writableState.ended ? this : this.stream,
+        typeof encoding === "function" ? encoding : callback);
     if (!this._writableState.ended) this._sendHeaders();
     return super.write(chunk, encoding, callback);
   }
   end(chunk, encoding, callback) {
+    if (this.stream.destroyed) {
+      this._cancelDestroyedWrites();
+      if (typeof chunk === "function") callback = chunk;
+      else if (typeof encoding === "function") callback = encoding;
+      if (this._writableState.ended) {
+        if (callback) this.stream.closed && this._destroyedFinished
+          ? queueMicrotask(() => callback()) : this.once("close", callback);
+      } else {
+        this._writableState.ended = true;
+        this._finishDestroyed(this.stream._writableState.errored ? undefined : callback);
+      }
+      return this;
+    }
     if (!this._writableState.ended) this._sendHeaders();
     return super.end(chunk, encoding, callback);
   }
-  _write(chunk, encoding, callback) { this._sendHeaders(); this.stream._write(chunk, encoding, callback); }
-  _final(callback) { this._sendHeaders(); this.stream._final(callback); }
+  _cancelDestroyedWrites() {
+    if (!this._writableState.destroyed) cancelHttp2Writes(this, this.stream._writableState.errored);
+  }
+  _finishDestroyed(callback) {
+    if (this._destroyedFinished) return;
+    this._destroyedFinished = true;
+    if (!this._writableState.finished) this.emit("finish");
+    if (callback) callback();
+    this.emit("close");
+  }
+  _write(chunk, encoding, callback) {
+    if (this.stream.destroyed) return;
+    this._sendHeaders();
+    this.stream._write(chunk, encoding, callback);
+  }
+  _final(callback) {
+    if (this.stream.destroyed) return;
+    this._sendHeaders();
+    this.stream._final(callback);
+  }
 }
 
 class Http2Server extends EventEmitter {

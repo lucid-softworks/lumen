@@ -180,6 +180,32 @@ fn writable_serializes_reentrant_writes_and_waits_for_final() {
 }
 
 #[test]
+fn writable_destroy_from_completion_callback_does_not_emit_drain() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Writable } = require("node:stream");
+        globalThis.events = [];
+        const w = new Writable({
+            highWaterMark: 1,
+            write(chunk, encoding, done) { done(); }
+        });
+        w.on("drain", () => events.push("drain"));
+        w.on("close", () => events.push("close"));
+        w.write("x", () => {
+            events.push("callback");
+            w.destroy();
+        });
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    match runtime.eval("events.join(',')").unwrap() {
+        Completion::Value(result) => assert_eq!(result, "callback,close"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}
+
+#[test]
 fn writable_reports_errors_and_drains_corked_batches_in_order() {
     let mut runtime = Runtime::new();
     let source = r#"

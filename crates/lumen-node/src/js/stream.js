@@ -273,8 +273,13 @@ defineMethods(Writable, class extends Stream {
     // Every end() callback settles together, before 'finish'.
     const settle = error => { for (const done of state.endCallbacks.splice(0)) done(error); };
     queueWrite(this, { kind: "finish", cb: settle, finish: () => {
-      if (state.finished) return;
-      const done = () => { state.finished = true; settle(null); this.emit("finish"); };
+      if (state.finished || (state.cancelHttp2Writes && state.destroyed)) return;
+      const done = () => {
+        if (state.cancelHttp2Writes && state.destroyed) return;
+        state.finished = true;
+        settle(null);
+        this.emit("finish");
+      };
       if (this._final) this._final((err) => {
         if (!err) done();
         else if (state.cancelFileWrites) { this.destroy(err); settle(err); }
@@ -385,7 +390,7 @@ function writableState(stream, opts) {
     if (state.active && !(state.cancelFileWrites && state.destroyed)) dispatchWrite(stream, state.active);
   };
   state.drain = () => {
-    if (!(state.cancelFileWrites && state.destroyed)) stream.emit("drain");
+    if (!state.destroyed) stream.emit("drain");
   };
   return state;
 }
@@ -452,15 +457,15 @@ function dispatchWrite(stream, entry) {
 function completeWrite(stream, entry, error) {
   const state = stream._writableState;
   state.length -= entry.length;
+  const cb = entry.cb;
+  entry.cb = null;
   if (state.cancelFileWrites) {
-    const cb = entry.cb;
-    entry.cb = null;
     if (error && !state.destroyed) stream.destroy(error);
     if (cb) cb(error);
     if (state.destroyed) return;
   } else {
     if (error) stream.emit("error", error);
-    if (entry.cb) entry.cb(error);
+    if (cb) cb(error);
   }
   if (state.needDrain && state.length < state.highWaterMark) { state.needDrain = false; queueMicrotask(state.drain); }
 }
