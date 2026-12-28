@@ -3,7 +3,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lumen_runtime::{Completion, ConsoleOut, Runtime};
 
@@ -56,8 +56,16 @@ fn tls_server_accepts_verified_client_and_exchanges_data() {
     drop(reservation);
 
     let client_cert = certificate.clone();
+    let listening = directory.join("listening");
+    let client_listening = listening.clone();
     let client = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(750));
+        // A fixed delay is too short on slow machines: the client is refused and the server
+        // waits forever.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !client_listening.exists() {
+            assert!(Instant::now() < deadline, "server did not start listening");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let mut child = Command::new("openssl")
             .args([
                 "s_client",
@@ -87,10 +95,16 @@ fn tls_server_accepts_verified_client_and_exchanges_data() {
     let source = format!(
         r#"
         const fs = require("node:fs"), tls = require("node:tls");
+        let connection;
         const server = tls.createServer({{ cert: fs.readFileSync({certificate:?}), key: fs.readFileSync({key:?}) }}, function(socket) {{
-            socket.on("data", function(data) {{ console.log("server", data.toString(), socket.authorized); socket.end("pong"); server.close(); }});
+            connection = socket;
+            socket.on("data", function(data) {{ clearTimeout(timer); console.log("server", data.toString(), socket.authorized); socket.end("pong"); server.close(); }});
         }});
-        server.listen({port}, "127.0.0.1");
+        // Report a failed connection instead of waiting forever. Closing the server does not end
+        // a connection that is already open.
+        const timer = setTimeout(function() {{ console.log("no data from the client"); connection?.destroy(); server.close(); }}, 60000);
+        server.on("tlsClientError", function(error) {{ clearTimeout(timer); console.log("tlsClientError", error.message); server.close(); }});
+        server.listen({port}, "127.0.0.1", function() {{ fs.writeFileSync({listening:?}, ""); }});
     "#
     );
     match runtime.eval(&source).expect("source parses") {
@@ -99,12 +113,12 @@ fn tls_server_accepts_verified_client_and_exchanges_data() {
     }
     let client = client.join().unwrap();
     let _ = std::fs::remove_dir_all(directory);
-    assert!(client.status.success());
-    assert_eq!(client.stdout, b"pong");
     assert_eq!(
         String::from_utf8(out.0.borrow().clone()).unwrap().trim(),
         "server ping true"
     );
+    assert!(client.status.success());
+    assert_eq!(client.stdout, b"pong");
 }
 
 #[test]
@@ -149,6 +163,7 @@ fn tls_client_upgrades_a_paused_tcp_socket() {
       }});
       server.listen({port}, "127.0.0.1", () => {{
         const raw = new net.Socket({{ _deferRead: true }});
+        server.on("tlsClientError", error => {{ console.log("tlsClientError", error.message); raw.destroy(); server.close(); }});
         raw.connect({port}, "127.0.0.1", () => {{
           const secure = new tls.TLSSocket(raw, {{ servername: "localhost", rejectUnauthorized: false }});
           secure.write("ping");
