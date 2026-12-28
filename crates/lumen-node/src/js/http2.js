@@ -372,6 +372,122 @@ function connect(authority, options, listener) {
   return new ClientHttp2Session(authority, options || {}, listener);
 }
 
+// Send only the active admitted write before resetting. Pending or still
+// corked writes must never reach the peer. _sendData writes synchronously;
+// its completion is deferred and dispatchWrite prevents a second submission.
+function dispatchHttp2Active(...states) {
+  // The two public writable surfaces address the same HTTP/2 stream. The
+  // first unresolved write owns the admitted prefix, even if still corked.
+  let first, owner, pendingEntry;
+  for (const state of states) {
+    if (!state) continue;
+    const firstWrite = entry => entry?.kind === "batch"
+      ? entry.batch.find(item => !item.completed) : entry?.kind === "write" && !entry.completed ? entry : undefined;
+    // The finishing write remains active during its own user callback.
+    // It no longer owns the admitted prefix, but pending entries still do.
+    const active = firstWrite(state.active);
+    const pending = active ? undefined : state.pending[state.pendingIndex];
+    const entry = active || firstWrite(pending);
+    const corked = state.corkBuffer[0];
+    const candidate = !entry || (corked && corked.admission < entry.admission) ? corked : entry;
+    if (candidate && (!first || candidate.admission < first.admission)) {
+      first = candidate;
+      owner = state;
+      pendingEntry = candidate === entry ? pending : undefined;
+    }
+  }
+  if (!first) return;
+  if (pendingEntry) {
+    // Destruction is about to clear the queues. Promote exactly the admitted
+    // next entry while the previous completion callback is still on-stack.
+    owner.pending[owner.pendingIndex++] = undefined;
+    if (owner.pendingIndex === owner.pending.length)
+      owner.pending.length = owner.pendingIndex = 0;
+    owner.active = pendingEntry;
+  }
+  if ((owner.active === first || owner.active?.batch?.includes(first)) && !owner.active.dispatched)
+    owner.dispatch();
+}
+
+// HTTP/2 destruction cancels only its own writable queues. A dispatched DATA
+// callback succeeds on a normal reset; Node reports the destruction error
+// instead when an error reset occurs before that callback settles.
+function cancelHttp2Writes(owners, error) {
+  const writes = [], endCallbacks = [];
+  const canceled = error || Object.assign(new Error("Cannot write to a destroyed stream"), {code: "ERR_STREAM_DESTROYED"});
+  for (const owner of owners) {
+    if (!owner) continue;
+    const state = owner._writableState;
+    if (state.cancelHttp2Writes) continue;
+    const entries = (state.active ? [state.active] : [])
+      .concat(state.pending.slice(state.pendingIndex), state.corkBuffer);
+    state.active = null;
+    state.pending = [];
+    state.pendingIndex = 0;
+    state.corkBuffer = [];
+    state.corked = 0;
+    state.length = 0;
+    state.needDrain = false;
+    state.destroyed = true;
+    state.cancelHttp2Writes = true;
+    owner.writable = false;
+    // The raw stream emits the transport error; the compatibility response
+    // closes with its normal finish notification. Keep its error state
+    // separate while rejecting its queued writes with the same reason.
+    state.errored = owner instanceof ServerHttp2Stream ? error || null : null;
+    const liveTransport = owner instanceof ServerHttp2Stream ? !owner.session.destroyed : !owner.stream.session.destroyed;
+    const reject = (entry, dispatched) => {
+      if (entry.kind === "finish") return; // end callbacks are tracked separately.
+      const callback = entry.cb;
+      entry.cb = null;
+      entry.length = 0;
+      if (callback) writes.push({callback, admission: entry.admission,
+        error: dispatched && liveTransport && !error ? undefined : canceled});
+    };
+    for (const entry of entries) {
+      if (entry.kind === "batch") {
+        for (const item of entry.batch) reject(item, entry.dispatched);
+      } else reject(entry, entry.dispatched);
+    }
+    const callbacks = state.endCallbacks.splice(0);
+    if (owner instanceof ServerHttp2Stream) endCallbacks.push(...callbacks);
+  }
+  writes.sort((a, b) => (a.admission ?? 0) - (b.admission ?? 0));
+  for (const write of writes) queueMicrotask(() => write.callback(write.error));
+  for (const callback of endCallbacks) queueMicrotask(() => callback(canceled));
+}
+
+class Http2AbortError extends Error {
+  constructor(cause) {
+    super("The operation was aborted");
+    this.name = "AbortError";
+    this.code = "ABORT_ERR";
+    this.cause = cause;
+  }
+}
+
+function invalidHttp2Stream() {
+  return Object.assign(new Error("The stream has been destroyed"), {code: "ERR_HTTP2_INVALID_STREAM"});
+}
+
+function rejectedHttp2Write(stream, callback) {
+  if (callback) {
+    const error = stream._writableState.ended
+      ? Object.assign(new Error("write after end"), {code: "ERR_STREAM_WRITE_AFTER_END"})
+      : Object.assign(new Error("Cannot call write after a stream was destroyed"), {code: "ERR_STREAM_DESTROYED"});
+    queueMicrotask(() => callback(error));
+  }
+  return false;
+}
+
+// The compatibility response owns a separate writable queue in Lumen.
+// Keep its lifecycle private and independent of the raw public flags.
+const compatibilityResponses = new WeakMap();
+// Raw close delivery and header END_STREAM are protocol lifecycle facts,
+// independent of the writable queue's public ended/destroyed flags.
+const deliveredServerCloses = new WeakSet();
+const headerEndedServerStreams = new WeakSet();
+
 class ServerHttp2Stream extends Duplex {
   constructor(session, id, headers) {
     super({});
@@ -384,11 +500,14 @@ class ServerHttp2Stream extends Duplex {
     this.closed = false;
     this.destroyed = false;
     this.rstCode = 0;
+    transportAbortHandlers.set(this, reason => this.destroy(new Http2AbortError(reason)));
+    http2WriteAdmissions.set(this._writableState, {next: 0});
   }
 
   get state() { return { localWindowSize: this._localWindowSize }; }
 
   respond(headers = {}, options = {}) {
+    if (this.destroyed) throw invalidHttp2Stream();
     if (this.headersSent) throw new Error("Response headers already sent");
     const normalized = { ...headers };
     // Node coerces the final status to an integer and defaults zero to 200.
@@ -403,6 +522,7 @@ class ServerHttp2Stream extends Duplex {
     this.sentHeaders = normalized;
     this.headersSent = true;
     this.session._sendHeaders(this.id, prepared, !!options.endStream);
+    if (options.endStream) headerEndedServerStreams.add(this);
     return this;
   }
 
@@ -417,6 +537,7 @@ class ServerHttp2Stream extends Duplex {
   }
 
   _respondFile(source, headers, options, own) {
+    if (this.destroyed) throw invalidHttp2Stream();
     if (this.headersSent || this._filePending) throw new Error("Response headers already sent");
     const fs = __builtins.get("fs");
     const {offset = 0, length, statCheck, onError} = options;
@@ -480,15 +601,35 @@ class ServerHttp2Stream extends Duplex {
     });
   }
 
-  additionalHeaders(headers) { this.session._sendHeaders(this.id, codec.prepareHeaders(headers), false); }
+  additionalHeaders(headers) {
+    if (this.destroyed) throw invalidHttp2Stream();
+    this.session._sendHeaders(this.id, codec.prepareHeaders(headers), false);
+  }
+
+  write(chunk, encoding, callback) {
+    if (this.destroyed)
+      return rejectedHttp2Write(this, typeof encoding === "function" ? encoding : callback);
+    return super.write(chunk, encoding, callback);
+  }
+
+  end(chunk, encoding, callback) {
+    if (!this.destroyed) return super.end(chunk, encoding, callback);
+    if (typeof chunk === "function") { callback = chunk; chunk = null; }
+    else if (typeof encoding === "function") callback = encoding;
+    if (chunk != null) rejectedHttp2Write(this, callback);
+    else if (callback) queueMicrotask(() => callback());
+    return this;
+  }
 
   _write(chunk, encoding, callback) {
+    if (this.destroyed) return;
     if (!this.headersSent) this.respond();
     const bytes = chunk instanceof Uint8Array ? Buffer.from(chunk) : Buffer.from(String(chunk), encoding || "utf8");
     this.session._sendData(this.id, bytes, false, callback);
   }
 
   _final(callback) {
+    if (this.destroyed) return;
     if (!this.headersSent) this.respond();
     this.session._sendData(this.id, Buffer.alloc(0), true, callback);
   }
@@ -505,12 +646,63 @@ class ServerHttp2Stream extends Duplex {
     return this;
   }
 
-  _remoteEnd() { if (!this.readableEnded) this.push(null); }
+  destroy(error) {
+    if (this.destroyed) return this;
+    const response = compatibilityResponses.get(this);
+    if (response) {
+      const destination = http2CompatibilityDestinations.get(response);
+      destination.reset = true;
+      for (const observe of destination.resetObservers) observe();
+    }
+    if (!this.closed && !this.session.destroyed) {
+      dispatchHttp2Active(this._writableState, response?._writableState);
+      if (this.destroyed) return this; // User code may reenter during dispatch.
+    }
+    this.destroyed = true;
+    this._readableState.destroyed = true;
+    this._readableState.buffer = [];
+    this._readableState.length = 0;
+    this.readable = false;
+    cancelHttp2Writes([this, response], error);
+    const wasClosed = this.closed;
+    if (!wasClosed) {
+      this.closed = true;
+      this.rstCode = error instanceof Http2AbortError ? constants.NGHTTP2_CANCEL
+        : error ? constants.NGHTTP2_INTERNAL_ERROR : constants.NGHTTP2_NO_ERROR;
+      const payload = Buffer.alloc(4);
+      payload.writeUInt32BE(this.rstCode, 0);
+      this.session._writeFrame(3, 0, this.id, payload);
+      this.session._streams.delete(this.id);
+      this._queueClose();
+      if (!headerEndedServerStreams.has(this) && !this._writableState.ended && !response?._writableState.ended)
+        this.emit("aborted");
+    }
+    if (!error) this._writableState.ended = true;
+    // A prior close() may have already delivered the only raw close event.
+    // Finish the actual response independently without replaying raw close.
+    if (response && deliveredServerCloses.has(this)) response._finishDestroyed();
+    return this;
+  }
+
+  _remoteEnd() { if (!this.destroyed && !this.readableEnded) this.push(null); }
+
+  _queueClose() {
+    queueMicrotask(() => {
+      // close() can race the first destroy(error) in the same turn. Read its
+      // recorded error here, before the one already scheduled close event.
+      const error = this.destroyed ? this._writableState.errored : undefined;
+      try { if (error) this.emit("error", error); }
+      finally {
+        deliveredServerCloses.add(this);
+        this.emit("close");
+      }
+    });
+  }
   _close() {
     if (this.closed) return;
     this.closed = true;
     this.session._streams.delete(this.id);
-    queueMicrotask(() => this.emit("close"));
+    this._queueClose();
   }
 }
 
@@ -529,6 +721,7 @@ class ServerHttp2Session extends EventEmitter {
     this._decoder = new codec.FrameDecoder();
     this._hpack = new codec.Hpack();
     this._streams = new Map();
+    this._lastAcceptedStreamId = 0;
     this._continuation = null;
     this._preface = Buffer.alloc(0);
     socket.on("data", chunk => this._receive(chunk));
@@ -583,6 +776,10 @@ class ServerHttp2Session extends EventEmitter {
         this._continuation = null;
         let serverStream = this._streams.get(frame.streamId);
         if (!serverStream) {
+          // Client stream IDs open monotonically. A lower, removed ID cannot
+          // open again; late trailers still update the shared HPACK table above.
+          if (frame.streamId <= this._lastAcceptedStreamId) return;
+          this._lastAcceptedStreamId = frame.streamId;
           serverStream = new ServerHttp2Stream(this, frame.streamId, headers);
           this._streams.set(frame.streamId, serverStream);
           this.server.emit("stream", serverStream, headers, frame.flags, rawHeaders);
@@ -602,8 +799,10 @@ class ServerHttp2Session extends EventEmitter {
       if (frame.flags & 1) serverStream._remoteEnd();
     } else if (frame.type === 3) {
       serverStream.rstCode = frame.payload.readUInt32BE(0);
-      serverStream.emit("aborted");
+      // Commit the peer's reset before user listeners can reenter destroy.
       serverStream._close();
+      try { serverStream.emit("aborted"); }
+      finally { serverStream.destroy(); }
     }
   }
 
@@ -664,6 +863,17 @@ class Http2ServerResponse extends Writable {
     this.stream = stream;
     this.statusCode = 200;
     this._headers = Object.create(null);
+    this._destroyedFinished = false;
+    transportAbortHandlers.set(this, reason => this.destroy(new Http2AbortError(reason)));
+    stream.on("aborted", () => {
+      if (stream.destroyed) this._cancelDestroyedWrites();
+    });
+    stream.on("close", () => {
+      if (stream.destroyed) {
+        this._cancelDestroyedWrites();
+        this._finishDestroyed();
+      }
+    });
   }
   get headersSent() { return this.stream.headersSent; }
   _checkHeadersMutable() {
@@ -792,14 +1002,61 @@ class Http2ServerResponse extends Writable {
         throw error;
       }
     }
+    if (this.stream.destroyed)
+      return rejectedHttp2Write(this._writableState.ended ? this : this.stream,
+        typeof encoding === "function" ? encoding : callback);
     return super.write(chunk, encoding, callback);
   }
   end(chunk, encoding, callback) {
+    if (this.stream.destroyed) {
+      this._cancelDestroyedWrites();
+      if (typeof chunk === "function") callback = chunk;
+      else if (typeof encoding === "function") callback = encoding;
+      if (this._writableState.ended) {
+        if (callback) this.stream.closed && this._destroyedFinished
+          ? queueMicrotask(() => callback()) : this.once("close", callback);
+      } else {
+        this._writableState.ended = true;
+        const raw = this.stream._writableState;
+        this._finishDestroyed(raw.errored && !raw.ended && !this._destroyedFinished
+          ? undefined : callback);
+      }
+      return this;
+    }
     if (!this._writableState.ended) this._sendHeaders();
     return super.end(chunk, encoding, callback);
   }
-  _write(chunk, encoding, callback) { this._sendHeaders(); this.stream._write(chunk, encoding, callback); }
-  _final(callback) { this._sendHeaders(); this.stream._final(callback); }
+  destroy(error) {
+    if (this.stream.destroyed) this._cancelDestroyedWrites();
+    else this.stream.destroy(error);
+    // Also cover already-delivered close for separately constructed wrappers.
+    if (deliveredServerCloses.has(this.stream)) this._finishDestroyed();
+    return this;
+  }
+  _cancelDestroyedWrites() {
+    if (!this._writableState.cancelHttp2Writes)
+      cancelHttp2Writes([this], this.stream._writableState.errored);
+  }
+  _finishDestroyed(callback) {
+    if (this._destroyedFinished) {
+      if (callback) queueMicrotask(() => callback());
+      return;
+    }
+    this._destroyedFinished = true;
+    if (!this._writableState.finished) this.emit("finish");
+    if (callback) callback();
+    this.emit("close");
+  }
+  _write(chunk, encoding, callback) {
+    if (this.stream.destroyed) return;
+    this._sendHeaders();
+    this.stream._write(chunk, encoding, callback);
+  }
+  _final(callback) {
+    if (this.stream.destroyed) return;
+    this._sendHeaders();
+    this.stream._final(callback);
+  }
 }
 
 class Http2Server extends EventEmitter {
@@ -823,7 +1080,16 @@ class Http2Server extends EventEmitter {
   }
   _emitRequest(stream, headers, rawHeaders) {
     if (!this.listenerCount("request")) return;
-    this.emit("request", new Http2ServerRequest(stream, headers, rawHeaders), new Http2ServerResponse(stream));
+    const request = new Http2ServerRequest(stream, headers, rawHeaders);
+    const response = new Http2ServerResponse(stream);
+    compatibilityResponses.set(stream, response);
+    http2CompatibilityDestinations.set(response, {reset: stream.destroyed, resetObservers: new Set()});
+    // Node's request/response adapter consumes transport errors without
+    // emitting a second error on the response. Raw-only streams remain
+    // ordinary EventEmitters; explicit raw listeners still receive errors.
+    stream.on("error", () => {});
+    http2WriteAdmissions.set(response._writableState, http2WriteAdmissions.get(stream._writableState));
+    this.emit("request", request, response);
   }
   address() { return this._server && this._server.address(); }
   close(callback) { if (!this._server) { if (callback) queueMicrotask(callback); return this; } this._server.close(callback); return this; }

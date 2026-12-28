@@ -148,6 +148,13 @@ function boxedValue(v) {
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
+// Private opt-in for transports whose abort signal requires a protocol-specific
+// error wrapper. Weak keys do not retain closed streams or expose a public hook.
+const transportAbortHandlers = new WeakMap();
+// HTTP/2 raw/compat writable queues share a private admission counter.
+const http2WriteAdmissions = new WeakMap();
+// Actual server-owned compatibility responses may emit finish on a reset.
+const http2CompatibilityDestinations = new WeakMap();
 
 // Internal dependencies still use the full registry. Filter public lookups only.
 const __allowedBuiltins = globalThis.__lumenAllowedBuiltins === undefined
