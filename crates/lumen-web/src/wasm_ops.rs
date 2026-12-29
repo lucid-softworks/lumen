@@ -10,7 +10,7 @@ use std::rc::Rc;
 use lumen_host::{Ctx, Value};
 
 use crate::wasm;
-use crate::wasm::exec::{Host, Imports, Store, Val};
+use crate::wasm::exec::{Host, Imports, Store, TableSlot, Val};
 use crate::wasm::parse::{Module, ValType};
 
 #[derive(Default)]
@@ -273,11 +273,33 @@ pub(crate) fn op_alloc_memory(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<V
     Ok(Value::Num(ws.store.alloc_memory(min, max) as f64))
 }
 pub(crate) fn op_alloc_table(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    let min = num(a, 0) as usize;
-    let max = a.get(1).and_then(Value::as_num_opt).map(|n| n as u32);
-    let state = realm_store(ctx);
-    let mut ws = state.borrow_mut();
-    Ok(Value::Num(ws.store.alloc_table(min, max) as f64))
+    let desc = a.first().unwrap_or(&Value::Undefined);
+    let bound = ctx.member_get(desc, "__addr")?;
+    if !matches!(bound, Value::Undefined) {
+        return Ok(bound);
+    }
+    let element = ctx.member_get(desc, "element")?;
+    let external = ctx.coerce_string(&element)?.to_string() == "externref";
+    let initial = ctx.member_get(desc, "initial")?;
+    let min = unsigned(ctx, &initial)?;
+    let maximum = ctx.member_get(desc, "maximum")?;
+    let max = if matches!(maximum, Value::Undefined) {
+        None
+    } else {
+        Some(unsigned(ctx, &maximum)? as u32)
+    };
+    let addr = realm_store(ctx)
+        .borrow_mut()
+        .store
+        .alloc_table(0, max, external);
+    grow(
+        ctx,
+        addr,
+        external,
+        min,
+        a.get(1).unwrap_or(&Value::Undefined),
+    )?;
+    Ok(Value::Num(addr as f64))
 }
 pub(crate) fn op_alloc_global(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let ty = valtype_of(&ctx.coerce_string(a.get(2).unwrap_or(&Value::Undefined))?);
@@ -484,42 +506,129 @@ pub(crate) fn op_mem_grow(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value
     Ok(Value::Num(previous as f64))
 }
 
-pub(crate) fn op_table_get(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    let addr = num(a, 0) as usize;
-    let i = num(a, 1) as usize;
-    let state = realm_store(ctx);
-    let ws = state.borrow();
-    let slot = ws
-        .store
-        .tables
-        .get(addr)
-        .and_then(|t| t.elems.get(i))
-        .copied();
-    match slot {
-        Some(Some(faddr)) => Ok(Value::Num(faddr as f64)),
-        Some(None) => Ok(Value::Num(-1.0)),
-        None => Err(ctx.make_error("RangeError", "table index out of bounds")),
-    }
+const TABLE_VALUES: &str = "lumen.web.wasm.table.values";
+const WRAP_FUNCTION: &str = "lumen.web.wasm.table.wrap";
+
+pub(crate) fn bind_table(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Obj(proto), wrap] = args else {
+        return Err(ctx.make_error("TypeError", "invalid table bindings"));
+    };
+    ctx.set_realm_value_for_host(&ctx.global_this(), WRAP_FUNCTION, wrap.clone());
+    ctx.def_method(proto, "get", 1, table_get);
+    ctx.def_method(proto, "set", 2, table_set);
+    ctx.def_method(proto, "grow", 1, table_grow);
+    Ok(Value::Undefined)
 }
 
-pub(crate) fn op_table_set(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    let addr = num(a, 0) as usize;
-    let i = num(a, 1) as usize;
-    let faddr = a.get(2).and_then(Value::as_num_opt);
-    let state = realm_store(ctx);
-    let mut ws = state.borrow_mut();
-    match ws
-        .store
-        .tables
-        .get_mut(addr)
-        .and_then(|t| t.elems.get_mut(i))
-    {
-        Some(slot) => {
-            *slot = faddr.filter(|n| *n >= 0.0).map(|n| n as usize);
-            Ok(Value::Undefined)
-        }
-        None => Err(ctx.make_error("RangeError", "table index out of bounds")),
+fn unsigned(ctx: &mut Ctx, value: &Value) -> Result<usize, Value> {
+    let n = ctx.coerce_number(value)?.trunc();
+    if !(0.0..=u32::MAX as f64).contains(&n) {
+        return Err(ctx.make_error("TypeError", "invalid table index or size"));
     }
+    Ok(n as usize)
+}
+
+fn table_target(ctx: &mut Ctx, this: &Value) -> Result<(usize, bool), Value> {
+    let addr = ctx
+        .member_get(this, "_addr")?
+        .as_num_opt()
+        .map(|n| n as usize);
+    let state = realm_store(ctx);
+    let ws = state.borrow();
+    addr.and_then(|i| ws.store.tables.get(i).map(|t| (i, t.external)))
+        .ok_or_else(|| ctx.make_error("TypeError", "invalid table receiver"))
+}
+
+fn function_slot(ctx: &mut Ctx, value: &Value) -> Result<TableSlot, Value> {
+    if matches!(value, Value::Null | Value::Undefined) {
+        return Ok(TableSlot::Null);
+    }
+    if !value.is_callable() {
+        return Err(ctx.make_error("TypeError", "expected a wasm function or null"));
+    }
+    let addr = ctx.member_get(value, "_funcAddr")?.as_num_opt();
+    addr.map(|n| TableSlot::Function(n as usize))
+        .ok_or_else(|| ctx.make_error("TypeError", "expected a wasm function or null"))
+}
+
+fn table_get(ctx: &mut Ctx, this: Value, a: &[Value]) -> Result<Value, Value> {
+    let (addr, _) = table_target(ctx, &this)?;
+    let i = unsigned(ctx, a.first().unwrap_or(&Value::Undefined))?;
+    let slot = realm_store(ctx).borrow().store.tables[addr]
+        .get(i)
+        .ok_or_else(|| ctx.make_error("RangeError", "table index out of bounds"))?;
+    let f = match slot {
+        TableSlot::Null => return Ok(Value::Null),
+        TableSlot::External { start, fill } => {
+            let values = realm_registry(ctx, TABLE_VALUES);
+            return ctx.member_get(&values, &format!("{addr}:{fill}:{start}"));
+        }
+        TableSlot::Function(f) => f,
+    };
+    let wrap = ctx
+        .realm_value_for_host(&ctx.global_this(), WRAP_FUNCTION)
+        .unwrap();
+    ctx.invoke(wrap, Value::Undefined, &[Value::Num(f as f64)])
+}
+
+fn table_set(ctx: &mut Ctx, this: Value, a: &[Value]) -> Result<Value, Value> {
+    let (addr, external) = table_target(ctx, &this)?;
+    let i = unsigned(ctx, a.first().unwrap_or(&Value::Undefined))?;
+    let value = a.get(1).unwrap_or(&Value::Undefined);
+    let slot = if external {
+        TableSlot::External {
+            start: i,
+            fill: false,
+        }
+    } else {
+        function_slot(ctx, value)?
+    };
+    realm_store(ctx).borrow_mut().store.tables[addr]
+        .set(i, slot)
+        .map_err(|msg| ctx.make_error("RangeError", msg))?;
+    if external {
+        let values = realm_registry(ctx, TABLE_VALUES);
+        ctx.member_set(&values, &format!("{addr}:false:{i}"), value.clone())?;
+    }
+    Ok(Value::Undefined)
+}
+
+fn table_grow(ctx: &mut Ctx, this: Value, a: &[Value]) -> Result<Value, Value> {
+    let (addr, external) = table_target(ctx, &this)?;
+    let delta = unsigned(ctx, a.first().unwrap_or(&Value::Undefined))?;
+    grow(
+        ctx,
+        addr,
+        external,
+        delta,
+        a.get(1).unwrap_or(&Value::Undefined),
+    )
+}
+
+fn grow(
+    ctx: &mut Ctx,
+    addr: usize,
+    external: bool,
+    delta: usize,
+    value: &Value,
+) -> Result<Value, Value> {
+    let state = realm_store(ctx);
+    let fill = if external {
+        TableSlot::External {
+            start: state.borrow().store.tables[addr].len,
+            fill: true,
+        }
+    } else {
+        function_slot(ctx, value)?
+    };
+    let old = state.borrow_mut().store.tables[addr]
+        .grow(delta, fill)
+        .ok_or_else(|| ctx.make_error("RangeError", "table maximum exceeded"))?;
+    if external && delta != 0 && !matches!(value, Value::Undefined) {
+        let values = realm_registry(ctx, TABLE_VALUES);
+        ctx.member_set(&values, &format!("{addr}:true:{old}"), value.clone())?;
+    }
+    Ok(Value::Num(old as f64))
 }
 
 pub(crate) fn op_table_size(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
@@ -527,11 +636,7 @@ pub(crate) fn op_table_size(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Val
     let state = realm_store(ctx);
     let ws = state.borrow();
     Ok(Value::Num(
-        ws.store
-            .tables
-            .get(addr)
-            .map(|t| t.elems.len())
-            .unwrap_or(0) as f64,
+        ws.store.tables.get(addr).map(|t| t.len).unwrap_or(0) as f64,
     ))
 }
 
