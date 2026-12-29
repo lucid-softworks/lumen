@@ -40,7 +40,7 @@ fn scaled_compact_and_scientific_units_use_other_plural() {
             unitDisplay: 'long',
             notation: 'compact',
         });
-        same(arCompact.format(1000).includes('١'), true);
+        same(arCompact.format(1000), '1\u00a0ألف متر');
         same(arCompact.format(1), 'متر');
         'ok'
     "#;
