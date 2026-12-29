@@ -77,3 +77,38 @@ fn self_rec_accelerates_numeric_recursion_and_preserves_edge_cases() {
         .unwrap();
     assert!(threw, "infinite recursion must throw");
 }
+
+#[test]
+fn self_rec_preserves_negative_zero_and_shadowed_param() {
+    let cases = [
+        "function f(n) { return n === 0 ? -n : f(n - 1); } Object.is(f(2), -0);",
+        "function m(n) { return n === 0 ? n * -2 : m(n - 1); } Object.is(m(2), -0);",
+        "function ml(n) { return n === 0 ? -2 * n : ml(n - 1); } Object.is(ml(2), -0);",
+        "function m2(a, b) { return a === 0 ? a * b : m2(a - 1, b); } Object.is(m2(2, -3), -0);",
+    ];
+    for src in cases {
+        let mut interp = Engine::new();
+        interp.set_tier(Tier::Interp);
+        interp.set_tier_threshold(0);
+        let expected = eval_ok(&mut interp, src);
+        assert_eq!(expected, "true", "interp baseline failed for {src}");
+
+        let mut jit = Engine::new();
+        jit.set_tier(Tier::Jit);
+        jit.set_tier_threshold(0);
+        assert_eq!(eval_ok(&mut jit, src), expected, "jit mismatch for {src}");
+    }
+
+    let shadow = "function g(g) { return g < 1 ? 0 : g(g - 1); } g(2);";
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut e = Engine::new();
+        e.set_tier(tier);
+        e.set_tier_threshold(0);
+        match e.eval(shadow, false).unwrap() {
+            Completion::Throw { name, .. } => {
+                assert_eq!(name, "TypeError", "tier {tier:?} threw wrong error {name}")
+            }
+            Completion::Value(v) => panic!("tier {tier:?} returned {v} instead of TypeError"),
+        }
+    }
+}

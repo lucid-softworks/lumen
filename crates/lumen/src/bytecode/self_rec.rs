@@ -32,6 +32,7 @@ enum BinOp {
 enum Node {
     Param(u8),
     Lit(i64),
+    Neg(Box<Node>),
     Arith(BinOp, Box<Node>, Box<Node>),
     Cmp(Cmp, Box<Node>, Box<Node>),
     And(Box<Node>, Box<Node>),
@@ -79,6 +80,9 @@ impl Plan {
             let Pattern::Ident(ident) = &p.pattern else {
                 return None;
             };
+            if ident.as_str() == name {
+                return None;
+            }
             params[idx] = ident.as_str();
         }
         if arity == 2 && params[0] == params[1] {
@@ -347,11 +351,9 @@ fn lower_expr(
             if let Expr::Num(n) = arg.as_ref() {
                 return Some(Node::Lit(exact_i64(-*n)?));
             }
-            Some(Node::Arith(
-                BinOp::Sub,
-                Box::new(Node::Lit(0)),
-                Box::new(lower_expr(arg, self_name, params, nodes, saw_call)?),
-            ))
+            Some(Node::Neg(Box::new(lower_expr(
+                arg, self_name, params, nodes, saw_call,
+            )?)))
         }
         Expr::Binary { op, left, right } => {
             let b = match **op {
@@ -500,7 +502,12 @@ fn eval_linear2(
     let r = match op {
         BinOp::Add => a.checked_add(b)?,
         BinOp::Sub => a.checked_sub(b)?,
-        BinOp::Mul => a.checked_mul(b)?,
+        BinOp::Mul => {
+            if (a == 0 && b < 0) || (b == 0 && a < 0) {
+                return None;
+            }
+            a.checked_mul(b)?
+        }
     };
     (r.abs() <= EXACT).then_some(r)
 }
@@ -541,13 +548,25 @@ fn eval_node(node: &Node, root: &Node, args: &[i64; 2], depth: usize, budget: &m
     match node {
         Node::Param(i) => Some(args[*i as usize]),
         Node::Lit(v) => Some(*v),
+        Node::Neg(inner) => {
+            let v = eval_node(inner, root, args, depth, budget)?;
+            if v == 0 {
+                return None;
+            }
+            v.checked_neg()
+        }
         Node::Arith(op, l, r) => {
             let a = eval_node(l, root, args, depth, budget)?;
             let b = eval_node(r, root, args, depth, budget)?;
             let out = match op {
                 BinOp::Add => a.checked_add(b)?,
                 BinOp::Sub => a.checked_sub(b)?,
-                BinOp::Mul => a.checked_mul(b)?,
+                BinOp::Mul => {
+                    if (a == 0 && b < 0) || (b == 0 && a < 0) {
+                        return None;
+                    }
+                    a.checked_mul(b)?
+                }
             };
             (out.abs() <= EXACT).then_some(out)
         }
