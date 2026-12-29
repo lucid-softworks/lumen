@@ -415,7 +415,7 @@ class Buffer extends Uint8Array {
       // Anything but a string counts as no encoding, so list.map(Buffer.from) works.
       return new Buffer(bytesFromString(value, typeof encOrOffset === "string" ? encOrOffset : "utf8"));
     }
-    if (value instanceof ArrayBuffer) {
+    if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) {
       return new Buffer(value, encOrOffset || 0, length);
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
@@ -850,10 +850,11 @@ function transcode(source, fromEnc, toEnc) {
       ? new Uint8Array(source)
       : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
   let text = stringFromBytes(bytes, fromEnc);
-  // A character the target cannot hold becomes one question mark.
+  // A character the target cannot hold becomes one question mark, or nothing if it is invisible, like a BOM.
+  const substitute = (char) => (/\p{Default_Ignorable_Code_Point}/u.test(char) ? "" : "?");
   const target = normEncoding(toEnc);
-  if (target === "latin1") text = text.replace(/[^\x00-\xff]/gu, "?");
-  else if (target === "ascii") text = text.replace(/[^\x00-\x7f]/gu, "?");
+  if (target === "latin1") text = text.replace(/[^\x00-\xff]/gu, substitute);
+  else if (target === "ascii") text = text.replace(/[^\x00-\x7f]/gu, substitute);
   return new Buffer(bytesFromString(text, toEnc));
 }
 

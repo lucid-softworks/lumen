@@ -40,6 +40,11 @@ fn buffer_from_reads_its_json_form_and_rejects_other_values() {
         same(Buffer.from({ [Symbol.toPrimitive]: () => 'hi' }).toString(), 'hi', 'toPrimitive');
         same(Buffer.concat(['a', 'b'].map(Buffer.from)).toString(), 'ab', 'map passes an index');
         throws(() => Buffer.from('ab', 'nope'), 'ERR_UNKNOWN_ENCODING');
+        const shared = new SharedArrayBuffer(3);
+        const view = Buffer.from(shared, 1);
+        view[0] = 7;
+        same(view.length, 2, 'SharedArrayBuffer from an offset');
+        same(new Uint8Array(shared)[1], 7, 'a write reaches the shared memory');
         "#,
     );
 }
@@ -156,6 +161,14 @@ fn buffer_transcode_replaces_characters_the_target_cannot_hold() {
         for (const [text, encoding, hex] of cases) {
             same(transcode(Buffer.from(text), 'utf8', encoding).toString('hex'), hex, `${text} to ${encoding}`);
         }
+        const bom = Buffer.from('efbbbf61', 'hex');
+        for (const [encoding, hex] of [['latin1', '61'], ['ascii', '61'], ['utf8', 'efbbbf61'], ['utf16le', 'fffe6100']]) {
+            same(transcode(bom, 'utf8', encoding).toString('hex'), hex, `BOM to ${encoding}`);
+        }
+        same(transcode(Buffer.from('fffe6100', 'hex'), 'utf16le', 'latin1').toString('hex'), '61', 'BOM from utf16le');
+        const invisible = Buffer.from('a\u200db\u00adc');
+        same(transcode(invisible, 'utf8', 'latin1').toString('hex'), '6162ad63', 'invisible characters to latin1');
+        same(transcode(invisible, 'utf8', 'ascii').toString('hex'), '616263', 'invisible characters to ascii');
         "#,
     );
 }
