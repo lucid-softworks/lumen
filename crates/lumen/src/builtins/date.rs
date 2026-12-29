@@ -454,8 +454,53 @@ fn is_time(h: i64, m: i64, s: i64, ms: i64) -> bool {
         || (h, m, s, ms) == (24, 0, 0, 0)
 }
 
+/// Recognize the fixed-width UTC forms used by ISO strings and `toISOString`.
+/// Other inputs go through the general parser, including malformed candidates.
+fn parse_fixed_utc(s: &[u8]) -> Option<f64> {
+    fn number(bytes: &[u8]) -> Option<i64> {
+        bytes.iter().try_fold(0, |value, &byte| {
+            byte.is_ascii_digit()
+                .then(|| value * 10 + i64::from(byte - b'0'))
+        })
+    }
+
+    let (time, millis) = match s {
+        [time @ .., b'Z'] if time.len() == 19 => (time, 0),
+        [time @ .., b'.', a, b, c, b'Z'] if time.len() == 19 => (time, number(&[*a, *b, *c])?),
+        _ => return None,
+    };
+    if [time[4], time[7], time[10], time[13], time[16]] != *b"--T::" {
+        return None;
+    }
+    let year = number(&time[..4])?;
+    let month = number(&time[5..7])?;
+    let day = number(&time[8..10])?;
+    let hour = number(&time[11..13])?;
+    let minute = number(&time[14..16])?;
+    let second = number(&time[17..])?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !is_time(hour, minute, second, millis)
+    {
+        return None;
+    }
+    Some(parts_to_ms(
+        year,
+        month - 1,
+        day,
+        hour,
+        minute,
+        second,
+        millis,
+    ))
+}
+
 fn parse_iso(s: &str) -> f64 {
     let s = s.trim();
+    if let Some(time) = parse_fixed_utc(s.as_bytes()) {
+        // Four-digit years are within TimeClip's range, and the parts yield integer milliseconds.
+        return time;
+    }
     // The 'T' separator demands strict ISO component widths; the web-reality space separator
     // (SpiderMonkey's NOTE-datetime extension) is lenient (1-2 digit fields, `±hh` offsets).
     let (date_part, time_part, strict) = match s.split_once('T') {
