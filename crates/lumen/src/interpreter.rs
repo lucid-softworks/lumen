@@ -8795,6 +8795,11 @@ impl Interp {
                 }
             }
             if let Some(Some(chunk)) = func.code2.get().or_else(|| func.code.get()) {
+                if self.tier == crate::bytecode::Tier::Jit && !is_construct {
+                    if let Some(value) = chunk.try_self_rec(self, func, fn_obj, &closure, args) {
+                        return Ok(value);
+                    }
+                }
                 #[cfg(lumen_jit)]
                 if self.tier == crate::bytecode::Tier::Jit && !is_construct {
                     if let Some(value) = chunk.aot_native.as_ref().and_then(|code| code.run(args)) {

@@ -37,6 +37,7 @@ pub(crate) mod closure_loop;
 pub(crate) mod closure_sum;
 pub(crate) mod local_class;
 pub(crate) mod promise_arrow;
+pub(crate) mod self_rec;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
@@ -890,6 +891,7 @@ pub struct Chunk {
     pub(crate) aot_native: Option<aot::Native>,
     affine_loops: Box<[affine_loop::Plan]>,
     text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
+    self_rec: std::cell::OnceCell<Option<Box<self_rec::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
@@ -2652,6 +2654,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         array_fold: array_fold::Plan::build(_func).map(Box::new),
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
+        self_rec: std::cell::OnceCell::new(),
         #[cfg(lumen_arm64)]
         closure_sum: Default::default(),
         #[cfg(lumen_jit)]
