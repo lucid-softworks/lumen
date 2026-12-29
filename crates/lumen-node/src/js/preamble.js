@@ -134,23 +134,23 @@ function dataViewBytes(value) {
   return new Uint8Array(buffer, viewOffset.call(value), viewLength.call(value));
 }
 
-// Captured now so that neither an object's own `valueOf` nor a later prototype change is used.
-const boxedValueReaders = [Number, String, Boolean, Symbol, BigInt].map((type) => type.prototype.valueOf);
-
 // The primitive inside a boxed value. Undefined for anything else, including an object that only
-// claims a boxed tag through Symbol.toStringTag: every reader throws on those.
-function boxedValue(v) {
-  for (const read of boxedValueReaders) {
-    try { return read.call(v); } catch { /* Not this kind of box. */ }
-  }
-  return undefined;
-}
+// claims a boxed tag through Symbol.toStringTag. Reads the internal slot, so no `valueOf` runs.
+const boxedValue = (v) => __node.boxedPrimitive(v);
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
+// Private opt-in for transports whose abort signal requires a protocol-specific
+// error wrapper. Weak keys do not retain closed streams or expose a public hook.
+const transportAbortHandlers = new WeakMap();
+// HTTP/2 raw/compat writable queues share a private admission counter.
+const http2WriteAdmissions = new WeakMap();
+// Actual server-owned compatibility responses may emit finish on a reset.
+const http2CompatibilityDestinations = new WeakMap();
 
 // Internal dependencies still use the full registry. Filter public lookups only.
-const __allowedBuiltins = globalThis.__lumenAllowedBuiltins === undefined
-  ? null : new Set(globalThis.__lumenAllowedBuiltins.split(","));
+const __builtinAllowlist = globalThis.__lumenAllowedBuiltins;
+const __allowedBuiltins = __builtinAllowlist === undefined
+  ? null : new Set(__builtinAllowlist.split(","));
 delete globalThis.__lumenAllowedBuiltins;
 const __allowsBuiltin = name => __allowedBuiltins === null || __allowedBuiltins.has(name);

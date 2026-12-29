@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.24](https://github.com/lucid-softworks/lumen/compare/v0.1.23...v0.1.24) - 2026-12-29
+
+### Fixed
+
+- *(node)* convert and validate HTTP header values once across setHeader and appendHeader ([#1524](https://github.com/lucid-softworks/lumen/pull/1524))
+- *(node)* reject header writes after HTTP headers are sent ([#1427](https://github.com/lucid-softworks/lumen/pull/1427))
+- *(node)* allow repl.REPLServer and https.Server to be called without new ([#1520](https://github.com/lucid-softworks/lumen/pull/1520))
+- *(node)* preserve interleaved HTTP raw headers ([#1533](https://github.com/lucid-softworks/lumen/pull/1533))
+- *(http2)* send the full uncorked response batch before resetting ([#1523](https://github.com/lucid-softworks/lumen/pull/1523))
+- *(node)* initialize REPLServer on legacy subclass instances ([#1518](https://github.com/lucid-softworks/lumen/pull/1518))
+- *(http2)* report write after end before checking the chunk ([#1517](https://github.com/lucid-softworks/lumen/pull/1517))
+- *(web)* retry disconnect probes after a client drains the initial prefix ([#1519](https://github.com/lucid-softworks/lumen/pull/1519))
+
+### Performance
+
+- *(runtime)* reduce cold start for CLI scripts and embedded runtimes ([#1542](https://github.com/lucid-softworks/lumen/pull/1542))
+- *(strings)* stop collecting split results at the requested limit ([#1530](https://github.com/lucid-softworks/lumen/pull/1530))
+- *(regexp)* collect numbered capture spans for replacement callbacks ([#1529](https://github.com/lucid-softworks/lumen/pull/1529))
+- *(json)* copy ASCII spans between quotes and backslashes ([#1527](https://github.com/lucid-softworks/lumen/pull/1527))
+- *(engine)* parse short decimal strings without a float parser ([#1526](https://github.com/lucid-softworks/lumen/pull/1526))
+- *(date)* format ISO timestamps in one fixed-width buffer ([#1525](https://github.com/lucid-softworks/lumen/pull/1525))
+- *(engine)* validate packed slice elements while copying ([#1246](https://github.com/lucid-softworks/lumen/pull/1246))
+- *(collections)* reuse the hash entry when evicting cache keys ([#1245](https://github.com/lucid-softworks/lumen/pull/1245))
+- *(node)* check plain cookie headers for escapes once ([#1242](https://github.com/lucid-softworks/lumen/pull/1242))
+- *(node)* reuse encoded single-write HTTP response buffers ([#1241](https://github.com/lucid-softworks/lumen/pull/1241))
+
+## [0.1.23](https://github.com/lucid-softworks/lumen/compare/v0.1.22...v0.1.23) - 2026-12-29
+
+### Fixed
+
+- *(util)* show the value of boxed primitives in inspect ([#1509](https://github.com/lucid-softworks/lumen/pull/1509))
+- *(web)* normalize URL Web IDL scalar strings ([#1445](https://github.com/lucid-softworks/lumen/pull/1445))
+- *(node)* validate Writable chunks before queue admission ([#1513](https://github.com/lucid-softworks/lumen/pull/1513))
+- *(node)* preserve ClientRequest connection destination ([#1512](https://github.com/lucid-softworks/lumen/pull/1512))
+- *(url)* normalize href in url.parse ([#1510](https://github.com/lucid-softworks/lumen/pull/1510))
+- *(node)* send HTTP statuses from 600 to 999 to the client ([#1508](https://github.com/lucid-softworks/lumen/pull/1508))
+- *(node)* stop HTTP/2 responses after stream destruction ([#1494](https://github.com/lucid-softworks/lumen/pull/1494))
+- *(http2)* drop connection header in Http2ServerResponse ([#1500](https://github.com/lucid-softworks/lumen/pull/1500))
+
+## [0.1.22](https://github.com/lucid-softworks/lumen/compare/v0.1.21...v0.1.22) - 2026-12-28
+
+### Fixed
+
+- *(engine)* parse legacy month/day/year dates at midnight ([#1502](https://github.com/lucid-softworks/lumen/pull/1502))
+- *(engine)* preserve valid surrogate pairs in String.prototype.toWellFormed ([#1491](https://github.com/lucid-softworks/lumen/pull/1491))
+- *(node)* validate HTTP/2 response status before sending headers ([#1498](https://github.com/lucid-softworks/lumen/pull/1498))
+- *(node)* reject null HTTP/2 compatibility response chunks ([#1493](https://github.com/lucid-softworks/lumen/pull/1493))
+- *(node)* add Http2ServerResponse appendHeader and case-insensitive writeHead ([#1489](https://github.com/lucid-softworks/lumen/pull/1489))
+- *(node)* reject null HTTP/2 response header values ([#1490](https://github.com/lucid-softworks/lumen/pull/1490))
+- *(node)* keep direct writeHead fields out of the header cache ([#1437](https://github.com/lucid-softworks/lumen/pull/1437))
+- *(web)* preserve Unicode scalar values in WebSocket frames ([#1495](https://github.com/lucid-softworks/lumen/pull/1495))
+- *(web)* decode valid URLSearchParams escapes alongside malformed input ([#1492](https://github.com/lucid-softworks/lumen/pull/1492))
+
+## [0.1.21](https://github.com/lucid-softworks/lumen/compare/v0.1.20...v0.1.21) - 2026-12-28
+
+### Fixed
+
+- *(engine)* give sloppy functions own arguments and caller ([#1235](https://github.com/lucid-softworks/lumen/pull/1235))
+- *(node)* support callable hash, hmac, stats and secure context constructors ([#1438](https://github.com/lucid-softworks/lumen/pull/1438))
+- *(node)* add Writable end-state properties and write-after-end error code ([#1432](https://github.com/lucid-softworks/lumen/pull/1432))
+- *(node)* allow tls, fs, dgram, tty, child_process, readline and zlib constructors to be called without new ([#1426](https://github.com/lucid-softworks/lumen/pull/1426))
+- *(node)* add ServerResponse informational and trailer methods ([#1421](https://github.com/lucid-softworks/lumen/pull/1421))
+- *(web)* preserve served requests on client half-close ([#1360](https://github.com/lucid-softworks/lumen/pull/1360))
+- *(fetch)* convert redirect status before URL parsing ([#1387](https://github.com/lucid-softworks/lumen/pull/1387))
+
+### Performance
+
+- *(engine)* trace retired realm anchors without rescanning the heap ([#1478](https://github.com/lucid-softworks/lumen/pull/1478))
+- *(engine)* borrow string keys and accelerate ordinary Reflect.get reads ([#1477](https://github.com/lucid-softworks/lumen/pull/1477))
+- *(engine)* speed up controlled loops, accessors and object updates ([#1472](https://github.com/lucid-softworks/lumen/pull/1472))
+- *(engine)* move typed array bytes in place for copyWithin ([#1381](https://github.com/lucid-softworks/lumen/pull/1381))
+- *(web)* inline single-byte WebAssembly immediates ([#1443](https://github.com/lucid-softworks/lumen/pull/1443))
+
 ## [0.1.20](https://github.com/lucid-softworks/lumen/compare/v0.1.19...v0.1.20) - 2026-12-28
 
 ### Added

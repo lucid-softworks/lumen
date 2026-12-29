@@ -965,6 +965,12 @@ impl Object {
         }
     }
 
+    /// Whether `key` is this function's own `arguments` or `caller` property.
+    pub(crate) fn has_activation_property(&self, key: &str) -> bool {
+        matches!(key, "arguments" | "caller")
+            && matches!(&self.call, Callable::User(user) if user.func.has_activation_properties())
+    }
+
     pub(crate) fn array_iterator(&self) -> Option<&ArrayIterator> {
         match &self.exotic {
             Exotic::ArrayIterator(state) => Some(state),
@@ -1626,6 +1632,15 @@ impl Property {
         Property {
             packed: PackedValue::pack(Value::Undefined),
             meta: ptr | flags,
+        }
+    }
+    /// Placeholder for a function's own `arguments` or `caller`, whose value depends on the call
+    /// stack. The accessor flag keeps inline caches and direct slot reads away without allocating
+    /// a pair. `Interp::own_property` reports it as a read-only data property.
+    pub(crate) fn activation() -> Property {
+        Property {
+            packed: PackedValue::pack(Value::Undefined),
+            meta: PROP_ACCESSOR,
         }
     }
     #[inline]

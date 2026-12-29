@@ -2749,6 +2749,43 @@ fn websocket_text_and_binary_round_trip() {
 }
 
 #[test]
+fn websocket_sends_scalar_text_and_close_reasons() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\ud800-\ud83d\ude00-\udc00");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\ufffd-\ud83d\ude00-\ufffd");
+            // 41 replacement characters use exactly the 123 bytes allowed for a reason.
+            const reason = "\ud800".repeat(41);
+            try { ws.close(1000, reason + "x"); } catch (err) { console.log(err.name); }
+            ws.close(1000, reason);
+        };
+        ws.onclose = (e) => console.log(e.code, e.reason === "\ufffd".repeat(41), e.wasClean);
+        "#,
+    );
+    assert_eq!(lines, ["true", "SyntaxError", "1000 true true"]);
+}
+
+#[test]
+fn websocket_preserves_scalars_in_the_surrogate_escape_range() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\u{10f800}");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\u{10f800}");
+            ws.close(1000, "\u{10ffff}");
+        };
+        ws.onclose = (e) => console.log(e.reason === "\u{10ffff}");
+        "#,
+    );
+    assert_eq!(lines, ["true", "true"]);
+}
+
+#[test]
 fn websocket_transparent_ping_pong() {
     // The server pings on connect; the client must answer with a pong transparently (no user
     // event), which the server then reports back as a text message.
@@ -2879,7 +2916,7 @@ fn perf_boot_breakdown() {
     println!("Engine::new (realm intrinsics)   {engine_us:8.1} us");
 
     // Per-extension install (state + ops + js_init parse+eval), in the real order.
-    let names = ["timers", "console", "process", "fs", "web", "node"];
+    let names = ["timers", "console", "process", "fs", "web", "node", "worker"];
     let mut totals = vec![Vec::new(); names.len()];
     for _ in 0..30 {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2894,10 +2931,15 @@ fn perf_boot_breakdown() {
             lumen_fs::extension(),
             lumen_web::extension(),
             lumen_node::extension(),
+            worker::extension(),
         ];
         for (i, ext) in exts.into_iter().enumerate() {
             let t = Instant::now();
-            install(&mut engine, std::slice::from_ref(&ext));
+            install_indexed(
+                &mut engine,
+                std::slice::from_ref(&ext),
+                bootstrap::EXTENSIONS,
+            );
             totals[i].push(t.elapsed().as_secs_f64() * 1e6);
         }
     }
@@ -4372,4 +4414,55 @@ fn nested_ticks_share_cli_priority() {
         );
         assert!(err.lines().is_empty());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn esm_symlink_and_target_share_identity_and_relative_imports() {
+    let root = TempDir::new("esm-symlink");
+    let dir = root.0.join("real");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("value.mjs"), "export default {};").unwrap();
+    std::fs::write(
+        dir.join("dep.mjs"),
+        "import v from './value.mjs'; export default {v};",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real/dep.mjs", root.0.join("alias.mjs")).unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import a from './alias.mjs';
+            import b from './real/dep.mjs';
+            import c from './alias.mjs?new';
+            if (a !== b || a === c || a.v !== c.v) throw Error('module identity');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
+}
+
+#[test]
+fn static_import_cache_expires_before_module_evaluation() {
+    let root = TempDir::new("static-import-cache");
+    std::fs::write(root.path("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(root.path("dep.js"), "export default 'first';").unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import { writeFileSync } from 'node:fs';
+            import first from './dep.js';
+            import again from './dep.js?again';
+            if (first !== 'first' || again !== first) throw Error('static imports');
+            writeFileSync(import.meta.dirname + '/dep.js', "export default 'second';");
+            if ((await import('./dep.js?fresh')).default !== 'second') throw Error('stale source');
+            writeFileSync(import.meta.dirname + '/package.json', '{"type":"commonjs"}');
+            writeFileSync(import.meta.dirname + '/other.js', "module.exports = 'third';");
+            if ((await import('./other.js')).default !== 'third') throw Error('stale package type');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
 }

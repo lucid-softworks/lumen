@@ -505,30 +505,30 @@ __builtins.set("sys", __builtins.get("util"));
   const kKeypressWired = Symbol("readline.keypressWired");
   const kLineEnding = /\r\n|[\r\n\u2028\u2029]/;
 
-  class Interface extends EventEmitter {
-    constructor(options) {
-      super();
-      const opts = options && options.input ? options : { input: options };
-      this.input = opts.input;
-      this.output = opts.output;
-      this._buf = "";
-      this._decoder = new StringDecoder("utf8");
-      this._lastWasCR = false;
-      this._closed = false;
-      this._ended = false;
-      if (this.input && typeof this.input.on === "function") {
-        this.input.on("data", (chunk) => this._onData(chunk));
-        this.input.on("end", () => {
-          // The last line may have no newline after it.
-          const line = this._buf;
-          this._buf = "";
-          this._ended = true;
-          if (line && !this._closed) this.emit("line", line);
-          this.close();
-        });
-      }
+  function Interface(options) {
+    if (!(this instanceof Interface)) return new Interface(options);
+    EventEmitter.init.call(this);
+    const opts = options && options.input ? options : { input: options };
+    this.input = opts.input;
+    this.output = opts.output;
+    this._buf = "";
+    this._decoder = new StringDecoder("utf8");
+    this._lastWasCR = false;
+    this._closed = false;
+    this._ended = false;
+    if (this.input && typeof this.input.on === "function") {
+      this.input.on("data", (chunk) => this._onData(chunk));
+      this.input.on("end", () => {
+        // The last line may have no newline after it.
+        const line = this._buf;
+        this._buf = "";
+        this._ended = true;
+        if (line && !this._closed) this.emit("line", line);
+        this.close();
+      });
     }
-
+  }
+  defineMethods(Interface, class extends EventEmitter {
     _onData(chunk) {
       // A chunk can end inside a multi-byte character.
       let text = typeof chunk === "string" ? chunk : this._decoder.write(chunk);
@@ -585,7 +585,7 @@ __builtins.set("sys", __builtins.get("util"));
         [Symbol.asyncIterator]() { return this; },
       };
     }
-  }
+  });
 
   const createInterface = (options) => new Interface(options);
   class PromiseInterface extends Interface {

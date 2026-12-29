@@ -19,18 +19,4 @@ changelog_update = false
 name = "lumen"
 git_tag_enable = true
 changelog_update = true
-changelog_include = [
-    "lumen-cli",
-    "lumen-difftest",
-    "lumen-fs",
-    "lumen-host",
-    "lumen-node",
-    "lumen-repl",
-    "lumen-runtime",
-    "lumen-timers",
-    "lumen-tls",
-    "lumen-typescript",
-    "lumen-web",
-    "lumen-wasm",
-    "test262-runner",
-]
+# scripts/release-pr-config.sh appends changelog_include to this lumen table.
