@@ -38,6 +38,7 @@ fn buffer_from_reads_its_json_form_and_rejects_other_values() {
         same(Buffer.from({ length: '2' }).length + Buffer.from({ length: -1 }).length, 0, 'unusable length');
         same(Buffer.from(new String('abc')).toString(), 'abc', 'String object');
         same(Buffer.from({ [Symbol.toPrimitive]: () => 'hi' }).toString(), 'hi', 'toPrimitive');
+        same(Buffer.from({ length: 1, 0: 7, valueOf: 0 }).toString('hex'), '07', 'valueOf is not a function');
         same(Buffer.concat(['a', 'b'].map(Buffer.from)).toString(), 'ab', 'map passes an index');
         throws(() => Buffer.from('ab', 'nope'), 'ERR_UNKNOWN_ENCODING');
         const shared = new SharedArrayBuffer(3);
@@ -92,6 +93,31 @@ fn buffer_comparisons_check_their_arguments_and_ranges() {
         throws(() => abc.compare(abd, -1), 'ERR_OUT_OF_RANGE', 'RangeError');
         throws(() => abc.compare(abd, 0.5), 'ERR_OUT_OF_RANGE', 'RangeError');
         throws(() => abc.compare(abd, '0'), 'ERR_INVALID_ARG_TYPE');
+        "#,
+    );
+}
+
+#[test]
+fn buffer_compares_the_bytes_of_a_view_whose_properties_were_replaced() {
+    check(
+        r#"
+        const one = Buffer.from([1]);
+        const two = Buffer.from([2]);
+        const replaced = { subarray: undefined, buffer: new ArrayBuffer(1), constructor: 5, length: 0 };
+        for (const [key, value] of Object.entries(replaced)) {
+            const view = Object.defineProperty(new Uint8Array([2]), key, { value });
+            same(one.compare(view), -1, `compare, ${key}`);
+            same(Buffer.compare(view, one), 1, `static compare, ${key}`);
+            same(two.equals(view), true, `equals, ${key}`);
+            if (key !== 'length') same(one.compare(view, 0, 1), -1, `ranged compare, ${key}`);
+        }
+        const short = Object.defineProperty(Buffer.from('abc'), 'length', { value: 0 });
+        same(short.toString('latin1', 1, 3), 'bc', 'toString, length');
+        const bare = Object.setPrototypeOf(new Uint8Array([2]), null);
+        same(one.compare(bare), -1, 'compare, null prototype');
+        same(one.compare(bare, undefined, 1), -1, 'ranged compare, null prototype');
+        same(Buffer.compare(bare, one), 1, 'static compare, null prototype');
+        same(two.equals(bare), true, 'equals, null prototype');
         "#,
     );
 }

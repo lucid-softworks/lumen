@@ -139,6 +139,8 @@ function fillIndex(value, name, max) {
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
 const typedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "length").get;
+// Unlike instanceof, this does not depend on the prototype, which can be replaced.
+const isUint8Array = (value) => typedArrayTag.call(value) === "Uint8Array";
 const [typedArrayBounds, dataViewBounds] = [typedArrayPrototype, DataView.prototype].map((prototype) =>
   ["buffer", "byteOffset", "byteLength"].map((key) => Object.getOwnPropertyDescriptor(prototype, key).get));
 
@@ -251,12 +253,15 @@ function allocate(size) {
   return new Buffer(size);
 }
 
-function compareBytes(a, b) {
-  const n = Math.min(a.length, b.length);
+// Reads both arrays by index, because their own properties can shadow `length` and `subarray`.
+function compareBytes(a, b, aStart = 0, aEnd = Infinity, bStart = 0, bEnd = Infinity) {
+  const aLength = Math.max(Math.min(aEnd, typedArrayLength.call(a)) - aStart, 0);
+  const bLength = Math.max(Math.min(bEnd, typedArrayLength.call(b)) - bStart, 0);
+  const n = Math.min(aLength, bLength);
   for (let i = 0; i < n; i++) {
-    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    if (a[aStart + i] !== b[bStart + i]) return a[aStart + i] < b[bStart + i] ? -1 : 1;
   }
-  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+  return aLength === bLength ? 0 : aLength < bLength ? -1 : 1;
 }
 
 // The fixed-width accessors test the common case inline and call this only when a byte is missing,
@@ -420,7 +425,7 @@ class Buffer extends Uint8Array {
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
     if (typeof value === "object" && value !== null) {
-      const inner = value.valueOf?.();
+      const inner = typeof value.valueOf === "function" ? value.valueOf() : undefined;
       if (inner != null && inner !== value && (typeof inner === "string" || typeof inner === "object")) {
         return Buffer.from(inner, encOrOffset, length);
       }
@@ -468,8 +473,8 @@ class Buffer extends Uint8Array {
     return typeof enc === "string" && ["utf8", "utf-8", "hex", "base64", "base64url", "latin1", "binary", "ascii", "ucs2", "ucs-2", "utf16le", "utf-16le"].includes(enc.toLowerCase());
   }
   static compare(a, b) {
-    if (!(a instanceof Uint8Array)) throw instanceTypeError(a, "buf1");
-    if (!(b instanceof Uint8Array)) throw instanceTypeError(b, "buf2");
+    if (!isUint8Array(a)) throw instanceTypeError(a, "buf1");
+    if (!isUint8Array(b)) throw instanceTypeError(b, "buf2");
     return compareBytes(a, b);
   }
   static byteLength(str, enc) {
@@ -494,7 +499,7 @@ class Buffer extends Uint8Array {
   // Bounds are truncated and clamped. A negative one counts as 0, not from the end as in slice().
   toString(enc, start, end) {
     start = Math.max(Math.trunc(start) || 0, 0);
-    end = end === undefined ? this.length : Math.min(Math.trunc(end) || 0, this.length);
+    end = end === undefined ? this.length : Math.min(Math.trunc(end) || 0, typedArrayLength.call(this));
     // Node looks at the encoding only when there is something to decode.
     if (start >= end) return "";
     if (!enc && enc !== undefined) throw unknownEncoding(enc);
@@ -531,19 +536,17 @@ class Buffer extends Uint8Array {
     return this.indexOf(value, offset, encoding) !== -1;
   }
   equals(other) {
-    if (!(other instanceof Uint8Array)) throw instanceTypeError(other, "otherBuffer");
-    if (other.length !== this.length) return false;
-    for (let i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
-    return true;
+    if (!isUint8Array(other)) throw instanceTypeError(other, "otherBuffer");
+    return typedArrayLength.call(other) === typedArrayLength.call(this) && compareBytes(this, other) === 0;
   }
   compare(target, targetStart, targetEnd, sourceStart, sourceEnd) {
-    if (!(target instanceof Uint8Array)) throw instanceTypeError(target, "target");
+    if (!isUint8Array(target)) throw instanceTypeError(target, "target");
     if (arguments.length === 1) return compareBytes(this, target);
     targetStart = targetStart === undefined ? 0 : checkIndex(targetStart, "targetStart");
     targetEnd = targetEnd === undefined ? target.length : checkIndex(targetEnd, "targetEnd", target.length);
     sourceStart = sourceStart === undefined ? 0 : checkIndex(sourceStart, "sourceStart");
     sourceEnd = sourceEnd === undefined ? this.length : checkIndex(sourceEnd, "sourceEnd", this.length);
-    return compareBytes(this.subarray(sourceStart, sourceEnd), target.subarray(targetStart, targetEnd));
+    return compareBytes(this, target, sourceStart, sourceEnd, targetStart, targetEnd);
   }
   toJSON() {
     return { type: "Buffer", data: Array.from(this) };
