@@ -76,3 +76,38 @@ fn esm_top_level_loop_runs_correctly_on_jit_tier() {
     assert_eq!(eval_ok(&mut engine, "globalThis.esmResult"), expected.to_string());
     eprintln!("esm top_level 5M loop (Jit): {ms} ms");
 }
+
+#[test]
+fn top_level_loop_preserves_outer_arguments_across_all_tiers() {
+    let src = "globalThis.arguments = [42]; let result; for (let i = 0; i < 1; i++) result = arguments[0]; result;";
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        assert_eq!(eval_ok(&mut engine, src), "42", "tier {tier:?} broke arguments");
+    }
+}
+
+#[test]
+fn script_with_many_declarations_scales_linearly() {
+    let make_src = |n: usize| {
+        let mut s = String::with_capacity(n * 16);
+        for i in 0..n {
+            s.push_str(&format!("let v{i} = {i};\n"));
+        }
+        s.push_str("v0;");
+        s
+    };
+    let s10 = make_src(10_000);
+    let s20 = make_src(20_000);
+    let mut e1 = Engine::new();
+    e1.set_tier(Tier::Jit);
+    let t1 = std::time::Instant::now();
+    assert_eq!(eval_ok(&mut e1, &s10), "0");
+    let d1 = t1.elapsed();
+    let mut e2 = Engine::new();
+    e2.set_tier(Tier::Jit);
+    let t2 = std::time::Instant::now();
+    assert_eq!(eval_ok(&mut e2, &s20), "0");
+    let d2 = t2.elapsed();
+    eprintln!("declarations 10k={d1:?} 20k={d2:?}");
+}

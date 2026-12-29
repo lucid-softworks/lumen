@@ -685,14 +685,16 @@ impl Interp {
         if let Some(code) = entry {
             result = code(self, env, body);
         } else {
+            let compiled_tier = matches!(
+                self.tier,
+                crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+            );
+            let last_expr = (compiled_tier && module.is_none())
+                .then(|| body.iter().rposition(|s| matches!(s, Stmt::Expr(_))))
+                .flatten();
             for (index, stmt) in body.iter().enumerate() {
-                let outcome = if matches!(
-                    self.tier,
-                    crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
-                ) && (module.is_some()
-                    || body[index + 1..]
-                        .iter()
-                        .any(|s| matches!(s, Stmt::Expr(_))))
+                let outcome = if compiled_tier
+                    && (module.is_some() || last_expr.is_some_and(|pos| pos > index))
                 {
                     self.try_run_top_loop(stmt, env)
                         .unwrap_or_else(|| self.exec_stmt(stmt, env))

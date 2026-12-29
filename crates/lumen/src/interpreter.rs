@@ -10233,15 +10233,15 @@ impl Interp {
         if let Some(code) = entry {
             return code(self, &env, body).map_err(abrupt_value);
         }
+        let last_expr = matches!(
+            self.tier,
+            crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+        )
+        .then(|| body.iter().rposition(|s| matches!(s, Stmt::Expr(_))))
+        .flatten();
         let mut last = Value::Undefined;
         for (index, stmt) in body.iter().enumerate() {
-            let outcome = if matches!(
-                self.tier,
-                crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
-            ) && body[index + 1..]
-                .iter()
-                .any(|s| matches!(s, Stmt::Expr(_)))
-            {
+            let outcome = if last_expr.is_some_and(|pos| pos > index) {
                 self.try_run_top_loop(stmt, &env)
                     .unwrap_or_else(|| self.exec_stmt(stmt, &env))
             } else {
@@ -10270,16 +10270,21 @@ impl Interp {
 
     pub(crate) fn try_run_top_loop(&mut self, stmt: &Stmt, env: &Env) -> Option<Result<Value, Abrupt>> {
         use crate::ast::{ArrayElem, DeclKind, ForInit, PropDef, PropKey};
+        fn pat_safe(pat: &crate::ast::Pattern) -> bool {
+            let mut names = Vec::new();
+            pattern_idents(pat, &mut names);
+            !names.iter().any(|n| n == "arguments")
+        }
         fn expr_safe(e: &Expr) -> bool {
             match e {
                 Expr::Paren(x) | Expr::ToStr(x) | Expr::OptionalChain(x) => expr_safe(x),
+                Expr::Ident(name) => name.as_ref() != "arguments",
                 Expr::Num(_)
                 | Expr::BigInt(_)
                 | Expr::Str(_)
                 | Expr::Bool(_)
                 | Expr::Null
                 | Expr::Undefined
-                | Expr::Ident(_)
                 | Expr::Regex { .. } => true,
                 Expr::This
                 | Expr::Super
@@ -10347,7 +10352,9 @@ impl Interp {
                 Stmt::Expr(e) | Stmt::Throw(e) => expr_safe(e),
                 Stmt::VarDecl { kind, decls } => {
                     !matches!(kind, DeclKind::Var)
-                        && decls.iter().all(|(_, init)| init.as_ref().is_none_or(expr_safe))
+                        && decls
+                            .iter()
+                            .all(|(p, init)| pat_safe(p) && init.as_ref().is_none_or(expr_safe))
                 }
                 Stmt::If { test, cons, alt } => {
                     expr_safe(test) && stmt_safe(cons) && alt.as_deref().is_none_or(stmt_safe)
@@ -10369,7 +10376,7 @@ impl Interp {
                             !matches!(kind, DeclKind::Var)
                                 && decls
                                     .iter()
-                                    .all(|(_, v)| v.as_ref().is_none_or(expr_safe))
+                                    .all(|(p, v)| pat_safe(p) && v.as_ref().is_none_or(expr_safe))
                         }
                     };
                     init_ok
