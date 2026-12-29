@@ -378,15 +378,21 @@ defineMethods(ServerResponse, class extends Writable {
   addTrailers(headers) { addTrailers(this, headers); }
   setTimeout(ms, callback) { return setSocketTimeout(this, ms, callback); }
 
-  // Validate the status while the request handler can still catch the error.
-  // Writable queues _write and _final, which would throw after the handler returns.
+  // Writable rejects a bad chunk before it reaches _write, so a rejected call leaves the head
+  // open, as in Node. _write only buffers, so the head can be fixed once the chunk is accepted.
+  // end() goes through write() for its chunk, because _final can finish the response before the
+  // head is fixed.
   write(chunk, encoding, cb) {
+    const accepted = super.write(chunk, encoding, cb);
     this._implicitHeader();
-    return super.write(chunk, encoding, cb);
+    return accepted;
   }
   end(chunk, encoding, cb) {
-    this._implicitHeader();
-    return super.end(chunk, encoding, cb);
+    if (typeof chunk === "function") cb = chunk, chunk = null;
+    else if (typeof encoding === "function") cb = encoding, encoding = undefined;
+    if (chunk != null) this.write(chunk, encoding);
+    else this._implicitHeader();
+    return super.end(cb);
   }
   _write(chunk, encoding, cb) {
     if (chunk != null && chunk.length !== 0) {
