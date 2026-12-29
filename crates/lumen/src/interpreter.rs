@@ -9499,6 +9499,10 @@ impl Interp {
                         .push_back(job.in_context(&self.async_context));
                     return;
                 }
+                if crate::builtins::promise::has_default_constructor(self, &awaited) {
+                    self.attach_reaction(&awaited, Reaction::Await(promise));
+                    return;
+                }
                 // PromiseResolve can throw at the await via a constructor getter.
                 let px = match self.promise_resolve_checked(awaited) {
                     Ok(p) => p,
@@ -9707,6 +9711,9 @@ impl Interp {
         v: Value,
         parent: &Value,
     ) -> Result<Value, Value> {
+        if crate::builtins::promise::has_default_constructor(self, &v) {
+            return Ok(v);
+        }
         if self.is_promise_value(&v) {
             return match self.get_member(&v, "constructor") {
                 Ok(_) => Ok(v),
