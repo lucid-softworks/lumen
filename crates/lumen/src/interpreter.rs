@@ -9498,21 +9498,6 @@ impl Interp {
                     return;
                 }
                 if crate::builtins::promise::has_default_constructor(self, &awaited) {
-                    let fulfilled = match &awaited {
-                        Value::Obj(o) => match &o.borrow().exotic {
-                            Exotic::Promise(state) if state.status == 1 => {
-                                Some(state.value.clone())
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(val) = fulfilled {
-                        let job = Reaction::Await(promise).job(val, true);
-                        self.microtasks
-                            .push_back(job.in_context(&self.async_context));
-                        return;
-                    }
                     self.attach_reaction(&awaited, Reaction::Await(promise));
                     return;
                 }
