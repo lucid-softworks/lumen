@@ -609,6 +609,9 @@ defineMethods(OutgoingMessage, class extends Writable {
   setTimeout(ms, callback) { return setSocketTimeout(this, ms, callback); }
 });
 
+// The connection destination is selected at request construction. Public
+// host/port/protocol remain writable metadata, not a way to redirect it.
+const requestDestinations = new WeakMap();
 function ClientRequest(input, options, cb) {
   OutgoingMessage.call(this);
   const opts = normalizeClientArgs(input, options, cb, (new.target && new.target._defaultProtocol) || "http:");
@@ -628,6 +631,7 @@ function ClientRequest(input, options, cb) {
   this.host = opts.hostname || opts.host || "localhost";
   const defaultPort = this.protocol === "https:" ? 443 : 80;
   this.port = opts.port != null ? Number(opts.port) : defaultPort;
+  requestDestinations.set(this, { host: this.host, port: this.port, protocol: this.protocol });
   this._opts = opts;
   this._bodyChunks = [];
   this.aborted = false;
@@ -684,10 +688,11 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   // fetch consumes the transport. An Upgrade request instead hands the open
   // socket and any bytes following the 101 headers directly to the caller.
   _sendUpgrade(address) {
+    const { host, port } = requestDestinations.get(this);
     if (this._bodyChunks.length) throw new Error("Upgrade requests with a body are unsupported");
     if (!HTTP_TOKEN.test(this.method) || /[^\x21-\x7e]/.test(this.path))
       throw new TypeError("Invalid HTTP request line");
-    if (!this.hasHeader("host")) this.setHeader("Host", this.host + ":" + this.port);
+    if (!this.hasHeader("host")) this.setHeader("Host", host + ":" + port);
     let request = this.method + " " + this.path + " HTTP/1.1\r\n";
     for (const {name, value} of this._headers.values()) {
       for (const v of Array.isArray(value) ? value : [value]) {
@@ -697,8 +702,8 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
       }
     }
     const socket = this._opts.createConnection
-      ? this._opts.createConnection({ ...this._opts, host: address, port: this.port })
-      : __builtins.get("net").connect(this.port, address);
+      ? this._opts.createConnection({ ...this._opts, host: address, port })
+      : __builtins.get("net").connect(port, address);
     this.socket = this.connection = this._upgradeSocket = socket;
     let receive;
     const detach = () => {
@@ -763,7 +768,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   async _resolveAddress() {
     const { lookup, blockList, family, hints } = this._opts;
     const net = __builtins.get("net");
-    let address = this.host.replace(/^\[|\]$/g, "");
+    let address = requestDestinations.get(this).host.replace(/^\[|\]$/g, "");
     if (!net.isIP(address)) {
       const resolve = lookup || __builtins.get("dns").lookup;
       address = await new Promise((done, fail) => {
@@ -782,6 +787,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   async _send() {
     if (this.aborted || this.destroyed) return;
     this.headersSent = true;
+    const { host, port, protocol } = requestDestinations.get(this);
     let address;
     if (this._opts.lookup || this._opts.blockList) {
       try { address = await this._resolveAddress(); }
@@ -789,11 +795,11 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
       if (this.aborted || this.destroyed) return;
       this.socket.remoteAddress = address;
     }
-    if (this.hasHeader("upgrade") && this.protocol === "http:") {
-      try { this._sendUpgrade(address || this.host); } catch (error) { this.destroy(error); }
+    if (this.hasHeader("upgrade") && protocol === "http:") {
+      try { this._sendUpgrade(address || host); } catch (error) { this.destroy(error); }
       return;
     }
-    const url = `${this.protocol}//${this.host}${this.port ? ":" + this.port : ""}${this.path}`;
+    const url = `${protocol}//${host}${port ? ":" + port : ""}${this.path}`;
     const headers = new Headers();
     for (const { name, value } of this._headers.values()) {
       if (CLIENT_SKIP_HEADERS.has(name.toLowerCase())) continue;
