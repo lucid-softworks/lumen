@@ -169,7 +169,9 @@ fn install_reads(engine: &mut Engine) {
         sender.run_blocking(id, move || Box::new(read_file(&path, binary)));
         Ok(Value::Undefined)
     });
-    engine
-        .eval(include_str!("deno_reads.js"), false)
-        .expect("Deno read bindings parse");
+    crate::bootstrap::run(
+        engine,
+        crate::bootstrap::DENO_READS,
+        include_str!("deno_reads.js"),
+    );
 }

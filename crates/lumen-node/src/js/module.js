@@ -236,6 +236,10 @@ function defaultResolveFilename(specifier, fromDir, conditions = workerCondition
   if (bundled) return bundled;
   const core = isCoreSpecifier(specifier);
   if (core) return "node:" + core;
+  return resolveNonCore(specifier, fromDir, conditions, paths);
+}
+
+function resolveNonCore(specifier, fromDir, conditions, paths) {
   if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
     for (const dir of paths ?? [fromDir]) {
       const base = path.resolve(dir, specifier);
@@ -480,7 +484,15 @@ function makeRequire(fromDir, parentModule) {
       const parent = parentModule || {path: fromDir, children: []};
       return Module._load(String(specifier), parent, false);
     }
-    const filename = resolveFilename(String(specifier), fromDir, parentFilename);
+    const spec = String(specifier);
+    // A normal builtin require needs neither a synthetic filename nor a
+    // temporary module record. Bundles and hooks can redirect even core names.
+    if (!bundledPaths && __registeredHooks.length === 0) {
+      const core = isCoreSpecifier(spec);
+      if (core) return __builtins.get(core);
+      return loadModule(resolveNonCore(spec, fromDir, workerConditions), parentModule).exports;
+    }
+    const filename = resolveFilename(spec, fromDir, parentFilename);
     return loadModule(filename, parentModule).exports;
   };
   // Node v22.16 quirk, mirrored deliberately: require.resolve() does NOT consult registerHooks
@@ -900,7 +912,9 @@ async function runImportHooks(specifier, parentURL, importAttributes = {}) {
   function fetchSource(name, parent, attributes) {
     const type = attributes?.type;
     const [key, source] = __fetchImportSource(name, parent, type);
-    const builtin = Object.hasOwn(__esmBuiltinExports, key);
+    const builtin = key === "bun" || key === "bun:sqlite" ||
+      (key.startsWith("node:") && !key.slice(5).includes(":") &&
+       key !== "node:bun" && __builtins.has(key.slice(5)));
     const url = builtin ? key : pathToFileUrl(key);
     const format = builtin ? "builtin" : (["json", "text", "bytes"].includes(type) ? type : "module");
     sources.set(url, {key, source, format});
@@ -1058,26 +1072,7 @@ const PROCESS_EXPORTS = [
   "setuid", "seteuid", "setgid", "setegid", "setgroups", "initgroups",
 ];
 
-// Derive the Node names from the same registry as require(), excluding Bun
-// modules and the duplicate node:module alias.
-const __BUILTIN_NAMES = [...__builtins.keys()].filter(name => name !== "bun" && !name.includes(":"));
-const __esmBuiltinExports = {};
-// Bun specifiers are ESM keys in their own right. Keep the builder's Node list separate.
-for (const name of [...__BUILTIN_NAMES, "bun", "bun:sqlite"]) {
-  const key = name === "bun" || name.startsWith("bun:") ? name : "node:" + name;
-  // Reserve disabled names so the ESM resolver cannot fall back to node_modules.
-  if (!__allowsBuiltin(name)) {
-    __esmBuiltinExports[key] = null;
-    continue;
-  }
-  const m = __builtins.get(name);
-  // Synthetic exports read every property at evaluation time. Keep service clients lazy.
-  if (name === "bun") {
-    __esmBuiltinExports[key] = Object.keys(m).filter(k => !["redis", "s3", "sql", "postgres"].includes(k));
-    continue;
-  }
-  __esmBuiltinExports[key] = name === "process" ? PROCESS_EXPORTS : m && (typeof m === "object" || typeof m === "function") ? Object.keys(m) : [];
-}
-globalThis.__esmBuiltinNames = Object.keys(__esmBuiltinExports).join(",");
-globalThis.__esmBuiltinExports = __esmBuiltinExports;
-globalThis.__builtinNames = __BUILTIN_NAMES.join(",");
+// Capture names once, before user code can mutate CommonJS exports.
+globalThis.__builtinNames = __node.captureBuiltinExports(
+  __builtins, __builtinAllowlist, PROCESS_EXPORTS.join(",")
+);

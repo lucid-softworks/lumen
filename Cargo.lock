@@ -162,6 +162,7 @@ dependencies = [
 name = "lumen-runtime"
 version = "0.1.23"
 dependencies = [
+ "lumen",
  "lumen-fs",
  "lumen-host",
  "lumen-node",

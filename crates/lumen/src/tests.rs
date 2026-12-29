@@ -17098,6 +17098,36 @@ fn super_set_and_constructor_return_override() {
 }
 
 #[test]
+fn repeated_leaf_import_resolves_again_and_preserves_evaluation_failure() {
+    let mut e = Engine::new();
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = calls.clone();
+    e.set_module_loader(move |spec, _| {
+        count.set(count.get() + 1);
+        Some((spec.to_owned(), "globalThis.runs++; throw {};".to_owned()))
+    });
+    e.eval(
+        "globalThis.runs = 0; globalThis.errors = [];
+         import('leaf').catch(e => errors.push(e));",
+        false,
+    )
+    .unwrap();
+    e.eval("import('leaf').catch(e => errors.push(e));", false)
+        .unwrap();
+    assert_eq!(calls.get(), 2);
+    match e
+        .eval(
+            "runs === 1 && errors.length === 2 && errors[0] === errors[1]",
+            false,
+        )
+        .unwrap()
+    {
+        Completion::Value(v) => assert_eq!(v, "true"),
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+#[test]
 fn dynamic_import_top_level_await() {
     let mut e = Engine::new();
     let files: Vec<(String, String)> = vec![(
@@ -21399,6 +21429,36 @@ fn direct_await_preserves_jobs_and_observable_resolution() {
         assert!(
             matches!(e.eval("log.join()", false).unwrap(), Completion::Value(v) if v == "12,18,queued,24,24,30,4")
         );
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
+fn embed_map_entries_use_internal_slots() {
+    use crate::embed::Value;
+    let mut engine = Engine::new();
+    let map = engine
+        .eval_value(
+            r#"
+            const map = new Map([["first", 1], ["second", 2]]);
+            map.delete("first");
+            map.set("first", 3);
+            map[Symbol.iterator] = () => { throw Error("unexpected iteration"); };
+            map;
+            "#,
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+    let entries = engine.ctx().map_entries(&map).ok().unwrap();
+    assert!(matches!(
+        entries.as_slice(),
+        [(Value::Str(a), Value::Num(2.0)), (Value::Str(b), Value::Num(3.0))]
+            if a.as_str() == "second" && b.as_str() == "first"
+    ));
+    for src in ["new Set()", "new WeakMap()", "new Proxy(map, {})", "null"] {
+        let value = engine.eval_value(src).unwrap().ok().unwrap();
+        assert!(engine.ctx().map_entries(&value).is_err(), "{src}");
     }
 }
 
