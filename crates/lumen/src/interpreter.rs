@@ -10242,7 +10242,16 @@ impl Interp {
         let mut last = Value::Undefined;
         for (index, stmt) in body.iter().enumerate() {
             let outcome = if last_expr.is_some_and(|pos| pos > index) {
-                self.try_run_top_loop(stmt, &env)
+                let loc = matches!(
+                    stmt,
+                    Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+                )
+                .then(|| {
+                    locations
+                        .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                })
+                .flatten();
+                self.try_run_top_loop(stmt, &env, loc)
                     .unwrap_or_else(|| self.exec_stmt(stmt, &env))
             } else {
                 self.exec_stmt(stmt, &env)
@@ -10268,12 +10277,35 @@ impl Interp {
         Ok(last)
     }
 
-    pub(crate) fn try_run_top_loop(&mut self, stmt: &Stmt, env: &Env) -> Option<Result<Value, Abrupt>> {
-        use crate::ast::{ArrayElem, DeclKind, ForInit, PropDef, PropKey};
-        fn pat_safe(pat: &crate::ast::Pattern) -> bool {
-            let mut names = Vec::new();
-            pattern_idents(pat, &mut names);
-            !names.iter().any(|n| n == "arguments")
+    pub(crate) fn try_run_top_loop(
+        &mut self,
+        stmt: &Stmt,
+        env: &Env,
+        location: Option<(Rc<crate::diagnostics::SourceFile>, u32)>,
+    ) -> Option<Result<Value, Abrupt>> {
+        use crate::ast::{ArrayElem, ArrayPatElem, DeclKind, ForInit, Pattern, PropDef, PropKey};
+        fn pat_safe(pat: &Pattern) -> bool {
+            match pat {
+                Pattern::Ident(name) => name != "arguments",
+                Pattern::Array(elems) => elems.iter().all(|el| match el {
+                    ArrayPatElem::Hole => true,
+                    ArrayPatElem::Elem { pattern, default } => {
+                        pat_safe(pattern) && default.as_ref().is_none_or(expr_safe)
+                    }
+                    ArrayPatElem::Rest(pattern) => pat_safe(pattern),
+                }),
+                Pattern::Object(obj) => {
+                    obj.rest.as_deref() != Some("arguments")
+                        && obj.props.iter().all(|p| {
+                            let key_ok = match &p.key {
+                                PropKey::Computed(k) => expr_safe(k),
+                                _ => true,
+                            };
+                            key_ok && pat_safe(&p.value) && p.default.as_ref().is_none_or(expr_safe)
+                        })
+                }
+                Pattern::Member(e) => expr_safe(e),
+            }
         }
         fn expr_safe(e: &Expr) -> bool {
             match e {
@@ -10398,9 +10430,10 @@ impl Interp {
                     finalizer,
                 } => {
                     block.statements.iter().all(stmt_safe)
-                        && handler
-                            .as_deref()
-                            .is_none_or(|(_, b)| b.statements.iter().all(stmt_safe))
+                        && handler.as_deref().is_none_or(|(pat, b)| {
+                            pat.as_ref().is_none_or(pat_safe)
+                                && b.statements.iter().all(stmt_safe)
+                        })
                         && finalizer
                             .as_ref()
                             .is_none_or(|b| b.statements.iter().all(stmt_safe))
@@ -10415,10 +10448,17 @@ impl Interp {
         {
             return None;
         }
+        let mut fn_body = crate::ast::FunctionBody::from(vec![stmt.clone()]);
+        fn_body.locations = location.map(|(file, offset)| {
+            Rc::new(crate::diagnostics::Locations {
+                file,
+                offsets: vec![offset],
+            })
+        });
         let func = Rc::new(Function {
             name: None,
             params: Vec::new(),
-            body: crate::ast::FunctionBody::from(vec![stmt.clone()]),
+            body: fn_body,
             is_arrow: false,
             is_strict: self.strict,
             expr_body: false,

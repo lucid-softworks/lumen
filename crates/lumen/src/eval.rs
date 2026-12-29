@@ -696,7 +696,18 @@ impl Interp {
                 let outcome = if compiled_tier
                     && (module.is_some() || last_expr.is_some_and(|pos| pos > index))
                 {
-                    self.try_run_top_loop(stmt, env)
+                    let loc = matches!(
+                        stmt,
+                        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+                    )
+                    .then(|| {
+                        module
+                            .and_then(|key| self.module_recs.get(key))
+                            .and_then(|rec| rec.locations.as_ref())
+                            .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                    })
+                    .flatten();
+                    self.try_run_top_loop(stmt, env, loc)
                         .unwrap_or_else(|| self.exec_stmt(stmt, env))
                 } else {
                     self.exec_stmt(stmt, env)

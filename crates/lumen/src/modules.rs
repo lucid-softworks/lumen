@@ -99,7 +99,7 @@ pub enum NsBinding {
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
     statement_lines: Vec<u32>,
-    locations: Option<crate::diagnostics::Locations>,
+    pub(crate) locations: Option<crate::diagnostics::Locations>,
     importer: Option<String>,
     pub(crate) native: Option<crate::snapshot::aot::Body>,
     pub(crate) body: Rc<Vec<Stmt>>,

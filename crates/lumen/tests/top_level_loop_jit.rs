@@ -111,3 +111,71 @@ fn script_with_many_declarations_scales_linearly() {
     let d2 = t2.elapsed();
     eprintln!("declarations 10k={d1:?} 20k={d2:?}");
 }
+
+#[test]
+fn esm_pattern_defaults_and_catch_preserve_semantics() {
+    let cases = [
+        ("for (let i = 0; i < 1; i++) { let { a = typeof arguments } = {}; globalThis.r = a; }", "undefined"),
+        ("for (let i = 0; i < 1; i++) { let { a = await Promise.resolve(7) } = {}; globalThis.r = a; }", "7"),
+        ("for (let i = 0; i < 1; i++) { let { a = this } = {}; globalThis.r = String(a); }", "undefined"),
+        ("for (let i = 0; i < 1; i++) { let { [this]: a = 9 } = { undefined: 3 }; globalThis.r = a; }", "3"),
+        ("for (let i = 0; i < 1; i++) { try { throw {}; } catch ({ a = typeof arguments }) { globalThis.r = a; } }", "undefined"),
+    ];
+    for (src, expected) in cases {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            let res = engine.eval_module(src, "file:///pat.mjs", |_, _| None).unwrap();
+            assert!(!matches!(res, Completion::Throw { .. }), "tier {tier:?} threw on {src}");
+            assert_eq!(eval_ok(&mut engine, "globalThis.r"), expected, "tier {tier:?} failed on {src}");
+        }
+    }
+}
+
+#[test]
+fn top_level_loop_preserves_error_locations() {
+    let executable = std::env::var_os("NEXTEST_BIN_EXE_lumen")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_lumen").into());
+    let src_member = "let a = 1;\nlet b = 2;\nfor (let i = 0; i < 3; i++) {\n  if (i == 1) { null.x; }\n}\n";
+    let src_call = "function boom() { throw new Error('boom'); }\nlet b = 2;\nfor (let i = 0; i < 3; i++) {\n  if (i == 1) {\n  boom();\n  }\n}\n";
+    for mode in ["script", "module"] {
+        for (label, src, want_loc) in [
+            ("member", src_member, "4:17"),
+            ("call", src_call, "5:3"),
+        ] {
+            let ext = if mode == "module" { "mjs" } else { "js" };
+            let path = std::env::temp_dir().join(format!(
+                "lumen-top-loop-{}-{}-{}-{}.{}",
+                std::process::id(),
+                mode,
+                label,
+                std::thread::current().name().unwrap(),
+                ext
+            ));
+            std::fs::write(&path, src).unwrap();
+            let mut interp_err = String::new();
+            for tier in ["--tier=interp", "--tier=bytecode", "--tier=jit"] {
+                let mut cmd = std::process::Command::new(&executable);
+                if mode == "module" {
+                    cmd.arg("--module");
+                }
+                cmd.args([tier, "--tier-threshold=0"]).arg(&path);
+                let output = cmd.output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(1),
+                    "{mode}/{label}/{tier}: {output:?}"
+                );
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                if tier == "--tier=interp" {
+                    interp_err = stderr.clone();
+                }
+                assert!(
+                    stderr.contains(&format!(".{ext}:{want_loc}")),
+                    "{mode}/{label}/{tier}: expected .{ext}:{want_loc} in:\n{stderr}\n(interp:\n{interp_err})"
+                );
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
