@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.25](https://github.com/lucid-softworks/lumen/compare/v0.1.24...v0.1.25) - 2026-12-29
+
+### Added
+
+- *(sandbox)* isolate JavaScript workers on Linux, macOS and Windows ([#1556](https://github.com/lucid-softworks/lumen/pull/1556))
+- *(embed)* expose owned and borrowed Uint8Array helpers ([#1548](https://github.com/lucid-softworks/lumen/pull/1548))
+
+### Changed
+
+- *(url)* replace the native URL parser with lucid-url ([#1537](https://github.com/lucid-softworks/lumen/pull/1537))
+
+### Fixed
+
+- *(jit)* validate live code and metadata on activation call-IC retry ([#1546](https://github.com/lucid-softworks/lumen/pull/1546))
+- *(stream)* cancel unfinished writable work on destroy ([#1554](https://github.com/lucid-softworks/lumen/pull/1554))
+- *(node)* align http write() and end() chunk, falsy and destroyed handling with Node ([#1544](https://github.com/lucid-softworks/lumen/pull/1544))
+- *(web)* grow WebAssembly tables and preserve externref values ([#1560](https://github.com/lucid-softworks/lumen/pull/1560))
+
+### Performance
+
+- *(interp)* compile eligible top-level loops in run_script and run_list_at ([#1551](https://github.com/lucid-softworks/lumen/pull/1551))
+- *(json)* pre-size JSON.stringify output buffer for objects and arrays ([#1550](https://github.com/lucid-softworks/lumen/pull/1550))
+- *(promise)* skip default constructor lookups in Promise.resolve and await ([#1549](https://github.com/lucid-softworks/lumen/pull/1549))
+
 ## [0.1.24](https://github.com/lucid-softworks/lumen/compare/v0.1.23...v0.1.24) - 2026-12-29
 
 ### Fixed
