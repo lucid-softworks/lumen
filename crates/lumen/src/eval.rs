@@ -8125,9 +8125,30 @@ pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
     }
 }
 
+/// Decimal digit strings through 15 places are exact in binary64. Leave
+/// signs (especially -0), prefixes and partial matches to the caller.
+#[inline]
+pub(crate) fn short_decimal(s: &str) -> Option<f64> {
+    if s.is_empty() || s.len() > 15 {
+        return None;
+    }
+    let mut n = 0u64;
+    for b in s.bytes() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        n = n * 10 + u64::from(digit);
+    }
+    Some(n as f64)
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
+    if let Some(n) = short_decimal(s) {
+        return n;
+    }
     // StrWhiteSpace includes U+FEFF (which Rust's char::is_whitespace omits).
     let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if t.is_empty() {

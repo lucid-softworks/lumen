@@ -146,6 +146,11 @@ pub(super) fn install_console(it: &mut Interp) {
 }
 
 fn parse_int(s: &str, mut radix: u32) -> f64 {
+    if matches!(radix, 0 | 10) {
+        if let Some(n) = crate::eval::short_decimal(s) {
+            return n;
+        }
+    }
     let t = s.trim_matches(is_js_ws);
     let (neg, mut body) = match t.strip_prefix('-') {
         Some(r) => (true, r),
