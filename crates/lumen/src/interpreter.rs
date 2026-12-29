@@ -769,10 +769,7 @@ fn block_lexical_names(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
         match s {
-            Stmt::VarDecl {
-                kind: DeclKind::Let | DeclKind::Const,
-                decls,
-            } => {
+            Stmt::VarDecl { kind, decls } if !matches!(kind, DeclKind::Var) => {
                 for (pat, _) in decls {
                     pattern_idents(pat, &mut out);
                 }
@@ -10841,32 +10838,7 @@ fn collect_annexb_funcs(
             }
         }
         Stmt::Block(body) => {
-            let added = block_lexical_names(body);
-            let pushed = push_blocked(blocked, added);
-            // The block's DIRECT function declarations hoist first (their own/sibling names
-            // don't block them)...
-            for s in body {
-                if matches!(s, Stmt::FuncDecl(_)) {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-            }
-            // ...then nested statements see those names as lexical (a same-named function in
-            // an inner block would clash when var-hoisted through this one).
-            let fn_names: Vec<String> = body
-                .iter()
-                .filter_map(|s| match s {
-                    Stmt::FuncDecl(f) => f.name.clone(),
-                    _ => None,
-                })
-                .collect();
-            let pushed_fns = push_blocked(blocked, fn_names);
-            for s in body {
-                if !matches!(s, Stmt::FuncDecl(_)) {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-            }
-            blocked.truncate(blocked.len() - pushed_fns);
-            blocked.truncate(blocked.len() - pushed);
+            collect_annexb_block_stmts(body, blocked, out);
         }
         Stmt::If { cons, alt, .. } => {
             collect_annexb_funcs(cons, true, blocked, out);
@@ -10882,13 +10854,11 @@ fn collect_annexb_funcs(
         Stmt::For { init, body, .. } => {
             let mut added = Vec::new();
             if let Some(init) = init {
-                if let ForInit::VarDecl {
-                    kind: DeclKind::Let | DeclKind::Const,
-                    decls,
-                } = init.as_ref()
-                {
-                    for (pat, _) in decls {
-                        pattern_idents(pat, &mut added);
+                if let ForInit::VarDecl { kind, decls } = init.as_ref() {
+                    if !matches!(kind, DeclKind::Var) {
+                        for (pat, _) in decls {
+                            pattern_idents(pat, &mut added);
+                        }
                     }
                 }
             }
@@ -10900,7 +10870,7 @@ fn collect_annexb_funcs(
             decl, left, body, ..
         } => {
             let mut added = Vec::new();
-            if matches!(decl, Some(DeclKind::Let | DeclKind::Const)) {
+            if decl.is_some_and(|k| !matches!(k, DeclKind::Var)) {
                 pattern_idents(left, &mut added);
             }
             let pushed = push_blocked(blocked, added);
@@ -10911,7 +10881,8 @@ fn collect_annexb_funcs(
             collect_annexb_funcs(body, true, blocked, out)
         }
         Stmt::Switch { cases, .. } => {
-            // The switch block's lexicals are shared across all cases.
+            // The switch block's lexicals and direct function declarations are shared across all
+            // cases: direct function declarations hoist first, then block same-named nested ones.
             let mut added = Vec::new();
             for c in cases {
                 added.extend(block_lexical_names(&c.body));
@@ -10919,9 +10890,28 @@ fn collect_annexb_funcs(
             let pushed = push_blocked(blocked, added);
             for c in cases {
                 for s in &c.body {
-                    collect_annexb_funcs(s, true, blocked, out);
+                    if matches!(s, Stmt::FuncDecl(_)) {
+                        collect_annexb_funcs(s, true, blocked, out);
+                    }
                 }
             }
+            let fn_names: Vec<String> = cases
+                .iter()
+                .flat_map(|c| c.body.iter())
+                .filter_map(|s| match s {
+                    Stmt::FuncDecl(f) => f.name.clone(),
+                    _ => None,
+                })
+                .collect();
+            let pushed_fns = push_blocked(blocked, fn_names);
+            for c in cases {
+                for s in &c.body {
+                    if !matches!(s, Stmt::FuncDecl(_)) {
+                        collect_annexb_funcs(s, true, blocked, out);
+                    }
+                }
+            }
+            blocked.truncate(blocked.len() - pushed_fns);
             blocked.truncate(blocked.len() - pushed);
         }
         Stmt::Try {
@@ -10929,40 +10919,55 @@ fn collect_annexb_funcs(
             handler,
             finalizer,
         } => {
-            {
-                let added = block_lexical_names(block);
-                let pushed = push_blocked(blocked, added);
-                for s in block {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-                blocked.truncate(blocked.len() - pushed);
-            }
+            collect_annexb_block_stmts(block, blocked, out);
             if let Some((param, h)) = handler.as_deref() {
                 // A destructuring catch parameter blocks same-named function hoisting out of
                 // the handler; a simple `catch (f)` does not (the B.3.5 legacy var exemption).
-                let mut added = block_lexical_names(h);
+                let mut extra = Vec::new();
                 if let Some(pat) = param {
                     if !matches!(pat, Pattern::Ident(_)) {
-                        pattern_idents(pat, &mut added);
+                        pattern_idents(pat, &mut extra);
                     }
                 }
-                let pushed = push_blocked(blocked, added);
-                for s in h {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-                blocked.truncate(blocked.len() - pushed);
+                let pushed_param = push_blocked(blocked, extra);
+                collect_annexb_block_stmts(h, blocked, out);
+                blocked.truncate(blocked.len() - pushed_param);
             }
             if let Some(f) = finalizer {
-                let added = block_lexical_names(f);
-                let pushed = push_blocked(blocked, added);
-                for s in f {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-                blocked.truncate(blocked.len() - pushed);
+                collect_annexb_block_stmts(f, blocked, out);
             }
         }
         _ => {}
     }
+}
+
+fn collect_annexb_block_stmts(body: &[Stmt], blocked: &mut Vec<String>, out: &mut Vec<HoistOp>) {
+    let added = block_lexical_names(body);
+    let pushed = push_blocked(blocked, added);
+    // The block's DIRECT function declarations hoist first (their own/sibling names
+    // don't block them)...
+    for s in body {
+        if matches!(s, Stmt::FuncDecl(_)) {
+            collect_annexb_funcs(s, true, blocked, out);
+        }
+    }
+    // ...then nested statements see those names as lexical (a same-named function in
+    // an inner block would clash when var-hoisted through this one).
+    let fn_names: Vec<String> = body
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::FuncDecl(f) => f.name.clone(),
+            _ => None,
+        })
+        .collect();
+    let pushed_fns = push_blocked(blocked, fn_names);
+    for s in body {
+        if !matches!(s, Stmt::FuncDecl(_)) {
+            collect_annexb_funcs(s, true, blocked, out);
+        }
+    }
+    blocked.truncate(blocked.len() - pushed_fns);
+    blocked.truncate(blocked.len() - pushed);
 }
 
 fn type_name(v: &Value) -> &'static str {

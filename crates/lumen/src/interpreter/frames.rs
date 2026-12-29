@@ -483,17 +483,14 @@ fn context_backed_params(func: &crate::ast::Function) -> ContextBackedParams<'_>
         };
     }
 
-    // In sloppy mode, an implicit `arguments` binding is shadowed only by a formal parameter,
-    // a top-level lexical declaration, or a top-level function declaration named `arguments`
-    // (a bare `var arguments;` does not suppress the mapped `arguments` object).
+    // In sloppy mode, an implicit `arguments` binding is suppressed from creating a mapped
+    // `arguments` object only by a formal parameter or a top-level lexical declaration named
+    // `arguments` (a bare `var arguments;` does not suppress it, nor does a top-level
+    // `function arguments() {}` when `arguments` is still referenced).
     let mut arguments_shadowed = param_set.contains("arguments");
     if !arguments_shadowed {
         for stmt in &func.body {
             match stmt {
-                Stmt::FuncDecl(f) if f.name.as_deref() == Some("arguments") => {
-                    arguments_shadowed = true;
-                    break;
-                }
                 Stmt::VarDecl { kind, decls } if !matches!(kind, DeclKind::Var) => {
                     let mut names = HashSet::new();
                     for (pat, _) in decls {
@@ -513,12 +510,29 @@ fn context_backed_params(func: &crate::ast::Function) -> ContextBackedParams<'_>
         }
     }
 
+    // Annex B.3.3: a sloppy block-level plain `function arguments() {}` that hoists out of its
+    // block synthesizes an assignment to the enclosing function's `arguments` binding, which
+    // context-allocates simple parameters in V8 just like an explicit `arguments` reference.
+    if !arguments_shadowed && !func.is_strict {
+        let param_blocked = super::param_bound_names(&func.params);
+        if super::collect_hoist_ops(&func.body, false, &param_blocked)
+            .iter()
+            .any(|op| matches!(op, crate::ast::HoistOp::AnnexB(name, _) if name == "arguments"))
+        {
+            return ContextBackedParams {
+                all: true,
+                names: HashSet::new(),
+            };
+        }
+    }
+
     let mut scan = ParamContextScan {
         param_set,
         arguments_shadowed,
         scopes: Vec::new(),
         fn_depth: 0,
         with_depth: 0,
+        in_strict: func.is_strict,
         in_own_arguments_scope: true,
         direct_eval: false,
         uses_arguments: false,
@@ -542,9 +556,10 @@ fn context_backed_params(func: &crate::ast::Function) -> ContextBackedParams<'_>
 struct ParamContextScan<'a> {
     param_set: std::collections::HashSet<&'a str>,
     arguments_shadowed: bool,
-    scopes: Vec<std::collections::HashSet<&'a str>>,
+    scopes: Vec<std::collections::HashSet<String>>,
     fn_depth: usize,
     with_depth: usize,
+    in_strict: bool,
     in_own_arguments_scope: bool,
     direct_eval: bool,
     uses_arguments: bool,
@@ -949,17 +964,20 @@ impl<'a> ParamContextScan<'a> {
         if !func.is_arrow {
             self.in_own_arguments_scope = false;
         }
+        let strict = self.in_strict || func.is_strict;
+        let prev_strict = self.in_strict;
+        self.in_strict = strict;
         let mut scope = std::collections::HashSet::new();
         for param in &func.params {
             collect_pattern_idents(&param.pattern, &mut scope);
         }
         if func.is_fn_expr {
             if let Some(name) = &func.name {
-                scope.insert(name.as_str());
+                scope.insert(name.clone());
             }
         }
         if !func.is_arrow {
-            scope.insert("arguments");
+            scope.insert("arguments".to_string());
         }
         self.scopes.push(scope);
         for param in &func.params {
@@ -968,28 +986,46 @@ impl<'a> ParamContextScan<'a> {
                 self.visit_expr(default);
             }
         }
+        let param_blocked = if strict {
+            Vec::new()
+        } else {
+            super::param_bound_names(&func.params)
+        };
         if let Some(top) = self.scopes.last_mut() {
-            collect_hoisted_vars(&func.body, top);
+            for op in super::collect_hoist_ops(&func.body, strict, &param_blocked) {
+                match op {
+                    crate::ast::HoistOp::Var(name)
+                    | crate::ast::HoistOp::Fn(name, _)
+                    | crate::ast::HoistOp::AnnexB(name, _) => {
+                        top.insert(name);
+                    }
+                }
+            }
             collect_block_lexicals(&func.body, top);
         }
         for stmt in &func.body {
             self.visit_stmt(stmt);
         }
         self.scopes.pop();
+        self.in_strict = prev_strict;
         self.in_own_arguments_scope = prev_own_args;
         self.fn_depth -= 1;
     }
 
     fn visit_class(&mut self, class: &'a crate::ast::Class) {
-        if let Some(superclass) = &class.superclass {
-            self.visit_expr(superclass);
-        }
         for dec in &class.decorators {
             self.visit_expr(dec);
         }
+        // Class heritage and body (methods, constructors, accessors, field initializers,
+        // static blocks) are always strict mode, even without a `"use strict"` directive.
+        let prev_strict = self.in_strict;
+        self.in_strict = true;
+        if let Some(superclass) = &class.superclass {
+            self.visit_expr(superclass);
+        }
         let pushed = if let Some(name) = &class.name {
             let mut scope = std::collections::HashSet::new();
-            scope.insert(name.as_str());
+            scope.insert(name.clone());
             self.scopes.push(scope);
             true
         } else {
@@ -1015,6 +1051,7 @@ impl<'a> ParamContextScan<'a> {
         if pushed {
             self.scopes.pop();
         }
+        self.in_strict = prev_strict;
     }
 }
 
@@ -1025,14 +1062,11 @@ fn is_direct_eval_callee(mut expr: &crate::ast::Expr) -> bool {
     matches!(expr, crate::ast::Expr::Ident(name) if name == "eval")
 }
 
-fn collect_pattern_idents<'a>(
-    pat: &'a crate::ast::Pattern,
-    out: &mut std::collections::HashSet<&'a str>,
-) {
+fn collect_pattern_idents(pat: &crate::ast::Pattern, out: &mut std::collections::HashSet<String>) {
     use crate::ast::{ArrayPatElem, Pattern};
     match pat {
         Pattern::Ident(name) => {
-            out.insert(name.as_str());
+            out.insert(name.clone());
         }
         Pattern::Array(elems) => {
             for elem in elems {
@@ -1049,17 +1083,14 @@ fn collect_pattern_idents<'a>(
                 collect_pattern_idents(&prop.value, out);
             }
             if let Some(rest) = &op.rest {
-                out.insert(rest.as_str());
+                out.insert(rest.clone());
             }
         }
         Pattern::Member(_) => {}
     }
 }
 
-fn collect_block_lexicals<'a>(
-    stmts: &'a [crate::ast::Stmt],
-    out: &mut std::collections::HashSet<&'a str>,
-) {
+fn collect_block_lexicals(stmts: &[crate::ast::Stmt], out: &mut std::collections::HashSet<String>) {
     use crate::ast::{DeclKind, Stmt};
     for stmt in stmts {
         match stmt {
@@ -1070,100 +1101,16 @@ fn collect_block_lexicals<'a>(
             }
             Stmt::ClassDecl(c) => {
                 if let Some(name) = &c.name {
-                    out.insert(name.as_str());
+                    out.insert(name.clone());
                 }
             }
             Stmt::FuncDecl(f) => {
                 if let Some(name) = &f.name {
-                    out.insert(name.as_str());
+                    out.insert(name.clone());
                 }
             }
             _ => {}
         }
-    }
-}
-
-fn collect_hoisted_vars<'a>(
-    stmts: &'a [crate::ast::Stmt],
-    out: &mut std::collections::HashSet<&'a str>,
-) {
-    for stmt in stmts {
-        collect_hoisted_vars_stmt(stmt, out);
-    }
-}
-
-fn collect_hoisted_vars_stmt<'a>(
-    stmt: &'a crate::ast::Stmt,
-    out: &mut std::collections::HashSet<&'a str>,
-) {
-    use crate::ast::{DeclKind, ForInit, Stmt};
-    match stmt {
-        Stmt::VarDecl {
-            kind: DeclKind::Var,
-            decls,
-        } => {
-            for (pat, _) in decls {
-                collect_pattern_idents(pat, out);
-            }
-        }
-        Stmt::FuncDecl(f) => {
-            if let Some(name) = &f.name {
-                out.insert(name.as_str());
-            }
-        }
-        Stmt::Block(block) => collect_hoisted_vars(&block.statements, out),
-        Stmt::If { cons, alt, .. } => {
-            collect_hoisted_vars_stmt(cons, out);
-            if let Some(alt) = alt {
-                collect_hoisted_vars_stmt(alt, out);
-            }
-        }
-        Stmt::While { body, .. }
-        | Stmt::DoWhile { body, .. }
-        | Stmt::Labeled { body, .. }
-        | Stmt::With { body, .. } => collect_hoisted_vars_stmt(body, out),
-        Stmt::For { init, body, .. } => {
-            if let Some(ForInit::VarDecl {
-                kind: DeclKind::Var,
-                decls,
-            }) = init.as_deref()
-            {
-                for (pat, _) in decls {
-                    collect_pattern_idents(pat, out);
-                }
-            }
-            collect_hoisted_vars_stmt(body, out);
-        }
-        Stmt::ForInOf {
-            decl, left, body, ..
-        } => {
-            if matches!(decl, Some(DeclKind::Var)) {
-                collect_pattern_idents(left, out);
-            }
-            collect_hoisted_vars_stmt(body, out);
-        }
-        Stmt::Try {
-            block,
-            handler,
-            finalizer,
-        } => {
-            collect_hoisted_vars(&block.statements, out);
-            if let Some(handler) = handler.as_deref() {
-                collect_hoisted_vars(&handler.1.statements, out);
-            }
-            if let Some(fin) = finalizer {
-                collect_hoisted_vars(&fin.statements, out);
-            }
-        }
-        Stmt::Switch { cases, .. } => {
-            for case in cases {
-                collect_hoisted_vars(&case.body, out);
-            }
-        }
-        Stmt::ExportDecl(inner) | Stmt::ExportDefault(inner) => {
-            collect_hoisted_vars_stmt(inner, out);
-        }
-        _ => {}
     }
 }
 

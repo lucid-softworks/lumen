@@ -523,6 +523,7 @@ fn context_backed_parameters_keep_original_arguments_like_node() {
         function initVarArguments(x) { var arguments = 5; x = 8; return [x, initVarArguments.arguments[0]]; }
         function letArguments(x) { let arguments = 5; x = 8; return [x, letArguments.arguments[0]]; }
         function fnArguments(x) { function arguments() {} x = 8; return [x, fnArguments.arguments[0]]; }
+        function fnArgumentsWithRef(x) { function arguments() {} void arguments; x = 8; return [x, fnArgumentsWithRef.arguments[0]]; }
         function arrowUsesArguments(x) { const a = () => arguments[0]; x = 8; return [x, a(), arrowUsesArguments.arguments[0]]; }
         for (let i = 0; i < 50; i++) {
             pair(paramNamedArguments(1), [8, 8], 'paramNamedArguments');
@@ -530,7 +531,158 @@ fn context_backed_parameters_keep_original_arguments_like_node() {
             pair(initVarArguments(1), [8, 1], 'initVarArguments');
             pair(letArguments(1), [8, 8], 'letArguments');
             pair(fnArguments(1), [8, 8], 'fnArguments');
+            pair(fnArgumentsWithRef(1), [8, 1], 'fnArgumentsWithRef');
             pair(arrowUsesArguments(1), [8, 8, 1], 'arrowUsesArguments');
+        }
+
+        // Strict block / arrow / switch / class scopes and Annex B.3.3 block-function hoisting rules:
+        // only sloppy plain functions not blocked by an enclosing lexical hoist out of a block.
+        function strictBlock(x) {
+            function inner() {
+                "use strict";
+                { function x() {} }
+                return x;
+            }
+            x = 8;
+            return [inner(), strictBlock.arguments[0]];
+        }
+        function strictArrowBlock(x) {
+            const inner = () => {
+                "use strict";
+                { function x() {} }
+                return x;
+            };
+            x = 8;
+            return [inner(), strictArrowBlock.arguments[0]];
+        }
+        function strictSwitchBlock(x) {
+            function inner() {
+                "use strict";
+                switch (1) { case 1: function x() {} }
+                return x;
+            }
+            x = 8;
+            return [inner(), strictSwitchBlock.arguments[0]];
+        }
+        function sloppyBlockGenerator(x) {
+            function inner() {
+                { function* x() {} }
+                return x;
+            }
+            x = 8;
+            return [inner(), sloppyBlockGenerator.arguments[0]];
+        }
+        function sloppyBlockAsync(x) {
+            function inner() {
+                { async function x() {} }
+                return x;
+            }
+            x = 8;
+            return [inner(), sloppyBlockAsync.arguments[0]];
+        }
+        function sloppyBlockBlockedByLet(x) {
+            function inner() {
+                { let x = 1; { function x() {} } }
+                return x;
+            }
+            x = 8;
+            return [inner(), sloppyBlockBlockedByLet.arguments[0]];
+        }
+        function sloppySwitchBlockedByGenerator(x) {
+            function inner() {
+                switch (1) { case 1: function* x() {} { function x() {} } }
+                return x;
+            }
+            x = 8;
+            return [inner(), sloppySwitchBlockedByGenerator.arguments[0]];
+        }
+        function sloppyTryBlockedByGenerator(x) {
+            function inner() {
+                try { function* x() {} { function x() {} } } catch {}
+                return x;
+            }
+            x = 8;
+            return [inner(), sloppyTryBlockedByGenerator.arguments[0]];
+        }
+        function classMethodBlock(x) {
+            class C { m() { { function x() {} } return x; } }
+            x = 8;
+            return [new C().m(), classMethodBlock.arguments[0]];
+        }
+        function classExprMethodBlock(x) {
+            const C = class { m() { { function x() {} } return x; } };
+            x = 8;
+            return [new C().m(), classExprMethodBlock.arguments[0]];
+        }
+        function classFieldBlock(x) {
+            class C { v = (() => { { function x() {} } return x; })(); }
+            x = 8;
+            return [new C().v, classFieldBlock.arguments[0]];
+        }
+        function classStaticBlock(x) {
+            let r;
+            class C { static { { function x() {} } r = x; } }
+            x = 8;
+            return [r, classStaticBlock.arguments[0]];
+        }
+        function blockFnArguments(x) {
+            { function arguments() {} }
+            x = 8;
+            return [x, blockFnArguments.arguments[0]];
+        }
+        // Controls: sloppy plain block function and strict top-level function DO shadow `x`,
+        // and non-hoisting block `arguments` declarations do NOT context-allocate `x`.
+        function sloppyBlockPlainShadows(x) {
+            function inner() {
+                { function x() {} }
+                return typeof x;
+            }
+            x = 8;
+            return [inner(), sloppyBlockPlainShadows.arguments[0]];
+        }
+        function strictTopFnShadows(x) {
+            function inner() {
+                "use strict";
+                function x() {}
+                return typeof x;
+            }
+            x = 8;
+            return [inner(), strictTopFnShadows.arguments[0]];
+        }
+        function blockGenArgumentsNoHoist(x) {
+            { function* arguments() {} }
+            x = 8;
+            return [x, blockGenArgumentsNoHoist.arguments[0]];
+        }
+        function blockAsyncArgumentsNoHoist(x) {
+            { async function arguments() {} }
+            x = 8;
+            return [x, blockAsyncArgumentsNoHoist.arguments[0]];
+        }
+        function blockLetBlockedArgumentsNoHoist(x) {
+            { let arguments = 1; { function arguments() {} } }
+            x = 8;
+            return [x, blockLetBlockedArgumentsNoHoist.arguments[0]];
+        }
+        for (let i = 0; i < 50; i++) {
+            pair(strictBlock(1, 2, 3), [8, 1], 'strictBlock');
+            pair(strictArrowBlock(1, 2, 3), [8, 1], 'strictArrowBlock');
+            pair(strictSwitchBlock(1, 2, 3), [8, 1], 'strictSwitchBlock');
+            pair(sloppyBlockGenerator(1, 2, 3), [8, 1], 'sloppyBlockGenerator');
+            pair(sloppyBlockAsync(1, 2, 3), [8, 1], 'sloppyBlockAsync');
+            pair(sloppyBlockBlockedByLet(1, 2, 3), [8, 1], 'sloppyBlockBlockedByLet');
+            pair(sloppySwitchBlockedByGenerator(1, 2, 3), [8, 1], 'sloppySwitchBlockedByGenerator');
+            pair(sloppyTryBlockedByGenerator(1, 2, 3), [8, 1], 'sloppyTryBlockedByGenerator');
+            pair(classMethodBlock(1, 2, 3), [8, 1], 'classMethodBlock');
+            pair(classExprMethodBlock(1, 2, 3), [8, 1], 'classExprMethodBlock');
+            pair(classFieldBlock(1, 2, 3), [8, 1], 'classFieldBlock');
+            pair(classStaticBlock(1, 2, 3), [1, 1], 'classStaticBlock');
+            pair(blockFnArguments(1, 2, 3), [8, 1], 'blockFnArguments');
+            pair(sloppyBlockPlainShadows(1, 2, 3), ['function', 8], 'sloppyBlockPlainShadows');
+            pair(strictTopFnShadows(1, 2, 3), ['function', 8], 'strictTopFnShadows');
+            pair(blockGenArgumentsNoHoist(1, 2, 3), [8, 8], 'blockGenArgumentsNoHoist');
+            pair(blockAsyncArgumentsNoHoist(1, 2, 3), [8, 8], 'blockAsyncArgumentsNoHoist');
+            pair(blockLetBlockedArgumentsNoHoist(1, 2, 3), [8, 8], 'blockLetBlockedArgumentsNoHoist');
         }
         "#,
     );
