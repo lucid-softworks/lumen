@@ -850,10 +850,10 @@ fn cjs_descriptor_export(args: &str) -> Option<String> {
             Some(rest.strip_prefix(*token)?.trim_start())
         })
     }
-    fn ident(src: &str) -> Option<&str> {
+    fn ident(src: &str) -> Option<(&str, &str)> {
         let name = read_ident(src.as_bytes(), 0);
         let first = name.as_bytes().first()?;
-        (!first.is_ascii_digit()).then(|| src[name.len()..].trim_start())
+        (!first.is_ascii_digit()).then(|| (&src[..name.len()], src[name.len()..].trim_start()))
     }
 
     let args = args.trim_start();
@@ -874,9 +874,14 @@ fn cjs_descriptor_export(args: &str) -> Option<String> {
     if !rest.starts_with(char::is_whitespace) {
         return None;
     }
-    rest = ident(rest.trim_start())?;
+    let (base, after_base) = ident(rest.trim_start())?;
+    // A read through the exports object can invoke another local getter.
+    if base == "this" {
+        return None;
+    }
+    rest = after_base;
     if let Some(after) = tokens(rest, &["."]) {
-        rest = ident(after)?;
+        rest = ident(after)?.1;
     } else if let Some(after) = tokens(rest, &["["]) {
         let key = leading_string_literal(after)?;
         rest = tokens(&after[key.len() + 2..], &["]"])?;

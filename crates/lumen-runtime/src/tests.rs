@@ -3497,6 +3497,34 @@ fn esm_resolves_node_modules_packages() {
 }
 
 #[test]
+fn esm_default_import_leaves_this_based_cjs_getters_lazy() {
+    let dir = TempDir::new("cjs-this-getters");
+    std::fs::write(
+        dir.0.join("lib.cjs"),
+        r#"
+        Object.defineProperty(exports, "sideEffect", {
+            get() { console.log("getter ran"); return 42; }
+        });
+        Object.defineProperty(exports, "unsafe", { get() { return this.sideEffect; } });
+        Object.defineProperty(exports, "bracket", { get() { return this["sideEffect"]; } });
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import lib from "./lib.cjs";
+        console.log("loaded");
+        console.log(lib.unsafe, lib.bracket);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["loaded", "getter ran", "getter ran", "42 42"]);
+}
+
+#[test]
 fn esm_import_skips_effectful_cjs_accessors_but_keeps_forwarding_getters() {
     let dir = TempDir::new("cjs-getters");
     std::fs::write(
