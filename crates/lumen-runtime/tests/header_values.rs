@@ -129,3 +129,124 @@ fn writehead_list_replaces_a_queued_header_on_the_wire() {
         }
     "#);
 }
+
+#[test]
+fn set_header_and_append_header_convert_each_value_once() {
+    run(r#"
+        import assert from "node:assert/strict";
+        import http from "node:http";
+        import net from "node:net";
+
+        const stateful = (first, second) => {
+          const state = { count: 0 };
+          const value = { toString() { return ++state.count === 1 ? first : second; } };
+          return { value, state };
+        };
+
+        const exchange = (port, path = "/") => new Promise((resolve, reject) => {
+          let data = "";
+          const socket = net.connect(port, "127.0.0.1", () =>
+            socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+          socket.on("data", chunk => { data += chunk; });
+          socket.on("close", () => resolve(data)).on("error", reject);
+        });
+
+        const single = stateful("first", "second");
+        const guarded = stateful("safe", "bad\r\nInjected: yes");
+        const arrA = stateful("a1", "a2");
+        const arrB = stateful("b1", "b2");
+        const appFirst = stateful("init1", "init2");
+        const appSecond = stateful("app1", "app2");
+        const whProg = stateful("wh1", "wh2");
+        let receivedClientHeaders = null;
+        let handlerError = null;
+
+        const server = http.createServer((req, res) => {
+          try {
+            if (req.url === "/client") {
+              receivedClientHeaders = { ...req.headers };
+              res.end("ok");
+              return;
+            }
+            // Single value: getHeader preserves original object, wire gets validated text.
+            res.setHeader("X-Single", single.value);
+            assert.strictEqual(res.getHeader("x-single"), single.value);
+
+            // Second toString() would inject a header line; must never run.
+            res.setHeader("X-Guarded", guarded.value);
+            assert.strictEqual(res.getHeader("x-guarded"), guarded.value);
+
+            // Array value: snapshot validated strings even if caller mutates the array later.
+            const list = [arrA.value, arrB.value];
+            res.setHeader("X-Arr", list);
+            assert.strictEqual(res.getHeader("x-arr"), list);
+            list[0] = "mutated\r\nInjected: array";
+
+            // Empty array produces no wire header while keeping [] in getHeader.
+            res.setHeader("X-Empty", []);
+            assert.deepStrictEqual(res.getHeader("x-empty"), []);
+
+            // appendHeader converts existing and appended values once each.
+            res.setHeader("X-Append", appFirst.value);
+            res.appendHeader("X-Append", appSecond.value);
+            assert.deepStrictEqual(res.getHeader("x-append"), [appFirst.value, appSecond.value]);
+
+            // Symbol header values throw TypeError like Node.
+            assert.throws(() => res.setHeader("X-Sym", Symbol("s")), TypeError);
+
+            // Progressive writeHead (after setHeader) also converts once.
+            res.writeHead(200, { "X-WriteHead": whProg.value });
+            assert.strictEqual(res.getHeader("x-writehead"), whProg.value);
+            res.end("ok");
+          } catch (err) {
+            handlerError = err;
+            res.end("err");
+          }
+        });
+
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        try {
+          const { port } = server.address();
+          const raw = await exchange(port, "/");
+          if (handlerError) throw handlerError;
+          assert.ok(raw.includes("\r\nX-Single: first\r\n"), raw);
+          assert.ok(raw.includes("\r\nX-Guarded: safe\r\n"), raw);
+          assert.ok(!/Injected/i.test(raw), raw);
+          assert.ok(raw.includes("\r\nX-Arr: a1\r\nX-Arr: b1\r\n"), raw);
+          assert.ok(!/\r\nX-Empty:/i.test(raw), raw);
+          assert.ok(raw.includes("\r\nX-Append: init1\r\nX-Append: app1\r\n"), raw);
+          assert.ok(raw.includes("\r\nX-WriteHead: wh1\r\n"), raw);
+          assert.equal(single.state.count, 1);
+          assert.equal(guarded.state.count, 1);
+          assert.equal(arrA.state.count, 1);
+          assert.equal(arrB.state.count, 1);
+          assert.equal(appFirst.state.count, 1);
+          assert.equal(appSecond.state.count, 1);
+          assert.equal(whProg.state.count, 1);
+
+          // ClientRequest setHeader / appendHeader / options.headers also convert once.
+          const cOpt = stateful("opt1", "opt2");
+          const cSet = stateful("cset1", "cset2");
+          const cApp = stateful("capp1", "capp2");
+          await new Promise((resolve, reject) => {
+            const req = http.request(
+              { host: "127.0.0.1", port, path: "/client", headers: { "X-Opt": cOpt.value } },
+              (res) => { res.resume(); res.on("end", resolve); },
+            );
+            req.setHeader("X-Client", cSet.value);
+            req.appendHeader("X-Client", cApp.value);
+            assert.strictEqual(req.getHeader("x-opt"), cOpt.value);
+            assert.deepStrictEqual(req.getHeader("x-client"), [cSet.value, cApp.value]);
+            req.on("error", reject);
+            req.end();
+          });
+          assert.equal(receivedClientHeaders["x-opt"], "opt1");
+          assert.equal(receivedClientHeaders["x-client"], "cset1, capp1");
+          assert.equal(cOpt.state.count, 1);
+          assert.equal(cSet.state.count, 1);
+          assert.equal(cApp.state.count, 1);
+        } finally {
+          server.close();
+        }
+    "#);
+}
