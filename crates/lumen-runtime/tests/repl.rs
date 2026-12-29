@@ -78,7 +78,7 @@ fn repl_server_supports_direct_calls_and_legacy_inheritance() {
           throw new Error("wrong REPL receiver");
         let receiver;
         server.defineCommand("probe", function () { receiver = this; });
-        input.write(".probe\n");
+        input.emit("data", ".probe\n");
         server.close();
         if (receiver !== server) throw new Error("command ran on another receiver");
       }
