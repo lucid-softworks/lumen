@@ -54,3 +54,30 @@ fn top_level_loop_runs_correctly_on_jit_tier() {
         .expect("completion threw");
     assert_eq!(as_num(res3), 14.0);
 }
+
+#[test]
+fn esm_top_level_loop_runs_correctly_on_jit_tier() {
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    let src = r#"
+        let s = 0;
+        for (let i = 0; i < 5000000; i++) {
+            s = (s + i) | 0;
+        }
+        let w = 0;
+        while (w < 10) {
+            s = (s + w) | 0;
+            w++;
+        }
+        globalThis.esmResult = s;
+    "#;
+    let t0 = std::time::Instant::now();
+    let res = engine.eval_module(src, "file:///loop.js", |_, _| None).unwrap();
+    let ms = t0.elapsed().as_millis();
+    assert!(!matches!(res, lumen::Completion::Throw { .. }));
+    let val = engine.eval_value("globalThis.esmResult").unwrap().ok().unwrap();
+    // (sum_{i=0}^{4999999} i) mod 2^32 as signed i32 + 45
+    let expected = (0i64..5_000_000).fold(0i32, |acc, i| acc.wrapping_add(i as i32)).wrapping_add(45);
+    assert_eq!(as_num(val), expected as f64);
+    eprintln!("esm top_level 5M loop (Jit): {ms} ms");
+}

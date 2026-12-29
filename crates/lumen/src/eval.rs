@@ -686,7 +686,20 @@ impl Interp {
             result = code(self, env, body);
         } else {
             for (index, stmt) in body.iter().enumerate() {
-                match self.exec_stmt(stmt, env) {
+                let outcome = if matches!(
+                    self.tier,
+                    crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+                ) && (module.is_some()
+                    || body[index + 1..]
+                        .iter()
+                        .any(|s| matches!(s, Stmt::Expr(_))))
+                {
+                    self.try_run_top_loop(stmt, env)
+                        .unwrap_or_else(|| self.exec_stmt(stmt, env))
+                } else {
+                    self.exec_stmt(stmt, env)
+                };
+                match outcome {
                     Ok(v) => {
                         if !matches!(v, Value::Empty) {
                             last = v;

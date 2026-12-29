@@ -10268,7 +10268,7 @@ impl Interp {
         Ok(last)
     }
 
-    fn try_run_top_loop(&mut self, stmt: &Stmt, env: &Env) -> Option<Result<Value, Abrupt>> {
+    pub(crate) fn try_run_top_loop(&mut self, stmt: &Stmt, env: &Env) -> Option<Result<Value, Abrupt>> {
         use crate::ast::{ArrayElem, DeclKind, ForInit, PropDef, PropKey};
         fn expr_safe(e: &Expr) -> bool {
             match e {
