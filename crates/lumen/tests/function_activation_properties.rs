@@ -185,16 +185,170 @@ fn caches_do_not_confuse_functions_with_ordinary_objects() {
 }
 
 #[test]
-fn arguments_reflect_an_interpreted_activation() {
-    // Compiled frames do not keep their arguments, so the value is null there.
-    check_in(
-        &[Tier::Interp],
+fn arguments_reflect_the_running_activation_across_tiers() {
+    check(
         r#"
         function inner() {
             return [inner.arguments, Reflect.get(inner, 'arguments')];
         }
-        for (var value of inner(4, 5)) same(value.length === 2 && value[1] === 5, true, 'arguments');
-        same(inner.arguments, null, 'inactive');
+        for (var i = 0; i < 64; i++) {
+            for (var value of inner(i, i + 1)) {
+                same(value.length === 2 && value[0] === i && value[1] === i + 1, true, 'inner args');
+                same(value.callee, inner, 'inner callee');
+            }
+            same(inner.arguments, null, 'inner inactive');
+        }
+
+        // Exact issue #1338 reproduction (warmed across tiers).
+        function probe(x) { var a = probe.arguments; return a && a[0]; }
+        for (var i = 0; i < 2000; ++i) same(probe(i), i, 'probe warmup');
+        same(probe(42), 42, 'probe 42');
+        same(probe.arguments, null, 'probe inactive');
+
+        // Callee reading caller's arguments when caller never mentions `arguments`.
+        function inspectOuter() { return outer.arguments; }
+        function outer(a, b) { return inspectOuter(); }
+        for (var i = 0; i < 200; i++) {
+            var oa = outer(i, i + 10);
+            same(oa.length, 2, 'outer len');
+            same(oa[0], i, 'outer[0]');
+            same(oa[1], i + 10, 'outer[1]');
+            same(oa.callee, outer, 'outer callee');
+        }
+        same(outer.arguments, null, 'outer inactive');
+
+        // Surplus arguments beyond declared parameters (including object values).
+        function extra(a) { return extra.arguments; }
+        for (var i = 0; i < 200; i++) {
+            var tag = { id: i };
+            var ea = extra(i, 'mid', tag);
+            same(ea.length, 3, 'extra len');
+            same(ea[0], i, 'extra[0]');
+            same(ea[1], 'mid', 'extra[1]');
+            same(ea[2], tag, 'extra[2]');
+        }
+        same(extra.arguments, null, 'extra inactive');
+
+        // Fewer arguments than declared parameters.
+        function fewer(a, b) { return fewer.arguments; }
+        for (var i = 0; i < 200; i++) {
+            var fa = fewer(i);
+            same(fa.length, 1, 'fewer len');
+            same(fa[0], i, 'fewer[0]');
+            same(1 in fa, false, 'fewer hole');
+        }
+
+        // Parameter mutations and unmapped snapshot semantics (matching V8/Node).
+        function mutateBefore(a) { a = 99; return mutateBefore.arguments[0]; }
+        function mutateAfter(a) { var x = mutateAfter.arguments; a = 99; return x[0]; }
+        function mutateObj(a) { mutateObj.arguments[0] = 99; return a; }
+        function identity(a) { return identity.arguments === identity.arguments; }
+        for (var i = 0; i < 200; i++) {
+            same(mutateBefore(10), 99, 'mutateBefore');
+            same(mutateAfter(10), 10, 'mutateAfter');
+            same(mutateObj(10), 10, 'mutateObj');
+            same(identity(10), false, 'identity');
+        }
+
+        // Captured parameter mutation.
+        function captured(a) {
+            var read = function () { return a; };
+            a = a + 5;
+            return [read(), captured.arguments[0]];
+        }
+        for (var i = 0; i < 200; i++) {
+            var cr = captured(i);
+            same(cr[0], i + 5, 'captured closure');
+            same(cr[1], i + 5, 'captured arguments');
+        }
+
+        // Duplicate parameter names: only the last occurrence aliases the parameter.
+        function dup(a, a) { a = 99; return dup.arguments; }
+        for (var i = 0; i < 200; i++) {
+            var da = dup(1, 2);
+            same(da.length, 2, 'dup len');
+            same(da[0], 1, 'dup[0]');
+            same(da[1], 99, 'dup[1]');
+        }
+
+        // Recursive calls expose the youngest active invocation.
+        function rec(n) {
+            if (n === 0) return rec.arguments[0];
+            var sub = rec(n - 1);
+            return sub + ':' + rec.arguments[0];
+        }
+        for (var i = 0; i < 200; i++) same(rec(3), '0:1:2:3', 'recursive');
+        same(rec.arguments, null, 'rec inactive');
+
+        // Complex parameters (defaults, rest, destructuring) expose original passed arguments.
+        function withDefault(a = 7, ...rest) { return withDefault.arguments; }
+        for (var i = 0; i < 200; i++) {
+            var wa = withDefault(undefined, i, i + 1);
+            same(wa.length, 3, 'complex len');
+            same(wa[0], undefined, 'complex[0]');
+            same(wa[1], i, 'complex[1]');
+            same(wa[2], i + 1, 'complex[2]');
+            throwsType(function () { wa.callee; }, 'complex callee');
+        }
+        function destructured({ x }) { return destructured.arguments; }
+        for (var i = 0; i < 200; i++) {
+            var obj = { x: i };
+            var dsa = destructured(obj, 'extra');
+            same(dsa.length, 2, 'destructured len');
+            same(dsa[0], obj, 'destructured[0]');
+            same(dsa[1], 'extra', 'destructured[1]');
+        }
+
+        // Inlined sloppy function (self-read and callee-read).
+        function readHelper() { return inlineHelper.arguments; }
+        function inlineHelper(x, y) { return readHelper(); }
+        function inlineCaller(n) { return inlineHelper(n, n + 1); }
+        for (var i = 0; i < 600; i++) {
+            var ia = inlineCaller(i);
+            same(ia.length, 2, 'inlined len');
+            same(ia[0], i, 'inlined[0]');
+            same(ia[1], i + 1, 'inlined[1]');
+        }
+        function inlineSelf(x) { return inlineSelf.arguments[0]; }
+        function inlineSelfCaller(n) { return inlineSelf(n + 3); }
+        for (var i = 0; i < 600; i++) {
+            same(inlineSelfCaller(i), i + 3, 'inlined self');
+        }
+
+        // Constructor calls and exception unwinding.
+        function Ctor(x, y) { this.args = Ctor.arguments; }
+        for (var i = 0; i < 200; i++) {
+            var inst = new Ctor(i, i + 2);
+            same(inst.args.length, 2, 'ctor len');
+            same(inst.args[0], i, 'ctor[0]');
+            same(inst.args[1], i + 2, 'ctor[1]');
+        }
+        same(Ctor.arguments, null, 'ctor inactive');
+
+        function throwsAfter(x) {
+            same(throwsAfter.arguments[0], x, 'before throw');
+            throw new Error('boom');
+        }
+        for (var i = 0; i < 50; i++) {
+            try { throwsAfter(i); } catch (e) {}
+            same(throwsAfter.arguments, null, 'after throw');
+        }
+
+        // Loop-mutated parameter and 0-param function that reassigns local `arguments`.
+        function loopMut(a) {
+            for (var k = 0; k < 10; k++) a += 1;
+            return loopMut.arguments[0];
+        }
+        for (var i = 0; i < 300; i++) same(loopMut(i), i + 10, 'loopMut');
+
+        function both() {
+            var x = arguments[0];
+            arguments = 123;
+            var a = both.arguments;
+            return x === a[0] && a[1] === x + 1 && a.length === 2;
+        }
+        for (var i = 0; i < 300; i++) same(both(i, i + 1), true, 'both');
+        same(both.arguments, null, 'both inactive');
         "#,
     );
 }

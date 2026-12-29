@@ -207,7 +207,7 @@ pub type Env = Rc<RefCell<Scope>>;
 
 mod frames;
 pub use frames::FnFrame;
-pub(crate) use frames::InlineFrame;
+pub(crate) use frames::{CompiledFrame, CompiledFrameGuard, InlineFrame};
 
 /// The JIT fast call's frame-buffer freelist (see `Interp::frame_pool`). A newtype so teardown
 /// frees the raw buffers (their contents are already dropped whenever a buffer is pooled).
@@ -1396,6 +1396,8 @@ pub struct Interp {
     /// Live user-function activations, oldest first: (fn ptr, fn object, arguments object,
     /// strict). Backs the legacy SpiderMonkey `fn.caller` / `fn.arguments` reflection.
     pub(crate) fn_frames: Vec<FnFrame>,
+    /// Intrusive stack of live compiled-frame argument/slot descriptors on the Rust call stack.
+    pub(crate) compiled_frames: *const CompiledFrame,
     /// Monotonic [[AsyncEvaluationOrder]] source for module evaluation.
     pub(crate) module_async_seq: u64,
     /// Set by `yield*` just before parking: the yielded value is the inner iterator's result
@@ -2147,6 +2149,7 @@ impl Interp {
             file_diagnostics: false,
             primitive_trace: Default::default(),
             fn_frames: Vec::new(),
+            compiled_frames: std::ptr::null(),
             module_async_seq: 0,
             in_field_init_code: false,
             yield_raw_result: false,
@@ -7120,6 +7123,57 @@ impl Interp {
         ao
     }
 
+    /// Unmapped snapshot arguments object for reflective `fn.arguments` reads across all tiers
+    /// (matching V8/Node semantics: live parameter values at read time, unmapped afterwards).
+    pub(crate) fn make_reflection_arguments_object(
+        &mut self,
+        func: &Rc<Function>,
+        args: &[Value],
+        fn_obj: &Gc,
+    ) -> Gc {
+        let iterator = self.arguments_iterator();
+        let ao = Object::new(Some(self.object_proto.clone()));
+        ao.borrow_mut().exotic = crate::value::Exotic::Arguments;
+        for (idx, v) in args.iter().enumerate() {
+            ao.borrow_mut().props.insert(
+                idx.to_string().as_str(),
+                Property::data(v.clone(), true, true, true),
+            );
+        }
+        ao.borrow_mut().props.insert(
+            "length",
+            Property::data(Value::Num(args.len() as f64), true, false, true),
+        );
+        if let (Some(sym), Some(v)) = (&self.iterator_sym, iterator) {
+            ao.borrow_mut()
+                .props
+                .insert(Self::sym_key(sym), Property::builtin(v));
+        }
+        let simple_params = func
+            .params
+            .iter()
+            .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
+        if func.is_strict || !simple_params {
+            if let Some(tte) = self.extra_protos.get("%ThrowTypeError%").cloned() {
+                ao.borrow_mut().props.insert(
+                    "callee",
+                    crate::value::Property::accessor_prop(
+                        Some(Value::Obj(tte.clone())),
+                        Some(Value::Obj(tte)),
+                        false,
+                        false,
+                    ),
+                );
+            }
+        } else {
+            ao.borrow_mut().props.insert(
+                "callee",
+                crate::value::Property::data(Value::Obj(fn_obj.clone()), true, false, true),
+            );
+        }
+        ao
+    }
+
     /// Materialize the dedicated arguments slot of a compiled function. The active
     /// [`FnFrame`] supplies the observable `callee` identity for both ordinary and activation-aware
     /// moved-frame entries.
@@ -8013,6 +8067,28 @@ impl Interp {
             return Some(Err(e));
         }
 
+        let raw_snapshot = if chunk.has_activation_properties() {
+            unsafe { std::slice::from_raw_parts(args, argc) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut cf_node = CompiledFrame {
+            frame_index: self.fn_frames.len().saturating_sub(1),
+            chunk: chunk as *const crate::bytecode::Chunk,
+            slots: std::ptr::null(),
+            slots_packed: std::cell::Cell::new(std::ptr::null()),
+            n_slots: 0,
+            env: std::ptr::null(),
+            raw_args: Some((raw_snapshot.as_ptr(), raw_snapshot.len())),
+            argc,
+            surplus: (std::ptr::null(), 0),
+            prev: std::ptr::null(),
+        };
+        let _cf_guard = if chunk.has_activation_properties() {
+            unsafe { CompiledFrameGuard::push(self as *mut Interp, &mut cf_node) }
+        } else {
+            CompiledFrameGuard::inactive()
+        };
         let mut forwarded_this = std::mem::ManuallyDrop::new(this_val.clone());
         let fast = unsafe {
             self.call_jit_fast(
@@ -8033,6 +8109,8 @@ impl Interp {
                 r
             }
         };
+        drop(_cf_guard);
+        drop(raw_snapshot);
         self.depth -= 1;
         Some(result.map(|_| Value::Undefined))
     }
@@ -9027,8 +9105,11 @@ impl Interp {
             if scan & crate::ast::SCAN_ARGUMENTS != 0 {
                 let ao = self.make_arguments_object(func, args, &scope, fn_obj);
                 if let Some(frame) = self.fn_frames.last_mut() {
-                    frame.extra.get_or_insert_with(Default::default).args_obj =
-                        Value::Obj(ao.clone());
+                    let extra = frame.extra.get_or_insert_with(Default::default);
+                    extra.args_obj = Value::Obj(ao.clone());
+                    if func.has_activation_properties() {
+                        extra.lazy = Some((func.clone(), Rc::from(args), scope.clone()));
+                    }
                 }
                 scope.borrow_mut().vars.insert(
                     "arguments",
@@ -9041,7 +9122,7 @@ impl Interp {
                         deletable: false,
                     },
                 );
-            } else if !func.is_strict && !func.is_generator && !func.is_async && !func.is_method {
+            } else if func.has_activation_properties() {
                 if let Some(frame) = self.fn_frames.last_mut() {
                     frame.extra.get_or_insert_with(Default::default).lazy =
                         Some((func.clone(), Rc::from(args), scope.clone()));

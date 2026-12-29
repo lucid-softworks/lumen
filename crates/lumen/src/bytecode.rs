@@ -907,6 +907,12 @@ pub struct Chunk {
     /// Unmapped arguments, after the positional parameter slots.
     arguments_slot: Option<u16>,
     uses_this: bool,
+    /// Ordinary sloppy function that exposes own `arguments` / `caller` activation properties.
+    has_activation_properties: bool,
+    /// Parameter list has no rest, default, or destructuring patterns.
+    simple_params: bool,
+    /// True when this chunk or any inlined sloppy callee inside it may be inspected via `fn.arguments`.
+    needs_compiled_frame: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
     /// per object and avoids retaining geometric-growth slack.
@@ -1042,6 +1048,38 @@ struct ForwarderRuntime {
 }
 
 impl Chunk {
+    #[inline(always)]
+    pub(crate) fn has_activation_properties(&self) -> bool {
+        self.has_activation_properties
+    }
+    #[inline(always)]
+    pub(crate) fn simple_params(&self) -> bool {
+        self.simple_params
+    }
+    #[inline(always)]
+    pub(crate) fn needs_compiled_frame(&self) -> bool {
+        self.needs_compiled_frame
+    }
+    #[inline(always)]
+    pub(crate) fn n_params(&self) -> usize {
+        self.n_params
+    }
+    /// If parameter `index` is captured into the activation environment and is the last
+    /// parameter with its name (matching sloppy duplicate-parameter shadowing), return its name.
+    pub(crate) fn captured_param_name(&self, index: usize) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for init in &self.cap_inits {
+            if let CapInit::Param(k, name) = init {
+                if *k as usize == index {
+                    found = Some(&**name);
+                } else if *k as usize > index && found == Some(&**name) {
+                    return None;
+                }
+            }
+        }
+        found
+    }
+
     pub(crate) fn compiled_regexp_literal(
         &self,
         i: &mut Interp,
@@ -2594,11 +2632,19 @@ fn compile_inner(
     Some(Rc::new(finish_chunk(c, instance_capacity_hint, func)))
 }
 
-fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Chunk {
+fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chunk {
     let cap_cache_len = c.names.len();
     let op_count = c.ops.len();
     let activation_layout =
         activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names, &c.funcs);
+    let inline_frames = c.inline_frames.finish(&c.inline_targets);
+    let has_activation_properties = func.has_activation_properties();
+    let simple_params = func
+        .params
+        .iter()
+        .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
+    let needs_compiled_frame =
+        has_activation_properties || inline_frames.as_ref().is_some_and(|f| f.has_sloppy);
     Chunk {
         statements: c.statements,
         #[cfg(lumen_jit)]
@@ -2618,6 +2664,9 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         rest_slot: c.rest_slot,
         arguments_slot: c.arguments_slot,
         uses_this: c.uses_this,
+        has_activation_properties,
+        simple_params,
+        needs_compiled_frame,
         instance_capacity_hint,
         forwarded_capacity_hint: std::cell::Cell::new(0),
         funcs: c.funcs,
@@ -2649,7 +2698,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
         #[cfg(lumen_jit)]
-        array_fold: array_fold::Plan::build(_func).map(Box::new),
+        array_fold: array_fold::Plan::build(func).map(Box::new),
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
         #[cfg(lumen_arm64)]
@@ -2669,7 +2718,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         call_refresh_pins: Default::default(),
         construct_caches: c.construct_caches,
         call_pins: std::cell::RefCell::new(c.call_pins),
-        inline_frames: c.inline_frames.finish(&c.inline_targets),
+        inline_frames,
         inline_targets: c.inline_targets,
         #[cfg(lumen_x64)]
         field_warmup: Default::default(),
@@ -5354,6 +5403,7 @@ pub fn run(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Abrupt> {
+    let orig_args = args;
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
     // Captured locals (and a lexically-read `this`) live in a per-call activation env; slots
@@ -5367,6 +5417,23 @@ pub fn run(
         slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
     }
     drop(params);
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: chunk as *const Chunk,
+        slots: slots.as_ptr(),
+        slots_packed: std::cell::Cell::new(std::ptr::null()),
+        n_slots: slots.len(),
+        env: Rc::as_ptr(&env),
+        raw_args: Some((orig_args.as_ptr(), orig_args.len())),
+        argc: orig_args.len(),
+        surplus: (std::ptr::null(), 0),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let mut pc = 0usize;
     let mut handlers: Vec<Handler> = Vec::new();
     let r = drive_vm(
@@ -5381,6 +5448,7 @@ pub fn run(
         false,
         None,
     );
+    drop(_cf_guard);
     slots.clear();
     stack.clear();
     if i.vm_pool.len() < 64 {
@@ -6398,6 +6466,23 @@ impl VmCoro {
         };
         self.started = true;
         let saved_strict = std::mem::replace(&mut i.strict, self.strict);
+        let mut cf_node = crate::interpreter::CompiledFrame {
+            frame_index: i.fn_frames.len().saturating_sub(1),
+            chunk: Rc::as_ptr(&self.chunk),
+            slots: self.slots.as_ptr(),
+            slots_packed: std::cell::Cell::new(std::ptr::null()),
+            n_slots: self.slots.len(),
+            env: Rc::as_ptr(&self.env),
+            raw_args: None,
+            argc: 0,
+            surplus: (std::ptr::null(), 0),
+            prev: std::ptr::null(),
+        };
+        let _cf_guard = if self.chunk.needs_compiled_frame {
+            unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+        } else {
+            crate::interpreter::CompiledFrameGuard::inactive()
+        };
         let step = drive_vm(
             i,
             &self.chunk,
@@ -6410,6 +6495,7 @@ impl VmCoro {
             draining,
             pending_throw,
         );
+        drop(_cf_guard);
         i.strict = saved_strict;
         match step {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
@@ -7304,7 +7390,11 @@ impl Chunk {
         if self.array_fold.is_some() {
             return 0;
         }
-        if self.rest_slot.is_some() {
+        if self.rest_slot.is_some() || (self.has_activation_properties && !self.simple_params) {
+            return 0;
+        }
+        #[cfg(lumen_arm64)]
+        if self.needs_compiled_frame {
             return 0;
         }
         #[cfg(lumen_arm64)]

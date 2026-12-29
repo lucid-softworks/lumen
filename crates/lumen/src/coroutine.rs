@@ -188,6 +188,7 @@ impl ThreadCoro {
         }
         self.started = true;
         let (saved_strict, saved_depth, saved_tco) = (i.strict, i.depth, i.tco_ok);
+        let saved_compiled = i.compiled_frames;
         let saved_coro = std::mem::replace(&mut i.cur_coro, self.id);
         let _ = self.resume_tx.send((InterpPtr(i), signal));
         let s = self.suspend_rx.recv();
@@ -211,6 +212,7 @@ impl ThreadCoro {
             // through one.
             Err(_) => {
                 i.fn_frames.retain(|f| f.coro != self.id);
+                i.compiled_frames = saved_compiled;
                 self.done = true;
                 Suspend::Done(Value::Undefined)
             }

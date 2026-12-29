@@ -122,12 +122,137 @@ pub(crate) struct InlineFrame {
     pub strict: bool,
     pub callee_slot: Option<u16>,
     pub dynamic: bool,
+    /// Caller local slot indices holding this inlined sloppy ordinary function's passed arguments
+    /// (`0..argc`). Empty for strict/non-activation functions.
+    pub arg_slots: Box<[u16]>,
+}
+
+/// Live argument and slot view for an active compiled physical frame on the Rust call stack.
+/// Stack-allocated and linked into `Interp::compiled_frames` so hot calls pay no heap allocation
+/// or argument cloning on entry.
+pub(crate) struct CompiledFrame {
+    pub frame_index: usize,
+    pub chunk: *const crate::bytecode::Chunk,
+    pub slots: *const Value,
+    /// Pointer to `JitCtx::slots_packed` when the frame owns a `JitCtx` that may pack slots
+    /// on ARM64, or null when `slots` is guaranteed unpacked.
+    pub slots_packed: std::cell::Cell<*const bool>,
+    pub n_slots: usize,
+    pub env: *const RefCell<super::Scope>,
+    /// Intact raw caller-passed arguments when available (e.g. `bytecode::run`, `jit::run`,
+    /// or a snapshot for non-simple sloppy parameters / forwarding constructors).
+    pub raw_args: Option<(*const Value, usize)>,
+    /// Actual argument count passed to this activation.
+    pub argc: usize,
+    /// Surplus arguments (`n_params..argc`) when `raw_args` is `None`.
+    pub surplus: (*const Value, usize),
+    pub prev: *const CompiledFrame,
+}
+
+impl CompiledFrame {
+    /// Read local slot `slot`, unpacking ARM64 NaN-boxed words when `slots_packed` is set.
+    pub(crate) unsafe fn read_slot(&self, slot: usize) -> Value {
+        debug_assert!(slot < self.n_slots);
+        let packed_ptr = self.slots_packed.get();
+        let packed = !packed_ptr.is_null() && unsafe { *packed_ptr };
+        if packed {
+            unsafe { &*self.slots.cast::<crate::value::PackedValue>().add(slot) }.unpack()
+        } else {
+            unsafe { &*self.slots.add(slot) }.clone()
+        }
+    }
+
+    /// Snapshot this compiled activation's live argument values for a reflective `fn.arguments` read.
+    unsafe fn extract_arguments(&self) -> Vec<Value> {
+        let chunk = unsafe { &*self.chunk };
+        if !chunk.simple_params() {
+            if let Some((ptr, len)) = self.raw_args {
+                return unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+            }
+        }
+        let argc = self.argc;
+        let mut out = Vec::with_capacity(argc);
+        if self.slots.is_null() {
+            if let Some((ptr, len)) = self.raw_args {
+                return unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+            }
+            return out;
+        }
+        let seed = chunk.n_params().min(argc);
+        for k in 0..seed {
+            if let Some(name) = chunk.captured_param_name(k) {
+                if !self.env.is_null() {
+                    let val = unsafe { &*self.env }
+                        .borrow()
+                        .vars
+                        .get(name)
+                        .map(|b| b.value.clone())
+                        .unwrap_or(Value::Undefined);
+                    out.push(val);
+                    continue;
+                }
+            }
+            out.push(unsafe { self.read_slot(k) });
+        }
+        if argc > seed {
+            if let Some((ptr, len)) = self.raw_args {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                out.extend_from_slice(&slice[seed..argc.min(len)]);
+            } else if !self.surplus.0.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(self.surplus.0, self.surplus.1) };
+                out.extend_from_slice(slice);
+            }
+        }
+        out
+    }
+}
+
+/// RAII unlink guard for [`CompiledFrame`] on [`Interp::compiled_frames`].
+pub(crate) struct CompiledFrameGuard {
+    interp: *mut Interp,
+    prev: *const CompiledFrame,
+    active: bool,
+}
+
+impl CompiledFrameGuard {
+    #[inline(always)]
+    pub(crate) fn inactive() -> Self {
+        Self {
+            interp: std::ptr::null_mut(),
+            prev: std::ptr::null(),
+            active: false,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) unsafe fn push(interp: *mut Interp, node: &mut CompiledFrame) -> Self {
+        let prev = unsafe { (*interp).compiled_frames };
+        node.prev = prev;
+        unsafe { (*interp).compiled_frames = node as *const CompiledFrame };
+        Self {
+            interp,
+            prev,
+            active: true,
+        }
+    }
+}
+
+impl Drop for CompiledFrameGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                (*self.interp).compiled_frames = self.prev;
+            }
+        }
+    }
 }
 
 pub(crate) struct ReflectedFrame {
     pub fn_ptr: usize,
     pub strict: bool,
-    pub physical: Option<usize>,
+    pub physical: usize,
+    pub inline: Option<*const InlineFrame>,
 }
 
 impl ReflectedFrame {
@@ -141,13 +266,26 @@ impl ReflectedFrame {
 }
 
 impl Interp {
+    pub(crate) fn find_compiled_frame(&self, frame_index: usize) -> Option<*const CompiledFrame> {
+        let mut cur = self.compiled_frames;
+        while !cur.is_null() {
+            let node = unsafe { &*cur };
+            if node.frame_index == frame_index {
+                return Some(cur);
+            }
+            cur = node.prev;
+        }
+        None
+    }
+
     pub(crate) fn reflected_frames(&self) -> Vec<ReflectedFrame> {
         let mut frames = Vec::new();
         for (index, frame) in self.fn_frames.iter().enumerate() {
             frames.push(ReflectedFrame {
                 fn_ptr: frame.fn_ptr,
                 strict: frame.strict,
-                physical: Some(index),
+                physical: index,
+                inline: None,
             });
             let start = frames.len();
             // The physical callee/run owns its immutable Chunk until this frame is popped.
@@ -160,7 +298,8 @@ impl Interp {
                     frames.push(ReflectedFrame {
                         fn_ptr: callee.as_ptr() as usize,
                         strict: inline.strict,
-                        physical: None,
+                        physical: index,
+                        inline: Some(inline as *const InlineFrame),
                     });
                 }
                 state = inline.parent.as_deref();
@@ -200,19 +339,79 @@ impl Interp {
                 _ => Value::Null,
             });
         }
-        let Some(index) = frames[top].physical else {
-            return Some(Value::Null);
+        let func = match &function.borrow().call {
+            crate::value::Callable::User(user) => user.func.clone(),
+            _ => return Some(Value::Null),
         };
-        // The activation skipped building its arguments object because the body never names it.
-        let lazy = match self.fn_frames[index].extra.as_deref() {
-            Some(extra) if matches!(extra.args_obj, Value::Null) => extra.lazy.clone(),
-            _ => None,
-        };
-        if let Some((func, args, scope)) = lazy {
-            let object = self.make_arguments_object(&func, &args, &scope, function);
-            if let Some(extra) = self.fn_frames[index].extra.as_deref_mut() {
-                extra.args_obj = Value::Obj(object);
-            }
+        let index = frames[top].physical;
+        if let Some(inline_ptr) = frames[top].inline {
+            let Some(cf_ptr) = self.find_compiled_frame(index) else {
+                return Some(Value::Null);
+            };
+            let values: Vec<Value> = unsafe {
+                let inline = &*inline_ptr;
+                let cf = &*cf_ptr;
+                inline
+                    .arg_slots
+                    .iter()
+                    .map(|&slot| cf.read_slot(slot as usize))
+                    .collect()
+            };
+            let object = self.make_reflection_arguments_object(&func, &values, function);
+            return Some(Value::Obj(object));
+        }
+        // Interpreted activation: snapshot live parameter bindings (for simple parameter lists)
+        // or the original passed arguments (for non-simple lists), matching V8/Node and the
+        // compiled tiers.
+        let lazy = self.fn_frames[index]
+            .extra
+            .as_deref()
+            .and_then(|extra| extra.lazy.clone());
+        if let Some((lazy_func, args, scope)) = lazy {
+            let simple_params = lazy_func.params.iter().all(|p| {
+                !p.rest && p.default.is_none() && matches!(p.pattern, crate::ast::Pattern::Ident(_))
+            });
+            let values: Vec<Value> = if simple_params {
+                let mut names: Vec<Option<&str>> = lazy_func
+                    .params
+                    .iter()
+                    .map(|p| match &p.pattern {
+                        crate::ast::Pattern::Ident(n) => Some(n.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut seen: Vec<&str> = Vec::new();
+                for slot in names.iter_mut().rev() {
+                    if let Some(n) = *slot {
+                        if seen.contains(&n) {
+                            *slot = None;
+                        } else {
+                            seen.push(n);
+                        }
+                    }
+                }
+                let scope_ref = scope.borrow();
+                args.iter()
+                    .enumerate()
+                    .map(|(idx, orig)| {
+                        names
+                            .get(idx)
+                            .and_then(|n| *n)
+                            .and_then(|name| scope_ref.vars.get(name))
+                            .map(|b| b.value.clone())
+                            .unwrap_or_else(|| orig.clone())
+                    })
+                    .collect()
+            } else {
+                args.to_vec()
+            };
+            let object = self.make_reflection_arguments_object(&lazy_func, &values, function);
+            return Some(Value::Obj(object));
+        }
+        if let Some(cf_ptr) = self.find_compiled_frame(index) {
+            let values = unsafe { (&*cf_ptr).extract_arguments() };
+            let object = self.make_reflection_arguments_object(&func, &values, function);
+            return Some(Value::Obj(object));
         }
         Some(match self.fn_frames[index].extra.as_deref() {
             Some(extra) => extra.args_obj.clone(),
@@ -297,6 +496,7 @@ mod tests {
                 Completion::Throw { name, message } => panic!("{name}: {message}"),
             }
             assert!(engine.interp.fn_frames.is_empty());
+            assert!(engine.interp.compiled_frames.is_null());
         }
     }
 }

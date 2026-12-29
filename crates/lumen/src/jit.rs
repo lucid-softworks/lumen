@@ -22680,6 +22680,7 @@ pub fn run(
             )
         };
     }
+    let orig_args = args;
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
     let definition_env = env;
@@ -22744,8 +22745,26 @@ pub fn run(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: Rc::as_ptr(chunk),
+        slots: ctx.slots,
+        slots_packed: std::cell::Cell::new(&ctx.slots_packed as *const bool),
+        n_slots,
+        env: Rc::as_ptr(&env),
+        raw_args: Some((orig_args.as_ptr(), orig_args.len())),
+        argc: orig_args.len(),
+        surplus: (std::ptr::null(), 0),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame() {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
+    drop(_cf_guard);
     unsafe { ctx.unpack_slots() };
     // Drop any operands left on the raw stack (a throw can leave temporaries).
     unsafe {
@@ -22847,6 +22866,12 @@ pub(crate) unsafe fn run_moved_shared(
     (n_params, n_slots): (usize, usize),
 ) -> Result<Value, Abrupt> {
     let seed = n_params.min(argc);
+    let raw_snapshot = if chunk.has_activation_properties() && !chunk.simple_params() {
+        unsafe { std::slice::from_raw_parts(args, argc) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut surplus_vec = Vec::new();
     let mut legacy: Option<(Vec<Value>, Vec<Value>)> = None;
     let (slots_ptr, stack_base) = if n_slots + code.max_stack <= FRAME_BUF {
         let buf = i.frame_pool.pop().unwrap_or_else(|| {
@@ -22865,8 +22890,15 @@ pub(crate) unsafe fn run_moved_shared(
     };
     unsafe {
         std::ptr::copy_nonoverlapping(args, slots_ptr, seed);
-        for k in seed..argc {
-            std::ptr::drop_in_place(args.add(k));
+        if chunk.has_activation_properties() && chunk.simple_params() && argc > seed {
+            surplus_vec.reserve_exact(argc - seed);
+            for k in seed..argc {
+                surplus_vec.push(args.add(k).read());
+            }
+        } else {
+            for k in seed..argc {
+                std::ptr::drop_in_place(args.add(k));
+            }
         }
         for k in seed..n_slots {
             *(slots_ptr.add(k) as *mut u8) = 0;
@@ -22903,6 +22935,20 @@ pub(crate) unsafe fn run_moved_shared(
     let old_ret = std::mem::take(&mut caller.ret);
     let handlers_len = caller.handlers.len();
 
+    // The caller's own slots are unpacked while this shared-context callee runs; suspend its
+    // slots_packed pointer so reflective reads of the caller do not observe the callee's flag.
+    let caller_packed_ptr = &caller.slots_packed as *const bool;
+    let suspended_outer = unsafe {
+        if !i.compiled_frames.is_null()
+            && (*i.compiled_frames).slots_packed.get() == caller_packed_ptr
+        {
+            (*i.compiled_frames).slots_packed.set(std::ptr::null());
+            Some(i.compiled_frames)
+        } else {
+            None
+        }
+    };
+
     caller.stack_base = stack_base;
     caller.final_sp = stack_base;
     caller.slots = slots_ptr;
@@ -22919,9 +22965,34 @@ pub(crate) unsafe fn run_moved_shared(
         unsafe { caller.pack_slots() };
     }
 
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: Rc::as_ptr(chunk),
+        slots: slots_ptr,
+        slots_packed: std::cell::Cell::new(caller_packed_ptr),
+        n_slots,
+        env: Rc::as_ptr(unsafe { &*env }),
+        raw_args: (chunk.has_activation_properties() && !chunk.simple_params())
+            .then_some((raw_snapshot.as_ptr(), raw_snapshot.len())),
+        argc,
+        surplus: (surplus_vec.as_ptr(), surplus_vec.len()),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame() {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
+
     let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(caller);
+    drop(_cf_guard);
+    drop(raw_snapshot);
+    drop(surplus_vec);
     unsafe { caller.unpack_slots() };
+    if let Some(outer) = suspended_outer {
+        unsafe { (*outer).slots_packed.set(caller_packed_ptr) };
+    }
     let callee_final_sp = caller.final_sp;
     let result = if ok == 1 {
         Ok(std::mem::take(&mut caller.ret))
@@ -23089,6 +23160,12 @@ unsafe fn run_moved_inner(
     materialized: Option<(usize, Value)>,
 ) -> Result<Value, Abrupt> {
     let seed = n_params.min(argc);
+    let raw_snapshot = if chunk.has_activation_properties() && !chunk.simple_params() {
+        unsafe { std::slice::from_raw_parts(args, argc) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut surplus_vec = Vec::new();
     // Frame memory: one fixed-size raw buffer from the freelist ([slots | operand stack]);
     // oversized frames use the legacy pooled-Vec pair. The buffer is a plain allocation (not a
     // bump arena), so parked coroutines holding frames on other threads can't be aliased.
@@ -23110,9 +23187,16 @@ unsafe fn run_moved_inner(
     };
     unsafe {
         std::ptr::copy_nonoverlapping(args, slots_ptr, seed);
-        // Surplus arguments were still moved to us: drop them.
-        for k in seed..argc {
-            std::ptr::drop_in_place(args.add(k));
+        if chunk.has_activation_properties() && chunk.simple_params() && argc > seed {
+            surplus_vec.reserve_exact(argc - seed);
+            for k in seed..argc {
+                surplus_vec.push(args.add(k).read());
+            }
+        } else {
+            // Surplus arguments were still moved to us: drop them.
+            for k in seed..argc {
+                std::ptr::drop_in_place(args.add(k));
+            }
         }
         // Initializing a slot to Undefined only needs the tag byte (repr(u8) discriminant 0):
         // no consumer reads a Value's payload behind tag 0, so stale payload bytes are dead.
@@ -23170,8 +23254,29 @@ unsafe fn run_moved_inner(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: Rc::as_ptr(chunk),
+        slots: slots_ptr,
+        slots_packed: std::cell::Cell::new(&ctx.slots_packed as *const bool),
+        n_slots,
+        env: Rc::as_ptr(env),
+        raw_args: (chunk.has_activation_properties() && !chunk.simple_params())
+            .then_some((raw_snapshot.as_ptr(), raw_snapshot.len())),
+        argc,
+        surplus: (surplus_vec.as_ptr(), surplus_vec.len()),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame() {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
+    drop(_cf_guard);
+    drop(raw_snapshot);
+    drop(surplus_vec);
     unsafe { ctx.unpack_slots() };
     unsafe {
         let mut p = ctx.stack_base;
