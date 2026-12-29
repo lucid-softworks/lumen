@@ -108,14 +108,34 @@ function setHeaders(message, fields) {
   return message;
 }
 
+// Validated wire strings for each header record, kept out of the exposed _headers entries.
+const validatedHeaders = new WeakMap();
+
+function storeHeader(map, name, value) {
+  validateHeaderName(name);
+  const texts = validateHeaderTexts(name, value);
+  const record = { name, value };
+  validatedHeaders.set(record, { name, texts });
+  map.set(name.toLowerCase(), record);
+}
+
+function getValidatedHeader(entry) {
+  const validated = validatedHeaders.get(entry);
+  if (validated) return validated;
+  validateHeaderName(entry?.name);
+  return { name: entry.name, texts: validateHeaderTexts(entry.name, entry.value) };
+}
+
 function appendHeader(message, name, value) {
   checkHeadersMutable(message);
   validateHeaderName(name);
   const existing = message._headers.get(name.toLowerCase());
   if (!existing) return message.setHeader(name, value);
   const texts = validateHeaderTexts(name, value);
+  const validated = getValidatedHeader(existing);
   existing.value = [].concat(existing.value, value);
-  for (const text of texts) existing.texts.push(text);
+  for (const text of texts) validated.texts.push(text);
+  validatedHeaders.set(existing, validated);
   return message;
 }
 
@@ -214,9 +234,7 @@ function ServerResponse(req) {
 defineMethods(ServerResponse, class extends Writable {
   setHeader(name, value) {
     if (this.headersSent) throw new Error("Cannot set headers after they are sent to the client");
-    validateHeaderName(name);
-    const texts = validateHeaderTexts(name, value);
-    this._headers.set(name.toLowerCase(), { name, value, texts });
+    storeHeader(this._headers, name, value);
     this._hasHeaderCache = true;
     return this;
   }
@@ -371,7 +389,8 @@ ServerResponse.prototype.writeHeader = ServerResponse.prototype.writeHead;
 // Emit the pre-validated text list recorded when each header was set or appended.
 function headerPairs(map) {
   const pairs = [];
-  for (const { name, texts } of map.values()) {
+  for (const entry of map.values()) {
+    const { name, texts } = getValidatedHeader(entry);
     for (const text of texts) pairs.push([name, text]);
   }
   return pairs;
@@ -610,9 +629,7 @@ defineMethods(OutgoingMessage, class extends Writable {
   appendHeader(name, value) { return appendHeader(this, name, value); }
 
   setHeader(name, value) {
-    validateHeaderName(name);
-    const texts = validateHeaderTexts(name, value);
-    this._headers.set(name.toLowerCase(), { name, value, texts });
+    storeHeader(this._headers, name, value);
     return this;
   }
   getHeader(name) { const h = this._headers.get(String(name).toLowerCase()); return h ? h.value : undefined; }
@@ -710,7 +727,8 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
       throw new TypeError("Invalid HTTP request line");
     if (!this.hasHeader("host")) this.setHeader("Host", host + ":" + port);
     let request = this.method + " " + this.path + " HTTP/1.1\r\n";
-    for (const { name, texts } of this._headers.values()) {
+    for (const entry of this._headers.values()) {
+      const { name, texts } = getValidatedHeader(entry);
       for (const text of texts) {
         request += name + ": " + text + "\r\n";
       }
@@ -815,7 +833,8 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     }
     const url = `${protocol}//${host}${port ? ":" + port : ""}${this.path}`;
     const headers = new Headers();
-    for (const { name, texts } of this._headers.values()) {
+    for (const entry of this._headers.values()) {
+      const { name, texts } = getValidatedHeader(entry);
       if (CLIENT_SKIP_HEADERS.has(name.toLowerCase())) continue;
       for (const text of texts) headers.append(name, text);
     }

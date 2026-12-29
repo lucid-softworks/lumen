@@ -1,3 +1,4 @@
+use lumen_host::Tier;
 use lumen_runtime::Runtime;
 
 fn run(source: &str) {
@@ -321,4 +322,153 @@ fn shrinking_header_array_during_conversion_emits_dense_wire_fields() {
           server.close();
         }
     "#);
+}
+
+#[test]
+fn mutating_exposed_header_record_does_not_alter_wire_values() {
+    let source = r#"
+        import assert from "node:assert/strict";
+        import http from "node:http";
+        import net from "node:net";
+
+        const exchange = (port, path = "/") => new Promise((resolve, reject) => {
+          let data = "";
+          const socket = net.connect(port, "127.0.0.1", () =>
+            socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+          socket.on("data", chunk => { data += chunk; });
+          socket.on("close", () => resolve(data)).on("error", reject);
+        });
+
+        let clientRawHeaders = null;
+        let handlerError = null;
+        const server = http.createServer((req, res) => {
+          try {
+            if (req.url === "/client") {
+              clientRawHeaders = req.rawHeaders.slice();
+              res.end("ok");
+              return;
+            }
+            // ServerResponse: setHeader + mutate exposed record fields.
+            res.setHeader("X-A", "first");
+            const recA = res._headers.get("x-a");
+            assert.strictEqual(Object.hasOwn(recA, "texts"), false);
+            recA.texts = ["changed"];
+            recA.value = "changed\r\nInjected: yes";
+            recA.name = "X-Mutated";
+
+            // ServerResponse: appendHeader after mutating exposed record.
+            res.setHeader("X-B", "b1");
+            const recB = res._headers.get("x-b");
+            assert.strictEqual(Object.hasOwn(recB, "texts"), false);
+            recB.texts = ["wrong1"];
+            recB.value = "wrong1";
+            recB.name = "X-Mutated-B";
+            res.appendHeader("X-B", "b2");
+            recB.texts = ["wrong2"];
+            recB.value = "wrong2";
+
+            // Fallback when a raw record is inserted directly into _headers.
+            res._headers.set("x-manual", { name: "X-Manual", value: "manual-ok" });
+
+            res.end("ok");
+          } catch (err) {
+            handlerError = err;
+            res.end("err");
+          }
+        });
+
+        let upgradeRawRequest = "";
+        const upgradeServer = net.createServer((socket) => {
+          socket.on("data", (chunk) => {
+            upgradeRawRequest += chunk.toString("latin1");
+            if (upgradeRawRequest.includes("\r\n\r\n")) {
+              socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: custom\r\nConnection: Upgrade\r\n\r\n");
+              socket.end();
+            }
+          });
+        });
+
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        await new Promise((resolve) => upgradeServer.listen(0, "127.0.0.1", resolve));
+        try {
+          const { port } = server.address();
+          const raw = await exchange(port, "/");
+          if (handlerError) throw handlerError;
+          assert.ok(raw.includes("\r\nX-A: first\r\n"), raw);
+          assert.ok(raw.includes("\r\nX-B: b1\r\nX-B: b2\r\n"), raw);
+          assert.ok(raw.includes("\r\nX-Manual: manual-ok\r\n"), raw);
+          assert.ok(!/changed|wrong|Injected|X-Mutated/i.test(raw), raw);
+
+          // ClientRequest _send path: mutate exposed records after setHeader / appendHeader.
+          await new Promise((resolve, reject) => {
+            const req = http.request(
+              { host: "127.0.0.1", port, path: "/client" },
+              (res) => { res.resume(); res.on("end", resolve); },
+            );
+            req.setHeader("X-CA", "cfirst");
+            const recCA = req._headers.get("x-ca");
+            assert.strictEqual(Object.hasOwn(recCA, "texts"), false);
+            recCA.texts = ["changed"];
+            recCA.value = "changed";
+            recCA.name = "X-CMutated";
+
+            req.setHeader("X-CB", "cb1");
+            const recCB = req._headers.get("x-cb");
+            recCB.texts = ["wrong"];
+            recCB.value = "wrong";
+            recCB.name = "X-CMutated-B";
+            req.appendHeader("X-CB", "cb2");
+            recCB.texts = ["wrong2"];
+            recCB.value = "wrong2";
+
+            req.on("error", reject);
+            req.end();
+          });
+          const seen = [];
+          for (let i = 0; i < clientRawHeaders.length; i += 2) {
+            seen.push(`${clientRawHeaders[i].toLowerCase()}: ${clientRawHeaders[i + 1]}`);
+          }
+          assert.ok(seen.includes("x-ca: cfirst"), JSON.stringify(seen));
+          assert.ok(
+            seen.includes("x-cb: cb1, cb2") || (seen.includes("x-cb: cb1") && seen.includes("x-cb: cb2")),
+            JSON.stringify(seen),
+          );
+          assert.ok(!seen.some((h) => /changed|wrong|x-cmutated/i.test(h)), JSON.stringify(seen));
+
+          // ClientRequest _sendUpgrade path: mutate exposed record after setHeader.
+          const upPort = upgradeServer.address().port;
+          await new Promise((resolve, reject) => {
+            const req = http.request({
+              host: "127.0.0.1",
+              port: upPort,
+              path: "/up",
+              headers: { Connection: "Upgrade", Upgrade: "custom" },
+            });
+            req.setHeader("X-Up", "ufirst");
+            const recUp = req._headers.get("x-up");
+            assert.strictEqual(Object.hasOwn(recUp, "texts"), false);
+            recUp.texts = ["changed\r\nInjected: yes"];
+            recUp.value = "changed\r\nInjected: yes";
+            recUp.name = "X-UpMutated";
+            req.on("upgrade", (_res, socket) => { socket.destroy(); resolve(); });
+            req.on("error", reject);
+            req.end();
+          });
+          assert.ok(upgradeRawRequest.includes("\r\nX-Up: ufirst\r\n"), upgradeRawRequest);
+          assert.ok(!/changed|Injected|X-UpMutated/i.test(upgradeRawRequest), upgradeRawRequest);
+
+          // Manually inserted invalid _headers record must still be rejected on send.
+          const badRes = new http.ServerResponse({});
+          badRes._headers.set("x-bad", { name: "X-Bad", value: "bad\r\nInjected: yes" });
+          assert.throws(() => badRes.appendHeader("X-Bad", "ok"), { code: "ERR_INVALID_CHAR" });
+        } finally {
+          server.close();
+          upgradeServer.close();
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        Runtime::with_tier(Some(tier))
+            .eval_module(source, "header_record_mutation.mjs")
+            .unwrap_or_else(|error| panic!("header record mutation in {tier:?}: {error:?}"));
+    }
 }
