@@ -13,31 +13,33 @@
   const writer = value => util.inspect(value, writer.options);
   writer.options = { ...util.inspect.defaultOptions };
 
-  class REPLServer extends readline.Interface {
-    constructor(prompt, source, evalFunction, useGlobal, ignoreUndefined, replMode) {
-      const options = prompt && typeof prompt === "object" ? { ...prompt } : {
-        prompt, input: source, eval: evalFunction, useGlobal, ignoreUndefined, replMode,
-      };
-      options.input = options.input || process.stdin;
-      options.output = options.output || process.stdout;
-      super({ input: options.input, output: options.output, terminal: options.terminal });
-      this.inputStream = options.input;
-      this.outputStream = options.output;
-      this.useGlobal = options.useGlobal !== false;
-      this.ignoreUndefined = !!options.ignoreUndefined;
-      this.replMode = options.replMode || REPL_MODE_SLOPPY;
-      this._prompt = options.prompt === undefined ? "> " : String(options.prompt);
-      this._bufferedCommand = "";
-      this.context = globalThis;
-      this.eval = typeof options.eval === "function" ? options.eval : this._defaultEval.bind(this);
-      this.writer = options.writer || writer;
-      this.commands = Object.create(null);
-      this._defineDefaults();
-      this.on("line", line => this._onLine(line));
-      if (options.breakEvalOnSigint) this.breakEvalOnSigint = true;
-      this.displayPrompt();
+  function REPLServer(prompt, source, evalFunction, useGlobal, ignoreUndefined, replMode) {
+    if (!(this instanceof REPLServer)) {
+      return new REPLServer(prompt, source, evalFunction, useGlobal, ignoreUndefined, replMode);
     }
-
+    const options = prompt && typeof prompt === "object" ? { ...prompt } : {
+      prompt, input: source, eval: evalFunction, useGlobal, ignoreUndefined, replMode,
+    };
+    options.input = options.input || process.stdin;
+    options.output = options.output || process.stdout;
+    readline.Interface.call(this, { input: options.input, output: options.output, terminal: options.terminal });
+    this.inputStream = options.input;
+    this.outputStream = options.output;
+    this.useGlobal = options.useGlobal !== false;
+    this.ignoreUndefined = !!options.ignoreUndefined;
+    this.replMode = options.replMode || REPL_MODE_SLOPPY;
+    this._prompt = options.prompt === undefined ? "> " : String(options.prompt);
+    this._bufferedCommand = "";
+    this.context = globalThis;
+    this.eval = typeof options.eval === "function" ? options.eval : this._defaultEval.bind(this);
+    this.writer = options.writer || writer;
+    this.commands = Object.create(null);
+    this._defineDefaults();
+    this.on("line", line => this._onLine(line));
+    if (options.breakEvalOnSigint) this.breakEvalOnSigint = true;
+    this.displayPrompt();
+  }
+  defineMethods(REPLServer, class extends readline.Interface {
     _defaultEval(command, _context, filename, callback) {
       try {
         const source = this.replMode === REPL_MODE_STRICT ? `"use strict";\n${command}` : command;
@@ -89,7 +91,7 @@
     resetContext() { this.context = globalThis; this.emit("reset", this.context); return this.context; }
     setupHistory(_path, callback) { this.history = []; queueMicrotask(() => callback && callback(null, this)); }
     _write(value) { if (this.outputStream && typeof this.outputStream.write === "function") this.outputStream.write(value); }
-  }
+  });
 
   function incomplete(source, error) {
     if (error && /unexpected end|unterminated|missing/i.test(error.message || "")) return true;
