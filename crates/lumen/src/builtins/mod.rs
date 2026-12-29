@@ -9404,10 +9404,17 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
         Some(sep) => {
             // Splitting on "" yields one piece per UTF-16 code unit (a surrogate pair
             // becomes its two lone halves).
-            let mut parts: Vec<Value> = if sep.is_empty() {
+            let parts: Vec<Value> = if sep.is_empty() {
                 crate::jstr::units(&s)
                     .into_iter()
+                    .take(limit)
                     .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
+                    .collect()
+            } else if sep.len() == 1 {
+                // An ASCII separator cannot split a surrogate pair.
+                s.split(sep.as_bytes()[0] as char)
+                    .take(limit)
+                    .map(Value::str)
                     .collect()
             } else if crate::jstr::search_can_split_pair(&s, &sep) {
                 let (text, needle) = (crate::jstr::units(&s), crate::jstr::units(&sep));
@@ -9418,15 +9425,14 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
                     parts.push(piece(&text[last..at]));
                     last = at + needle.len();
                     if parts.len() >= limit {
-                        break;
+                        return Ok(i.make_array(parts));
                     }
                 }
                 parts.push(piece(&text[last..]));
                 parts
             } else {
-                s.split(sep.as_ref()).map(Value::str).collect()
+                s.split(sep.as_ref()).take(limit).map(Value::str).collect()
             };
-            parts.truncate(limit);
             Ok(i.make_array(parts))
         }
     }
