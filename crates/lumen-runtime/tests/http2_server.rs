@@ -622,7 +622,7 @@ fn destroy_preserves_shared_http2_admission_and_peer_reset() {
     );
     assert_eq!(
         String::from_utf8_lossy(&child.stdout).trim(),
-        "http2 destroy admissions: 19"
+        "http2 destroy admissions: 20"
     );
     let output = String::from_utf8(out.0.borrow().clone()).unwrap();
     let mut events: Vec<_> = output
@@ -634,6 +634,7 @@ fn destroy_preserves_shared_http2_admission_and_peer_reset() {
         events,
         [
             "admission /compat-error",
+            "admission /compat-error-corked-end",
             "admission /compat-first",
             "admission /compat-first-cork",
             "admission /compat-later",

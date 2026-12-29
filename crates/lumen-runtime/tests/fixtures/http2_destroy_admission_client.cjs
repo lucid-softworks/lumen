@@ -7,7 +7,7 @@ client.on("error", error => { throw error; });
 
 (async () => {
   const routes = ["/raw-first", "/compat-first", "/raw-first-cork", "/compat-first-cork",
-    "/raw-second-cork", "/compat-second-cork", "/raw-error", "/compat-error", "/error-later",
+    "/raw-second-cork", "/compat-second-cork", "/raw-error", "/compat-error", "/compat-error-corked-end", "/error-later",
     "/signal", "/signal-custom", "/remote", "/remote-reentrant",
     "/raw-later", "/compat-later", "/raw-later-cork", "/compat-later-cork",
     "/raw-later-pending", "/compat-later-pending"];
@@ -27,7 +27,8 @@ client.on("error", error => { throw error; });
     stream.on("close", () => {
       assert.strictEqual(stream.rstCode, remote || signal ? 8 : errorReset ? 2 : 0);
       assert.strictEqual(error?.code, errorReset ? "ERR_HTTP2_STREAM_ERROR" : undefined);
-      assert.strictEqual(body, remote || signal || route.includes("first-cork") ? "" : (route === "/raw-later" || route === "/compat-later" || route.endsWith("-later-pending")) ? "ab" : "a");
+      if (route === "/compat-error-corked-end") assert.strictEqual(body, "abc");
+      else assert.strictEqual(body, remote || signal || route.includes("first-cork") ? "" : (route === "/raw-later" || route === "/compat-later" || route.endsWith("-later-pending")) ? "ab" : "a");
       resolve();
     });
     if (remote) stream.write("upload");

@@ -1061,6 +1061,14 @@ class Http2ServerResponse extends Writable {
     this._sendHeaders();
     this.stream._write(chunk, encoding, callback);
   }
+  _writev(entries, callback) {
+    if (this.stream.destroyed) return;
+    this._sendHeaders();
+    // Writable has decoded the chunks. Admit the uncorked batch as one
+    // write so a reset cannot split it between deferred callbacks.
+    const bytes = Buffer.concat(entries.map(entry => entry.chunk));
+    this.stream.session._sendData(this.stream.id, bytes, false, callback);
+  }
   _final(callback) {
     if (this.stream.destroyed) return;
     this._sendHeaders();
