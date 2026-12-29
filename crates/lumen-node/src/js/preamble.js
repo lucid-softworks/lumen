@@ -140,23 +140,6 @@ const boxedValue = (v) => __node.boxedPrimitive(v);
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
-// Deferred entries expose only their ESM export names during bootstrap.
-// Keep factories private and replace the entry before any caller receives it.
-const __builtinFactories = Object.create(null);
-const __builtinGet = __builtins.get.bind(__builtins);
-const __builtinSet = __builtins.set.bind(__builtins);
-function __deferBuiltin(name, names, factory) {
-  __builtinFactories[name] = factory;
-  __builtinSet(name, names);
-}
-function __loadBuiltin(name) {
-  const entry = __builtinGet(name);
-  if (typeof entry !== "string") return entry;
-  const value = __builtinFactories[name]();
-  __builtinSet(name, value);
-  delete __builtinFactories[name];
-  return value;
-}
 // Private opt-in for transports whose abort signal requires a protocol-specific
 // error wrapper. Weak keys do not retain closed streams or expose a public hook.
 const transportAbortHandlers = new WeakMap();

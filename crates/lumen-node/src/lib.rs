@@ -60,7 +60,15 @@ pub struct PortRef(pub bool);
 /// Immutable export names captured before user code can modify the registry.
 /// A disabled core name must never fall through to a package.
 #[derive(Clone, Default)]
-pub struct BuiltinModules(pub std::rc::Rc<std::collections::HashMap<String, Option<Vec<Value>>>>);
+pub struct BuiltinModules(
+    pub std::rc::Rc<std::collections::HashMap<String, Option<BuiltinExports>>>,
+);
+
+/// Only the source is cached. Evaluation still reads live values from the registry.
+pub struct BuiltinExports {
+    pub keys: Vec<Value>,
+    pub source: std::cell::OnceCell<String>,
+}
 
 fn capture_builtin_exports(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     let [registry, allowed, Value::Str(process)] = args else {
@@ -85,12 +93,6 @@ fn capture_builtin_exports(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Va
         }
         let mut keys = match (name, &module) {
             ("process", _) => process.split(',').map(|k| Value::Str(k.into())).collect(),
-            // Deferred builtins register their named exports without creating
-            // the module. Both ESM and CommonJS enter the same factory.
-            (_, Value::Str(names)) => names
-                .split_ascii_whitespace()
-                .map(|k| Value::Str(k.into()))
-                .collect(),
             (_, Value::Obj(_)) => ctx.enumerable_own_keys(&module)?,
             _ => Vec::new(),
         };
@@ -98,7 +100,13 @@ fn capture_builtin_exports(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Va
         if name == "bun" {
             keys.retain(|k| !matches!(k, Value::Str(s) if matches!(s.as_str(), "redis" | "s3" | "sql" | "postgres")));
         }
-        modules.insert(key, Some(keys));
+        modules.insert(
+            key,
+            Some(BuiltinExports {
+                keys,
+                source: std::cell::OnceCell::new(),
+            }),
+        );
     }
     ctx.op_state().put(BuiltinModules(modules.into()));
     Ok(Value::Str(names.join(",").into()))

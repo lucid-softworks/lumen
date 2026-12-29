@@ -2,8 +2,7 @@
 // this codec over net/TLS streams.
 {
   const huffman = globalThis.__lumenHpackHuffman;
-  let staticTable;
-  const getStaticTable = () => staticTable ??= [null,
+  const STATIC = [null,
     [":authority", ""], [":method", "GET"], [":method", "POST"], [":path", "/"], [":path", "/index.html"],
     [":scheme", "http"], [":scheme", "https"], [":status", "200"], [":status", "204"], [":status", "206"],
     [":status", "304"], [":status", "400"], [":status", "404"], [":status", "500"], ["accept-charset", ""],
@@ -128,7 +127,6 @@
   class Hpack {
     constructor(maxSize = 4096) { this.dynamic = []; this.dynamicSize = 0; this.maxSize = maxSize; }
     entry(index) {
-      const STATIC = getStaticTable();
       if (index <= 0) throw new Error("invalid HPACK index 0");
       return index < STATIC.length ? STATIC[index] : this.dynamic[index - STATIC.length];
     }
@@ -139,7 +137,6 @@
       while (this.dynamicSize > this.maxSize) { const item = this.dynamic.pop(); this.dynamicSize -= Buffer.byteLength(item[0]) + Buffer.byteLength(item[1]) + 32; }
     }
     encode(headers) {
-      const STATIC = getStaticTable();
       const chunks = [];
       for (const [name, value] of prepareHeaders(headers)) {
         let exact = 0, named = 0;

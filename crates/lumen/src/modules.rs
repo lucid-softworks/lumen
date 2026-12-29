@@ -2009,9 +2009,17 @@ impl Interp {
                 Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                 _ => canon,
             };
-            let src = typed_module_source_impl(src, attr_type, engine_source);
-            self.parse_and_register(&canon, Some(src))?;
-            self.link_module(&canon)?;
+            // A linked leaf has no dependency whose preparation could have
+            // failed later in a cycle. Keep fetching through the host and
+            // settling through the usual evaluation promise on every import.
+            let linked_leaf = self.module_recs.get(&canon).is_some_and(|rec| {
+                rec.linked && rec.preparation_error.is_none() && rec.dep_keys.is_empty()
+            });
+            if !linked_leaf {
+                let src = typed_module_source_impl(src, attr_type, engine_source);
+                self.parse_and_register(&canon, Some(src))?;
+                self.link_module(&canon)?;
+            }
             Ok(canon)
         })();
         match result {

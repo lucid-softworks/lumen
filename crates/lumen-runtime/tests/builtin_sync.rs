@@ -54,7 +54,7 @@ fn first_esm_import_uses_initial_names_and_current_values() {
 }
 
 #[test]
-fn deferred_builtins_share_names_and_identity_across_loaders() {
+fn builtins_share_names_and_identity_across_loaders() {
     Runtime::new()
         .eval_module(
             r#"
@@ -77,13 +77,13 @@ fn deferred_builtins_share_names_and_identity_across_loaders() {
                 }
             }
             "#,
-            "deferred.mjs",
+            "builtins.mjs",
         )
         .unwrap();
 }
 
 #[test]
-fn deferred_modules_honor_allowlists_and_keep_dependencies_private() {
+fn builtin_modules_honor_allowlists_and_keep_dependencies_private() {
     Runtime::builder()
         .with_builtins(["dns/promises", "http2"])
         .build()
@@ -98,6 +98,11 @@ fn deferred_modules_honor_allowlists_and_keep_dependencies_private() {
                 let blocked = false;
                 try { await import("node:" + name); } catch { blocked = true; }
                 if (!blocked) throw Error("imported " + name);
+                for (const spec of [name, "node:" + name]) {
+                    let denied = false;
+                    try { require(spec); } catch (e) { denied = e.code === "MODULE_NOT_FOUND"; }
+                    if (!denied) throw Error("required " + spec);
+                }
             }
             "#,
             "restricted.mjs",
@@ -106,7 +111,37 @@ fn deferred_modules_honor_allowlists_and_keep_dependencies_private() {
 }
 
 #[test]
-fn deferred_initialization_uses_bootstrap_intrinsics() {
+fn builtin_require_observes_redirects_and_deregistration() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const Module = require("module");
+            const dns = require("dns");
+            const vm = require("node:vm");
+            const hooks = Module.registerHooks({
+                resolve(spec, context, next) {
+                    if (spec === "dns") return {url: "node:vm", shortCircuit: true};
+                    return next(spec, context);
+                }
+            });
+            if (require("dns") !== vm) throw Error("ignored redirect");
+            hooks.deregister();
+            if (require("dns") !== dns) throw Error("stale redirect");
+            const load = Module._load;
+            try {
+                Module._load = () => vm;
+                if (require("node:dns") !== vm) throw Error("ignored _load");
+            } finally {
+                Module._load = load;
+            }
+            "#,
+            "redirect.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
+fn builtin_imports_use_bootstrap_intrinsics() {
     Runtime::new()
         .eval_module(
             r#"

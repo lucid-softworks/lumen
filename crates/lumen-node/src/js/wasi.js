@@ -8,9 +8,7 @@
   const ERRNO_NOENT = 44, ERRNO_NOSYS = 52, ERRNO_NOTDIR = 54, ERRNO_NOTCAPABLE = 76;
   const SUPPORTED_VERSIONS = new Set(["unstable", "preview1"]);
 
-  const WasiError = Error;
-  __deferBuiltin("wasi", "WASI", () => {
-  class WasiExit extends WasiError {
+  class WasiExit extends Error {
     constructor(code) { super(`WASI exited with code ${code}`); this.code = code >>> 0; }
   }
 
@@ -274,6 +272,5 @@
       EISDIR: ERRNO_ISDIR, ENOENT: ERRNO_NOENT, ENOTDIR: ERRNO_NOTDIR })[error.code] || ERRNO_IO;
   }
 
-  return { WASI };
-  });
+  __builtins.set("wasi", { WASI });
 }

@@ -32,8 +32,10 @@ fn builtin_source<'a>(name: &str, keys: impl IntoIterator<Item = &'a str>) -> St
     } else {
         "__m"
     };
-    let mut source = String::new();
-    let mut refresh = String::new();
+    let keys = keys.into_iter();
+    let count = keys.size_hint().1.unwrap_or(0);
+    let mut source = String::with_capacity(96 + count * 64);
+    let mut refresh = String::with_capacity(count * 40);
     for key in keys {
         // Match the bridge's existing ASCII IdentifierName filter. Only accepted names
         // enter the generated source; punctuation and quotes cannot inject a statement.
@@ -45,13 +47,21 @@ fn builtin_source<'a>(name: &str, keys: impl IntoIterator<Item = &'a str>) -> St
         if !valid || key == "default" {
             continue;
         }
-        source.push_str(&format!("export let {key};\n"));
-        refresh.push_str(&format!("{key} = __m[\"{key}\"];\n"));
+        source.push_str("export let ");
+        source.push_str(key);
+        source.push_str(";\n");
+        refresh.push_str(key);
+        refresh.push_str(" = __m[\"");
+        refresh.push_str(key);
+        refresh.push_str("\"];\n");
     }
-    source.push_str(&format!(
-        "const __m = globalThis.__esmBuiltin({}, __m => {{\n{refresh}}});\nexport default {default};\n",
-        js_string_literal(name)
-    ));
+    source.push_str("const __m = globalThis.__esmBuiltin(");
+    source.push_str(&js_string_literal(name));
+    source.push_str(", __m => {\n");
+    source.push_str(&refresh);
+    source.push_str("});\nexport default ");
+    source.push_str(default);
+    source.push_str(";\n");
     source
 }
 
@@ -209,13 +219,18 @@ fn resolve(
         builtins.0.get_key_value(&format!("node:{specifier}"))
     });
     if let Some((key, exports)) = builtin {
-        let keys = exports.as_ref()?;
-        let name = key.strip_prefix("node:").unwrap_or(key);
-        let source = builtin_source(name, keys.iter().filter_map(|key| match key {
-            lumen_host::Value::Str(s) => Some(s.as_str()),
-            _ => None,
-        }));
-        return Some((key.clone(), source));
+        let exports = exports.as_ref()?;
+        let source = exports.source.get_or_init(|| {
+            let name = key.strip_prefix("node:").unwrap_or(key);
+            builtin_source(
+                name,
+                exports.keys.iter().filter_map(|key| match key {
+                    lumen_host::Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                }),
+            )
+        });
+        return Some((key.clone(), source.clone()));
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a

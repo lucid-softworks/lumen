@@ -17098,6 +17098,36 @@ fn super_set_and_constructor_return_override() {
 }
 
 #[test]
+fn repeated_leaf_import_resolves_again_and_preserves_evaluation_failure() {
+    let mut e = Engine::new();
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = calls.clone();
+    e.set_module_loader(move |spec, _| {
+        count.set(count.get() + 1);
+        Some((spec.to_owned(), "globalThis.runs++; throw {};".to_owned()))
+    });
+    e.eval(
+        "globalThis.runs = 0; globalThis.errors = [];
+         import('leaf').catch(e => errors.push(e));",
+        false,
+    )
+    .unwrap();
+    e.eval("import('leaf').catch(e => errors.push(e));", false)
+        .unwrap();
+    assert_eq!(calls.get(), 2);
+    match e
+        .eval(
+            "runs === 1 && errors.length === 2 && errors[0] === errors[1]",
+            false,
+        )
+        .unwrap()
+    {
+        Completion::Value(v) => assert_eq!(v, "true"),
+        Completion::Throw { name, message } => panic!("threw {name}: {message}"),
+    }
+}
+
+#[test]
 fn dynamic_import_top_level_await() {
     let mut e = Engine::new();
     let files: Vec<(String, String)> = vec![(

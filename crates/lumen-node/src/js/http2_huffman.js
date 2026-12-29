@@ -1,8 +1,6 @@
 // RFC 7541 Appendix B HPACK Huffman coding.
 {
-  // The snapshot can skip both literal arrays until the first HPACK operation.
-  let codes, lengths;
-  const getCodes = () => codes ??= [
+  const CODES = [
     0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7, 
     0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec, 
     0xfffffed, 0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3, 
@@ -37,7 +35,7 @@
     0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee, 
     0x3fffffff
   ];
-  const getLengths = () => lengths ??= [
+  const LENGTHS = [
     13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 
     28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28, 
     6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 
@@ -62,7 +60,6 @@
   function getDecodeRoot() {
     if (decodeRoot) return decodeRoot;
     const root = [null, null, -1];
-    const CODES = getCodes(), LENGTHS = getLengths();
     for (let symbol = 0; symbol < CODES.length; symbol++) {
       let node = root;
       const code = CODES[symbol], length = LENGTHS[symbol];
@@ -106,7 +103,6 @@
   }
 
   function encode(input) {
-    const CODES = getCodes(), LENGTHS = getLengths();
     const output = [];
     let current = 0, used = 0;
     for (const byte of Buffer.from(input)) {

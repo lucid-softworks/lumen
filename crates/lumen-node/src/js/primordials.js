@@ -6,9 +6,6 @@ const primordials = (() => {
     ArrayIsArray: Array.isArray,
     ArrayPrototypeJoin: uncurry(Array.prototype.join),
     ArrayPrototypeSlice: uncurry(Array.prototype.slice),
-    ObjectDefineProperty: Object.defineProperty,
-    ObjectGetPrototypeOf: Object.getPrototypeOf,
-    ObjectSetPrototypeOf: Object.setPrototypeOf,
     Set,
     SetPrototypeAdd: uncurry(Set.prototype.add),
     SetPrototypeDelete: uncurry(Set.prototype.delete),
@@ -25,6 +22,6 @@ const primordials = (() => {
 // which a class constructor rejects.
 function defineMethods(constructor, methods) {
   constructor.prototype = methods.prototype;
-  primordials.ObjectDefineProperty(constructor.prototype, "constructor", { value: constructor });
-  primordials.ObjectSetPrototypeOf(constructor, primordials.ObjectGetPrototypeOf(methods));
+  Object.defineProperty(constructor.prototype, "constructor", { value: constructor });
+  Object.setPrototypeOf(constructor, Object.getPrototypeOf(methods));
 }

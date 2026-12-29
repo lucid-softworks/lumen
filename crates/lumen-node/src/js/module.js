@@ -236,6 +236,10 @@ function defaultResolveFilename(specifier, fromDir, conditions = workerCondition
   if (bundled) return bundled;
   const core = isCoreSpecifier(specifier);
   if (core) return "node:" + core;
+  return resolveNonCore(specifier, fromDir, conditions, paths);
+}
+
+function resolveNonCore(specifier, fromDir, conditions, paths) {
   if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
     for (const dir of paths ?? [fromDir]) {
       const base = path.resolve(dir, specifier);
@@ -437,7 +441,7 @@ function loadViaHooks(module, filename) {
 
 function loadModule(filename, parent) {
   if (filename.startsWith("node:")) {
-    return { exports: __loadBuiltin(checkedBuiltinName(filename)), filename, loaded: true };
+    return { exports: __builtins.get(checkedBuiltinName(filename)), filename, loaded: true };
   }
   const cached = cache.get(filename);
   if (cached) return cached;
@@ -480,7 +484,15 @@ function makeRequire(fromDir, parentModule) {
       const parent = parentModule || {path: fromDir, children: []};
       return Module._load(String(specifier), parent, false);
     }
-    const filename = resolveFilename(String(specifier), fromDir, parentFilename);
+    const spec = String(specifier);
+    // A normal builtin require needs neither a synthetic filename nor a
+    // temporary module record. Bundles and hooks can redirect even core names.
+    if (!bundledPaths && __registeredHooks.length === 0) {
+      const core = isCoreSpecifier(spec);
+      if (core) return __builtins.get(core);
+      return loadModule(resolveNonCore(spec, fromDir, workerConditions), parentModule).exports;
+    }
+    const filename = resolveFilename(spec, fromDir, parentFilename);
     return loadModule(filename, parentModule).exports;
   };
   // Node v22.16 quirk, mirrored deliberately: require.resolve() does NOT consult registerHooks
@@ -733,7 +745,7 @@ function nearestPackageScope(start) {
 // The generated callback captures the original fixed list of export names.
 const builtinRefresh = new Map();
 function syncBuiltinESMExports() {
-  for (const [name, refresh] of builtinRefresh) refresh(__loadBuiltin(name));
+  for (const [name, refresh] of builtinRefresh) refresh(__builtins.get(name));
 }
 
 // Source-maps: lumen carries no per-frame source information (see the placeholder CallSites in
@@ -1039,7 +1051,7 @@ globalThis.__resolveCommonJS = defaultResolveFilename;
 // generates synthetic module source without executing a JS loop for every exported key.
 globalThis.__esmBuiltin = (name, refresh) => {
   if (!__allowsBuiltin(name)) return undefined;
-  const value = __loadBuiltin(name);
+  const value = __builtins.get(name);
   if (refresh) {
     refresh(value);
     if (name !== "bun" && !name.startsWith("bun:")) builtinRefresh.set(name, refresh);

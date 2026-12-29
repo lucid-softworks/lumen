@@ -772,7 +772,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     const net = __builtins.get("net");
     let address = requestDestinations.get(this).host.replace(/^\[|\]$/g, "");
     if (!net.isIP(address)) {
-      const resolve = lookup || __loadBuiltin("dns").lookup;
+      const resolve = lookup || __builtins.get("dns").lookup;
       address = await new Promise((done, fail) => {
         resolve(address, { family: family || 0, hints: hints || 0, all: false },
           (error, ip) => error ? fail(error) : done(ip));

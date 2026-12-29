@@ -15,11 +15,9 @@
   // Indirect eval always evaluates in the global lexical scope, which is exactly the semantics of
   // `runInThisContext`. Capturing it via a comma-expression call keeps it indirect.
   const indirectEval = eval;
-  const makeSymbol = Symbol;
-  __deferBuiltin("vm", "Script compileFunction constants createContext createScript isContext measureMemory runInContext runInNewContext runInThisContext", () => {
   const runInGlobal = (code) => (0, indirectEval)(code);
 
-  const contexts = new primordials.WeakMap();
+  const contexts = new WeakMap();
 
   // Build the `with`-scope proxy over a contextified sandbox (see file header).
   const proxyFor = (sandbox) =>
@@ -146,11 +144,11 @@
     Promise.resolve({ total: { jsMemoryEstimate: 0, jsMemoryRange: [0, 0] } });
 
   const constants = {
-    USE_MAIN_CONTEXT_DEFAULT_LOADER: makeSymbol("vm_dynamic_import_main_context_default"),
-    DONT_CONTEXTIFY: makeSymbol("vm_context_no_contextify"),
+    USE_MAIN_CONTEXT_DEFAULT_LOADER: Symbol("vm_dynamic_import_main_context_default"),
+    DONT_CONTEXTIFY: Symbol("vm_context_no_contextify"),
   };
 
-  return {
+  __builtins.set("vm", {
     Script,
     compileFunction,
     constants,
@@ -161,6 +159,5 @@
     runInContext,
     runInNewContext,
     runInThisContext,
-  };
   });
 }
