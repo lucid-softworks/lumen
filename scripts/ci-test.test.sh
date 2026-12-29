@@ -19,6 +19,7 @@ echo 'std::env::current_exe()' >crates/lumen/tests/subprocess.rs
 cat >bin/cargo <<'CARGO'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$*" == "test --locked --no-fail-fast -p lumen-sandbox" ]]; then exit 0; fi
 test "$*" = 'test --locked -p lumen'
 cd crates/lumen
 grep -qx 'autotests = false' Cargo.toml

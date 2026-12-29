@@ -9,6 +9,7 @@ members = [
     "crates/lumen-node",
     "crates/lumen-repl",
     "crates/lumen-runtime",
+    "crates/lumen-sandbox",
     "crates/lumen-timers",
     "crates/lumen-tls",
     "crates/lumen-typescript",

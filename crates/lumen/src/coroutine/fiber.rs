@@ -1,4 +1,4 @@
-//! Linux x86-64 stackful coroutines. Each resume runs on the driver thread,
+//! Linux x86-64 and ARM64 stackful coroutines. Each resume runs on the driver thread,
 //! sharing its heap registry and allocator. Only the active stack may suspend.
 use super::{Interp, Resume, SendBody, Suspend, ASYNC_GEN, CORO_ID};
 use corosensei::{stack::DefaultStack, Coroutine, CoroutineResult, Yielder};
@@ -22,6 +22,11 @@ pub(super) fn stack() -> std::io::Result<DefaultStack> {
     }
 }
 
+pub(super) fn worker(body: SendBody) -> std::io::Result<super::Coroutine> {
+    let stack = DefaultStack::new(8 * 1024 * 1024)?;
+    Ok(super::Coroutine::Fiber(Fiber::new(body, stack)))
+}
+
 pub(super) fn active() -> bool {
     !ACTIVE.get().is_null()
 }
@@ -35,6 +40,7 @@ pub(super) fn park(msg: Suspend) -> Input {
 }
 
 pub struct Fiber {
+    stack_floor: usize,
     body: Option<StackBody>,
     yielder: *const Yielder<Input, Suspend>,
     async_gen: bool,
@@ -56,6 +62,7 @@ impl Fiber {
             }
         });
         Self {
+            stack_floor: usize::MAX,
             body: Some(body),
             yielder: std::ptr::null(),
             async_gen: false,
@@ -74,8 +81,15 @@ impl Fiber {
         i.cur_coro = self.id;
         let parent = ACTIVE.replace(self.yielder);
         let was_async = ASYNC_GEN.replace(self.async_gen);
+        let guarded = i.worker_stack_floor != 0;
+        if guarded {
+            std::mem::swap(&mut self.stack_floor, &mut i.worker_stack_floor);
+        }
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.resume((i, signal))));
+        if guarded {
+            std::mem::swap(&mut self.stack_floor, &mut i.worker_stack_floor);
+        }
         self.yielder = ACTIVE.replace(parent);
         self.async_gen = ASYNC_GEN.replace(was_async);
         (i.strict, i.depth, i.tco_ok, i.cur_coro) = saved;
@@ -86,7 +100,7 @@ impl Fiber {
                 let stack = self.body.take().unwrap().into_stack();
                 IDLE.with(|pool| {
                     let mut pool = pool.borrow_mut();
-                    if pool.len() < 8 {
+                    if !guarded && pool.len() < 8 {
                         pool.push(stack);
                     }
                 });
