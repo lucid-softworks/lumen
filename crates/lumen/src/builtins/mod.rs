@@ -9410,12 +9410,6 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
                     .take(limit)
                     .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
                     .collect()
-            } else if sep.len() == 1 {
-                // An ASCII separator cannot split a surrogate pair.
-                s.split(sep.as_bytes()[0] as char)
-                    .take(limit)
-                    .map(Value::str)
-                    .collect()
             } else if crate::jstr::search_can_split_pair(&s, &sep) {
                 let (text, needle) = (crate::jstr::units(&s), crate::jstr::units(&sep));
                 let piece = |units: &[u16]| Value::from_string(crate::jstr::from_units(units));
