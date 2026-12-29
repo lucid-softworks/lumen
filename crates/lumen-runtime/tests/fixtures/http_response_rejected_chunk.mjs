@@ -1,25 +1,27 @@
-// A chunk that write() or end() rejects leaves the head open, as in Node: setHeader() still
-// works, and the next end() sends the header. A chunk rejected because the head is invalid must
-// not reach the body either, even when the handler recovers and ends the response.
+// A rejected write leaves the head open and contributes no bytes to the retry.
 import assert from "node:assert";
 import http from "node:http";
+
+const cases = {
+  "/write": [200, (res) => res.write({}), "ERR_INVALID_ARG_TYPE"],
+  "/end": [200, (res) => res.end({}), "ERR_INVALID_ARG_TYPE"],
+  "/bad-both": [42, (res) => res.write({}), "ERR_INVALID_ARG_TYPE"],
+  "/null": [42, (res) => res.write(null), "ERR_STREAM_NULL_VALUES"],
+  "/recover/write": [42, (res) => res.write("discard"), "ERR_HTTP_INVALID_STATUS_CODE"],
+  "/recover/end": [42, (res) => res.end("discard"), "ERR_HTTP_INVALID_STATUS_CODE"],
+  "/status-empty": [42, (res) => res.end(), "ERR_HTTP_INVALID_STATUS_CODE"],
+  "/status-head": [200, (res) => res.writeHead(42), "ERR_HTTP_INVALID_STATUS_CODE"],
+};
 
 let failure;
 const server = http.createServer((req, res) => {
   try {
-    if (req.url.startsWith("/recover/")) {
-      res.statusCode = 42;
-      const call = req.url === "/recover/end" ? (r) => r.end("discard") : (r) => r.write("discard");
-      assert.throws(() => call(res), { code: "ERR_HTTP_INVALID_STATUS_CODE" }, req.url);
-      assert.equal(res.headersSent, false, req.url);
-      res.statusCode = 200;
-      res.end("ok");
-      return;
-    }
-    const call = req.url === "/end" ? (r) => r.end({}) : (r) => r.write({});
-    assert.throws(() => call(res), { code: "ERR_INVALID_ARG_TYPE" }, req.url);
+    const [status, call, code] = cases[req.url];
+    res.statusCode = status;
+    assert.throws(() => call(res), { code }, req.url);
     assert.equal(res.headersSent, false, req.url);
-    res.setHeader("X-Test", "retry");
+    res.statusCode = 200;
+    if (!req.url.startsWith("/recover/")) res.setHeader("X-Test", "retry");
     res.end("ok");
   } catch (error) {
     failure = error;
@@ -30,13 +32,7 @@ const server = http.createServer((req, res) => {
 
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 try {
-  const cases = [
-    ["/write", { status: 200, header: "retry", data: "ok" }],
-    ["/end", { status: 200, header: "retry", data: "ok" }],
-    ["/recover/write", { status: 200, header: undefined, data: "ok" }],
-    ["/recover/end", { status: 200, header: undefined, data: "ok" }],
-  ];
-  for (const [path, expected] of cases) {
+  for (const path of Object.keys(cases)) {
     const reply = await new Promise((resolve, reject) => {
       const req = http.get({ host: "127.0.0.1", port: server.address().port, path, agent: false }, (res) => {
         let data = "";
@@ -45,9 +41,10 @@ try {
       });
       req.on("error", reject);
     });
-    assert.deepStrictEqual(reply, expected, path);
+    if (failure) throw failure;
+    const header = path.startsWith("/recover/") ? undefined : "retry";
+    assert.deepStrictEqual(reply, { status: 200, header, data: "ok" }, path);
   }
-  if (failure) throw failure;
 } finally {
   server.close();
 }
