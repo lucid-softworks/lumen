@@ -89,11 +89,15 @@ class MessagePort extends EventTarget {
     if (token !== kPortCreate) throw new TypeError("Illegal constructor");
     super();
     this.#context = __webAsyncContext.capture();
-    this._other = null;
-    this._queue = [];
-    this._started = false;
-    this._closed = false;
-    this._closing = false; // the other port closed, but this one still has messages to deliver
+    // Keep the entangled pair and EventTarget state out of JSON and object spreads.
+    Object.defineProperties(this, {
+      _listeners: { enumerable: false },
+      _other: { value: null, writable: true },
+      _queue: { value: [], writable: true },
+      _started: { value: false, writable: true },
+      _closed: { value: false, writable: true },
+      _closing: { value: false, writable: true }, // peer closed with messages pending
+    });
   }
   postMessage(message, options) {
     if (this._closed) return;
