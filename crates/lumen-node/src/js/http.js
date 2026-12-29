@@ -402,6 +402,10 @@ defineMethods(ServerResponse, class extends Writable {
     return super.write(chunk, encoding, cb);
   }
   end(chunk, encoding, cb) {
+    // After end(), the original arguments go straight to Writable, which reports the late write to
+    // cb and the error event with ERR_STREAM_WRITE_AFTER_END, as Node does. A late chunk is not
+    // validated here, so it cannot throw first.
+    if (this._writableState.ended) return super.end(chunk, encoding, cb);
     if (typeof chunk === "function") cb = chunk, chunk = null;
     else if (typeof encoding === "function") cb = encoding, encoding = undefined;
     if (chunk != null) this.write(chunk, encoding);

@@ -48,4 +48,58 @@ try {
 } finally {
   server.close();
 }
+
+// A write after end() returns res and reports ERR_STREAM_WRITE_AFTER_END to both the callback and
+// the error event, as Node does, without throwing even when the late chunk is invalid.
+const afterEnd = {};
+const ended = http.createServer((req, res) => {
+  res.end("a");
+  afterEnd[req.url] = new Promise((resolve) => {
+    let cbCode;
+    let errCode;
+    let returned;
+    const finish = () => {
+      if (cbCode !== undefined && errCode !== undefined) {
+        resolve({ cbCode, errCode, returned });
+      }
+    };
+    res.on("error", (error) => {
+      errCode = error?.code;
+      finish();
+    });
+    const cb = (error) => {
+      cbCode = error?.code;
+      finish();
+    };
+    try {
+      const ret = req.url === "/ended/object" ? res.end({}, cb) : res.end("b", cb);
+      returned = ret === res;
+    } catch (error) {
+      resolve({ threw: error.code });
+    }
+    setTimeout(() => resolve({ cbCode, errCode, returned, timeout: true }), 2000).unref();
+  });
+});
+
+await new Promise((resolve) => ended.listen(0, "127.0.0.1", resolve));
+try {
+  for (const path of ["/ended/object", "/ended/bytes"]) {
+    const data = await new Promise((resolve, reject) => {
+      const req = http.get({ host: "127.0.0.1", port: ended.address().port, path, agent: false }, (res) => {
+        let body = "";
+        res.on("data", (chunk) => (body += chunk));
+        res.on("end", () => resolve(body));
+      });
+      req.on("error", reject);
+    });
+    assert.equal(data, "a", path);
+    assert.deepStrictEqual(
+      await afterEnd[path],
+      { cbCode: "ERR_STREAM_WRITE_AFTER_END", errCode: "ERR_STREAM_WRITE_AFTER_END", returned: true },
+      path,
+    );
+  }
+} finally {
+  ended.close();
+}
 console.log("ok");
