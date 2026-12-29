@@ -65,7 +65,7 @@ function resolveExports(target, select = value => typeof value === "string" ? va
   return undefined;
 }
 
-function loadAsDirectory(dir) {
+function loadAsDirectory(dir, useExports = true) {
   const pkgPath = path.join(dir, "package.json");
   if (__node.isFile(pkgPath)) {
     let pkg;
@@ -74,7 +74,7 @@ function loadAsDirectory(dir) {
     } catch (e) {
       throw new Error(`invalid package.json in ${dir}: ${e.message}`);
     }
-    const fromExports = pkg.exports ? resolveExports(pkg.exports) : null;
+    const fromExports = useExports && pkg.exports ? resolveExports(pkg.exports) : null;
     const entry = fromExports || pkg.main;
     if (entry) {
       const target = path.resolve(dir, entry);
@@ -239,11 +239,18 @@ function defaultResolveFilename(specifier, fromDir, conditions = workerCondition
   return resolveNonCore(specifier, fromDir, conditions, paths);
 }
 
+// Normalizing a directory request loses its trailing separator. Do not let
+// extension probing pick a sibling file, or package exports override main.
+function isDirectoryRequest(specifier) {
+  return specifier === "." || specifier === "./";
+}
+
 function resolveNonCore(specifier, fromDir, conditions, paths) {
-  if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
+  const directory = isDirectoryRequest(specifier);
+  if (directory || specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
     for (const dir of paths ?? [fromDir]) {
       const base = path.resolve(dir, specifier);
-      const found = loadAsFile(base) || loadAsDirectory(base);
+      const found = directory ? loadAsDirectory(base, false) : loadAsFile(base) || loadAsDirectory(base);
       if (found) return __node.realpath(found);
     }
     const e = new Error(`Cannot find module '${specifier}' from '${fromDir}'`);
