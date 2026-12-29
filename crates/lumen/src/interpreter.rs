@@ -7031,7 +7031,13 @@ impl Interp {
         scope: &Env,
         fn_obj: &Gc,
     ) -> Gc {
-        self.make_arguments_with_iterator(func, args, scope, fn_obj, self.arguments_iterator())
+        self.make_arguments_with_iterator(
+            func,
+            args,
+            Some(scope),
+            fn_obj,
+            self.arguments_iterator(),
+        )
     }
 
     pub(crate) fn arguments_iterator(&self) -> Option<Value> {
@@ -7047,7 +7053,7 @@ impl Interp {
         &mut self,
         func: &Rc<Function>,
         args: &[Value],
-        scope: &Env,
+        scope: Option<&Env>,
         fn_obj: &Gc,
         iterator: Option<Value>,
     ) -> Gc {
@@ -7089,6 +7095,7 @@ impl Interp {
                 "callee",
                 crate::value::Property::data(Value::Obj(fn_obj.clone()), true, false, true),
             );
+            let Some(scope) = scope else { return ao };
             // Mapped: indices alias the parameter bindings (which live in `scope`). With
             // duplicate parameter names only the LAST occurrence is mapped — earlier indices
             // stay plain data properties holding the original argument values.
@@ -7142,7 +7149,16 @@ impl Interp {
             Callable::User(user) => user.func.clone(),
             _ => unreachable!("compiled arguments object belongs to a user function"),
         };
-        self.make_arguments_with_iterator(&func, args, scope, &fn_obj, iterator)
+        // Compiled parameters live in slots. Mapping a reflected index to the
+        // definition environment could alias an unrelated outer variable.
+        let reflected = func.has_activation_properties();
+        let scope = (!reflected).then_some(scope);
+        let object = self.make_arguments_with_iterator(&func, args, scope, &fn_obj, iterator);
+        if reflected {
+            let frame = self.fn_frames.last_mut().unwrap();
+            frame.extra.get_or_insert_with(Default::default).args_obj = Value::Obj(object.clone());
+        }
+        object
     }
 
     /// OrdinaryCallBindThis for a compiled body, computed only when the body reads `this`. A

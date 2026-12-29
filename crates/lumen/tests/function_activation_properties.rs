@@ -185,11 +185,23 @@ fn caches_do_not_confuse_functions_with_ordinary_objects() {
 }
 
 #[test]
-fn arguments_reflect_an_interpreted_activation() {
-    // Compiled frames do not keep their arguments, so the value is null there.
-    check_in(
-        &[Tier::Interp],
+fn arguments_reflect_the_youngest_activation() {
+    check(
         r#"
+        function probe(x) {
+            if (x === 42) same(probe(7, 8), 7, 'recursive call');
+            var a = probe.arguments;
+            same(a.length, x === 42 ? 1 : 2, 'actual argument count');
+            same(a.callee, probe, 'callee');
+            return a[0];
+        }
+        var x = 99;
+        for (var i = 0; i < 50; i++) same(probe(42), 42, 'outer call');
+        same(probe.arguments, null, 'inactive');
+        function byKey(x) { return Reflect.get(byKey, 'arguments')[0]; }
+        function rest(...xs) { return rest.arguments.length; }
+        same(byKey(13), 13, 'literal key');
+        same(rest(1, 2, 3), 3, 'rest');
         function inner() {
             return [inner.arguments, Reflect.get(inner, 'arguments')];
         }

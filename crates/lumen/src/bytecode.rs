@@ -2548,6 +2548,22 @@ fn compile_inner(
         }
     }
     c.emit(Op::ReturnUndef);
+    // A static .arguments read (or Reflect.get with a literal key) can observe
+    // this activation without ever loading the lexical arguments binding.
+    // Reserve an unbound slot so moved calls also retain surplus arguments.
+    if func.has_activation_properties()
+        && c.arguments_slot.is_none()
+        && (c.names.iter().any(|name| &**name == "arguments")
+            || c.consts
+                .iter()
+                .any(|v| matches!(v, Value::Str(s) if s.as_str() == "arguments")))
+    {
+        if c.rest_slot.is_some() {
+            log_bail("fn", "reflected arguments with rest parameter");
+            return None;
+        }
+        c.arguments_slot = Some(c.fresh_slot("<reflected arguments>"));
+    }
     // Constructors in OO workloads overwhelmingly initialize a short, straight-line list of
     // fields. Count distinct names only until control flow can make the estimate speculative,
     // and decline large reservations: this is an allocation/memory optimization, not metadata
