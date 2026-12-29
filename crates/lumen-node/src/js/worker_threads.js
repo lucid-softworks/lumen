@@ -354,6 +354,10 @@
       return this;
     }
   }
+  Object.defineProperties(MessagePort.prototype, {
+    addListener: { value: MessagePort.prototype.on, writable: true, configurable: true },
+    removeListener: { value: MessagePort.prototype.off, writable: true, configurable: true },
+  });
   class MessageChannel extends (globalThis.MessageChannel ?? Object) {
     constructor() {
       super();
