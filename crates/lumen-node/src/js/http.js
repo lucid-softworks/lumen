@@ -719,13 +719,17 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     const { method, path } = this;
     this._sentHead = { method, path, headers: headerPairs(this._headers) };
   }
+  // Writable throws on a rejected chunk, so the head is fixed only after it accepts the call.
+  // _write and _final are deferred, so neither runs before the head is fixed.
   write(chunk, encoding, cb) {
+    const accepted = super.write(chunk, encoding, cb);
     this._implicitHeader();
-    return super.write(chunk, encoding, cb);
+    return accepted;
   }
   end(chunk, encoding, cb) {
+    super.end(chunk, encoding, cb);
     this._implicitHeader();
-    return super.end(chunk, encoding, cb);
+    return this;
   }
 
   // fetch consumes the transport. An Upgrade request instead hands the open

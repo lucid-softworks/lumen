@@ -159,6 +159,17 @@ try {
     await handled();
   }
 
+  // A rejected first write() or end() accepts nothing, so the headers can still be changed.
+  for (const method of ["write", "end"]) {
+    const req = http.request({ ...options, method: "POST", path: "/echo" });
+    const reply = read(req);
+    assert.throws(() => req[method]({}), { code: "ERR_INVALID_ARG_TYPE" }, method);
+    assert.equal(req.headersSent, false, method);
+    req.setHeader("X-Test", "retry");
+    req.end();
+    assert.equal((await reply).body, `POST /echo ${options.host}:${options.port} retry`, method);
+  }
+
   // The first write(), flushHeaders() or end() fixes what a client request sends. Changing a
   // header's value array, the request line or the destination afterwards does not reach the wire.
   const change = (req, values) => {
