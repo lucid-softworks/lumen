@@ -685,8 +685,34 @@ impl Interp {
         if let Some(code) = entry {
             result = code(self, env, body);
         } else {
+            let compiled_tier = matches!(
+                self.tier,
+                crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+            );
+            let last_expr = (compiled_tier && module.is_none())
+                .then(|| body.iter().rposition(|s| matches!(s, Stmt::Expr(_))))
+                .flatten();
             for (index, stmt) in body.iter().enumerate() {
-                match self.exec_stmt(stmt, env) {
+                let outcome = if compiled_tier
+                    && (module.is_some() || last_expr.is_some_and(|pos| pos > index))
+                {
+                    let loc = matches!(
+                        stmt,
+                        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+                    )
+                    .then(|| {
+                        module
+                            .and_then(|key| self.module_recs.get(key))
+                            .and_then(|rec| rec.locations.as_ref())
+                            .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                    })
+                    .flatten();
+                    self.try_run_top_loop(stmt, env, loc)
+                        .unwrap_or_else(|| self.exec_stmt(stmt, env))
+                } else {
+                    self.exec_stmt(stmt, env)
+                };
+                match outcome {
                     Ok(v) => {
                         if !matches!(v, Value::Empty) {
                             last = v;
@@ -5479,6 +5505,7 @@ impl Interp {
             // A bound-function parent constructs through its target with the bound arguments
             // prepended (BoundFunction [[Construct]]).
             Callable::Bound(bound) => {
+                self.poll_execution()?;
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
                 self.run_constructor_on(&Value::Obj(bound.target), this, &all)
@@ -7203,6 +7230,7 @@ impl Interp {
             _ => None,
         };
         if let Some(target) = bound_target {
+            self.poll_execution()?;
             // OrdinaryHasInstance unwraps to InstanceofOperator(O, BC), not back into
             // OrdinaryHasInstance: a custom @@hasInstance on the target must still be observed.
             let target = Value::Obj(target);
@@ -8125,9 +8153,30 @@ pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
     }
 }
 
+/// Decimal digit strings through 15 places are exact in binary64. Leave
+/// signs (especially -0), prefixes and partial matches to the caller.
+#[inline]
+pub(crate) fn short_decimal(s: &str) -> Option<f64> {
+    if s.is_empty() || s.len() > 15 {
+        return None;
+    }
+    let mut n = 0u64;
+    for b in s.bytes() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        n = n * 10 + u64::from(digit);
+    }
+    Some(n as f64)
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
+    if let Some(n) = short_decimal(s) {
+        return n;
+    }
     // StrWhiteSpace includes U+FEFF (which Rust's char::is_whitespace omits).
     let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if t.is_empty() {

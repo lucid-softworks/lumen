@@ -27,3 +27,6 @@ workspace = true
 [[bench]]
 name = "runtime"
 harness = false
+
+[build-dependencies]
+lumen = { path = "../lumen" }

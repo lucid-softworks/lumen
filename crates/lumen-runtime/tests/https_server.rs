@@ -5,10 +5,16 @@ fn https_server() {
     Runtime::new().eval_module(r#"
         const https = require("node:https");
         const http = require("node:http");
+        const util = require("node:util");
         const options = {key: Buffer.from("key"), cert: Buffer.from("cert")};
+        function LegacyHttpsServer(opts) { https.Server.apply(this, [opts]); }
+        util.inherits(LegacyHttpsServer, https.Server);
         for (const create of [
             () => https.createServer(options, () => {}),
             () => new https.Server(options),
+            () => https.Server(options),
+            () => https.Server.call({}, options),
+            () => new LegacyHttpsServer(options),
             () => https.createServer(() => {})
         ]) {
             try { create(); throw Error("created a plaintext HTTPS server"); }

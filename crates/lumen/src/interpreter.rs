@@ -1178,6 +1178,8 @@ pub struct Interp {
     /// Live interpreter recursion depth (expression eval + calls). Bounded by [`MAX_EVAL_DEPTH`]
     /// so runaway recursion throws a RangeError instead of overflowing the native stack.
     pub(crate) depth: u32,
+    /// Zero on ordinary engines. Each worker stack records its own native guard.
+    pub(crate) worker_stack_floor: usize,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
     /// constructor object's pointer (`Rc::as_ptr(..) as usize`). Lets `construct`/`super` run field
     /// initializers without attaching engine data to the `Object` itself.
@@ -2035,6 +2037,7 @@ impl Interp {
             console: Vec::new(),
             strict: false,
             depth: 0,
+            worker_stack_floor: 0,
             class_info: Default::default(),
             eval_fn: None,
             eval_realm_fns: Default::default(),
@@ -3312,17 +3315,9 @@ impl Interp {
     }
 
     pub fn make_native(&self, name: &str, len: usize, f: NativeFn) -> Gc {
-        let obj = Object::new(Some(self.function_proto.clone()));
-        {
-            let mut b = obj.borrow_mut();
-            b.call = Callable::Native(f);
-            b.props.insert(
-                "length",
-                Property::data(Value::Num(len as f64), false, false, true),
-            );
-            b.props
-                .insert("name", Property::data(Value::str(name), false, false, true));
-        }
+        let props = Self::function_props(len, Value::str(name), false, false);
+        let obj = Object::new_with_parts(Some(self.function_proto.clone()), props, Exotic::None);
+        obj.borrow_mut().call = Callable::Native(f);
         obj
     }
 
@@ -3464,77 +3459,61 @@ impl Interp {
         self.make_named_function(func, env, None)
     }
 
-    fn function_maps(
-        func: &Function,
-        has_prototype: bool,
-        is_generator: bool,
-    ) -> &(Props, Option<Props>) {
-        // Per-FUNCTION map templates (see `ast::Function::fn_maps`): the shape transitions, key
-        // hashing, and the name string are paid once; every closure instance clones the finished
-        // maps (entry-vector copy, refcount bumps) and patches the two identity-dependent values
-        // in place — value writes never touch the shape.
+    fn function_map(func: &Function, has_prototype: bool) -> &Props {
         func.fn_maps.get_or_init(|| {
             let arity = func
                 .params
                 .iter()
                 .take_while(|p| p.default.is_none() && !p.rest)
                 .count();
-            let name = func.name.clone().unwrap_or_default();
-            // Distinct functions have the same initial descriptors. Share only
-            // primitive placeholders across realms, never names or object edges.
-            use crate::value::{fn_key, Props};
-            thread_local! {
-                static BASE: Props = {
-                    let mut map = Props::new();
-                    for key in [fn_key(0), fn_key(1)] {
-                        map.insert(key, Property::data(Value::Undefined, false, false, true));
-                    }
-                    map
-                };
-                static ACTIVATION: Props = {
-                    let mut map = BASE.with(Clone::clone);
-                    for key in [fn_key(4), fn_key(5)] {
-                        map.insert(key, Property::activation());
-                    }
-                    map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
-                    map
-                };
-                static WITH_PROTOTYPE: Props = {
-                    let mut map = BASE.with(Clone::clone);
-                    map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
-                    map
-                };
-                static PROTOTYPE: Props = {
-                    let mut map = Props::new();
-                    map.insert(fn_key(3), Property::builtin(Value::Undefined));
-                    map
-                };
-            }
-            let mut p = if func.has_activation_properties() {
-                ACTIVATION.with(Clone::clone)
-            } else if has_prototype {
-                WITH_PROTOTYPE.with(Clone::clone)
-            } else {
-                BASE.with(Clone::clone)
-            };
-            p.entry_at_mut(0)
-                .unwrap()
-                .1
-                .set_value(Value::Num(arity as f64));
-            p.entry_at_mut(1)
-                .unwrap()
-                .1
-                .set_value(Value::from_string(name));
-            // Generator prototypes inherit their methods and have no own constructor.
-            let pp = has_prototype.then(|| {
-                if is_generator {
-                    Props::new()
-                } else {
-                    PROTOTYPE.with(Clone::clone)
-                }
-            });
-            (p, pp)
+            Self::function_props(
+                arity,
+                Value::str(func.name.as_deref().unwrap_or_default()),
+                func.has_activation_properties(),
+                has_prototype,
+            )
         })
+    }
+
+    fn function_props(arity: usize, name: Value, activation: bool, has_prototype: bool) -> Props {
+        // Distinct functions have the same initial descriptors. Share only
+        // primitive placeholders across realms, never names or object edges.
+        use crate::value::{fn_key, Props};
+        thread_local! {
+            static BASE: Props = {
+                let mut map = Props::new();
+                for key in [fn_key(0), fn_key(1)] {
+                    map.insert(key, Property::data(Value::Undefined, false, false, true));
+                }
+                map
+            };
+            static ACTIVATION: Props = {
+                let mut map = BASE.with(Clone::clone);
+                for key in [fn_key(4), fn_key(5)] {
+                    map.insert(key, Property::activation());
+                }
+                map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
+                map
+            };
+            static WITH_PROTOTYPE: Props = {
+                let mut map = BASE.with(Clone::clone);
+                map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
+                map
+            };
+        }
+        let mut p = if activation {
+            ACTIVATION.with(Clone::clone)
+        } else if has_prototype {
+            WITH_PROTOTYPE.with(Clone::clone)
+        } else {
+            BASE.with(Clone::clone)
+        };
+        p.entry_at_mut(0)
+            .unwrap()
+            .1
+            .set_value(Value::Num(arity as f64));
+        p.entry_at_mut(1).unwrap().1.set_value(name);
+        p
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3545,7 +3524,7 @@ impl Interp {
         object_proto: Gc,
         inferred_name: Option<&Value>,
     ) -> Value {
-        Self::function_maps(&func, true, false);
+        Self::function_map(&func, true);
         let obj = Object::new(Some(fn_proto));
         crate::value::Props::defer_function_properties(
             &obj,
@@ -3598,8 +3577,7 @@ impl Interp {
                 inferred_name,
             );
         }
-        let (fn_map, proto_map) = Self::function_maps(&func, has_prototype, is_generator);
-        let mut props = fn_map.clone();
+        let mut props = Self::function_map(&func, has_prototype).clone();
         // NamedEvaluation applies only to anonymous expressions. Patch the
         // fresh map, leaving the shared template and descriptor flags intact.
         if let Some(name) = inferred_name {
@@ -3619,14 +3597,12 @@ impl Interp {
                 _ => None,
             }
             .or_else(|| Some(self.object_proto.clone()));
-            let mut props = proto_map.as_ref().expect("prototype template").clone();
-            if !is_generator {
-                props
-                    .entry_at_mut(0)
-                    .expect("constructor slot")
-                    .1
-                    .set_value(Value::Obj(obj.clone()));
-            }
+            // Generator prototypes inherit their methods and have no own constructor.
+            let props = if is_generator {
+                Props::new()
+            } else {
+                Props::constructor_prototype(obj.clone())
+            };
             let proto = Object::new_with_parts(proto_parent, props, Exotic::None);
             // `prototype` ends the template, after `arguments` and `caller` if present.
             let prototype_slot = if func.has_activation_properties() {
@@ -6701,6 +6677,7 @@ impl Interp {
                 self.call_user(&user.func, user.env.clone(), this, args, false, &obj)
             }
             Callable::Bound(bound) => {
+                self.poll_execution()?;
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
                 self.call(Value::Obj(bound.target), bound.this, &all)
@@ -9379,8 +9356,7 @@ impl Interp {
             i.tco_ok = saved_tco;
             outcome
         });
-        let ptr = self as *mut Interp;
-        let coro = match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
+        let coro = match crate::coroutine::spawn_coroutine(self, crate::coroutine::SendBody(body)) {
             Ok(c) => c,
             Err(_) => {
                 return Err(Abrupt::Throw(
@@ -9539,8 +9515,7 @@ impl Interp {
             i.tco_ok = saved_tco;
             outcome
         });
-        let ptr = self as *mut Interp;
-        match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
+        match crate::coroutine::spawn_coroutine(self, crate::coroutine::SendBody(body)) {
             Ok(c) => Ok(c),
             Err(_) => Err(Abrupt::Throw(
                 self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG),
@@ -9602,6 +9577,10 @@ impl Interp {
                     let job = Reaction::Await(promise).job(awaited, true);
                     self.microtasks
                         .push_back(job.in_context(&self.async_context));
+                    return;
+                }
+                if crate::builtins::promise::has_default_constructor(self, &awaited) {
+                    self.attach_reaction(&awaited, Reaction::Await(promise));
                     return;
                 }
                 // PromiseResolve can throw at the await via a constructor getter.
@@ -9812,6 +9791,9 @@ impl Interp {
         v: Value,
         parent: &Value,
     ) -> Result<Value, Value> {
+        if crate::builtins::promise::has_default_constructor(self, &v) {
+            return Ok(v);
+        }
         if self.is_promise_value(&v) {
             return match self.get_member(&v, "constructor") {
                 Ok(_) => Ok(v),
@@ -10093,6 +10075,7 @@ impl Interp {
                 })
             }
             Callable::Bound(bound) => {
+                self.poll_execution()?;
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
                 // BoundFunction [[Construct]]: if new.target is the bound function itself, use the
@@ -10340,9 +10323,30 @@ impl Interp {
         if let Some(code) = entry {
             return code(self, &env, body).map_err(abrupt_value);
         }
+        let last_expr = matches!(
+            self.tier,
+            crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+        )
+        .then(|| body.iter().rposition(|s| matches!(s, Stmt::Expr(_))))
+        .flatten();
         let mut last = Value::Undefined;
         for (index, stmt) in body.iter().enumerate() {
-            match self.exec_stmt(stmt, &env) {
+            let outcome = if last_expr.is_some_and(|pos| pos > index) {
+                let loc = matches!(
+                    stmt,
+                    Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+                )
+                .then(|| {
+                    locations
+                        .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                })
+                .flatten();
+                self.try_run_top_loop(stmt, &env, loc)
+                    .unwrap_or_else(|| self.exec_stmt(stmt, &env))
+            } else {
+                self.exec_stmt(stmt, &env)
+            };
+            match outcome {
                 Ok(v) => {
                     if !matches!(v, Value::Empty) {
                         last = v;
@@ -10361,6 +10365,208 @@ impl Interp {
             }
         }
         Ok(last)
+    }
+
+    pub(crate) fn try_run_top_loop(
+        &mut self,
+        stmt: &Stmt,
+        env: &Env,
+        location: Option<(Rc<crate::diagnostics::SourceFile>, u32)>,
+    ) -> Option<Result<Value, Abrupt>> {
+        use crate::ast::{ArrayElem, ArrayPatElem, DeclKind, ForInit, Pattern, PropDef, PropKey};
+        fn pat_safe(pat: &Pattern) -> bool {
+            match pat {
+                Pattern::Ident(name) => name != "arguments",
+                Pattern::Array(elems) => elems.iter().all(|el| match el {
+                    ArrayPatElem::Hole => true,
+                    ArrayPatElem::Elem { pattern, default } => {
+                        pat_safe(pattern) && default.as_ref().is_none_or(expr_safe)
+                    }
+                    ArrayPatElem::Rest(pattern) => pat_safe(pattern),
+                }),
+                Pattern::Object(obj) => {
+                    obj.rest.as_deref() != Some("arguments")
+                        && obj.props.iter().all(|p| {
+                            let key_ok = match &p.key {
+                                PropKey::Computed(k) => expr_safe(k),
+                                _ => true,
+                            };
+                            key_ok && pat_safe(&p.value) && p.default.as_ref().is_none_or(expr_safe)
+                        })
+                }
+                Pattern::Member(e) => expr_safe(e),
+            }
+        }
+        fn expr_safe(e: &Expr) -> bool {
+            match e {
+                Expr::Paren(x) | Expr::ToStr(x) | Expr::OptionalChain(x) => expr_safe(x),
+                Expr::Ident(name) => name.as_ref() != "arguments",
+                Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined
+                | Expr::Regex { .. } => true,
+                Expr::This
+                | Expr::Super
+                | Expr::Yield { .. }
+                | Expr::Await(_)
+                | Expr::Func(_)
+                | Expr::Class(_)
+                | Expr::ImportCall { .. }
+                | Expr::ImportMeta
+                | Expr::NewTarget
+                | Expr::PrivateIn { .. } => false,
+                Expr::Unary { arg, .. } | Expr::Update { arg, .. } => expr_safe(arg),
+                Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+                    expr_safe(left) && expr_safe(right)
+                }
+                Expr::Assign { target, value, .. } => expr_safe(target) && expr_safe(value),
+                Expr::Cond { test, cons, alt } => {
+                    expr_safe(test) && expr_safe(cons) && expr_safe(alt)
+                }
+                Expr::Array(elems) => elems.iter().all(|el| match el {
+                    ArrayElem::Item(x) | ArrayElem::Spread(x) => expr_safe(x),
+                    ArrayElem::Hole => true,
+                }),
+                Expr::Object(props) => props.iter().all(|p| match p {
+                    PropDef::KeyValue { key, value } => {
+                        let k_ok = match key {
+                            PropKey::Computed(k) => expr_safe(k),
+                            _ => true,
+                        };
+                        k_ok && expr_safe(value)
+                    }
+                    PropDef::Spread(x) | PropDef::Proto(x) => expr_safe(x),
+                    PropDef::Cover { .. }
+                    | PropDef::Method { .. }
+                    | PropDef::Getter { .. }
+                    | PropDef::Setter { .. } => false,
+                }),
+                Expr::Call { callee, args, .. } => {
+                    if matches!(callee.as_ref(), Expr::Ident(name) if name.as_ref() == "eval") {
+                        return false;
+                    }
+                    expr_safe(callee)
+                        && args.iter().all(|el| match el {
+                            ArrayElem::Item(x) | ArrayElem::Spread(x) => expr_safe(x),
+                            ArrayElem::Hole => true,
+                        })
+                }
+                Expr::New { callee, args } => {
+                    expr_safe(callee)
+                        && args.iter().all(|el| match el {
+                            ArrayElem::Item(x) | ArrayElem::Spread(x) => expr_safe(x),
+                            ArrayElem::Hole => true,
+                        })
+                }
+                Expr::Member { obj, .. } => expr_safe(obj),
+                Expr::Index { obj, index, .. } => expr_safe(obj) && expr_safe(index),
+                Expr::Seq(es) => es.iter().all(expr_safe),
+                Expr::TaggedTemplate { tag, parts } => {
+                    expr_safe(tag) && parts.subs.iter().all(expr_safe)
+                }
+            }
+        }
+        fn stmt_safe(s: &Stmt) -> bool {
+            match s {
+                Stmt::Expr(e) | Stmt::Throw(e) => expr_safe(e),
+                Stmt::VarDecl { kind, decls } => {
+                    !matches!(kind, DeclKind::Var)
+                        && decls
+                            .iter()
+                            .all(|(p, init)| pat_safe(p) && init.as_ref().is_none_or(expr_safe))
+                }
+                Stmt::If { test, cons, alt } => {
+                    expr_safe(test) && stmt_safe(cons) && alt.as_deref().is_none_or(stmt_safe)
+                }
+                Stmt::Block(b) => b.statements.iter().all(stmt_safe),
+                Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+                    expr_safe(test) && stmt_safe(body)
+                }
+                Stmt::For {
+                    init,
+                    test,
+                    update,
+                    body,
+                } => {
+                    let init_ok = match init.as_deref() {
+                        None => true,
+                        Some(ForInit::Expr(e)) => expr_safe(e),
+                        Some(ForInit::VarDecl { kind, decls }) => {
+                            !matches!(kind, DeclKind::Var)
+                                && decls
+                                    .iter()
+                                    .all(|(p, v)| pat_safe(p) && v.as_ref().is_none_or(expr_safe))
+                        }
+                    };
+                    init_ok
+                        && test.as_deref().is_none_or(expr_safe)
+                        && update.as_deref().is_none_or(expr_safe)
+                        && stmt_safe(body)
+                }
+                Stmt::Break(None) | Stmt::Continue(None) | Stmt::Empty | Stmt::Debugger => true,
+                Stmt::Switch { disc, cases } => {
+                    expr_safe(disc)
+                        && cases.iter().all(|c| {
+                            c.test.as_ref().is_none_or(expr_safe)
+                                && c.body.iter().all(stmt_safe)
+                        })
+                }
+                Stmt::Try {
+                    block,
+                    handler,
+                    finalizer,
+                } => {
+                    block.statements.iter().all(stmt_safe)
+                        && handler.as_deref().is_none_or(|(pat, b)| {
+                            pat.as_ref().is_none_or(pat_safe)
+                                && b.statements.iter().all(stmt_safe)
+                        })
+                        && finalizer
+                            .as_ref()
+                            .is_none_or(|b| b.statements.iter().all(stmt_safe))
+                }
+                _ => false,
+            }
+        }
+        if !matches!(
+            stmt,
+            Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+        ) || !stmt_safe(stmt)
+        {
+            return None;
+        }
+        let mut fn_body = crate::ast::FunctionBody::from(vec![stmt.clone()]);
+        fn_body.locations = location.map(|(file, offset)| {
+            Rc::new(crate::diagnostics::Locations {
+                file,
+                offsets: vec![offset],
+            })
+        });
+        let func = Rc::new(Function {
+            name: None,
+            params: Vec::new(),
+            body: fn_body,
+            is_arrow: false,
+            is_strict: self.strict,
+            expr_body: false,
+            is_generator: false,
+            is_async: false,
+            is_method: false,
+            is_fn_expr: false,
+            source: None,
+            scan: std::cell::Cell::new(0),
+            hoist: std::cell::OnceCell::new(),
+            calls: std::cell::Cell::new(1),
+            code: std::cell::OnceCell::new(),
+            code2: std::cell::OnceCell::new(),
+            fn_maps: std::cell::OnceCell::new(),
+        });
+        let chunk = crate::bytecode::compile(&func)?;
+        let this_val = Value::Obj(self.global.clone());
+        Some(self.run_compiled_chunk(&func, &chunk, env, this_val, &[], false))
     }
 
     /// Hoist `var` and function declarations into `scope`. `let`/`const` get TDZ bindings created

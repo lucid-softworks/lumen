@@ -1,6 +1,6 @@
 //! Stackful coroutines for generators (and async functions), using pooled threads by default.
 //!
-//! The opt-in Linux x86-64 fibers backend switches stacks on the driver thread.
+//! The opt-in Linux x86-64 and ARM64 fibers backend switches stacks on the driver thread.
 //! It falls back to the thread backend if stack allocation fails.
 //!
 //! lumen is a tree-walking interpreter, so suspending a generator mid-body means parking its native
@@ -21,7 +21,11 @@
 //!
 //! Engine owns a boxed interpreter so driver moves preserve suspended stack pointers.
 
-#[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "fibers",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod fiber;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -90,7 +94,11 @@ thread_local! {
 
 /// Whether the current thread is executing a generator body (so `yield` is legal here).
 pub fn in_coroutine() -> bool {
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if fiber::active() {
         return true;
     }
@@ -110,7 +118,11 @@ pub fn in_async_gen() -> bool {
 /// Compiled async bodies suspend in the VM. Generators and interpreted async
 /// bodies use a native call stack, either a fiber or a pooled worker.
 pub enum Coroutine {
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     Fiber(fiber::Fiber),
     Thread(ThreadCoro),
     Vm(crate::bytecode::VmCoro),
@@ -120,7 +132,11 @@ impl Coroutine {
     #[inline]
     pub(crate) fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
         match self {
-            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "fibers",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             Coroutine::Fiber(c) => c.resume(i, signal),
             Coroutine::Thread(c) => c.resume(i, signal),
             Coroutine::Vm(c) => c.resume(i, signal),
@@ -130,7 +146,11 @@ impl Coroutine {
     #[inline]
     pub fn done(&self) -> bool {
         match self {
-            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "fibers",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             Coroutine::Fiber(c) => c.done,
             Coroutine::Thread(c) => c.done,
             Coroutine::Vm(c) => c.done,
@@ -140,7 +160,11 @@ impl Coroutine {
     #[inline]
     pub fn started(&self) -> bool {
         match self {
-            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "fibers",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             Coroutine::Fiber(c) => c.started,
             Coroutine::Thread(c) => c.started,
             Coroutine::Vm(c) => c.started,
@@ -152,6 +176,7 @@ impl Coroutine {
 pub struct ThreadCoro {
     // Until first drive, captures stay on the driver. Dropping an unstarted coroutine must
     // not release its Rc values concurrently with Engine teardown on another thread.
+    stack_floor: usize,
     pending: Option<(Sender<Job>, Job)>,
     resume_tx: Sender<ResumeMsg>,
     suspend_rx: Receiver<SuspendMsg>,
@@ -190,8 +215,15 @@ impl ThreadCoro {
         let (saved_strict, saved_depth, saved_tco) = (i.strict, i.depth, i.tco_ok);
         let saved_compiled = i.compiled_frames;
         let saved_coro = std::mem::replace(&mut i.cur_coro, self.id);
+        let guarded = i.worker_stack_floor != 0;
+        if guarded {
+            std::mem::swap(&mut self.stack_floor, &mut i.worker_stack_floor);
+        }
         let _ = self.resume_tx.send((InterpPtr(i), signal));
         let s = self.suspend_rx.recv();
+        if guarded {
+            std::mem::swap(&mut self.stack_floor, &mut i.worker_stack_floor);
+        }
         i.cur_coro = saved_coro;
         i.strict = saved_strict;
         i.depth = saved_depth;
@@ -233,7 +265,11 @@ impl Drop for ThreadCoro {
 /// resumed. Restores the body's scalar context (which the driver mutated while it ran).
 fn park(i: &mut Interp, msg: Suspend) -> Resume {
     let (gen_strict, gen_depth, gen_tco) = (i.strict, i.depth, i.tco_ok);
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if fiber::active() {
         let (interp, resumed) = fiber::park(msg);
         // SAFETY: Fiber::resume passes the live interpreter on every handoff,
@@ -280,8 +316,12 @@ pub fn coroutine_await(i: &mut Interp, value: Value) -> Resume {
 
 /// Thrown as a JS `Error` when a coroutine cannot start (wasm32 has no OS threads, so
 /// `std::thread::Builder::spawn` reports `Unsupported` there).
+#[cfg(target_arch = "wasm32")]
 pub const UNSUPPORTED_MSG: &str =
     "generators and async functions require OS threads, which this WebAssembly build does not have";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub const UNSUPPORTED_MSG: &str = "could not allocate a coroutine stack";
 
 /// One unit of work for a pooled worker: the interpreter pointer, the body to run, and this
 /// coroutine's channel ends. All fields are `Send` (via the `unsafe impl`s above / channel `Send`),
@@ -381,9 +421,17 @@ fn run_job(job: Job) {
 
 /// Create a stackful coroutine, parked until its first [`Coroutine::resume`].
 /// `Err` when the platform cannot spawn threads (wasm32).
-pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
-    if let Ok(stack) = fiber::stack() {
+pub fn spawn_coroutine(interp: &mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if interp.worker_stack_floor != 0 {
+        // The sandbox cannot fall back to clone(2). Keep small stacks out of
+        // the pool used by ordinary engines with a larger recursion budget.
+        return fiber::worker(body);
+    } else if let Ok(stack) = fiber::stack() {
         return Ok(Coroutine::Fiber(fiber::Fiber::new(body, stack)));
     }
     let (resume_tx, resume_rx) = channel::<ResumeMsg>();
@@ -402,6 +450,7 @@ pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<C
         suspend_tx,
     };
     Ok(Coroutine::Thread(ThreadCoro {
+        stack_floor: usize::MAX,
         pending: Some((worker, job)),
         id: CORO_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         resume_tx,

@@ -170,6 +170,21 @@ impl Props {
         has_entries
     }
 
+    /// Only materialized ordinary prototypes need a constructor backlink.
+    /// Share the descriptor layout, never the owning function or the prototype.
+    pub(crate) fn constructor_prototype(owner: crate::value::Gc) -> Props {
+        thread_local! {
+            static TEMPLATE: Props = {
+                let mut map = Props::new();
+                map.insert(fn_key(3), Property::builtin(Value::Undefined));
+                map
+            };
+        }
+        let mut props = TEMPLATE.with(Clone::clone);
+        props.entries[0].1.set_value(Value::Obj(owner));
+        props
+    }
+
     pub(crate) fn new() -> Props {
         Self::with_capacity(0)
     }

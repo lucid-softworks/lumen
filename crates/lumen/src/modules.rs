@@ -99,7 +99,7 @@ pub enum NsBinding {
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
     statement_lines: Vec<u32>,
-    locations: Option<crate::diagnostics::Locations>,
+    pub(crate) locations: Option<crate::diagnostics::Locations>,
     importer: Option<String>,
     pub(crate) native: Option<crate::snapshot::aot::Body>,
     pub(crate) body: Rc<Vec<Stmt>>,
@@ -305,6 +305,11 @@ impl Interp {
     pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
         // Phase 1: parse the whole graph (so every module's export tables exist before any linking).
         self.parse_and_register(key, Some(src.to_string()))?;
+        self.link_and_evaluate(key)
+    }
+
+    /// The complete graph must already have been parsed and registered.
+    pub(crate) fn link_and_evaluate(&mut self, key: &str) -> Result<Value, Abrupt> {
         // Phase 2: link (hoist bindings, wire live imports, build namespaces) depth-first.
         self.link_module(key)?;
         // Phase 3: evaluate module bodies depth-first. A graph containing top-level await
@@ -1693,21 +1698,22 @@ impl Interp {
                         }
                     }
                 });
-            let ptr = self as *mut Interp;
             let top = match top {
                 Some(t) => t,
                 None => self.new_promise(),
             };
-            let coro =
-                match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(closure)) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        let e = self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG);
-                        self.finish_dynamic_module(key, Some(e.clone()));
-                        self.reject_promise(&top, e);
-                        return;
-                    }
-                };
+            let coro = match crate::coroutine::spawn_coroutine(
+                self,
+                crate::coroutine::SendBody(closure),
+            ) {
+                Ok(c) => c,
+                Err(_) => {
+                    let e = self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG);
+                    self.finish_dynamic_module(key, Some(e.clone()));
+                    self.reject_promise(&top, e);
+                    return;
+                }
+            };
             if let Value::Obj(o) = &top {
                 self.generators.insert(Rc::as_ptr(o) as usize, coro);
             }
@@ -2004,9 +2010,17 @@ impl Interp {
                 Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                 _ => canon,
             };
-            let src = typed_module_source_impl(src, attr_type, engine_source);
-            self.parse_and_register(&canon, Some(src))?;
-            self.link_module(&canon)?;
+            // A linked leaf has no dependency whose preparation could have
+            // failed later in a cycle. Keep fetching through the host and
+            // settling through the usual evaluation promise on every import.
+            let linked_leaf = self.module_recs.get(&canon).is_some_and(|rec| {
+                rec.linked && rec.preparation_error.is_none() && rec.dep_keys.is_empty()
+            });
+            if !linked_leaf {
+                let src = typed_module_source_impl(src, attr_type, engine_source);
+                self.parse_and_register(&canon, Some(src))?;
+                self.link_module(&canon)?;
+            }
             Ok(canon)
         })();
         match result {

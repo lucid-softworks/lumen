@@ -283,3 +283,67 @@ fn imported_memory_sees_data_segments_and_wasm_growth() {
     "#;
     assert_eq!(eval(&mut engine, script), "45,1,0,131072,23,45");
 }
+
+#[test]
+fn exported_externref_table_grows_and_preserves_values() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    let script = r#"
+        // (module (table (export "t") 1 5 externref))
+        const bytes = Uint8Array.of(0,97,115,109,1,0,0,0,
+            4,5,1,111,1,1,5, 7,5,1,1,116,1,0);
+        const {t} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+        const original = t.get(0);
+        const offset = t.grow(4);
+        const empty = t.get(offset);
+        t.set(0, undefined);
+        [undefined,null,true,false].forEach((v,i) => t.set(offset+i,v));
+        let failed = false;
+        try { t.grow(1); } catch (e) { failed = e instanceof RangeError; }
+        original === null && offset === 1 && empty === undefined && failed &&
+            t.length === 5 && t.get(0) === undefined && t.get(1) === undefined &&
+            t.get(2) === null && t.get(3) === true && t.get(4) === false
+    "#;
+    assert_eq!(eval(&mut engine, script), "true");
+}
+
+#[test]
+fn standalone_tables_preserve_fill_identity_and_reject_invalid_growth() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    let script = r#"
+        const token = {};
+        const t = new WebAssembly.Table({element:'externref', initial:1});
+        const f = new WebAssembly.Table({element:'anyfunc', initial:0, maximum:2});
+        const old = t.grow(2, token);
+        let errors = 0;
+        try { f.grow(1, true); } catch (e) { if (e instanceof TypeError) errors++; }
+        try { t.grow(-1); } catch (e) { if (e instanceof TypeError) errors++; }
+        old === 1 && t.get(0) === undefined && t.get(1) === token &&
+            t.get(2) === token && errors === 2 && f.grow(2) === 0 &&
+            f.grow(0) === 2 && f.get(1) === null
+    "#;
+    assert_eq!(eval(&mut engine, script), "true");
+}
+
+#[test]
+fn imported_table_shares_sparse_growth_and_overrides() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    let script = r#"
+        const t = new WebAssembly.Table({element:'externref', initial:1});
+        const mod = new WebAssembly.Module(Uint8Array.of(
+            0,97,115,109,1,0,0,0, 2,11,1,3,101,110,118,1,116,1,111,0,1,
+            7,5,1,1,116,1,0
+        ));
+        const other = new WebAssembly.Instance(mod, {env:{t}}).exports.t;
+        const token = {};
+        other.grow(1000000,token);
+        t.set(1,false);
+        t.grow(2);
+        other.length === 1000003 && other.get(1) === false &&
+            other.get(2) === token && t.get(1000000) === token &&
+            other.get(1000001) === undefined
+    "#;
+    assert_eq!(eval(&mut engine, script), "true");
+}

@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.25](https://github.com/lucid-softworks/lumen/compare/v0.1.24...v0.1.25) - 2026-12-29
+
+### Added
+
+- *(sandbox)* isolate JavaScript workers on Linux, macOS and Windows ([#1556](https://github.com/lucid-softworks/lumen/pull/1556))
+- *(embed)* expose owned and borrowed Uint8Array helpers ([#1548](https://github.com/lucid-softworks/lumen/pull/1548))
+
+### Changed
+
+- *(url)* replace the native URL parser with lucid-url ([#1537](https://github.com/lucid-softworks/lumen/pull/1537))
+
+### Fixed
+
+- *(jit)* validate live code and metadata on activation call-IC retry ([#1546](https://github.com/lucid-softworks/lumen/pull/1546))
+- *(stream)* cancel unfinished writable work on destroy ([#1554](https://github.com/lucid-softworks/lumen/pull/1554))
+- *(node)* align http write() and end() chunk, falsy and destroyed handling with Node ([#1544](https://github.com/lucid-softworks/lumen/pull/1544))
+- *(web)* grow WebAssembly tables and preserve externref values ([#1560](https://github.com/lucid-softworks/lumen/pull/1560))
+
+### Performance
+
+- *(interp)* compile eligible top-level loops in run_script and run_list_at ([#1551](https://github.com/lucid-softworks/lumen/pull/1551))
+- *(json)* pre-size JSON.stringify output buffer for objects and arrays ([#1550](https://github.com/lucid-softworks/lumen/pull/1550))
+- *(promise)* skip default constructor lookups in Promise.resolve and await ([#1549](https://github.com/lucid-softworks/lumen/pull/1549))
+
+## [0.1.24](https://github.com/lucid-softworks/lumen/compare/v0.1.23...v0.1.24) - 2026-12-29
+
+### Fixed
+
+- *(node)* convert and validate HTTP header values once across setHeader and appendHeader ([#1524](https://github.com/lucid-softworks/lumen/pull/1524))
+- *(node)* reject header writes after HTTP headers are sent ([#1427](https://github.com/lucid-softworks/lumen/pull/1427))
+- *(node)* allow repl.REPLServer and https.Server to be called without new ([#1520](https://github.com/lucid-softworks/lumen/pull/1520))
+- *(node)* preserve interleaved HTTP raw headers ([#1533](https://github.com/lucid-softworks/lumen/pull/1533))
+- *(http2)* send the full uncorked response batch before resetting ([#1523](https://github.com/lucid-softworks/lumen/pull/1523))
+- *(node)* initialize REPLServer on legacy subclass instances ([#1518](https://github.com/lucid-softworks/lumen/pull/1518))
+- *(http2)* report write after end before checking the chunk ([#1517](https://github.com/lucid-softworks/lumen/pull/1517))
+- *(web)* retry disconnect probes after a client drains the initial prefix ([#1519](https://github.com/lucid-softworks/lumen/pull/1519))
+
+### Performance
+
+- *(runtime)* reduce cold start for CLI scripts and embedded runtimes ([#1542](https://github.com/lucid-softworks/lumen/pull/1542))
+- *(strings)* stop collecting split results at the requested limit ([#1530](https://github.com/lucid-softworks/lumen/pull/1530))
+- *(regexp)* collect numbered capture spans for replacement callbacks ([#1529](https://github.com/lucid-softworks/lumen/pull/1529))
+- *(json)* copy ASCII spans between quotes and backslashes ([#1527](https://github.com/lucid-softworks/lumen/pull/1527))
+- *(engine)* parse short decimal strings without a float parser ([#1526](https://github.com/lucid-softworks/lumen/pull/1526))
+- *(date)* format ISO timestamps in one fixed-width buffer ([#1525](https://github.com/lucid-softworks/lumen/pull/1525))
+- *(engine)* validate packed slice elements while copying ([#1246](https://github.com/lucid-softworks/lumen/pull/1246))
+- *(collections)* reuse the hash entry when evicting cache keys ([#1245](https://github.com/lucid-softworks/lumen/pull/1245))
+- *(node)* check plain cookie headers for escapes once ([#1242](https://github.com/lucid-softworks/lumen/pull/1242))
+- *(node)* reuse encoded single-write HTTP response buffers ([#1241](https://github.com/lucid-softworks/lumen/pull/1241))
+
 ## [0.1.23](https://github.com/lucid-softworks/lumen/compare/v0.1.22...v0.1.23) - 2026-12-29
 
 ### Fixed

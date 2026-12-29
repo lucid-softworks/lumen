@@ -4,7 +4,7 @@
 //! CommonJS/builtin interop bridge.
 //!
 //! Resolution:
-//! - `node:x` or a bare builtin name -> a synthetic re-export module (precomputed in JS, so
+//! - `node:x` or a bare builtin name -> a synthetic re-export module (generated on demand, so
 //!   named imports like `import { readFileSync } from "node:fs"` work).
 //! - relative/absolute -> a file on disk, directory index or `package.json` main. Explicit
 //!   `.mjs`/`.mts` and `.cjs`/`.cts` extensions set the module kind. For `.js` and `.ts`,
@@ -24,19 +24,18 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// Synthetic ESM source for each builtin (`"node:fs"` -> `export default …; export let …`),
-/// generated from the enumerable export names captured during builtin installation.
-// A disabled core name must never fall through to a package of the same name.
-pub struct BuiltinModules(pub HashMap<String, Option<String>>);
+pub use lumen_node::BuiltinModules;
 
-pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> String {
+fn builtin_source<'a>(name: &str, keys: impl IntoIterator<Item = &'a str>) -> String {
     let default = if name == "bun:sqlite" {
         "__m.default"
     } else {
         "__m"
     };
-    let mut source = String::new();
-    let mut refresh = String::new();
+    let keys = keys.into_iter();
+    let count = keys.size_hint().1.unwrap_or(0);
+    let mut source = String::with_capacity(96 + count * 64);
+    let mut refresh = String::with_capacity(count * 40);
     for key in keys {
         // Match the bridge's existing ASCII IdentifierName filter. Only accepted names
         // enter the generated source; punctuation and quotes cannot inject a statement.
@@ -48,13 +47,21 @@ pub fn builtin_source(name: &str, keys: impl IntoIterator<Item = String>) -> Str
         if !valid || key == "default" {
             continue;
         }
-        source.push_str(&format!("export let {key};\n"));
-        refresh.push_str(&format!("{key} = __m[\"{key}\"];\n"));
+        source.push_str("export let ");
+        source.push_str(key);
+        source.push_str(";\n");
+        refresh.push_str(key);
+        refresh.push_str(" = __m[\"");
+        refresh.push_str(key);
+        refresh.push_str("\"];\n");
     }
-    source.push_str(&format!(
-        "const __m = globalThis.__esmBuiltin({}, __m => {{\n{refresh}}});\nexport default {default};\n",
-        js_string_literal(name)
-    ));
+    source.push_str("const __m = globalThis.__esmBuiltin(");
+    source.push_str(&js_string_literal(name));
+    source.push_str(", __m => {\n");
+    source.push_str(&refresh);
+    source.push_str("});\nexport default ");
+    source.push_str(default);
+    source.push_str(";\n");
     source
 }
 
@@ -70,7 +77,46 @@ pub(crate) fn make_loader_with_paths(
     builtins: BuiltinModules,
     paths: ModulePaths,
 ) -> impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> {
-    move |specifier, referrer, attr_type| resolve(specifier, referrer, &builtins, attr_type, &paths)
+    move |specifier, referrer, attr_type| {
+        resolve(specifier, referrer, &builtins, attr_type, &paths, None)
+    }
+}
+
+/// Temporary state for one static import graph. Drop it before evaluating
+/// any module so dynamic imports can observe new files and package scopes.
+#[derive(Default)]
+struct GraphCache {
+    scopes: HashMap<PathBuf, bool>,
+    sources: HashMap<PathBuf, (String, String)>,
+    source_bytes: usize,
+}
+
+pub(crate) fn eval_entry(
+    engine: &mut lumen_host::Engine,
+    source: &str,
+    key: &str,
+    builtins: BuiltinModules,
+    paths: ModulePaths,
+) -> Result<lumen_host::Completion, lumen_host::ParseError> {
+    let graph = Rc::new(RefCell::new(Some(GraphCache::default())));
+    let cache = graph.clone();
+    engine.eval_module_attrs_with_cleanup(
+        source,
+        key,
+        move |specifier, referrer, attr_type| {
+            resolve(
+                specifier,
+                referrer,
+                &builtins,
+                attr_type,
+                &paths,
+                cache.borrow_mut().as_mut(),
+            )
+        },
+        move || {
+            graph.borrow_mut().take();
+        },
+    )
 }
 
 pub(crate) fn require_esm(
@@ -163,16 +209,28 @@ fn resolve(
     builtins: &BuiltinModules,
     attr_type: Option<&str>,
     paths: &ModulePaths,
+    graph: Option<&mut GraphCache>,
 ) -> Option<(String, String)> {
     // Bun and node: specifiers are already canonical. Only Node builtins have bare aliases.
-    if let Some(src) = builtins.0.get(specifier) {
-        return Some((specifier.to_owned(), src.clone()?));
-    }
-    if specifier != "sqlite" {
-        let key = format!("node:{specifier}");
-        if let Some(src) = builtins.0.get(&key) {
-            return Some((key, src.clone()?));
+    let builtin = builtins.0.get_key_value(specifier).or_else(|| {
+        if specifier == "sqlite" {
+            return None;
         }
+        builtins.0.get_key_value(&format!("node:{specifier}"))
+    });
+    if let Some((key, exports)) = builtin {
+        let exports = exports.as_ref()?;
+        let source = exports.source.get_or_init(|| {
+            let name = key.strip_prefix("node:").unwrap_or(key);
+            builtin_source(
+                name,
+                exports.keys.iter().filter_map(|key| match key {
+                    lumen_host::Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                }),
+            )
+        });
+        return Some((key.clone(), source.clone()));
     }
 
     // A dynamic import's referrer is `import.meta.url`, a `file://` URL — reduce it (and a
@@ -255,11 +313,30 @@ fn resolve(
         || is_absolute_specifier(specifier)
     {
         let base = Path::new(referrer).parent()?.join(specifier);
-        let file = resolve_file_or_dir(&normalize(&base))?;
-        // A relative `.js` or `.ts` file is CommonJS unless its nearest package.json is `type: module` —
-        // Node's own rule. (A misresolved-as-ESM CJS file would expose no named exports.)
-        let cjs = !file_is_esm(&file);
-        return load_as_module(&file, cjs).map(with_suffix);
+        let path = normalize(&base);
+        if let Some(graph) = graph {
+            if let Some(entry) = graph.sources.get(&path) {
+                return Some(with_suffix(entry.clone()));
+            }
+            let file = resolve_file_or_dir(&path)?;
+            let esm = classify_file(&file, Some(&mut graph.scopes));
+            let entry = load_as_module(&file, !esm)?;
+            // Keep the extra source copies bounded, and never cache transforms
+            // or wrappers. Query/fragment identity is applied after lookup.
+            if esm
+                && matches!(
+                    file.extension().and_then(|e| e.to_str()),
+                    Some("js" | "mjs")
+                )
+                && graph.source_bytes + entry.1.len() <= 1024 * 1024
+            {
+                graph.source_bytes += entry.1.len();
+                graph.sources.insert(path, entry.clone());
+            }
+            return Some(with_suffix(entry));
+        }
+        let file = resolve_file_or_dir(&path)?;
+        return load_as_module(&file, !file_is_esm(&file)).map(with_suffix);
     }
 
     if specifier.starts_with('#') {
@@ -526,8 +603,26 @@ fn module_key(file: &Path) -> String {
 }
 
 fn load_as_module(file: &Path, cjs_default: bool) -> Option<(String, String)> {
-    let key = module_key(file);
     let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+    // For ordinary ESM, the kernel has already resolved every component
+    // during open. Avoid a second walk through each ancestor on Linux.
+    #[cfg(target_os = "linux")]
+    if matches!(ext, "mjs" | "mts") || (!cjs_default && matches!(ext, "js" | "ts")) {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let mut input = std::fs::File::open(file).ok()?;
+        let key = std::fs::read_link(format!("/proc/self/fd/{}", input.as_raw_fd()))
+            .ok()
+            .filter(|path| {
+                path.is_absolute() && !path.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| module_key(file));
+        let mut source = String::new();
+        input.read_to_string(&mut source).ok()?;
+        return Some((key, source));
+    }
+    let key = module_key(file);
     let source = match ext {
         "json" => {
             // Route through JSON.parse rather than embedding the text as an expression: an
@@ -606,23 +701,36 @@ fn wasm_source(bytes: &[u8]) -> String {
 /// Explicit module extensions override the package type. For `.js` and `.ts`, the nearest
 /// enclosing `package.json` selects ESM with `"type": "module"`, otherwise CommonJS.
 pub fn file_is_esm(file: &Path) -> bool {
+    classify_file(file, None)
+}
+
+fn classify_file(file: &Path, scopes: Option<&mut HashMap<PathBuf, bool>>) -> bool {
     match file.extension().and_then(|e| e.to_str()) {
-        Some("mjs" | "mts") => true,
-        Some("cjs" | "cts") => false,
-        _ => {
-            let mut dir = file.parent();
-            while let Some(d) = dir {
-                if d.ends_with("node_modules") {
-                    break;
-                }
-                if d.join("package.json").is_file() {
-                    return package_is_esm(d);
-                }
-                dir = d.parent();
-            }
-            false
+        Some("mjs" | "mts") => return true,
+        Some("cjs" | "cts") => return false,
+        _ => {}
+    }
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    let mut result = false;
+    for dir in parent.ancestors() {
+        if dir.ends_with("node_modules") {
+            break;
+        }
+        if let Some(&cached) = scopes.as_ref().and_then(|map| map.get(dir)) {
+            result = cached;
+            break;
+        }
+        if dir.join("package.json").is_file() {
+            result = package_is_esm(dir);
+            break;
         }
     }
+    if let Some(scopes) = scopes {
+        scopes.entry(parent.to_owned()).or_insert(result);
+    }
+    result
 }
 
 /// Read a file's source (empty on failure — the wrapper still yields a working default export).
@@ -1280,8 +1388,7 @@ mod tests {
                 "bad-name",
                 "x\";throw 1;//",
                 "λ",
-            ]
-            .map(str::to_owned),
+            ],
         );
         assert_eq!(
             source,

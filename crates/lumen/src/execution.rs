@@ -91,6 +91,24 @@ impl crate::interpreter::Interp {
     }
     #[inline]
     pub(crate) fn poll_execution(&mut self) -> Result<(), crate::interpreter::Abrupt> {
+        // The interpreter's logical depth limit assumes a large host stack.
+        // Dedicated workers have smaller downward-growing stacks. Also check
+        // actual stack usage on paths such as proxy forwarding with no JS call.
+        if self.worker_stack_floor != 0 {
+            let marker = 0u8;
+            let here = (&raw const marker) as usize;
+            if self.worker_stack_floor == usize::MAX {
+                // Win64 ARM runners use the default 1 MiB executable stack.
+                let budget = if cfg!(all(windows, target_arch = "aarch64")) {
+                    512 * 1024
+                } else {
+                    3 * 1024 * 1024
+                };
+                self.worker_stack_floor = here.saturating_sub(budget);
+            } else if here < self.worker_stack_floor {
+                return Err(self.throw("RangeError", "Maximum call stack size exceeded"));
+            }
+        }
         #[cfg(feature = "embed")]
         if let Some(sample) = &self.sample_hook {
             self.sample_tick = self.sample_tick.wrapping_add(1);
