@@ -1,0 +1,49 @@
+use lumen_runtime::Runtime;
+
+#[test]
+fn buffer_from_array_buffer_and_ascii_transcode_match_node() {
+    let source = r#"
+        import { Buffer, transcode } from "node:buffer";
+
+        const assert = (cond, msg) => {
+            if (!cond) throw Error(msg);
+        };
+
+        const checkOutOfBounds = (label, fn) => {
+            let caught = null;
+            try {
+                fn();
+            } catch (err) {
+                caught = err;
+            }
+            assert(caught instanceof RangeError, `${label}: expected RangeError`);
+            assert(caught.code === "ERR_BUFFER_OUT_OF_BOUNDS", `${label}: got code ${caught.code}`);
+        };
+
+        checkOutOfBounds("offset", () => Buffer.from(new ArrayBuffer(3), 9));
+        checkOutOfBounds("length", () => Buffer.from(new ArrayBuffer(3), 0, 9));
+        checkOutOfBounds("negative offset", () => Buffer.from(new ArrayBuffer(3), -1));
+        checkOutOfBounds("negative length", () => Buffer.from(new ArrayBuffer(3), 0, -1));
+
+        const nullProto = Object.setPrototypeOf(new ArrayBuffer(3), null);
+        assert(Buffer.from(nullProto).length === 3, "null-proto ArrayBuffer length");
+
+        const sliced = Buffer.from(new ArrayBuffer(4), 1, 2);
+        assert(sliced.length === 2 && sliced.byteOffset === 1, "valid offset/length slice");
+
+        const src = Buffer.from([0x7f, 0xe9, 0x80, 0xff]);
+        assert(transcode(src, "ascii", "latin1").toString("hex") === "7f3f3f3f", "ascii->latin1");
+        assert(transcode(src, "ascii", "ascii").toString("hex") === "7f3f3f3f", "ascii->ascii");
+        assert(
+            transcode(src, "ascii", "utf8").toString("hex") === "7fefbfbdefbfbdefbfbd",
+            "ascii->utf8",
+        );
+        assert(
+            transcode(src, "ascii", "utf16le").toString("hex") === "7f00e9008000ff00",
+            "ascii->utf16le",
+        );
+    "#;
+    Runtime::new()
+        .eval_module(source, "buffer_arraybuffer_transcode.mjs")
+        .unwrap();
+}

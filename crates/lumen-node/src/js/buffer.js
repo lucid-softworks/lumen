@@ -378,11 +378,35 @@ function swapBytes(buf, size) {
   return buf;
 }
 
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+function arrayBufferLength(value) {
+  if (typeof value !== "object" || value === null || !arrayBufferByteLength) return -1;
+  try {
+    return arrayBufferByteLength.call(value);
+  } catch {
+    return -1;
+  }
+}
+
 class Buffer extends Uint8Array {
   static from(value, encOrOffset, length) {
     if (typeof value === "string") return new Buffer(bytesFromString(value, encOrOffset));
-    if (value instanceof ArrayBuffer) {
-      return new Buffer(value, encOrOffset || 0, length);
+    const byteLength = arrayBufferLength(value);
+    if (byteLength >= 0) {
+      let offset = encOrOffset === undefined ? 0 : Number(encOrOffset);
+      if (Number.isNaN(offset)) offset = 0;
+      else offset = Math.trunc(offset);
+      if (offset < 0 || offset > byteLength) {
+        throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"offset" is outside of buffer bounds');
+      }
+      if (length === undefined) return new Buffer(value, offset);
+      let len = Number(length);
+      if (Number.isNaN(len)) len = 0;
+      else len = Math.trunc(len);
+      if (len < 0 || len > byteLength - offset) {
+        throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"length" is outside of buffer bounds');
+      }
+      return new Buffer(value, offset, len);
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
     if (Array.isArray(value) || (value && typeof value.length === "number")) {
@@ -787,6 +811,31 @@ function transcode(source, fromEnc, toEnc) {
     source instanceof ArrayBuffer
       ? new Uint8Array(source)
       : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  if (normEncoding(fromEnc) === "ascii") {
+    const target = normEncoding(toEnc);
+    if (target === "latin1" || target === "ascii") {
+      const out = new Buffer(bytes.length);
+      for (let i = 0; i < bytes.length; i++) out[i] = bytes[i] > 0x7f ? 0x3f : bytes[i];
+      return out;
+    }
+    if (target === "utf8") {
+      const out = [];
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        if (b > 0x7f) out.push(0xef, 0xbf, 0xbd);
+        else out.push(b);
+      }
+      return new Buffer(out);
+    }
+    if (target === "utf16le") {
+      const out = new Buffer(bytes.length * 2);
+      for (let i = 0; i < bytes.length; i++) {
+        out[i * 2] = bytes[i];
+        out[i * 2 + 1] = 0;
+      }
+      return out;
+    }
+  }
   return new Buffer(bytesFromString(stringFromBytes(bytes, fromEnc), toEnc));
 }
 
