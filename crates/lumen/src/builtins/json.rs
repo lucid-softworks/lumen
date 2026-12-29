@@ -154,14 +154,28 @@ pub(super) fn install_json(it: &mut Interp) {
 
 fn write_json_quote(out: &mut String, s: &str) {
     out.push('"');
-    if s.bytes()
-        .all(|b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
-    {
-        out.push_str(s);
-        out.push('"');
-        return;
+    // Copy ordinary spans together. The first non-ASCII byte starts a
+    // character, so the Unicode path still sees both halves of a pair.
+    let mut rest = s;
+    loop {
+        let Some(index) = rest
+            .bytes()
+            .position(|b| !(0x20..0x80).contains(&b) || matches!(b, b'"' | b'\\'))
+        else {
+            out.push_str(rest);
+            out.push('"');
+            return;
+        };
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        match rest.as_bytes()[0] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            _ => break,
+        }
+        rest = &rest[1..];
     }
-    let mut chars = s.chars().peekable();
+    let mut chars = rest.chars().peekable();
     while let Some(mut c) = chars.next() {
         // A smuggled pair round-trips as its real character. If that character itself falls in
         // the smuggle range (a real plane-16 PUA code point), keep the smuggled representation so
