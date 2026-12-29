@@ -213,12 +213,16 @@ function isOutgoingDestroyed(message) {
   return Boolean(message.destroyed || message.aborted || message._writableState?.destroyed);
 }
 
-// Validate the chunk before checking destroyed state or fixing headers. Node
-// rejects invalid chunks and drops writes to destroyed messages without
-// marking headersSent, while an unknown encoding still fixes headers first.
+// Validate the chunk before checking terminal state or fixing headers. Node
+// rejects invalid chunks, gives an already-ended message precedence over the
+// destroyed check, and drops writes to destroyed messages without marking
+// headersSent, while an unknown encoding still fixes headers first.
 function outgoingWrite(message, chunk, encoding, cb) {
   if (typeof encoding === "function") { cb = encoding; encoding = null; }
   checkOutgoingChunk(chunk);
+  if (message._writableState?.ended) {
+    return Writable.prototype.write.call(message, chunk, encoding, cb);
+  }
   if (isOutgoingDestroyed(message)) {
     if (typeof cb === "function") queueMicrotask(() => cb(message._destroyedWriteError()));
     return false;
@@ -229,14 +233,17 @@ function outgoingWrite(message, chunk, encoding, cb) {
 
 // Node's OutgoingMessage.end() ignores falsy chunks (0, false, "", null,
 // undefined). On a destroyed message, a truthy chunk is dropped before fixing
-// headers, while end() without a chunk still fixes headers.
+// headers, while end() without a chunk still fixes headers; either way the
+// message is marked ended so later calls see writableEnded === true.
 function outgoingEnd(message, chunk, encoding, cb) {
   if (typeof chunk === "function") { cb = chunk; chunk = null; }
   else if (typeof encoding === "function") { cb = encoding; encoding = null; }
   const hasChunk = Boolean(chunk);
   if (hasChunk) checkOutgoingChunk(chunk);
   if (isOutgoingDestroyed(message)) {
+    if (message._writableState?.ended) return message;
     if (!hasChunk) message._implicitHeader();
+    if (message._writableState) message._writableState.ended = true;
     return message;
   }
   if (hasChunk) {

@@ -114,13 +114,22 @@ try {
     res.on("error", () => {});
     res.destroy();
     assert.equal(res.end("x"), res);
+    assert.equal(res.writableEnded, true);
     assert.equal(res.headersSent, false);
+    assert.equal(res.end(), res);
+    assert.equal(res.headersSent, false);
+    let cbError;
+    assert.equal(res.write("y", (err) => { cbError = err; }), false);
+    assert.equal(res.headersSent, false);
+    await new Promise((resolve) => queueMicrotask(resolve));
+    assert.equal(cbError?.code, "ERR_STREAM_WRITE_AFTER_END");
   }
   {
     const res = new http.ServerResponse(null);
     res.on("error", () => {});
     res.destroy();
     assert.equal(res.end(), res);
+    assert.equal(res.writableEnded, true);
     assert.equal(res.headersSent, true);
   }
 
@@ -162,6 +171,21 @@ try {
     assert.equal(req.headersSent, false);
     await new Promise((resolve) => queueMicrotask(resolve));
     assert.equal(cbError?.code, "ERR_STREAM_DESTROYED");
+  }
+  {
+    const req = http.request(options);
+    req.on("error", () => {});
+    req.destroy();
+    assert.equal(req.end("x"), req);
+    assert.equal(req.writableEnded, true);
+    assert.equal(req.headersSent, false);
+    assert.equal(req.end(), req);
+    assert.equal(req.headersSent, false);
+    let cbError;
+    assert.equal(req.write("y", (err) => { cbError = err; }), false);
+    assert.equal(req.headersSent, false);
+    await new Promise((resolve) => queueMicrotask(resolve));
+    assert.equal(cbError?.code, "ERR_STREAM_WRITE_AFTER_END");
   }
 } finally {
   server.close();
