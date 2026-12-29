@@ -248,7 +248,9 @@ function outgoingWrite(message, superWrite, chunk, encoding, cb) {
   validateHttpChunk(chunk);
   if (isOutgoingDead(message)) {
     if (typeof cb === "function") {
-      const error = message._destroyedWriteError();
+      const error = message._writableState?.ended
+        ? Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" })
+        : message._destroyedWriteError();
       queueMicrotask(() => cb(error));
     }
     return false;

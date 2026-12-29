@@ -94,6 +94,11 @@ try {
     assert.equal(res.end("x"), res);
     assert.equal(res.writableEnded, true);
     assert.equal(res.headersSent, false);
+    const afterEndErr = await new Promise((resolve) => {
+      assert.equal(res.write("y", resolve), false);
+    });
+    assert.equal(afterEndErr?.code, "ERR_STREAM_WRITE_AFTER_END");
+    assert.equal(res.headersSent, false);
     assert.equal(res.end(0), res);
     assert.equal(res.headersSent, false);
 
@@ -158,6 +163,11 @@ try {
     assert.equal(req.headersSent, false);
     assert.equal(req.end("x"), req);
     assert.equal(req.writableEnded, true);
+    assert.equal(req.headersSent, false);
+    const afterEndErr = await new Promise((resolve) => {
+      assert.equal(req.write("y", resolve), false);
+    });
+    assert.equal(afterEndErr?.code, "ERR_STREAM_WRITE_AFTER_END");
     assert.equal(req.headersSent, false);
     assert.equal(req.end(0), req);
     assert.equal(req.headersSent, false);
