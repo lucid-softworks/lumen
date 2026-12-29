@@ -1,10 +1,18 @@
 """Compare dependency identities in two Git trees without resolving or installing packages."""
 
 import json
+import re
 import subprocess
 import sys
 import tomllib
 from pathlib import PurePosixPath
+
+
+def is_first_party_repo(url):
+    # Match a single GitHub repository, never a package name or registry alias.
+    return re.fullmatch(
+        r"https://github\.com/lucid-softworks/(?!\.{1,2}/?$)[a-zA-Z0-9_.-]+/?", url
+    )
 
 
 def cargo_dependencies(manifest):
@@ -30,6 +38,8 @@ def cargo_dependencies(manifest):
                     if "path" in spec or spec.get("workspace"):
                         # Inherited dependencies are checked at their workspace declaration.
                         continue
+                    if is_first_party_repo(spec.get("git", "")):
+                        continue
                     name = spec.get("package", name)
                     source = spec.get("git") or spec.get("registry")
                     if source:
@@ -44,6 +54,8 @@ def dependencies(filename, data):
         for package in tomllib.loads(data).get("package", []):
             if "source" in package:
                 source = package["source"].split("#")[0].split("?")[0]
+                if source.startswith("git+") and is_first_party_repo(source[4:]):
+                    continue
                 yield f"{package['name']} ({source})"
     elif filename == "package.json":
         manifest = json.loads(data)

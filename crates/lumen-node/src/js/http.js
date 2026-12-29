@@ -306,6 +306,103 @@ function setSocketTimeout(message, ms, callback) {
   return message;
 }
 
+function describeHttpChunk(value) {
+  if (value === null) return "null";
+  if (typeof value === "object") {
+    const name = value.constructor?.name;
+    return name ? `an instance of ${name}` : "an instance of Object";
+  }
+  return `type ${typeof value} (${String(value)})`;
+}
+
+const typedArrayTag = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+).get;
+
+// Node's OutgoingMessage accepts only strings, Buffers, and real Uint8Arrays
+// (not DataView, other TypedArrays such as Uint16Array — even with a spoofed
+// Uint8Array prototype — or fake prototype objects).
+function validateHttpChunk(chunk) {
+  if (chunk === null) {
+    throw Object.assign(new TypeError("May not write null values to stream"), {
+      code: "ERR_STREAM_NULL_VALUES",
+    });
+  }
+  if (typeof chunk !== "string" && typedArrayTag.call(chunk) !== "Uint8Array") {
+    throw Object.assign(
+      new TypeError(
+        `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${describeHttpChunk(chunk)}`,
+      ),
+      { code: "ERR_INVALID_ARG_TYPE" },
+    );
+  }
+}
+
+function isOutgoingDead(message) {
+  return !!(message.destroyed || message._writableState?.destroyed || message.aborted);
+}
+
+// Validate the chunk before checking destroyed/aborted state or fixing the head.
+// A destroyed or aborted message drops valid chunks without fixing the head and
+// reports ERR_STREAM_DESTROYED to the callback. Unknown encodings still fix the
+// head first, matching Node's OutgoingMessage ordering.
+function outgoingWrite(message, superWrite, chunk, encoding, cb) {
+  if (typeof encoding === "function") {
+    cb = encoding;
+    encoding = null;
+  }
+  validateHttpChunk(chunk);
+  if (isOutgoingDead(message)) {
+    if (typeof cb === "function") {
+      const error = message._writableState?.ended
+        ? Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" })
+        : message._destroyedWriteError();
+      queueMicrotask(() => cb(error));
+    }
+    return false;
+  }
+  message._implicitHeader();
+  return superWrite.call(message, chunk, encoding, cb);
+}
+
+// Node's OutgoingMessage.prototype.end() treats any falsy data argument (0,
+// false, "", null, undefined) as no chunk, skipping chunk and encoding checks.
+function outgoingEnd(message, superEnd, chunk, encoding, cb) {
+  if (typeof chunk === "function") {
+    cb = chunk;
+    chunk = null;
+    encoding = null;
+  } else if (typeof encoding === "function") {
+    cb = encoding;
+    encoding = null;
+  }
+  if (message._writableState.ended) {
+    // Node reports a late chunk before it checks its type.
+    if (!isOutgoingDead(message)) superEnd.call(message, chunk || null, encoding, cb);
+    else if (!chunk && typeof cb === "function") message.once("finish", cb);
+    return message;
+  }
+  if (chunk) {
+    validateHttpChunk(chunk);
+    if (isOutgoingDead(message)) {
+      message._writableState.ended = true;
+      return message;
+    }
+    message._implicitHeader();
+    superEnd.call(message, chunk, encoding, cb);
+    return message;
+  }
+  if (isOutgoingDead(message)) {
+    message._writableState.ended = true;
+    message._implicitHeader();
+    return message;
+  }
+  message._implicitHeader();
+  superEnd.call(message, null, null, cb);
+  return message;
+}
+
 function ServerResponse(req) {
   Writable.call(this);
   this.req = req;
@@ -509,27 +606,25 @@ defineMethods(ServerResponse, class extends Writable {
     return this;
   }
 
-  // Validate the status while the request handler can still catch the error.
+  // Validate the chunk and status while the request handler can still catch the error.
   // Writable queues _write and _final, which would throw after the handler returns.
   // With a socket, write() and end() hand their bytes to it before they return, as in Node.
-  write(chunk, encoding, cb) {
-    this._wrote = true;
-    if (this._writableState.ended) return super.write(chunk, encoding, cb);
-    this._implicitHeader();
-    if (!this._wire) return super.write(chunk, encoding, cb);
-    if (typeof encoding === "function") { cb = encoding; encoding = undefined; }
+  write(chunk, encoding, cb) { return outgoingWrite(this, this._writeBody, chunk, encoding, cb); }
+  _writeBody(chunk, encoding, cb) {
+    if (!this._wire || this._writableState.ended) return Writable.prototype.write.call(this, chunk, encoding, cb);
     if (!this._hasBody) { if (cb) queueMicrotask(cb); return true; }
     // As in Node, the socket's 'drain' is not forwarded to a hand-assigned response.
-    return this._send(chunk == null ? NO_BYTES : frameChunk(this, toBytes(chunk, encoding)), cb);
+    return this._send(frameChunk(this, toBytes(chunk, encoding)), cb);
   }
   end(chunk, encoding, cb) {
-    if (this._writableState.ended) return super.end(chunk, encoding, cb);
-    if (typeof chunk === "function") { cb = chunk; chunk = encoding = undefined; }
-    else if (typeof encoding === "function") { cb = encoding; encoding = undefined; }
-    if (!this._wrote && !this.headersSent) { this._soleChunk = chunk ?? ""; this._soleEncoding = encoding; }
-    this._implicitHeader();
-    if (this._wire) { this._sendEnd(chunk, encoding); chunk = undefined; }
-    return super.end(chunk, encoding, cb);
+    const sole = !this.headersSent && !this._writableState.ended;
+    if (sole) { this._soleChunk = typeof chunk === "function" || !chunk ? "" : chunk; this._soleEncoding = this._soleChunk && typeof encoding !== "function" ? encoding : undefined; }
+    try { return outgoingEnd(this, this._endBody, chunk, encoding, cb); }
+    finally { if (sole) this._soleChunk = this._soleEncoding = undefined; }
+  }
+  _endBody(chunk, encoding, cb) {
+    if (this._wire && !this._writableState.ended) { this._sendEnd(chunk, encoding); chunk = encoding = null; }
+    return Writable.prototype.end.call(this, chunk, encoding, cb);
   }
   _sendEnd(chunk, encoding) {
     let bytes = chunk == null || !this._hasBody ? NO_BYTES : frameChunk(this, toBytes(chunk, encoding));
@@ -913,23 +1008,10 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   // aborted request drops a chunk before fixing the head. end() writes its chunk through here.
   // _write and _final are deferred, so neither runs before the head is fixed.
   write(chunk, encoding, cb) {
-    const dead = this.destroyed || this.aborted;
-    let accepted;
-    try {
-      accepted = super.write(chunk, encoding, cb);
-    } catch (error) {
-      if (!dead && error.code === "ERR_UNKNOWN_ENCODING") this._implicitHeader();
-      throw error;
-    }
-    if (!dead) this._implicitHeader();
-    return accepted;
+    return outgoingWrite(this, super.write, chunk, encoding, cb);
   }
   end(chunk, encoding, cb) {
-    super.end(chunk, encoding, cb);
-    // end() without a chunk fixes the head even on a destroyed or aborted request.
-    const dropped = chunk && typeof chunk !== "function" && (this.destroyed || this.aborted);
-    if (!dropped) this._implicitHeader();
-    return this;
+    return outgoingEnd(this, super.end, chunk, encoding, cb);
   }
 
   // fetch consumes the transport. An Upgrade request instead hands the open

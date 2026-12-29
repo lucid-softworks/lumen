@@ -1,4 +1,3 @@
-// --- Assign & detach basics ---
 {
   const socket = sink(), res = response(), seen = [];
   res.on("socket", (v) => seen.push(v === socket && res.socket === socket));
@@ -16,11 +15,8 @@
 for (const bad of [null, undefined, {}, 5, "socket"]) {
   const res = response(); assert.throws(() => res.assignSocket(bad), TypeError); assert.ok(res.socket == null);
 }
-assert.throws(() => response().detachSocket(sink()), { code: "ERR_INTERNAL_ASSERTION" });
-assert.throws(() => response().detachSocket(), TypeError);
-assert.equal(typeof http.OutgoingMessage.prototype.assignSocket, "undefined");
-assert.equal(typeof http.ClientRequest.prototype.assignSocket, "undefined");
-// --- Framing & body defaults ---
+assert.throws(() => response().detachSocket(sink()), { code: "ERR_INTERNAL_ASSERTION" }); assert.throws(() => response().detachSocket(), TypeError);
+assert.equal(typeof http.OutgoingMessage.prototype.assignSocket, "undefined"); assert.equal(typeof http.ClientRequest.prototype.assignSocket, "undefined");
 for (const [fn, expected, req, evs, raw] of [
   [(r) => r.end("hello"), lenHead(5) + "hello", , ["finish"]],
   [(r) => r.end(), lenHead(0)],
@@ -51,7 +47,6 @@ for (const [s1, mid, s2, end] of [
   const { res, socket, events } = assigned(); s1(res); await settle();
   assert.equal(wire(socket), mid); assert.deepEqual(events, []); s2(res); await settle(); assert.equal(wire(socket), end);
 }
-// --- Detach, close, destroy & error paths ---
 {
   const { res, socket, events } = assigned(), next = sink();
   res.write("a"); await settle(); res.detachSocket(socket);
@@ -80,18 +75,28 @@ for (const [act, destroyed, evs] of [
   res.assignSocket(socket); res.end("a"); await settle();
   assert.deepEqual(errors, ["broken"]); assert.ok(!events.includes("finish"));
 }
-// --- Pre-socket collected output & head fixing ---
+for (const [call, code] of [
+  [(r) => r.write({}), "ERR_INVALID_ARG_TYPE"], [(r) => r.end({}), "ERR_INVALID_ARG_TYPE"],
+  [(r) => r.write(null), "ERR_STREAM_NULL_VALUES"], [(r) => r.write(new Uint16Array([1])), "ERR_INVALID_ARG_TYPE"], [(r) => r.end(new Uint16Array([1])), "ERR_INVALID_ARG_TYPE"],
+]) {
+  const { res, socket } = assigned(); assert.throws(() => call(res), { name: "TypeError", code });
+  assert.equal(res.headersSent, false); await settle(); assert.equal(socket.text, "");
+  res.setHeader("x-ok", "1"); res.end("ok"); await settle(); assert.equal(wire(socket), head("200 OK", "x-ok: 1", DATE, KEEP, "Content-Length: 2") + "ok");
+}
 async function deliver(asyncMode, before, after = () => {}, req) {
   const res = response(req), socket = sink(); before(res); if (asyncMode) await settle();
   res.assignSocket(socket); after(res); await settle(); return wire(socket);
 }
 const created = head("201 Created", DATE, KEEP, CHUNKED) + "0\r\n\r\n", end = (r) => r.end();
-for (const asyncMode of [true, false]) for (const [before, after, expected] of [
+for (const asyncMode of [true, false]) for (const [before, after, expected, req] of [
   [(r) => r.end("pre"), , lenHead(3) + "pre"],
   [(r) => r.write("q"), , STREAMED + "1\r\nq\r\n"],
+  [(r) => r.write("q"), end, STREAMED + chunks("q")],
   [(r) => { r.write("q"); r.end("r"); }, , STREAMED + chunks("q", "r")],
   [(r) => r.flushHeaders(), , STREAMED],
   [(r) => r.writeHead(202), , ""],
+  [(r) => r.writeHead(202), (r) => r.end("s"), head("202 Accepted", DATE, KEEP, CHUNKED) + chunks("s")],
+  [(r) => r.end("pre"), , head("200 OK", DATE, KEEP), { method: "HEAD" }],
   [(r) => { r.writeHead(201); r.statusCode = 202; }, end, created],
   [(r) => { r.writeHead(201); r.statusMessage = "Changed"; }, end, created],
   [(r) => { r.writeHead(201); r.sendDate = false; }, end, created],
@@ -102,17 +107,8 @@ for (const asyncMode of [true, false]) for (const [before, after, expected] of [
   [(r) => { r.cork(); r.write("q"); r.statusCode = 202; }, end, STREAMED + chunks("q")],
   [(r) => { r.end("q"); r.statusCode = 202; }, , lenHead(1) + "q"],
   [(r) => { r.end(); r.statusCode = 202; }, , lenHead(0)],
-]) assert.equal(await deliver(asyncMode, before, after), expected);
-for (const [before, after, req, expected] of [
-  [(r) => r.write("q"), end, , STREAMED + chunks("q")],
-  [(r) => r.writeHead(202), (r) => r.end("s"), , head("202 Accepted", DATE, KEEP, CHUNKED) + chunks("s")],
-  [(r) => r.end("pre"), , { method: "HEAD" }, head("200 OK", DATE, KEEP)],
-]) assert.equal(await deliver(true, before, after, req), expected);
-{
-  const res = response(); res.writeHead(201);
-  assert.match(res._header, /^HTTP\/1\.1 201 Created\r\n/); assert.throws(() => res.writeHead(202), { code: "ERR_HTTP_HEADERS_SENT" });
-}
-// --- Sync handoff, backpressure, slow socket & corked queue ---
+]) assert.equal(await deliver(asyncMode, before, after, req), expected);
+{ const res = response(); res.writeHead(201); assert.match(res._header, /^HTTP\/1\.1 201 Created\r\n/); assert.throws(() => res.writeHead(202), { code: "ERR_HTTP_HEADERS_SENT" }); }
 for (const [send, check] of [
   [(r) => r.end("x"), (s, e) => { assert.equal(wire(s), lenHead(1) + "x"); assert.ok(e.includes("finish")); }],
   [(r) => r.write("x"), (s) => assert.ok(s.text.startsWith("HTTP/1.1 200 OK"))],

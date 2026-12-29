@@ -100,6 +100,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucid-url"
+version = "0.1.0"
+source = "git+https://github.com/lucid-softworks/url?rev=306938dd9ae4da7ad3ffed4926e6006e425be1ba#306938dd9ae4da7ad3ffed4926e6006e425be1ba"
+
+[[package]]
 name = "lumen"
 version = "0.1.24"
 dependencies = [
@@ -171,6 +176,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-sandbox"
+version = "0.1.24"
+dependencies = [
+ "lumen",
+]
+
+[[package]]
 name = "lumen-timers"
 version = "0.1.24"
 dependencies = [
@@ -198,6 +210,7 @@ dependencies = [
 name = "lumen-web"
 version = "0.1.24"
 dependencies = [
+ "lucid-url",
  "lumen",
  "lumen-host",
  "lumen-tls",

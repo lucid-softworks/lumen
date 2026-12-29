@@ -544,6 +544,14 @@ impl Engine {
         }
     }
 
+    /// Enable native stack checks for the dedicated interpreter worker.
+    /// This does not provide process isolation. Call before any guest code.
+    #[doc(hidden)]
+    pub fn configure_sandbox_worker(&mut self) {
+        self.interp.worker_stack_floor = usize::MAX;
+        self.set_tier(bytecode::Tier::Interp);
+    }
+
     /// Define `globalThis.<name>` as a native function (non-enumerable, like built-ins).
     pub fn define_global(&mut self, name: &str, len: usize, f: embed::NativeFn) {
         let global = self.interp.global.clone();
