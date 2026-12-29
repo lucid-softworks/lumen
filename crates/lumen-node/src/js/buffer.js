@@ -390,6 +390,10 @@ class Buffer extends Uint8Array {
       for (let i = 0; i < value.length; i++) b[i] = value[i] & 0xff;
       return b;
     }
+    if (value?.type === "Buffer") {
+      const data = value.data;
+      if (Array.isArray(data)) return Buffer.from(data);
+    }
     throw new TypeError("Buffer.from: unsupported value");
   }
   static alloc(size, fill, enc) {
