@@ -24,6 +24,43 @@ fn worker() -> &'static std::path::Path {
     binary
 }
 
+// Exercise the signed executable independently of the watchdog. Only this
+// fixed, trusted input is run with stderr captured for startup diagnostics.
+#[cfg(target_os = "macos")]
+#[test]
+fn signed_worker_returns_a_value() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let limits = Limits::default();
+    let mut child = Command::new(worker())
+        .args([
+            limits.cpu_seconds.to_string(),
+            limits.address_space_bytes.to_string(),
+        ])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sent = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&[3, 0, 0, 0, b'1', b'+', b'1']);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success() && output.stdout == [2, 1, 0, 0, 0, b'2'],
+        "signed worker exited with {}, stdout {:?}, stderr {}",
+        output.status,
+        output.stdout,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    sent.unwrap();
+}
+
 #[test]
 fn isolated_realms_and_script_errors() {
     let limits = Limits::default();

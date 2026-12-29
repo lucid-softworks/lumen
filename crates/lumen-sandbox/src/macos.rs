@@ -131,7 +131,11 @@ fn limit_address_space(bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-pub fn restrict(cpu: u32, bytes: u64) -> io::Result<()> {
+pub fn restrict<T>(
+    cpu: u32,
+    bytes: u64,
+    initialize: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
     // SAFETY: Darwin rlimit consists of two u64s and sigset_t is a u32.
     unsafe {
         const SIGXCPU: i32 = 24;
@@ -150,7 +154,10 @@ pub fn restrict(cpu: u32, bytes: u64) -> io::Result<()> {
             "missing App Sandbox entitlement or invalid budget",
         ));
     }
-    limit_address_space(bytes)?;
     LIMIT.store(bytes as usize, Ordering::Relaxed);
-    Ok(())
+    // Let libmalloc reserve its zones for the trusted runtime before measuring
+    // VM growth. Charge the initialized task's footprint to the same budget.
+    let runtime = initialize()?;
+    limit_address_space(bytes)?;
+    Ok(runtime)
 }

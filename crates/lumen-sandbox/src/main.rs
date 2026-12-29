@@ -84,17 +84,7 @@ fn main() {
         }
     }
 
-    fn run() -> io::Result<()> {
-        #[cfg(windows)]
-        windows_worker::verify()?;
-        #[cfg(unix)]
-        {
-            let mut args = std::env::args().skip(1);
-            let cpu: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            let bytes: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-            platform::restrict(cpu, bytes)?;
-        }
-        let source = wire::receive(&mut io::stdin().lock())?;
+    fn initialize() -> io::Result<Engine> {
         let mut engine = Engine::new();
         engine.configure_sandbox_worker();
         if !matches!(engine.eval("delete globalThis.$262", false), Ok(Completion::Value(s)) if s == "true")
@@ -102,6 +92,26 @@ fn main() {
             return Err(io::Error::other("could not remove test harness"));
         }
         engine.define_global("hostCall", 2, call);
+        Ok(engine)
+    }
+
+    fn run() -> io::Result<()> {
+        #[cfg(windows)]
+        windows_worker::verify()?;
+        #[cfg(unix)]
+        let (cpu, bytes) = {
+            let mut args = std::env::args().skip(1);
+            let cpu = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let bytes = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            (cpu, bytes)
+        };
+        #[cfg(target_os = "linux")]
+        platform::restrict(cpu, bytes)?;
+        #[cfg(target_os = "macos")]
+        let mut engine = platform::restrict(cpu, bytes, initialize)?;
+        #[cfg(not(target_os = "macos"))]
+        let mut engine = initialize()?;
+        let source = wire::receive(&mut io::stdin().lock())?;
         let (tag, text) = match engine.eval(&source, false) {
             Ok(Completion::Value(value)) => (wire::VALUE, value),
             Ok(Completion::Throw { name, message }) => (wire::ERROR, format!("{name}: {message}")),
@@ -123,5 +133,10 @@ fn main() {
         }
     }
 
-    std::process::exit(i32::from(run().is_err()));
+    let result = run();
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &result {
+        eprintln!("sandbox worker failed: {error}");
+    }
+    std::process::exit(i32::from(result.is_err()));
 }

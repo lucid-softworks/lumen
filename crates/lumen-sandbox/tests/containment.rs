@@ -99,7 +99,7 @@ fn main() {
     if exe.file_stem().unwrap() == "worker" || exe.file_stem().unwrap() == "lumen-sandbox" {
         #[cfg(target_os = "macos")]
         {
-            macos::restrict(2, 128 * 1024 * 1024).unwrap();
+            macos::restrict(2, 128 * 1024 * 1024, || Ok(())).unwrap();
             check_vm_limit();
         }
         let mut line = String::new();
