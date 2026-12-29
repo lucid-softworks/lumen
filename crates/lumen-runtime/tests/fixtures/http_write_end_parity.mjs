@@ -9,13 +9,14 @@ const server = http.createServer((req, res) => {
   req.resume();
   try {
     if (req.url === "/res-views") {
-      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), 0, false, undefined]) {
+      const fakeView = Object.create(Uint8Array.prototype);
+      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, 0, false, undefined]) {
         assert.throws(() => res.write(bad), badType);
         assert.equal(res.headersSent, false);
       }
       assert.throws(() => res.write(null), badNull);
       assert.equal(res.headersSent, false);
-      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1))]) {
+      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView]) {
         assert.throws(() => res.end(bad), badType);
         assert.equal(res.headersSent, false);
       }
@@ -23,6 +24,33 @@ const server = http.createServer((req, res) => {
       assert.equal(res.write(new Uint8Array([111, 107])), true);
       assert.equal(res.headersSent, true);
       res.end();
+      return;
+    }
+    if (req.url === "/res-end-after-end") {
+      const errors = [];
+      res.on("error", (err) => errors.push(err.code));
+      res.end("a");
+      let cbErr;
+      assert.equal(res.end({}, (err) => { cbErr = err?.code; }), res);
+      queueMicrotask(() => {
+        try {
+          assert.equal(cbErr, "ERR_STREAM_WRITE_AFTER_END");
+          assert.deepEqual(errors, ["ERR_STREAM_WRITE_AFTER_END"]);
+        } catch (error) {
+          serverFailure = error;
+        }
+      });
+      return;
+    }
+    if (req.url === "/res-end-destroy-end-cb") {
+      res.on("error", () => {});
+      let called = false;
+      res.end();
+      res.destroy();
+      assert.equal(res.end(() => { called = true; }), res);
+      res.once("finish", () => {
+        if (!called) serverFailure = new Error("end(cb) after end()+destroy() was not called");
+      });
       return;
     }
     if (req.url === "/res-end-zero") {
@@ -76,6 +104,16 @@ try {
     assert.equal(serverFailure, null);
     assert.equal(reply.body, "", path);
   }
+  {
+    const reply = await request("/res-end-after-end");
+    assert.equal(serverFailure, null);
+    assert.equal(reply.body, "a");
+  }
+  {
+    const reply = await request("/res-end-destroy-end-cb");
+    assert.equal(serverFailure, null);
+    assert.equal(reply.body, "");
+  }
 
   // Destroyed ServerResponse: write() drops valid chunks with ERR_STREAM_DESTROYED,
   // end(chunk) marks writableEnded while keeping headersSent false, and a fresh
@@ -111,7 +149,8 @@ try {
   }
 
   // ClientRequest chunk validation, falsy end(), and empty end() with unknown encoding.
-  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), 0, false, undefined]) {
+  const fakeView = Object.create(Uint8Array.prototype);
+  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, 0, false, undefined]) {
     const req = http.request(options);
     req.on("error", () => {});
     assert.throws(() => req.write(bad), badType);
@@ -125,12 +164,28 @@ try {
     assert.equal(req.headersSent, false);
     req.destroy();
   }
-  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1))]) {
+  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView]) {
     const req = http.request(options);
     req.on("error", () => {});
     assert.throws(() => req.end(bad), badType);
     assert.equal(req.headersSent, false);
     req.destroy();
+  }
+  // end(invalidChunk, cb) after end() reports ERR_STREAM_WRITE_AFTER_END instead of throwing.
+  {
+    const req = http.request(options);
+    const errors = [];
+    req.on("error", (err) => errors.push(err.code));
+    const done = new Promise((resolve) => {
+      req.on("response", (res) => { res.resume(); res.on("end", resolve); });
+    });
+    req.end("a");
+    const cbErr = await new Promise((resolve) => {
+      assert.equal(req.end({}, resolve), req);
+    });
+    assert.equal(cbErr?.code, "ERR_STREAM_WRITE_AFTER_END");
+    assert.ok(errors.includes("ERR_STREAM_WRITE_AFTER_END"));
+    await done;
   }
   for (const call of [
     (req) => req.end(0),

@@ -214,15 +214,15 @@ function describeHttpChunk(value) {
   return `type ${typeof value} (${String(value)})`;
 }
 
-// Node's OutgoingMessage accepts only strings, Buffers, and Uint8Arrays (not
-// DataView or other TypedArrays such as Uint16Array).
+// Node's OutgoingMessage accepts only strings, Buffers, and real Uint8Arrays
+// (not DataView, other TypedArrays such as Uint16Array, or fake prototype objects).
 function validateHttpChunk(chunk) {
   if (chunk === null) {
     throw Object.assign(new TypeError("May not write null values to stream"), {
       code: "ERR_STREAM_NULL_VALUES",
     });
   }
-  if (typeof chunk !== "string" && !(chunk instanceof Uint8Array)) {
+  if (typeof chunk !== "string" && !(chunk instanceof Uint8Array && ArrayBuffer.isView(chunk))) {
     throw Object.assign(
       new TypeError(
         `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${describeHttpChunk(chunk)}`,
@@ -270,6 +270,12 @@ function outgoingEnd(message, superEnd, chunk, encoding, cb) {
     cb = encoding;
     encoding = null;
   }
+  if (message._writableState.ended) {
+    // Node reports a late chunk before it checks its type.
+    if (!isOutgoingDead(message)) superEnd.call(message, chunk || null, encoding, cb);
+    else if (!chunk && typeof cb === "function") message.once("finish", cb);
+    return message;
+  }
   if (chunk) {
     validateHttpChunk(chunk);
     if (isOutgoingDead(message)) {
@@ -281,10 +287,8 @@ function outgoingEnd(message, superEnd, chunk, encoding, cb) {
     return message;
   }
   if (isOutgoingDead(message)) {
-    if (!message._writableState.ended) {
-      message._writableState.ended = true;
-      message._implicitHeader();
-    }
+    message._writableState.ended = true;
+    message._implicitHeader();
     return message;
   }
   message._implicitHeader();
