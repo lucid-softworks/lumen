@@ -61,8 +61,9 @@ fn run() -> Result<String, Error> {
 
 Each worker runs the interpreter with two communication pipes, no runtime
 extensions and no JIT. The host clears the inherited environment, passing only
-`LOCALAPPDATA` and `SystemRoot` on Windows for AppContainer startup. Isolation and
-memory accounting depend on the platform.
+`LOCALAPPDATA` and `SystemRoot` on Windows for AppContainer startup. The worker
+removes `LOCALAPPDATA` from its environment before creating the engine or reading
+guest input. Isolation and memory accounting depend on the platform.
 
 | Platform | OS isolation | CPU seconds | `address_space_bytes` |
 | --- | --- | --- | --- |

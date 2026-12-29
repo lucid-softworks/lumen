@@ -38,5 +38,8 @@ pub fn verify() -> io::Result<()> {
     if container == 0 || in_job == 0 {
         return Err(io::Error::other("missing worker AppContainer or job"));
     }
+    // CreateProcessW needs this path to provision the AppContainer. Remove
+    // the profile location before constructing the engine or reading a script.
+    std::env::remove_var("LOCALAPPDATA");
     Ok(())
 }

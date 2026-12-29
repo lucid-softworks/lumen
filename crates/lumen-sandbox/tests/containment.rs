@@ -89,6 +89,9 @@ mod support;
 #[cfg(all(windows, target_pointer_width = "64"))]
 #[path = "../src/windows.rs"]
 mod windows;
+#[cfg(all(windows, target_pointer_width = "64"))]
+#[path = "../src/windows_worker.rs"]
+mod windows_worker;
 
 #[cfg(any(target_os = "macos", all(windows, target_pointer_width = "64")))]
 fn main() {
@@ -97,6 +100,11 @@ fn main() {
 
     let exe = std::env::current_exe().unwrap();
     if exe.file_stem().unwrap() == "worker" || exe.file_stem().unwrap() == "lumen-sandbox" {
+        #[cfg(windows)]
+        {
+            windows_worker::verify().unwrap();
+            assert!(std::env::var_os("LOCALAPPDATA").is_none());
+        }
         #[cfg(target_os = "macos")]
         {
             macos::restrict(2, 128 * 1024 * 1024, || Ok(())).unwrap();
