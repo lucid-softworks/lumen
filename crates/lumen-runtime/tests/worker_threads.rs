@@ -501,3 +501,39 @@ fn web_worker_close_finishes_current_turn_and_cancels_timers() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(lines, ["msg finished"]);
 }
+
+#[test]
+fn worker_views_track_shared_buffer_growth_after_startup() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const buffer = new SharedArrayBuffer(4, { maxByteLength: 8 });
+        const worker = new Worker(`
+            const { workerData: buffer, parentPort } = require("node:worker_threads");
+            const view = new Uint8Array(buffer);
+            const fixed = new Uint8Array(buffer, 0, 4);
+            const data = new DataView(buffer);
+            parentPort.once("message", () => {
+                parentPort.postMessage([buffer.byteLength, view.length, view[4]].join(","));
+                let rejected = false;
+                try { buffer.grow(6); } catch (e) { rejected = e instanceof RangeError; }
+                view[5] = 42;
+                parentPort.postMessage([fixed.length, data.byteLength, data.getUint8(5),
+                    new Uint8Array(buffer, 4).length, Atomics.load(view, 5), rejected].join(","));
+            });
+            parentPort.postMessage("ready");
+        `, { eval: true, workerData: buffer });
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", message => {
+            if (message === "ready") {
+                buffer.grow(8);
+                new Uint8Array(buffer)[4] = 99;
+                worker.postMessage("grown");
+            } else {
+                console.log(message);
+            }
+        });
+        "#,
+    );
+    assert_eq!(lines, ["8,8,99", "4,8,42,4,42,true"]);
+}
