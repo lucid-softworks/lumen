@@ -1,0 +1,18 @@
+[package]
+name = "lumen-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+lumen = { path = "../lumen", features = ["embed"] }
+
+[lints]
+workspace = true
+
+# Run kernel probes in fresh single-threaded processes.
+[[test]]
+name = "containment"
+harness = false

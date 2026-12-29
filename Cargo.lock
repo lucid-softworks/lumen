@@ -176,6 +176,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-sandbox"
+version = "0.1.24"
+dependencies = [
+ "lumen",
+]
+
+[[package]]
 name = "lumen-timers"
 version = "0.1.24"
 dependencies = [

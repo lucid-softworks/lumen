@@ -14,7 +14,7 @@ Run JavaScript from the command line, serve HTTP requests, or embed the engine i
 
 Use trusted scripts when [embedding JavaScript in Rust](docs/development.md#embedding-javascript-in-rust).
 The runtime builder's Node module allowlist controls module resolution; it does not sandbox scripts or disable host globals.
-If your application must execute untrusted scripts, enforce isolation outside Lumen in a separate least-privileged process.
+For untrusted scripts, use a separate least-privileged process. Rust embedders on Linux x86-64 can try the [experimental sandbox worker](docs/sandbox.md).
 
 ## Install
 
