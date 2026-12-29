@@ -279,7 +279,7 @@ fn eval_linear2(
     depth: usize,
     budget: &mut u64,
 ) -> Option<i64> {
-    if *budget == 0 || depth == 0 {
+    if *budget == 0 || depth == 0 || n.abs() > EXACT {
         return None;
     }
     *budget -= 1;

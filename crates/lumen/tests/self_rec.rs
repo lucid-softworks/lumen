@@ -20,7 +20,7 @@ fn self_rec_accelerates_numeric_recursion_and_preserves_edge_cases() {
     assert_eq!(res, "832040");
     eprintln!("self_rec fib(30): {ms} ms");
 
-    // 1-call recursion with multiplication (factorial).
+    // Non-Linear2 shape (1-call multiplication): verify it keeps working normally.
     assert_eq!(
         eval_ok(
             &mut engine,
@@ -29,7 +29,7 @@ fn self_rec_accelerates_numeric_recursion_and_preserves_edge_cases() {
         "479001600"
     );
 
-    // 2-arg recursion (binomial coefficient).
+    // Non-Linear2 shape (2-arg recursion): verify it keeps working normally.
     assert_eq!(
         eval_ok(
             &mut engine,
@@ -89,6 +89,8 @@ fn self_rec_preserves_negative_zero_and_shadowed_param() {
         ("function f(n) { return n < 2 ? n : f(n - 3) * f(n - 1); } 1 / f(3);", "-Infinity"),
         // Linear2 with constant base case.
         ("function c(n) { return n < 1 ? 1 : c(n - 1) + c(n - 1); } c(19);", "524288"),
+        // Out-of-range recursive arguments must bail out before the base case to match JS Number rounding.
+        ("function f(n) { return n < -2 ? n : f(n - 9007199254740991) - f(n - 9007199254740990); } f(-2);", "0"),
     ];
     for (src, want) in cases {
         let mut interp = Engine::new();
