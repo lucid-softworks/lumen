@@ -451,3 +451,108 @@ fn web_worker_close_finishes_current_turn_and_cancels_timers() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(lines, ["msg finished"]);
 }
+
+#[test]
+fn transferred_port_preserves_aliases_and_queued_messages() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const { port1, port2 } = new MessageChannel();
+        const worker = new Worker(`
+            const { parentPort, MessagePort, receiveMessageOnPort } = require("node:worker_threads");
+            parentPort.once("message", ({ port, aliases }) => {
+                if (!(port instanceof MessagePort) || aliases.get(port) !== port) throw Error("identity");
+                port.postMessage(receiveMessageOnPort(port).message + 1);
+                port.on("message", n => {
+                    port.postMessage(n + 1);
+                    if (n === 2) port.close();
+                });
+            });
+        `, { eval: true });
+        worker.on("error", e => console.log(String(e)));
+        port1.on("message", n => console.log("reply", n));
+        port1.on("close", () => console.log("closed"));
+        port1.postMessage(1);
+        worker.postMessage({ port: port2, aliases: new Map([[port2, port2]]) }, [port2]);
+        port2.postMessage("detached");
+        port1.postMessage(2);
+        "#,
+    );
+    assert_eq!(lines, ["reply 2", "reply 3", "closed"]);
+}
+
+#[test]
+fn worker_data_and_parent_port_transfer_in_opposite_directions() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const { port1, port2 } = new MessageChannel();
+        const worker = new Worker(`
+            const { workerData, parentPort, MessageChannel } = require("node:worker_threads");
+            const channel = new MessageChannel();
+            channel.port1.on("message", value => {
+                workerData.postMessage(value);
+                channel.port1.close();
+                workerData.close();
+            });
+            parentPort.postMessage(channel.port2, { transfer: [channel.port2] });
+        `, { eval: true, workerData: port2, transferList: [port2] });
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", port => port.postMessage("round trip"));
+        port1.on("message", value => console.log(value));
+        "#,
+    );
+    assert_eq!(lines, ["round trip"]);
+}
+
+#[test]
+fn rejected_worker_messages_do_not_detach_ports() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel, receiveMessageOnPort } = require("node:worker_threads");
+        const worker = new Worker("0", { eval: true });
+        const { port1, port2 } = new MessageChannel();
+        for (const send of [
+            () => worker.postMessage(port1),
+            () => worker.postMessage(port1, [port1, port1]),
+            () => worker.postMessage([port1, () => {}], [port1]),
+        ]) {
+            try { send(); } catch (e) { console.log(e.name); }
+        }
+        port2.postMessage("still attached");
+        console.log(receiveMessageOnPort(port1).message);
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "DataCloneError",
+            "DataCloneError",
+            "DataCloneError",
+            "still attached"
+        ]
+    );
+}
+
+#[test]
+fn a_transferred_port_can_carry_another_port() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const control = new MessageChannel();
+        const data = new MessageChannel();
+        const worker = new Worker(`
+            const { workerData } = require("node:worker_threads");
+            workerData.on("message", ({ reply }) => {
+                reply.postMessage("ready");
+                reply.close();
+                workerData.close();
+            });
+        `, { eval: true, workerData: control.port2, transferList: [control.port2] });
+        worker.on("error", e => console.log(String(e)));
+        data.port1.on("message", value => console.log(value));
+        control.port1.postMessage({ reply: data.port2 }, [data.port2]);
+        "#,
+    );
+    assert_eq!(lines, ["ready"]);
+}

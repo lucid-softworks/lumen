@@ -32,6 +32,7 @@ const T_ERROR = 17;
 const T_BOXED = 18; // a wrapper object; its primitive follows
 const T_SPARSE_ARRAY = 19; // an array with holes or named properties
 const T_HOLE = 20; // in place of an array property that a getter removed
+const T_PORT = 21; // endpoint id on a Node worker transport
 
 // TypedArray kinds by constructor name — index is the wire byte.
 const TA_KINDS = [
@@ -41,7 +42,7 @@ const TA_KINDS = [
 ];
 const ERROR_NAMES = ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError"];
 
-function serializeForClone(value) {
+function serializeForClone(value, ports) {
   // A growable Uint8Array sink (capacity doubling) — orders of magnitude faster than pushing
   // numbers into a plain Array and `Uint8Array.from`-ing at the end.
   let buf = new Uint8Array(64);
@@ -85,6 +86,17 @@ function serializeForClone(value) {
     if (memory.has(v)) { u8(T_REF); return u32(memory.get(v)); }
     const ref = memory.size;
 
+    if (ports && v instanceof MessagePort) {
+      if (!ports.has(v)) throw new DOMException("MessagePort missing from transfer list", "DataCloneError");
+      memory.set(v, ref);
+      u8(T_PORT);
+      u32(ports.get(v));
+      // receiveMessageOnPort can synchronously drain messages that were
+      // already queued when the endpoint moved.
+      u32(v._queue.length);
+      for (const entry of v._queue) write(entry.data);
+      return;
+    }
     if (v instanceof Date) { memory.set(v, ref); u8(T_DATE); return f64(v.getTime()); }
     if (v instanceof RegExp) { memory.set(v, ref); u8(T_REGEXP); str(v.source); return str(v.flags); }
     if (v instanceof Promise) {
@@ -172,7 +184,7 @@ function serializeForClone(value) {
   return buf.subarray(0, len);
 }
 
-function deserializeClone(buf) {
+function deserializeClone(buf, receivePort) {
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const utf8 = new TextDecoder();
   const memory = []; // ref index -> value
@@ -207,6 +219,14 @@ function deserializeClone(buf) {
       case T_STRING: return str();
       case T_BIGINT: return BigInt(str());
       case T_REF: return memory[u32()];
+      case T_PORT: {
+        if (!receivePort) throw new DOMException("Unexpected MessagePort", "DataCloneError");
+        const port = receivePort(u32());
+        memory.push(port);
+        const pending = u32();
+        for (let i = 0; i < pending; i++) port._enqueue(read());
+        return port;
+      }
       case T_DATE: { const d = new Date(f64()); memory.push(d); return d; }
       case T_REGEXP: { const source = str(); const re = new RegExp(source, str()); memory.push(re); return re; }
       case T_ARRAYBUFFER: {

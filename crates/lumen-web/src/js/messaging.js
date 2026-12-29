@@ -102,16 +102,24 @@ class MessagePort extends EventTarget {
       : options && typeof options === "object" && options.transfer
         ? options.transfer
         : [];
+    // A remote peer must encode port transfers on its own worker wire.
+    if (this._other?._post && transfer.some(item => item instanceof MessagePort)) {
+      if (transfer.includes(this)) throw new DOMException("Cannot transfer the source port", "DataCloneError");
+      return this._other._post(message, transfer);
+    }
     // Serialize NOW (spec order — later mutations of `message` are invisible to the receiver);
     // a DataCloneError propagates to the caller.
     const data = transfer.length ? structuredClone(message, { transfer }) : structuredClone(message);
     const target = this._other;
     if (!target || target._closed) return;
+    target._enqueue(data);
+  }
+  _enqueue(data) {
     // Synchronous readers and delivery tasks consume the same FIFO. A
     // ticket distinguishes equal values when a reader wins the race.
     const entry = { data, scheduled: false };
-    target._queue.push(entry);
-    if (target._started) target._schedule(entry);
+    this._queue.push(entry);
+    if (this._started) this._schedule(entry);
   }
   start() {
     if (this._started || this._closed) return;
