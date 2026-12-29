@@ -4,9 +4,9 @@ name: Scripts
 on:
   push:
     branches: [main]
-    paths: ['scripts/**', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
+    paths: ['scripts/**', 'release-plz.toml', '.github/workflows/release-plz.yml', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
   pull_request:
-    paths: ['scripts/**', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
+    paths: ['scripts/**', 'release-plz.toml', '.github/workflows/release-plz.yml', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
 
 permissions:
   contents: read

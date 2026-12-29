@@ -6,7 +6,7 @@ const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 function normEncoding(enc) {
   enc = String(enc || "utf8").toLowerCase();
   if (enc === "utf-8") return "utf8";
-  if (enc === "ucs2" || enc === "ucs-2" || enc === "utf-16le") return "utf16le";
+  if (enc === "utf-16le" || enc === "ucs2" || enc === "ucs-2") return "utf16le";
   if (enc === "binary") return "latin1";
   return enc;
 }

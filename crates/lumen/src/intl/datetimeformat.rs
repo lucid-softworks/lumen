@@ -1,12 +1,13 @@
 //! Locale negotiation, date/time field selection and rendering for Intl.DateTimeFormat.
 
+use super::set_slot;
 use super::service::{
     brand_slot, formatting_language, get_option, install_matching_locales, instance_proto,
     read_locale_matcher, resolve_matching,
 };
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::interpreter::Interp;
-use crate::value::{Gc, Value, set_builtin, set_data};
+use crate::value::{set_data, Gc, Value};
 use std::rc::Rc;
 
 #[path = "datetimeformat/localized.rs"]
@@ -86,7 +87,7 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         let join = |ps: &[(&'static str, String)]| -> String {
             ps.iter().map(|(_, v)| v.as_str()).collect()
         };
-        let locale = o.borrow().props.get("__dtf_locale").map(|p| p.value());
+        let locale = o.borrow().builtin_slot("__dtf_locale");
         let localized =
             matches!(locale, Some(Value::Str(tag)) if localized::lookup(&tag).is_some());
         // "Practically equal" (the two endpoints render identically) collapses to a single date,
@@ -261,14 +262,14 @@ fn range_type_tag(i: &Interp, v: &Value) -> u8 {
 fn install_format_getter(it: &mut Interp, proto: &Gc) {
     let g = it.make_native("get format", 0, |i, this, _| {
         let o = crate::intl::brand_slot_legacy(i, &this, "__dtf", "Intl.DateTimeFormat")?;
-        if let Some(f) = o.borrow().props.get("__dtf_bound").map(|p| p.value()) {
+        if let Some(f) = o.borrow().builtin_slot("__dtf_bound") {
             return Ok(f);
         }
         let f = i.make_native("", 1, |i, that, a| {
             Ok(Value::from_string(do_format(i, &that, &arg(a, 0))?))
         });
         let bound = crate::intl::numberformat::bind_this(i, Value::Obj(f), Value::Obj(o.clone()));
-        set_builtin(&o, "__dtf_bound", bound.clone());
+        set_slot(&o, "__dtf_bound", bound.clone());
         Ok(bound)
     });
     proto.borrow_mut().props.insert(
@@ -480,7 +481,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.DateTimeFormat")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__dtf", Value::Bool(true));
+    set_slot(&obj, "__dtf", Value::Bool(true));
     let locale_lang = resolved_locale.split('-').next().unwrap_or("").to_string();
     let locale_time = localized::lookup(&resolved_locale).and_then(|data| data.time.as_ref());
     // ResolveLocale for the `ca` key: the locale's -u-ca- extension value (if supported) is used and
@@ -539,13 +540,13 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     } else {
         format!("{base}-u{ext}")
     };
-    set_builtin(&obj, "__dtf_locale", Value::from_string(resolved_locale));
-    set_builtin(&obj, "__dtf_ca", Value::from_string(eff_cal.clone()));
-    set_builtin(&obj, "__dtf_nu", Value::from_string(nu_final));
-    set_builtin(&obj, "__dtf_tz", Value::from_string(time_zone));
+    set_slot(&obj, "__dtf_locale", Value::from_string(resolved_locale));
+    set_slot(&obj, "__dtf_ca", Value::from_string(eff_cal.clone()));
+    set_slot(&obj, "__dtf_nu", Value::from_string(nu_final));
+    set_slot(&obj, "__dtf_tz", Value::from_string(time_zone));
     let put = |obj: &Gc, k: &str, v: &Option<String>| {
         if let Some(v) = v {
-            set_builtin(obj, k, Value::from_string(v.clone()));
+            set_slot(obj, k, Value::from_string(v.clone()));
         }
     };
     put(&obj, "__dtf_weekday", &weekday);
@@ -558,7 +559,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     put(&obj, "__dtf_minute", &minute);
     put(&obj, "__dtf_second", &second);
     if let Some(f) = frac_sec {
-        set_builtin(&obj, "__dtf_fracsec", Value::Num(f as f64));
+        set_slot(&obj, "__dtf_fracsec", Value::Num(f as f64));
     }
     put(&obj, "__dtf_tzname", &tz_name);
     put(&obj, "__dtf_datestyle", &date_style);
@@ -572,25 +573,25 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
             _ => (None, "numeric", "numeric", "2-digit"), // short
         };
         if let Some(w) = wd {
-            set_builtin(&obj, "__dtfx_weekday", Value::str(w));
+            set_slot(&obj, "__dtfx_weekday", Value::str(w));
         }
         if eff_cal == "japanese" && matches!(ds.as_str(), "full" | "long" | "medium") {
-            set_builtin(&obj, "__dtfx_era", Value::str("long"));
+            set_slot(&obj, "__dtfx_era", Value::str("long"));
         }
-        set_builtin(&obj, "__dtfx_month", Value::str(mo));
-        set_builtin(&obj, "__dtfx_day", Value::str(dy));
-        set_builtin(&obj, "__dtfx_year", Value::str(yr));
+        set_slot(&obj, "__dtfx_month", Value::str(mo));
+        set_slot(&obj, "__dtfx_day", Value::str(dy));
+        set_slot(&obj, "__dtfx_year", Value::str(yr));
     }
     if let Some(ts) = &time_style {
-        set_builtin(&obj, "__dtfx_hour", Value::str("numeric"));
-        set_builtin(&obj, "__dtfx_minute", Value::str("2-digit"));
+        set_slot(&obj, "__dtfx_hour", Value::str("numeric"));
+        set_slot(&obj, "__dtfx_minute", Value::str("2-digit"));
         if matches!(ts.as_str(), "medium" | "long" | "full") {
-            set_builtin(&obj, "__dtfx_second", Value::str("2-digit"));
+            set_slot(&obj, "__dtfx_second", Value::str("2-digit"));
         }
         // full/long time styles include the time-zone name (long / short respectively).
         match ts.as_str() {
-            "full" => set_builtin(&obj, "__dtfx_tzname", Value::str("long")),
-            "long" => set_builtin(&obj, "__dtfx_tzname", Value::str("short")),
+            "full" => set_slot(&obj, "__dtfx_tzname", Value::str("long")),
+            "long" => set_slot(&obj, "__dtfx_tzname", Value::str("short")),
             _ => {}
         }
     }
@@ -624,17 +625,17 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
                 })
         };
         let h12 = matches!(hc.as_str(), "h11" | "h12");
-        set_builtin(&obj, "__dtf_hourcycle", Value::from_string(hc));
-        set_builtin(&obj, "__dtf_hour12", Value::Bool(h12));
-        set_builtin(&obj, "__dtf_hourshown", Value::Bool(shows_hour));
+        set_slot(&obj, "__dtf_hourcycle", Value::from_string(hc));
+        set_slot(&obj, "__dtf_hour12", Value::Bool(h12));
+        set_slot(&obj, "__dtf_hourshown", Value::Bool(shows_hour));
     }
     // Default components when nothing was requested: year/month/day numeric. Flagged so a Temporal
     // receiver's compatibility check ignores them (only *explicit* options can conflict).
     if !has_explicit && date_style.is_none() && time_style.is_none() {
-        set_builtin(&obj, "__dtf_year", Value::str("numeric"));
-        set_builtin(&obj, "__dtf_month", Value::str("numeric"));
-        set_builtin(&obj, "__dtf_day", Value::str("numeric"));
-        set_builtin(&obj, "__dtf_defaults", Value::Bool(true));
+        set_slot(&obj, "__dtf_year", Value::str("numeric"));
+        set_slot(&obj, "__dtf_month", Value::str("numeric"));
+        set_slot(&obj, "__dtf_day", Value::str("numeric"));
+        set_slot(&obj, "__dtf_defaults", Value::Bool(true));
     }
     // Legacy "ChainDateTimeFormat": called without `new` on an object inheriting from
     // %DateTimeFormat.prototype%, the fresh instance is stored ON that object under the realm's
@@ -711,7 +712,7 @@ fn dtf_ms_kind(i: &mut Interp, o: &Gc, date: &Value) -> Result<(f64, u8), Value>
                 .get(&ptr)
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "iso8601".to_string());
-            let dcal = match o.borrow().props.get("__dtf_ca").map(|p| p.value()) {
+            let dcal = match o.borrow().builtin_slot("__dtf_ca") {
                 Some(Value::Str(s)) => s.to_string(),
                 _ => "iso8601".to_string(),
             };
@@ -763,13 +764,14 @@ fn temporal_compat_check(
         _ => return Ok(()), // DateTime / Instant / Zoned overlap everything
     };
     // A fully-defaulted formatter adapts its fields to the receiver, so it always overlaps.
-    if o.borrow().props.contains("__dtf_defaults") {
+    if o.borrow().has_builtin_slot("__dtf_defaults") {
         return Ok(());
     }
     // A field is requested if set explicitly (`__dtf_`) or via a dateStyle/timeStyle (`__dtfx_`).
     let present = |field: &str| {
         let b = o.borrow();
-        b.props.contains(&format!("__dtf_{field}")) || b.props.contains(&format!("__dtfx_{field}"))
+        b.has_builtin_slot(&format!("__dtf_{field}"))
+            || b.has_builtin_slot(&format!("__dtfx_{field}"))
     };
     const ALL: &[&str] = &[
         "weekday",
@@ -800,7 +802,7 @@ fn do_format(i: &mut Interp, this: &Value, date: &Value) -> Result<String, Value
 
 /// The formatter's numbering system id (`latn` unless set).
 fn dtf_nu(o: &Gc) -> String {
-    match o.borrow().props.get("__dtf_nu").map(|p| p.value()) {
+    match o.borrow().builtin_slot("__dtf_nu") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "latn".to_string(),
     }
@@ -813,7 +815,7 @@ fn do_format_ms(o: &Gc, ms: f64, kind: u8) -> String {
         .collect();
     // ICU uses the original narrow no-break space in parts. Its single
     // formatted string uses an ordinary space for these patterns.
-    let locale = o.borrow().props.get("__dtf_locale").map(|p| p.value());
+    let locale = o.borrow().builtin_slot("__dtf_locale");
     let s = match locale {
         Some(Value::Str(tag)) if localized::lookup(&tag).is_some() && s.contains('\u{202f}') => {
             s.replace('\u{202f}', " ")
@@ -1094,7 +1096,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
     // An absolute instant (number/Date kind 0, Temporal.Instant kind 6) is shifted into the
     // formatter's time zone; Temporal wall-clock values (kinds 1-5) already carry their local time.
     let ms = if kind == 0 || kind == 6 {
-        match o.borrow().props.get("__dtf_tz").map(|p| p.value()) {
+        match o.borrow().builtin_slot("__dtf_tz") {
             Some(Value::Str(tz)) => {
                 let off_ms = crate::tz::offset_at(&tz, epoch_sec)
                     .map(|s| s as f64 * 1000.0)
@@ -1113,7 +1115,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         day: d as u8,
     };
     // A non-Gregorian calendar renders its own numeric year/month/day via the calendar tables.
-    let dcal = match o.borrow().props.get("__dtf_ca").map(|p| p.value()) {
+    let dcal = match o.borrow().builtin_slot("__dtf_ca") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "iso8601".to_string(),
     };
@@ -1161,7 +1163,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
     };
     // Read a component slot (gated by `allow`), falling back to the dateStyle/timeStyle expansion.
-    let defaulted = o.borrow().props.contains("__dtf_defaults");
+    let defaulted = o.borrow().has_builtin_slot("__dtf_defaults");
     let get = |k: &str| {
         let field = k.trim_start_matches("__dtf_");
         if !allow(field) {
@@ -1171,7 +1173,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         if defaulted && kind == 2 && matches!(field, "year" | "month" | "day" | "era") {
             return None;
         }
-        let read = |key: &str| match o.borrow().props.get(key).map(|p| p.value()) {
+        let read = |key: &str| match o.borrow().builtin_slot(key) {
             Some(Value::Str(s)) => Some(s.to_string()),
             _ => None,
         };
@@ -1182,7 +1184,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         parts.push(("literal", s.to_string()));
     };
 
-    let locale_tag = match o.borrow().props.get("__dtf_locale").map(|p| p.value()) {
+    let locale_tag = match o.borrow().builtin_slot("__dtf_locale") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "en".to_string(),
     };
@@ -1214,7 +1216,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         ]
         .iter()
         .all(|field| get(field).is_none())
-        && !o.borrow().props.contains("__dtf_fracsec");
+        && !o.borrow().has_builtin_slot("__dtf_fracsec");
     let localized_date = locale_data.filter(|_| greg_cal).and_then(|data| {
         localized::date_parts(
             data,
@@ -1824,8 +1826,8 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
 
     // A PlainTime (kind 2), or a fully-defaulted formatter over a PlainDateTime (kind 3), shows the
     // natural h:m:s even without explicit time components (the PlainDateTime format defaults to all).
-    let dtf_defaulted = o.borrow().props.contains("__dtf_defaults");
-    let has_frac = o.borrow().props.contains("__dtf_fracsec");
+    let dtf_defaulted = o.borrow().has_builtin_slot("__dtf_defaults");
+    let has_frac = o.borrow().has_builtin_slot("__dtf_fracsec");
     let day_period = get("__dtf_dayperiod");
     let time_style = get("__dtf_timestyle");
     let time_style_slot = time_style.as_deref().and_then(localized::style_index);
@@ -1864,7 +1866,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         // An explicit dayPeriod field replaces the AM/PM marker with a flexible period word; a plain
         // AM/PM marker only appears alongside a 12-hour clock. When the hour cycle wasn't resolved
         // (a default formatter over a PlainTime), use the locale default (en is 12-hour, others 24).
-        let cycle = match o.borrow().props.get("__dtf_hourcycle").map(|p| p.value()) {
+        let cycle = match o.borrow().builtin_slot("__dtf_hourcycle") {
             Some(Value::Str(s)) => Some(s.to_string()),
             _ => None,
         };
@@ -1872,7 +1874,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             || match cycle.as_deref() {
                 Some("h11") | Some("h12") => true,
                 Some(_) => false,
-                None => match o.borrow().props.get("__dtf_hour12").map(|p| p.value()) {
+                None => match o.borrow().builtin_slot("__dtf_hour12") {
                     Some(Value::Bool(b)) => b,
                     _ => cldr_loc == "en",
                 },
@@ -1928,7 +1930,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         // metadata. Read the Amharic preset independently for period layout
         // only; clock width keeps the receiver's existing component layout.
         let period_style_slot = if kind == 2 && cldr_loc == "am" {
-            match o.borrow().props.get("__dtf_timestyle").map(|p| p.value()) {
+            match o.borrow().builtin_slot("__dtf_timestyle") {
                 Some(Value::Str(style)) => localized::style_index(&style),
                 _ => None,
             }
@@ -1979,7 +1981,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         }
         let frac_alone = has_frac && !(time_defaulted || get("__dtf_second").is_some());
         if frac_alone {
-            if let Some(Value::Num(fd)) = o.borrow().props.get("__dtf_fracsec").map(|p| p.value()) {
+            if let Some(Value::Num(fd)) = o.borrow().builtin_slot("__dtf_fracsec") {
                 let ms_frac = (ms.rem_euclid(1000.0)) as u32;
                 let digits = format!("{ms_frac:03}");
                 parts.push(("fractionalSecond", digits[..fd as usize].to_string()));
@@ -1991,7 +1993,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
             }
             parts.push(("second", format!("{s:02}")));
             // fractionalSecondDigits appends the leading digits of the millisecond fraction.
-            if let Some(Value::Num(fd)) = o.borrow().props.get("__dtf_fracsec").map(|p| p.value()) {
+            if let Some(Value::Num(fd)) = o.borrow().builtin_slot("__dtf_fracsec") {
                 let ms_frac = (ms.rem_euclid(1000.0)) as u32;
                 let digits = format!("{ms_frac:03}");
                 // The fractional separator is the numbering system's decimal symbol (arab: U+066B).
@@ -2034,7 +2036,7 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
 
     // Time-zone name in the requested style.
     if let Some(style) = get("__dtf_tzname") {
-        let tz = match o.borrow().props.get("__dtf_tz").map(|p| p.value()) {
+        let tz = match o.borrow().builtin_slot("__dtf_tz") {
             Some(Value::Str(s)) => s.to_string(),
             _ => "UTC".to_string(),
         };
@@ -2284,7 +2286,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     let o = crate::intl::brand_slot_legacy(i, &this, "__dtf", "Intl.DateTimeFormat")?;
     let res = i.new_object();
     let put = |i: &mut Interp, res: &Gc, k: &str, slot: &str| {
-        if let Some(v) = o.borrow().props.get(slot).map(|p| p.value()) {
+        if let Some(v) = o.borrow().builtin_slot(slot) {
             set_data(res, k, v);
         }
         let _ = i;
@@ -2296,7 +2298,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     // hourCycle/hour12 are resolved internally for every formatter but only surface in
     // resolvedOptions when the resolved pattern actually shows an hour.
     if matches!(
-        o.borrow().props.get("__dtf_hourshown").map(|p| p.value()),
+        o.borrow().builtin_slot("__dtf_hourshown"),
         Some(Value::Bool(true))
     ) {
         put(i, &res, "hourCycle", "__dtf_hourcycle");
@@ -2306,11 +2308,11 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     put(i, &res, "era", "__dtf_era");
     put(i, &res, "year", "__dtf_year");
     let adjusted_month = match (
-        o.borrow().props.get("__dtf_locale").map(|p| p.value()),
-        o.borrow().props.get("__dtf_ca").map(|p| p.value()),
+        o.borrow().builtin_slot("__dtf_locale"),
+        o.borrow().builtin_slot("__dtf_ca"),
     ) {
         (Some(Value::Str(tag)), Some(Value::Str(cal))) if cal.as_str() == "gregory" => {
-            let field = |key| match o.borrow().props.get(key).map(|p| p.value()) {
+            let field = |key| match o.borrow().builtin_slot(key) {
                 Some(Value::Str(value)) => Some(value.to_string()),
                 _ => None,
             };

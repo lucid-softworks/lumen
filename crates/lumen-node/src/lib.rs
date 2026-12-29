@@ -76,6 +76,7 @@ pub fn extension() -> Extension {
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
                     "readText" (1) => op_read_text,
+                    "readJsonText" (1) => op_read_json_text,
                     "readBytes" (1) => op_read_bytes,
                     "readBytesAsync" (3) => op_read_bytes_async,
                     "realpath" (1) => op_realpath,
@@ -84,6 +85,7 @@ pub fn extension() -> Extension {
                     "proxyTarget" (1) => op_proxy_target,
                     "isProxy" (1) => op_is_proxy,
                     "isArrayBuffer" (1) => op_is_array_buffer,
+                    "boxedPrimitive" (1) => op_boxed_primitive,
                     "vmRun" (6) => |ctx, _, args| {
                         let [Value::Str(code), proxy, sandbox, names, hook, global, ..] = args else {
                             return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
@@ -302,6 +304,13 @@ fn op_is_array_buffer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Val
     )))
 }
 
+fn op_boxed_primitive(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|value| ctx.boxed_primitive(value))
+        .unwrap_or(Value::Undefined))
+}
+
 fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     Ok(Value::Bool(true))
 }
@@ -367,6 +376,16 @@ fn op_read_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     let p = arg_path(ctx, args)?;
     match std::fs::read_to_string(&p) {
         Ok(s) => Ok(Value::from_string(s)),
+        Err(e) => Err(ctx.make_error("Error", format!("cannot read '{p}': {e}"))),
+    }
+}
+
+/// JSON file contents enter the JavaScript string representation, unlike source text
+/// used by the compiler or package metadata used by the native-path resolver.
+fn op_read_json_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let p = arg_path(ctx, args)?;
+    match std::fs::read_to_string(&p) {
+        Ok(s) => Ok(Value::from_string(lumen_host::scalar_to_engine_string(s))),
         Err(e) => Err(ctx.make_error("Error", format!("cannot read '{p}': {e}"))),
     }
 }

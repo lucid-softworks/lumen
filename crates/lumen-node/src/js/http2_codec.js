@@ -18,6 +18,41 @@
     ["via", ""], ["www-authenticate", ""],
   ];
 
+  // RFC 9113 pseudo-headers and Node's single-value HTTP/2 header fields.
+  const SINGLE_VALUE_HEADERS = new Set([
+    ":authority", ":method", ":path", ":protocol", ":scheme", ":status",
+    "access-control-allow-credentials", "access-control-max-age",
+    "access-control-request-method", "age", "authorization",
+    "content-encoding", "content-language", "content-length",
+    "content-location", "content-md5", "content-range", "content-type",
+    "date", "dnt", "etag", "expires", "from", "host", "if-match",
+    "if-modified-since", "if-none-match", "if-range", "if-unmodified-since",
+    "last-modified", "location", "max-forwards", "proxy-authorization",
+    "range", "referer", "retry-after", "tk", "upgrade-insecure-requests",
+    "user-agent", "x-content-type-options",
+  ]);
+
+  function prepareHeaders(headers) {
+    if (Array.isArray(headers)) return headers;
+    const pseudo = [], regular = [], seenSingle = new Set();
+    for (const [rawName, rawValue] of Object.entries(headers || {})) {
+      if (rawValue === undefined) continue;
+      const name = rawName.toLowerCase();
+      const values = Array.isArray(rawValue) ? rawValue : [rawValue];
+      if (values.length === 0) continue;
+      const single = name.startsWith(":") || SINGLE_VALUE_HEADERS.has(name);
+      if (single && (values.length > 1 || seenSingle.has(name))) {
+        const error = new TypeError(`Header field "${name}" must only have a single value`);
+        error.code = "ERR_HTTP2_HEADER_SINGLE_VALUE";
+        throw error;
+      }
+      if (single) seenSingle.add(name);
+      const bucket = name.startsWith(":") ? pseudo : regular;
+      for (const item of values) bucket.push([name, String(item)]);
+    }
+    return [...pseudo, ...regular];
+  }
+
   function encodeFrame(type, flags, streamId, payload) {
     payload = Buffer.from(payload || []);
     if (payload.length > 0xffffff) throw new RangeError("HTTP/2 frame payload exceeds 24-bit length");
@@ -103,8 +138,7 @@
     }
     encode(headers) {
       const chunks = [];
-      for (const [rawName, rawValue] of Object.entries(headers)) {
-        const name = rawName.toLowerCase(), value = String(rawValue);
+      for (const [name, value] of prepareHeaders(headers)) {
         let exact = 0, named = 0;
         for (let i = 1; i < STATIC.length; i++) { if (STATIC[i][0] === name) { if (!named) named = i; if (STATIC[i][1] === value) { exact = i; break; } } }
         if (exact) chunks.push(encodeInteger(exact, 7, 0x80));
@@ -112,8 +146,8 @@
       }
       return Buffer.concat(chunks);
     }
-    decode(input) {
-      const bytes = Buffer.from(input), headers = [], result = {};
+    decode(input, rawHeaders) {
+      const bytes = Buffer.from(input), headers = [], result = Object.create(null);
       for (let offset = 0; offset < bytes.length;) {
         const first = bytes[offset];
         if (first & 0x80) {
@@ -134,12 +168,15 @@
         }
       }
       for (const [name, value] of headers) {
-        if (name in result) result[name] = Array.isArray(result[name]) ? [...result[name], value] : [result[name], value];
-        else result[name] = value;
+        if (Array.isArray(rawHeaders)) rawHeaders.push(name, value);
+        if (name === "set-cookie") (result[name] ??= []).push(value);
+        else if (!Object.hasOwn(result, name)) result[name] = value;
+        else if (!name.startsWith(":") && !SINGLE_VALUE_HEADERS.has(name))
+          result[name] += (name === "cookie" ? "; " : ", ") + value;
       }
       return result;
     }
   }
 
-  Object.defineProperty(globalThis, "__lumenHttp2Codec", { value: { encodeFrame, FrameDecoder, encodeInteger, decodeInteger, Hpack }, configurable: true });
+  Object.defineProperty(globalThis, "__lumenHttp2Codec", { value: { encodeFrame, FrameDecoder, encodeInteger, decodeInteger, Hpack, prepareHeaders }, configurable: true });
 }

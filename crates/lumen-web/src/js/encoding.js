@@ -1,11 +1,48 @@
 // TextEncoder/TextDecoder over the native utf-8 ops, base64 globals, structuredClone.
 
+const encoderTypedArray = Object.getPrototypeOf(Uint8Array.prototype);
+const encoderTypeTag = Object.getOwnPropertyDescriptor(encoderTypedArray, Symbol.toStringTag).get;
+const encoderByteLength = Object.getOwnPropertyDescriptor(encoderTypedArray, "byteLength").get;
+const encoderSet = encoderTypedArray.set;
+
 class TextEncoder {
   get encoding() {
     return "utf-8";
   }
   encode(input = "") {
     return __encoding.encode(input);
+  }
+  encodeInto(src, dest) {
+    if (typeof src !== "string") {
+      throw Object.assign(new TypeError('The "src" argument must be of type string'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    let room;
+    try {
+      room = encoderTypeTag.call(dest) === "Uint8Array" ? encoderByteLength.call(dest) : undefined;
+    } catch {}
+    if (room === undefined) {
+      throw Object.assign(new TypeError('The "dest" argument must be an instance of Uint8Array'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    // A UTF-16 code unit takes at least one byte, so the rest of a long text can't fit.
+    const bytes = __encoding.encode(src.length > room ? src.slice(0, room + 1) : src);
+    let written = bytes.length;
+    let read = src.length;
+    if (written > room) {
+      // Stop before the first character that doesn't fit as a whole.
+      written = room;
+      while ((bytes[written] & 0xc0) === 0x80) written--;
+      read = 0;
+      for (let i = 0; i < written; i++) {
+        // Four bytes stand for a surrogate pair, which is two code units.
+        if ((bytes[i] & 0xc0) !== 0x80) read += bytes[i] >= 0xf0 ? 2 : 1;
+      }
+    }
+    encoderSet.call(dest, written === bytes.length ? bytes : bytes.subarray(0, written));
+    return { read, written };
   }
 }
 

@@ -212,7 +212,7 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
         const { EventEmitter } = require("node:events");
         const emit = EventEmitter.prototype.emit;
         const descriptor = Object.getOwnPropertyDescriptor(EventEmitter.prototype, "emit");
-        if (emit.name !== "emit" || emit.length !== 1 || descriptor.enumerable ||
+        if (emit.name !== "emit" || emit.length !== 1 || !descriptor.enumerable ||
             !descriptor.writable || !descriptor.configurable) throw Error("descriptor");
         const symbol = Symbol("data");
         const table = Object.create(null);
@@ -254,6 +254,56 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
             "true"
         ]
     );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_emitter_prototype_methods_are_enumerable() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const EventEmitter = require("node:events");
+        const proto = EventEmitter.prototype;
+        const methods = [
+            "setMaxListeners",
+            "getMaxListeners",
+            "addListener",
+            "on",
+            "prependListener",
+            "once",
+            "prependOnceListener",
+            "removeListener",
+            "off",
+            "removeAllListeners",
+            "listeners",
+            "rawListeners",
+            "listenerCount",
+            "eventNames",
+            "emit",
+        ];
+        const ctorDesc = Object.getOwnPropertyDescriptor(proto, "constructor");
+        if (ctorDesc.enumerable) throw Error("constructor enumerable");
+        const target = Object.assign({}, proto);
+        if (Object.prototype.hasOwnProperty.call(target, "constructor")) {
+            throw Error("constructor copied");
+        }
+        for (const name of methods) {
+            const desc = Object.getOwnPropertyDescriptor(proto, name);
+            if (!desc || !desc.enumerable || !desc.writable || !desc.configurable) {
+                throw Error("bad descriptor: " + name);
+            }
+            if (typeof target[name] !== "function") {
+                throw Error("missing copied method: " + name);
+            }
+        }
+        const seen = [];
+        target.on("ping", (v) => seen.push(v));
+        target.emit("ping", 42);
+        console.log(typeof target.on, typeof target.emit, seen.join(","));
+        "#,
+    );
+    assert_eq!(out.lines(), ["function function 42"]);
     assert!(err.lines().is_empty());
 }
 
@@ -2696,6 +2746,43 @@ fn websocket_text_and_binary_round_trip() {
     assert_eq!(lines[2], "binary 1,2,254,255");
     assert_eq!(lines[3], "close 1000 done true 3");
     assert_eq!(lines.len(), 4);
+}
+
+#[test]
+fn websocket_sends_scalar_text_and_close_reasons() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\ud800-\ud83d\ude00-\udc00");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\ufffd-\ud83d\ude00-\ufffd");
+            // 41 replacement characters use exactly the 123 bytes allowed for a reason.
+            const reason = "\ud800".repeat(41);
+            try { ws.close(1000, reason + "x"); } catch (err) { console.log(err.name); }
+            ws.close(1000, reason);
+        };
+        ws.onclose = (e) => console.log(e.code, e.reason === "\ufffd".repeat(41), e.wasClean);
+        "#,
+    );
+    assert_eq!(lines, ["true", "SyntaxError", "1000 true true"]);
+}
+
+#[test]
+fn websocket_preserves_scalars_in_the_surrogate_escape_range() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\u{10f800}");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\u{10f800}");
+            ws.close(1000, "\u{10ffff}");
+        };
+        ws.onclose = (e) => console.log(e.reason === "\u{10ffff}");
+        "#,
+    );
+    assert_eq!(lines, ["true", "true"]);
 }
 
 #[test]

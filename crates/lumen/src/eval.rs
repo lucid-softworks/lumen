@@ -438,7 +438,7 @@ operations! {
             let this = self.get_var("this", env)?;
             let idx = self.eval(index, env)?;
             let home = self.super_base(env)?;
-            let key = self.to_property_key(&idx)?;
+            let key = self.property_key_view(&idx)?;
             if matches!(home, Value::Undefined | Value::Null) {
                 return Err(self.throw(
                     "TypeError",
@@ -3038,7 +3038,7 @@ impl Interp {
         }
     }
 
-    fn property_key_view<'a>(
+    pub(crate) fn property_key_view<'a>(
         &mut self,
         key: &'a Value,
     ) -> Result<std::borrow::Cow<'a, str>, Abrupt> {
@@ -3160,7 +3160,7 @@ impl Interp {
                 let this = self.get_var("this", env)?;
                 let idx = self.eval(index, env)?;
                 let home = self.super_base(env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member_recv(&home, &key, this.clone())?;
                 Ok((f, this))
             }
@@ -3178,7 +3178,7 @@ impl Interp {
                     return Ok((Value::Undefined, Value::Undefined));
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&base, &key)?;
                 Ok((f, base))
             }
@@ -3499,7 +3499,7 @@ impl Interp {
             if matches!(**obj, Expr::Super) {
                 let home = self.super_base(env)?;
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&home, &key)?;
                 let this = self.get_var("this", env)?;
                 let argv = self.eval_args(args, env)?;
@@ -3564,7 +3564,7 @@ impl Interp {
                     return Ok(Value::Undefined);
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&base, &key)?;
                 (f, base)
             }
@@ -5561,6 +5561,9 @@ impl Interp {
                         if let Some(v) = self.array_buffers.remove(&sp) {
                             self.array_buffers.insert(dp, v);
                         }
+                        if let Some(v) = self.shared_buffers.remove(&sp) {
+                            self.shared_buffers.insert(dp, v);
+                        }
                         if let Some(v) = self.regexps.remove(&sp) {
                             self.regexps.insert(dp, v);
                         }
@@ -6004,7 +6007,7 @@ impl Interp {
                     return Ok(Value::Bool(true));
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.delete_prop_on(base, &key)
             }
             Expr::Member { obj, prop, .. } => {
@@ -6043,7 +6046,7 @@ impl Interp {
                 if matches!(base, Value::Undefined | Value::Null) {
                     return Err(self.delete_nullish_elem_error(&idx));
                 }
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.delete_prop_on(base, &key)
             }
             // A parenthesized reference still deletes.
@@ -6459,13 +6462,13 @@ impl Interp {
                 if matches!(**obj, Expr::Super) {
                     self.super_base(env)?;
                     let idx = self.eval(index, env)?;
-                    let key = self.to_property_key(&idx)?;
+                    let key = self.property_key_view(&idx)?;
                     let this = self.get_var("this", env)?;
                     return self.set_member(&this, &key, value);
                 }
                 let base = self.eval(obj, env)?;
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.set_member(&base, &key, value)
             }
             // Destructuring assignment: an array/object literal reinterpreted as a target.
@@ -6882,7 +6885,7 @@ impl Interp {
             "instanceof" => self.instanceof(&l, &r),
             "in" => {
                 if matches!(&r, Value::Obj(_)) {
-                    let key = self.to_property_key(&l)?;
+                    let key = self.property_key_view(&l)?;
                     Ok(Value::Bool(self.js_has_property(&r, &key)?))
                 } else {
                     Err(self.throw("TypeError", "'in' requires an object on the right"))
@@ -8122,9 +8125,30 @@ pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
     }
 }
 
+/// Decimal digit strings through 15 places are exact in binary64. Leave
+/// signs (especially -0), prefixes and partial matches to the caller.
+#[inline]
+pub(crate) fn short_decimal(s: &str) -> Option<f64> {
+    if s.is_empty() || s.len() > 15 {
+        return None;
+    }
+    let mut n = 0u64;
+    for b in s.bytes() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        n = n * 10 + u64::from(digit);
+    }
+    Some(n as f64)
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
+    if let Some(n) = short_decimal(s) {
+        return n;
+    }
     // StrWhiteSpace includes U+FEFF (which Rust's char::is_whitespace omits).
     let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if t.is_empty() {

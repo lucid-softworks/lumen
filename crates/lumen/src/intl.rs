@@ -21,6 +21,10 @@ mod segmenter;
 mod service;
 mod tags;
 
+fn set_slot(obj: &Gc, key: &str, value: Value) {
+    obj.borrow_mut().set_builtin_slot(key, value);
+}
+
 pub use tags::{canonicalize_language_tag, is_structurally_valid_tag};
 
 fn arg(args: &[Value], i: usize) -> Value {
@@ -113,7 +117,7 @@ pub(crate) fn canonicalize_locale_list(
     // and canonicalizing each element in turn (an element's ToString may mutate later indices).
     match locales {
         Value::Str(_) => process_locale_item(i, locales, &mut seen)?,
-        Value::Obj(o) if o.borrow().props.contains("__locale_tag") => {
+        Value::Obj(o) if o.borrow().has_builtin_slot("__locale_tag") => {
             process_locale_item(i, locales, &mut seen)?
         }
         Value::Null => return Err(i.make_error("TypeError", "Cannot convert null to object")),
@@ -138,8 +142,8 @@ pub(crate) fn canonicalize_locale_list(
 /// Canonicalize one locale-list element (a String, Locale, or Object) and append it (deduplicated).
 fn process_locale_item(i: &mut Interp, item: &Value, seen: &mut Vec<String>) -> Result<(), Value> {
     let tag = match item {
-        Value::Obj(o) if o.borrow().props.contains("__locale_tag") => {
-            match o.borrow().props.get("__locale_tag").map(|p| p.value()) {
+        Value::Obj(o) if o.borrow().has_builtin_slot("__locale_tag") => {
+            match o.borrow().builtin_slot("__locale_tag") {
                 Some(Value::Str(s)) => s.to_string(),
                 _ => String::new(),
             }
@@ -288,7 +292,7 @@ pub(crate) fn brand_slot_legacy(
     proto_key: &str,
 ) -> Result<Gc, Value> {
     if let Some(o) = this.as_obj() {
-        if o.borrow().props.contains(marker) {
+        if o.borrow().has_builtin_slot(marker) {
             return Ok(o.clone());
         }
         let symv = i
@@ -300,7 +304,7 @@ pub(crate) fn brand_slot_legacy(
                 let key = crate::interpreter::Interp::sym_key(&sd);
                 let v = ab(i.get_member(this, &key))?;
                 if let Some(inner) = v.as_obj() {
-                    if inner.borrow().props.contains(marker) {
+                    if inner.borrow().has_builtin_slot(marker) {
                         return Ok(inner.clone());
                     }
                 }

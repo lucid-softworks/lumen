@@ -290,7 +290,7 @@ pub fn install_matching_locales(it: &mut Interp, ctor: &Gc, accepts: fn(&str) ->
 /// Brand-check helper: fetch the internal slot object of a service instance, or throw TypeError.
 pub fn brand_slot(i: &mut Interp, this: &Value, marker: &str) -> Result<Gc, Value> {
     match this.as_obj() {
-        Some(o) if o.borrow().props.contains(marker) => Ok(o.clone()),
+        Some(o) if o.borrow().has_builtin_slot(marker) => Ok(o.clone()),
         _ => Err(i.make_error("TypeError", "method called on an incompatible receiver")),
     }
 }

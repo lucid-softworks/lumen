@@ -9,10 +9,11 @@ const {
   Set, SetPrototypeAdd, SetPrototypeDelete, SetPrototypeForEach, TypeError,
 } = primordials;
 const enabledCategories = new Set();
+const categoryCounts = Object.create(null);
 
 class Tracing {
   constructor(categories) {
-    this._categories = ArrayIsArray(categories) ? ArrayPrototypeSlice(categories) : [];
+    this._categories = categories;
     this._enabled = false;
   }
 
@@ -27,24 +28,53 @@ class Tracing {
   enable() {
     if (this._enabled) return;
     this._enabled = true;
-    for (let i = 0; i < this._categories.length; i++) SetPrototypeAdd(enabledCategories, this._categories[i]);
+    for (let i = 0; i < this._categories.length; i++) {
+      const name = this._categories[i];
+      const count = categoryCounts[name] || 0;
+      if (count === 0) SetPrototypeAdd(enabledCategories, name);
+      categoryCounts[name] = count + 1;
+    }
   }
 
   disable() {
     if (!this._enabled) return;
     this._enabled = false;
-    // Only clear a category if no other enabled Tracing still claims it. We track a refcount-free
-    // set, so recompute conservatively: leave categories set (a following getEnabledCategories may
-    // over-report, but Node also keeps globally-enabled categories) — instead delete ours here.
-    for (let i = 0; i < this._categories.length; i++) SetPrototypeDelete(enabledCategories, this._categories[i]);
+    for (let i = 0; i < this._categories.length; i++) {
+      const name = this._categories[i];
+      if (--categoryCounts[name] === 0) {
+        delete categoryCounts[name];
+        SetPrototypeDelete(enabledCategories, name);
+      }
+    }
   }
 }
 
 function createTracing(options) {
-  if (!options || !ArrayIsArray(options.categories) || options.categories.length === 0) {
-    throw new TypeError('The "options.categories" property must be a non-empty array');
+  if (options === null || typeof options !== "object" || ArrayIsArray(options)) {
+    throw Object.assign(new TypeError('The "options" argument must be of type object'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
   }
-  return new Tracing(options.categories);
+  const input = options.categories;
+  if (!ArrayIsArray(input)) {
+    throw Object.assign(new TypeError('The "options.categories" property must be an instance of Array'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  if (input.length === 0) {
+    throw Object.assign(new TypeError("At least one category is required"), {
+      code: "ERR_TRACE_EVENTS_CATEGORY_REQUIRED",
+    });
+  }
+  const categories = ArrayPrototypeSlice(input);
+  for (let i = 0; i < categories.length; i++) {
+    if (typeof categories[i] !== "string") {
+      throw Object.assign(new TypeError(`The "options.categories[${i}]" property must be of type string`), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+  }
+  return new Tracing(categories);
 }
 
 function getEnabledCategories() {

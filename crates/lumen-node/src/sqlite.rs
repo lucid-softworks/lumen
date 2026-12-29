@@ -481,9 +481,8 @@ fn op_close(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
 /// `prepare(dbId, sql) -> stmtId`. Compiles the first statement in `sql`.
 fn op_prepare(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let id = arg_u32(args, 0);
-    let sql = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let sql = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let sql = lumen_host::engine_to_scalar_string(&sql);
     let db = db_ptr(ctx, id)?;
 
     let mut stmt: *mut c_void = std::ptr::null_mut();
@@ -605,7 +604,7 @@ fn op_bind(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
                     (api.bind_int64)(stmt, index, value.bigint_as_i64().unwrap_or(0))
                 }
                 Value::Str(s) => {
-                    let text = s.to_string();
+                    let text = lumen_host::engine_to_scalar_string(s.as_str());
                     (api.bind_text)(
                         stmt,
                         index,
@@ -680,9 +679,9 @@ fn op_column_names(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
         let n = unsafe { (api.column_count)(stmt) };
         let mut names = Vec::with_capacity(n as usize);
         for i in 0..n {
-            names.push(Value::from_string(unsafe {
-                cstr((api.column_name)(stmt, i))
-            }));
+            names.push(Value::from_string(lumen_host::scalar_to_engine_string(
+                unsafe { cstr((api.column_name)(stmt, i)) },
+            )));
         }
         names
     };
@@ -757,7 +756,7 @@ fn op_row(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
                 }
             }
             Cell::Float(f) => Value::Num(f),
-            Cell::Text(s) => Value::from_string(s),
+            Cell::Text(s) => Value::from_string(lumen_host::scalar_to_engine_string(s)),
             Cell::Blob(b) => ctx.make_uint8array(&b)?,
             Cell::Null => Value::Null,
         };
@@ -785,7 +784,9 @@ fn op_bind_parameter_name(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Va
     if p.is_null() {
         Ok(Value::Null)
     } else {
-        Ok(Value::from_string(unsafe { cstr(p) }))
+        Ok(Value::from_string(lumen_host::scalar_to_engine_string(
+            unsafe { cstr(p) },
+        )))
     }
 }
 
@@ -793,11 +794,10 @@ fn op_bind_parameter_name(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Va
 /// there is no such parameter.
 fn op_bind_parameter_index(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let sid = arg_u32(args, 0);
-    let name = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let name = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let name = lumen_host::engine_to_scalar_string(&name);
     let stmt = stmt_ptr(ctx, sid)?;
-    let c_name = match std::ffi::CString::new(name) {
+    let c_name = match std::ffi::CString::new(name.as_bytes()) {
         Ok(c) => c,
         Err(_) => return Ok(Value::Num(0.0)),
     };
@@ -811,11 +811,10 @@ fn op_bind_parameter_index(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<V
 /// connection's total change count across the whole batch.
 fn op_exec(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let id = arg_u32(args, 0);
-    let sql = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let sql = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let sql = lumen_host::engine_to_scalar_string(&sql);
     let db = db_ptr(ctx, id)?;
-    let c_sql = std::ffi::CString::new(sql)
+    let c_sql = std::ffi::CString::new(sql.as_bytes())
         .map_err(|_| ctx.make_error("Error", "SQL contains a NUL byte"))?;
 
     let (rc, errmsg, before) = {
@@ -905,7 +904,7 @@ fn op_expanded_sql(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
     }
     let s = unsafe { cstr(p) };
     unsafe { (api.free)(p as *mut c_void) };
-    Ok(Value::from_string(s))
+    Ok(Value::from_string(lumen_host::scalar_to_engine_string(s)))
 }
 
 fn op_libversion(ctx: &mut Ctx, _t: Value, _args: &[Value]) -> Result<Value, Value> {

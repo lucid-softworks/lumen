@@ -840,6 +840,8 @@ pub enum Exotic {
     Array,
     BoolWrap(bool),
     NumWrap(f64),
+    /// The [[DateValue]] slot, expressed in milliseconds since the Unix epoch.
+    Date(f64),
     StrWrap(Box<crate::lstr::LStr>),
     SymWrap(Rc<SymbolData>),
     BigIntWrap(Box<crate::bigint::JsBigInt>),
@@ -853,13 +855,35 @@ pub enum Exotic {
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
-    ArrayBuffer,
+    ArrayBuffer {
+        max_byte_length: usize,
+        resizable: bool,
+    },
+    SharedArrayBuffer {
+        max_byte_length: usize,
+        growable: bool,
+    },
+    DataView(Gc),
+    /// Named state of native built-ins, inaccessible to JavaScript property operations.
+    BuiltinSlots(Box<Props>),
     Proxy(Box<ProxySlots>),
-    /// Internal slots of an iterator helper or an `Iterator.from` wrapper.
+    /// Internal slots of an iterator helper, an `Iterator.from` wrapper, or a built-in iterator
+    /// other than an Array Iterator.
     IteratorHelper(Box<Props>),
+    ArrayIterator(Box<ArrayIterator>),
     // These slots deliberately contribute no strong heap edges to cycle collection.
     WeakRefObject(std::rc::Weak<RefCell<Object>>),
     WeakRefSymbol(std::rc::Weak<SymbolData>),
+}
+
+/// Internal slots of an Array Iterator.
+#[derive(Clone)]
+pub struct ArrayIterator {
+    /// Undefined once the iterator is exhausted.
+    pub(crate) target: Value,
+    pub(crate) index: usize,
+    /// 0 = values, 1 = keys, 2 = [key, value] entries.
+    pub(crate) kind: u8,
 }
 
 pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
@@ -937,6 +961,61 @@ impl Object {
     pub(crate) fn helper_slots(&self) -> Option<&Props> {
         match &self.exotic {
             Exotic::IteratorHelper(slots) => Some(slots),
+            _ => None,
+        }
+    }
+
+    /// Whether `key` is this function's own `arguments` or `caller` property.
+    pub(crate) fn has_activation_property(&self, key: &str) -> bool {
+        matches!(key, "arguments" | "caller")
+            && matches!(&self.call, Callable::User(user) if user.func.has_activation_properties())
+    }
+
+    pub(crate) fn array_iterator(&self) -> Option<&ArrayIterator> {
+        match &self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn array_iterator_mut(&mut self) -> Option<&mut ArrayIterator> {
+        match &mut self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn builtin_slot(&self, key: &str) -> Option<Value> {
+        match &self.exotic {
+            Exotic::BuiltinSlots(slots) => slots.get(key).map(|property| property.value()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_builtin_slot(&self, key: &str) -> bool {
+        matches!(&self.exotic, Exotic::BuiltinSlots(slots) if slots.contains(key))
+    }
+
+    pub(crate) fn set_builtin_slot(&mut self, key: &str, value: Value) {
+        if matches!(self.exotic, Exotic::None) {
+            self.exotic = Exotic::BuiltinSlots(Box::default());
+        }
+        let Exotic::BuiltinSlots(slots) = &mut self.exotic else {
+            unreachable!("built-in slot on an incompatible object");
+        };
+        slots.insert(key, Property::data(value, true, false, false));
+    }
+
+    pub(crate) fn buffer_limits(&self) -> Option<(usize, bool)> {
+        match self.exotic {
+            Exotic::ArrayBuffer {
+                max_byte_length,
+                resizable,
+            } => Some((max_byte_length, resizable)),
+            Exotic::SharedArrayBuffer {
+                max_byte_length,
+                growable,
+            } => Some((max_byte_length, growable)),
             _ => None,
         }
     }
@@ -1028,18 +1107,19 @@ impl Drop for Object {
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
-        // An abandoned pending chain or proxy chain can own its entire tail.
         // Drain all recursive ownership edges through one shared queue without holding a borrow across drop.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
-            || matches!(&self.exotic, Exotic::Proxy(_))
+            || matches!(&self.exotic, Exotic::Proxy(_) | Exotic::DataView(_))
+            // A property can hold the target as well, so its count doesn't tell who drops it last.
+            || matches!(&self.exotic, Exotic::ArrayIterator(state) if matches!(state.target, Value::Obj(_)))
         {
             drain(
                 &state.dropping,
                 DeferredDrop::Exotic(std::mem::replace(&mut self.exotic, Exotic::None)),
             );
         }
-        // Chained iterator helpers own each other through their slots.
-        if let Exotic::IteratorHelper(slots) = &mut self.exotic {
+        // Built-ins and iterator helpers can own other objects through their slots.
+        if let Exotic::IteratorHelper(slots) | Exotic::BuiltinSlots(slots) = &mut self.exotic {
             drain(
                 &state.dropping,
                 DeferredDrop::Props(std::mem::take(&mut **slots)),
@@ -1552,6 +1632,15 @@ impl Property {
         Property {
             packed: PackedValue::pack(Value::Undefined),
             meta: ptr | flags,
+        }
+    }
+    /// Placeholder for a function's own `arguments` or `caller`, whose value depends on the call
+    /// stack. The accessor flag keeps inline caches and direct slot reads away without allocating
+    /// a pair. `Interp::own_property` reports it as a read-only data property.
+    pub(crate) fn activation() -> Property {
+        Property {
+            packed: PackedValue::pack(Value::Undefined),
+            meta: PROP_ACCESSOR,
         }
     }
     #[inline]

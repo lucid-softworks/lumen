@@ -1308,7 +1308,7 @@ pub struct Interp {
     pub(crate) new_target: Value,
     /// The `new.target` to install for the next constructor invocation (set by `construct`).
     pub(crate) pending_new_target: Value,
-    /// The `$262.IsHTMLDDA` objects, one per realm (emulate `document.all`): typeof "undefined",
+    /// Host `document.all` and test harness `$262.IsHTMLDDA` objects: typeof "undefined",
     /// falsy, and loosely equal to undefined/null, despite being callable Objects.
     pub(crate) htmldda: Vec<Gc>,
     /// The caller's realm during a cross-realm [[Construct]]: the spec pops the callee context
@@ -2687,7 +2687,21 @@ impl Interp {
     }
 
     pub fn is_array_buffer(&self, v: &Value) -> bool {
-        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer))
+        matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
+    }
+
+    /// The primitive in the internal slot of a boxed value such as `Object(1)`. `None` for any
+    /// other value. Hosts read the slot so that no `valueOf` runs and ordinary objects cost little.
+    pub fn boxed_primitive(&self, v: &Value) -> Option<Value> {
+        let Value::Obj(object) = v else { return None };
+        Some(match &object.borrow().exotic {
+            Exotic::BoolWrap(value) => Value::Bool(*value),
+            Exotic::NumWrap(value) => Value::Num(*value),
+            Exotic::StrWrap(value) => Value::Str((**value).clone()),
+            Exotic::SymWrap(value) => Value::Sym(value.clone()),
+            Exotic::BigIntWrap(value) => Value::BigInt((**value).clone()),
+            _ => return None,
+        })
     }
 
     /// Store a private host intrinsic with the lifetime of its realm. Retired realms and
@@ -3474,6 +3488,14 @@ impl Interp {
                     }
                     map
                 };
+                static ACTIVATION: Props = {
+                    let mut map = BASE.with(Clone::clone);
+                    for key in [fn_key(4), fn_key(5)] {
+                        map.insert(key, Property::activation());
+                    }
+                    map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
+                    map
+                };
                 static WITH_PROTOTYPE: Props = {
                     let mut map = BASE.with(Clone::clone);
                     map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
@@ -3485,7 +3507,9 @@ impl Interp {
                     map
                 };
             }
-            let mut p = if has_prototype {
+            let mut p = if func.has_activation_properties() {
+                ACTIVATION.with(Clone::clone)
+            } else if has_prototype {
                 WITH_PROTOTYPE.with(Clone::clone)
             } else {
                 BASE.with(Clone::clone)
@@ -3601,9 +3625,15 @@ impl Interp {
                     .set_value(Value::Obj(obj.clone()));
             }
             let proto = Object::new_with_parts(proto_parent, props, Exotic::None);
+            // `prototype` ends the template, after `arguments` and `caller` if present.
+            let prototype_slot = if func.has_activation_properties() {
+                4
+            } else {
+                2
+            };
             obj.borrow_mut()
                 .props
-                .entry_at_mut(2)
+                .entry_at_mut(prototype_slot)
                 .expect("prototype slot")
                 .1
                 .set_value(Value::Obj(proto));
@@ -3828,7 +3858,7 @@ impl Interp {
                 // The walk has released all object borrows. Invoke the live
                 // getter with the original receiver, without a second lookup.
                 if let Some(getter) = getter {
-                    return self.call(getter, base.clone(), &[]);
+                    return self.call_accessor(getter, base.clone(), &[]);
                 }
             }
             // Primitive receivers: named non-index reads (`"x".replace`, `(1).toFixed`) resolve
@@ -3890,10 +3920,14 @@ impl Interp {
         // exotic-provided and never live in `entries`, and StrWrap maps are NOT `elem_mode`,
         // so named entries stay shape-pinned — a named non-index IC over one is as sound as
         // over an ordinary object.
-        // Iterator helper slots are not properties, so those objects read like ordinary ones.
+        // Iterator slots are not properties, so those objects read like ordinary ones.
         matches!(
             b.exotic,
-            Exotic::None | Exotic::Array | Exotic::StrWrap(_) | Exotic::IteratorHelper(_)
+            Exotic::None
+                | Exotic::Array
+                | Exotic::StrWrap(_)
+                | Exotic::IteratorHelper(_)
+                | Exotic::ArrayIterator(_)
         ) && b.ic_plain.get()
     }
 
@@ -4231,8 +4265,8 @@ impl Interp {
     }
 
     /// `obj.name = v` write with a per-site inline cache (bytecode `SetProp`/`SetPropDrop`). The
-    /// fast path overwrites an existing own writable data property (OrdinarySet's winning case,
-    /// correct regardless of the prototype chain); everything else defers to full `[[Set]]`.
+    /// fast path updates data properties or invokes a resolved setter with the original
+    /// receiver. Other writes defer to full `[[Set]]`.
     pub(crate) fn set_prop_ic(
         &mut self,
         base: &Value,
@@ -4241,16 +4275,18 @@ impl Interp {
         cache: &std::cell::Cell<crate::bytecode::IcState>,
     ) -> Result<(), Abrupt> {
         if let Value::Obj(o) = base {
-            if self.try_ic_set(o, name, &mut v, cache) {
+            let mut setter = None;
+            if self.try_ic_set(o, name, &mut v, cache, &mut setter) {
+                return Ok(());
+            }
+            if let Some(setter) = setter {
+                self.call_accessor(setter, base.clone(), &[v])?;
                 return Ok(());
             }
         }
         self.set_member(base, name, v)
     }
 
-    /// The `SetProp` inline-cache fast path; `false` means "take the slow path". Writes cache
-    /// own slots only (`depth` 0): an own writable data property wins OrdinarySet regardless of
-    /// the prototype chain.
     /// The fused `obj.k += v` fast path (`bytecode::Op::AppendProp`): when the property still
     /// holds the exact string the compound read produced (`lval` — nothing replaced it while the
     /// RHS evaluated), both sides are strings, and the slot is an own writable data property on a
@@ -4321,12 +4357,15 @@ impl Interp {
         (state.recv_shape == shape && Rc::ptr_eq(key, name)).then_some(*state)
     }
 
+    /// On success the data store has consumed `v`. On a miss the caller invokes any
+    /// resolved setter or takes the generic path, with `v` unchanged in both cases.
     fn try_ic_set(
         &mut self,
         o: &Gc,
         name: &Rc<str>,
         v: &mut Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
+        setter: &mut Option<Value>,
     ) -> bool {
         let mut b = o.borrow_mut();
         if !matches!(b.exotic, Exotic::None) {
@@ -4390,8 +4429,15 @@ impl Interp {
         match b.props.slot_of(name) {
             Some(slot) => {
                 let p = &b.props.entry_at(slot).unwrap().1;
-                if p.accessor() || !p.writable() {
-                    return false; // setter, or non-writable (strict-throw) — slow path
+                if p.accessor() {
+                    // Return the live setter without publishing a data IC. Invoke it only
+                    // after dropping the receiver borrow. Getter-only stores still need
+                    // the ordinary strictness check.
+                    *setter = p.setter().cloned();
+                    return false;
+                }
+                if !p.writable() {
+                    return false;
                 }
                 let shape = b.props.shape();
                 b.props
@@ -4415,7 +4461,7 @@ impl Interp {
                 self.stub_insert(name, st);
                 true
             }
-            None => self.try_ic_create(o, b, name, v, cache),
+            None => self.try_ic_create(b, name, v, cache, setter),
         }
     }
 
@@ -4426,11 +4472,11 @@ impl Interp {
     /// receiver's live borrow (the receiver is already known ordinary, `Exotic::None`).
     fn try_ic_create(
         &mut self,
-        _o: &Gc,
         mut b: std::cell::RefMut<'_, crate::value::Object>,
         name: &Rc<str>,
         v: &mut Value,
         cache: &std::cell::Cell<crate::bytecode::IcState>,
+        setter: &mut Option<Value>,
     ) -> bool {
         use crate::bytecode::{IcState, IC_CREATE};
         // Index-like names belong to the dense-element machinery — generic path.
@@ -4472,7 +4518,11 @@ impl Interp {
                 }
                 if let Some(slot) = hb.props.slot_of(name) {
                     let inherited = &hb.props.entry_at(slot).unwrap().1;
-                    if inherited.accessor() || !inherited.writable() {
+                    if inherited.accessor() {
+                        *setter = inherited.setter().cloned();
+                        return false;
+                    }
+                    if !inherited.writable() {
                         return false;
                     }
                     hb.props.mark_proto();
@@ -4793,76 +4843,11 @@ impl Interp {
                     value,
                 };
                 if p.accessor {
-                    // Legacy `fn.caller` / `fn.arguments`: reading the poisoned
-                    // %Function.prototype% accessor through an ordinary sloppy function
-                    // yields undefined instead of throwing.
-                    if matches!(key, "caller" | "arguments")
-                        && self.is_throw_type_error(&p.get)
-                        && !Rc::ptr_eq(
-                            &obj,
-                            match receiver {
-                                Value::Obj(r) => r,
-                                _ => &obj,
-                            },
-                        )
-                    {
-                        if let Value::Obj(r) = receiver {
-                            let plain = match &r.borrow().call {
-                                Callable::User(user) => {
-                                    !user.func.is_strict
-                                        && !user.func.is_arrow
-                                        && !user.func.is_generator
-                                        && !user.func.is_async
-                                        && !user.func.is_method
-                                }
-                                _ => false,
-                            };
-                            if plain {
-                                // Legacy SpiderMonkey reflection: the youngest activation's
-                                // arguments object / calling function (null when inactive; a
-                                // strict caller is censored to null). Eval runs inline, so eval
-                                // frames are naturally skipped.
-                                let rptr = Rc::as_ptr(r) as usize;
-                                let frames = self.reflected_frames();
-                                let top = frames.iter().rposition(|fr| fr.fn_ptr == rptr);
-                                return Ok(match (key, top) {
-                                    (_, None) => Value::Null,
-                                    ("arguments", Some(k)) => {
-                                        let Some(k) = frames[k].physical else {
-                                            return Ok(Value::Null);
-                                        };
-                                        // The activation skipped building its arguments object
-                                        // (the body never names it) — conjure it now.
-                                        let lazy = match self.fn_frames[k].extra.as_deref() {
-                                            Some(x) if matches!(x.args_obj, Value::Null) => {
-                                                x.lazy.clone()
-                                            }
-                                            _ => None,
-                                        };
-                                        if let Some((func, args, scope)) = lazy {
-                                            let ao =
-                                                self.make_arguments_object(&func, &args, &scope, r);
-                                            if let Some(x) = self.fn_frames[k].extra.as_deref_mut()
-                                            {
-                                                x.args_obj = Value::Obj(ao);
-                                            }
-                                        }
-                                        match self.fn_frames[k].extra.as_deref() {
-                                            Some(x) => x.args_obj.clone(),
-                                            None => Value::Null,
-                                        }
-                                    }
-                                    (_, Some(k)) => match frames[..k].last() {
-                                        None => Value::Null,
-                                        Some(fr) if fr.strict => Value::Null,
-                                        Some(fr) => Value::Obj(fr.callee()),
-                                    },
-                                });
-                            }
-                        }
+                    if let Some(value) = self.activation_property(&obj, key) {
+                        return Ok(value);
                     }
                     return match p.get {
-                        Some(getter) => self.call(getter, receiver.clone(), &[]),
+                        Some(getter) => self.call_accessor(getter, receiver.clone(), &[]),
                         None => Ok(Value::Undefined),
                     };
                 }
@@ -4888,18 +4873,31 @@ impl Interp {
         }
     }
 
-    /// Whether `v` is the [[IsHTMLDDA]] object.
+    /// Give a callable (including a callable proxy) the legacy `document.all`
+    /// conversions. Register the final exposed identity before publishing it.
+    /// Repeated calls are harmless. Returns false for non-callable values.
+    #[cfg(feature = "embed")]
+    pub fn mark_html_dda_for_host(&mut self, value: &Value) -> bool {
+        if !value.is_callable() {
+            return false;
+        }
+        if !self.is_htmldda(value) {
+            self.register_html_dda(value.as_obj().unwrap().clone());
+        }
+        true
+    }
+
+    pub(crate) fn register_html_dda(&mut self, object: Gc) {
+        // The JIT fast paths for ordinary objects assume truthiness and
+        // non-nullish loose equality. Force checked conversions instead.
+        object.borrow().ic_plain.set(false);
+        self.htmldda.push(object);
+    }
+
+    /// Whether `v` is an [[IsHTMLDDA]] object.
     pub(crate) fn is_htmldda(&self, v: &Value) -> bool {
         match v {
             Value::Obj(o) => self.htmldda.iter().any(|d| Rc::ptr_eq(o, d)),
-            _ => false,
-        }
-    }
-
-    /// Whether `getter` is the %ThrowTypeError% intrinsic.
-    fn is_throw_type_error(&self, getter: &Option<Value>) -> bool {
-        match (getter, self.extra_protos.get("%ThrowTypeError%")) {
-            (Some(Value::Obj(g)), Some(tte)) => Rc::ptr_eq(g, tte),
             _ => false,
         }
     }
@@ -5046,7 +5044,7 @@ impl Interp {
                     if self.proxies.contains_key(&(Rc::as_ptr(&o) as usize)) {
                         return self.set_member_recv(&Value::Obj(o), key, value, receiver);
                     }
-                    let prop = o.borrow().props.get(key).cloned();
+                    let prop = self.own_property(&o, key);
                     if let Some(p) = prop {
                         if p.accessor() {
                             return match p.setter().cloned() {
@@ -5224,12 +5222,12 @@ impl Interp {
                     }
                 }
             }
-            let prop = o.borrow().props.get(key).cloned();
+            let prop = self.own_property(&o, key);
             if let Some(p) = prop {
                 if p.accessor() {
                     return match p.setter().cloned() {
                         Some(setter) => {
-                            self.call(setter, receiver.clone(), &[value])?;
+                            self.call_accessor(setter, receiver.clone(), &[value])?;
                             Ok(true)
                         }
                         None => {
@@ -5993,8 +5991,10 @@ impl Interp {
         // intrinsics, lexical environment and private host values as one graph component. If
         // any of its anchors is reachable (e.g. an escaped child function), marking below
         // retains the entire realm so cross-realm calls and host primitives remain valid.
-        let mut realm_anchors = crate::fasthash::FastMap::<usize, usize>::default();
-        let mut realm_scopes = crate::fasthash::FastMap::<usize, usize>::default();
+        // Borrow anchors without adding strong roots. Recording the actual objects and
+        // scope slots lets each marking round inspect only retired realm state.
+        let mut realm_anchors = Vec::new();
+        let mut realm_scopes = Vec::new();
         for &id in &self.retired_realms {
             let Some(realm) = self.realms.get(&id) else {
                 continue;
@@ -6002,33 +6002,33 @@ impl Interp {
             for object in realm.object_roots() {
                 let b = object.borrow();
                 b.gc_internal.set(b.gc_internal.get() + 1);
-                realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                realm_anchors.push((object, id));
             }
             let env_id = Rc::as_ptr(&realm.global_env) as usize;
             if let Some(&k) = sidx.get(&env_id) {
                 s_internal[k] += 1;
+                realm_scopes.push((k, id));
             }
-            realm_scopes.insert(env_id, id);
             for value in self.module_values(id) {
                 if let Value::Obj(object) = value {
                     let b = object.borrow();
                     b.gc_internal.set(b.gc_internal.get() + 1);
-                    realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                    realm_anchors.push((object, id));
                 }
             }
             for record in self.module_recs.values_in(id) {
                 let ptr = Rc::as_ptr(record.env()) as usize;
                 if let Some(&k) = sidx.get(&ptr) {
                     s_internal[k] += 1;
+                    realm_scopes.push((k, id));
                 }
-                realm_scopes.insert(ptr, id);
             }
             if let Some(values) = self.realm_host_roots.get(&id) {
                 for value in values.values() {
                     if let Value::Obj(object) = value {
                         let b = object.borrow();
                         b.gc_internal.set(b.gc_internal.get() + 1);
-                        realm_anchors.insert(Rc::as_ptr(object) as usize, id);
+                        realm_anchors.push((object, id));
                     }
                 }
             }
@@ -6038,7 +6038,7 @@ impl Interp {
                 if let Value::Obj(object) = value {
                     let b = object.borrow();
                     b.gc_internal.set(b.gc_internal.get() + 1);
-                    realm_anchors.insert(Rc::as_ptr(object) as usize, *id);
+                    realm_anchors.push((object, *id));
                 }
             }
         }
@@ -6184,18 +6184,13 @@ impl Interp {
                 // The ordinary graph queues may have newly reached an anchor or global scope.
                 // Expand each retired realm once, before processing those queues. No cloned roots
                 // are retained during the root-count phase above.
-                let reached: Vec<_> = live
+                let reached: Vec<_> = realm_anchors
                     .iter()
-                    .filter(|o| o.borrow().gc_marked())
-                    .filter_map(|o| realm_anchors.get(&(Rc::as_ptr(o) as usize)).copied())
+                    .filter_map(|&(object, id)| object.borrow().gc_marked().then_some(id))
                     .chain(
-                        scopes
+                        realm_scopes
                             .iter()
-                            .enumerate()
-                            .filter(|(k, _)| s_mark[*k])
-                            .filter_map(|(_, e)| {
-                                realm_scopes.get(&(Rc::as_ptr(e) as usize)).copied()
-                            }),
+                            .filter_map(|&(slot, id)| s_mark[slot].then_some(id)),
                     )
                     .filter(|id| !reached_realms.contains(id))
                     .collect();
@@ -6477,6 +6472,18 @@ impl Interp {
     pub fn call(&mut self, callee: Value, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
         self.enter_call()?;
         let result = self.call_inner(callee, this, args);
+        self.finish_call(result)
+    }
+
+    /// Keep the normal call boundary, including cancellation, collection and tail calls.
+    /// Inspect live descriptors' callees only after polling, without holding a receiver borrow.
+    fn call_accessor(&mut self, callee: Value, this: Value, args: &[Value]) -> Completion {
+        self.enter_call()?;
+        let result = if let Some(value) = self.try_field_accessor(&callee, &this, args) {
+            Ok(value)
+        } else {
+            self.call_inner(callee, this, args)
+        };
         self.finish_call(result)
     }
 
@@ -8479,7 +8486,7 @@ impl Interp {
             && !f.params[0].rest
             && f.params[0].default.is_none()
             && matches!(f.params[0].pattern, Pattern::Ident(_))
-            && f.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME) == 0
+            && !f.observes_lexical_call_state()
             && f.is_strict == self.strict
             && f.is_strict == self.tco_ok
     }
@@ -8533,8 +8540,7 @@ impl Interp {
         if func.is_arrow
             && (!cfg!(target_arch = "x86_64")
                 || func.is_async
-                || func.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME)
-                    != 0)
+                || func.observes_lexical_call_state())
         {
             return None;
         }
@@ -10040,7 +10046,7 @@ impl Interp {
         result: &Value,
     ) -> Result<(), Abrupt> {
         let prop = match target {
-            Value::Obj(t) => t.borrow().props.get(key).cloned(),
+            Value::Obj(t) => self.own_property(t, key),
             _ => None,
         };
         if let Some(p) = prop {
@@ -10071,7 +10077,7 @@ impl Interp {
         value: &Value,
     ) -> Result<(), Abrupt> {
         let prop = match target {
-            Value::Obj(t) => t.borrow().props.get(key).cloned(),
+            Value::Obj(t) => self.own_property(t, key),
             _ => None,
         };
         if let Some(p) = prop {
@@ -10785,6 +10791,52 @@ mod gc_tests {
     }
 
     #[test]
+    fn retired_realms_trace_only_reachable_anchors() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let first = i.create_realm();
+        let second = i.create_realm();
+        let keep = Rc::new(1);
+        let release = Rc::new(2);
+        let retained = Rc::downgrade(&keep);
+        let discarded = Rc::downgrade(&release);
+        i.set_realm_resource_for_host(&first, keep);
+        i.set_realm_resource_for_host(&second, release);
+        // An ordinary object reaches its realm through Object.prototype.
+        let escaped = i.eval_in_realm(&first, "({ answer: 42 })").ok().unwrap();
+        i.retire_realm_for_host(&first);
+        i.retire_realm_for_host(&second);
+        drop((first, second));
+        i.gc_collect();
+        assert!(retained.upgrade().is_some());
+        assert!(discarded.upgrade().is_none());
+        drop(escaped);
+        i.gc_collect();
+        assert!(retained.upgrade().is_none());
+    }
+
+    #[test]
+    fn shared_host_anchor_keeps_both_retired_realms_alive() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let anchor = Value::Obj(i.new_object());
+        let mut resources = Vec::new();
+        for n in 0..2 {
+            let child = i.create_realm();
+            let resource = Rc::new(n);
+            resources.push(Rc::downgrade(&resource));
+            i.set_realm_resource_for_host(&child, resource);
+            i.set_realm_value_for_host(&child, "shared", anchor.clone());
+            i.retire_realm_for_host(&child);
+        }
+        i.gc_collect();
+        assert!(resources.iter().all(|weak| weak.upgrade().is_some()));
+        drop(anchor);
+        i.gc_collect();
+        assert!(resources.iter().all(|weak| weak.upgrade().is_none()));
+    }
+
+    #[test]
     fn escaped_function_retains_retired_realm_until_release() {
         let mut engine = crate::Engine::new();
         let i = &mut engine.interp;
@@ -11002,15 +11054,23 @@ mod gc_tests {
             .insert("FIRST", Property::plain(Value::Num(2.0)));
         let name: Rc<str> = Rc::from("first");
         let first = empty_property_cache();
-        assert!(engine
-            .interp
-            .try_ic_set(&object, &name, &mut Value::Num(3.0), &first[0]));
+        assert!(engine.interp.try_ic_set(
+            &object,
+            &name,
+            &mut Value::Num(3.0),
+            &first[0],
+            &mut None
+        ));
         assert_eq!(Rc::strong_count(&name), 2);
         let name: Rc<str> = Rc::from("FIRST");
         let second = empty_property_cache();
-        assert!(engine
-            .interp
-            .try_ic_set(&object, &name, &mut Value::Num(4.0), &second[0]));
+        assert!(engine.interp.try_ic_set(
+            &object,
+            &name,
+            &mut Value::Num(4.0),
+            &second[0],
+            &mut None
+        ));
         let object = object.borrow();
         assert!(
             matches!(object.props.get("first").unwrap().value(), Value::Num(3.0)),

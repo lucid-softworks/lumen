@@ -155,16 +155,21 @@ fn parts_to_ms(y: i64, mo0: i64, d: i64, h: i64, mi: i64, s: i64, ml: i64) -> f6
     (days * 86_400_000 + h * 3_600_000 + mi * 60_000 + s * 1000 + ml) as f64
 }
 
-fn date_ms(i: &mut Interp, this: &Value) -> Result<f64, Value> {
-    // thisTimeValue: the receiver must be a Date (carry the internal time slot), else TypeError.
-    match this {
-        Value::Obj(o) if o.borrow().props.contains("__date_ms") => {}
-        _ => return Err(i.make_error("TypeError", "this is not a Date object")),
+fn date_value(value: &Value) -> Option<f64> {
+    match value.as_obj()?.borrow().exotic {
+        Exotic::Date(ms) => Some(ms),
+        _ => None,
     }
-    Ok(match ab(i.get_member(this, "__date_ms"))? {
-        Value::Num(n) => n,
-        _ => f64::NAN,
-    })
+}
+
+fn date_ms(i: &mut Interp, this: &Value) -> Result<f64, Value> {
+    date_value(this).ok_or_else(|| i.make_error("TypeError", "this is not a Date object"))
+}
+
+// Called only after checking the receiver with date_ms.
+fn store_date_value(this: &Value, ms: f64) -> Value {
+    this.as_obj().unwrap().borrow_mut().exotic = Exotic::Date(ms);
+    Value::Num(ms)
 }
 
 fn date_get(i: &mut Interp, this: &Value, sel: u8) -> Result<Value, Value> {
@@ -243,10 +248,7 @@ fn date_set_multi(
     } else {
         time_clip(make_date(day, time))
     };
-    if let Value::Obj(o) = this {
-        set_internal(o, "__date_ms", Value::Num(ms));
-    }
-    Ok(Value::Num(ms))
+    Ok(store_date_value(this, ms))
 }
 
 /// Minimal ISO-8601 parser: `YYYY[-MM[-DD]][THH:mm[:ss[.sss]]][Z]`. Returns NaN on anything else.
@@ -413,10 +415,34 @@ fn us_zone(name: &str) -> Option<i64> {
     Some(standard + name.ends_with("dt") as i64)
 }
 
+// Legacy month/day/year dates use the same midnight as the numeric
+// constructor. Require the whole date so malformed suffixes never disappear.
+fn parse_slash_date(s: &str) -> Option<f64> {
+    fn number(s: &str, width: std::ops::RangeInclusive<usize>) -> Option<i64> {
+        if !width.contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    }
+    let (month, rest) = s.trim().split_once('/')?;
+    let (day, year) = rest.split_once('/')?;
+    let month = number(month, 1..=2)?;
+    let day = number(day, 1..=2)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let year = match number(year, 4..=4)? {
+        y @ 0..=49 => y + 2000,
+        y @ 50..=99 => y + 1900,
+        y => y,
+    };
+    Some(time_clip(parts_to_ms(year, month - 1, day, 0, 0, 0, 0)))
+}
+
 fn parse(s: &str) -> f64 {
     let v = parse_iso(s);
     if v.is_nan() {
-        parse_rfc(s)
+        parse_slash_date(s).unwrap_or_else(|| parse_rfc(s))
     } else {
         v
     }
@@ -616,22 +642,19 @@ fn date_ctor(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> 
     }
     let ms = match args.len() {
         0 => now_ms(),
-        1 => match &args[0] {
+        1 => {
+            let value = &args[0];
             // A Date argument clones its time value directly (no valueOf call).
-            Value::Obj(o) if o.borrow().props.contains("__date_ms") => {
-                match o.borrow().props.get("__date_ms").map(|p| p.value()) {
-                    Some(Value::Num(n)) => n,
-                    _ => f64::NAN,
-                }
-            }
-            v => {
-                let prim = ab(i.to_primitive(v, crate::eval::Hint::Default))?;
+            if let Some(ms) = date_value(value) {
+                ms
+            } else {
+                let prim = ab(i.to_primitive(value, crate::eval::Hint::Default))?;
                 match prim {
                     Value::Str(s) => parse(&s),
                     p => time_clip(ab(i.to_number(&p))?),
                 }
             }
-        },
+        }
         _ => {
             // All components coerce as f64 (NaN propagates through MakeDay/MakeTime).
             let mut y = ab(i.to_number(&args[0]))?;
@@ -655,7 +678,7 @@ fn date_ctor(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> 
         }
     };
     let obj = new_from_ctor(i, "Date")?;
-    set_internal(&obj, "__date_ms", Value::Num(ms));
+    obj.borrow_mut().exotic = Exotic::Date(ms);
     Ok(Value::Obj(obj))
 }
 
@@ -664,18 +687,36 @@ fn iso_string(t: f64) -> Option<String> {
         return None;
     }
     let (y, mo, d, h, mi, s, ml, _) = ms_to_parts(t);
-    // Years outside 0..=9999 use the signed six-digit extended form.
-    let ys = if (0..=9999).contains(&y) {
-        format!("{y:04}")
-    } else if y < 0 {
-        format!("-{:06}", -y)
+    // TimeClip bounds the year to at most six digits. Fill the common
+    // suffix once, including the leading zeroes of each field.
+    fn pair(n: i64) -> [u8; 2] {
+        [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]
+    }
+    let mut out = *b"+000000-00-00T00:00:00.000Z";
+    let year = y.abs();
+    let start = if (0..=9999).contains(&y) {
+        3
     } else {
-        format!("+{y:06}")
+        if y < 0 {
+            out[0] = b'-';
+        }
+        out[1..3].copy_from_slice(&pair(year / 10000));
+        0
     };
-    Some(format!(
-        "{ys}-{:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ml:03}Z",
-        mo + 1
-    ))
+    out[3..5].copy_from_slice(&pair(year / 100 % 100));
+    out[5..7].copy_from_slice(&pair(year % 100));
+    out[8..10].copy_from_slice(&pair(mo + 1));
+    out[11..13].copy_from_slice(&pair(d));
+    out[14..16].copy_from_slice(&pair(h));
+    out[17..19].copy_from_slice(&pair(mi));
+    out[20..22].copy_from_slice(&pair(s));
+    out[23] += (ml / 100) as u8;
+    out[24..26].copy_from_slice(&pair(ml % 100));
+    Some(
+        std::str::from_utf8(&out[start..])
+            .expect("ASCII date")
+            .to_owned(),
+    )
 }
 
 pub(super) fn install_date(it: &mut Interp) {
@@ -691,10 +732,7 @@ pub(super) fn install_date(it: &mut Interp) {
     it.def_method(&proto, "setTime", 1, |i, this, a| {
         date_ms(i, &this)?; // thisTimeValue brand check
         let v = time_clip(ab(i.to_number(&arg(a, 0)))?);
-        if let Value::Obj(o) = &this {
-            set_internal(o, "__date_ms", Value::Num(v));
-        }
-        Ok(Value::Num(v))
+        Ok(store_date_value(&this, v))
     });
     it.def_method(&proto, "getTimezoneOffset", 0, |i, this, _| {
         let t = date_ms(i, &this)?;
@@ -776,10 +814,7 @@ pub(super) fn install_date(it: &mut Interp) {
         let (_, month, day, ..) = ms_to_parts(base);
         let date = make_day(full_year, month as f64, day as f64);
         let ms = time_clip(make_date(date, base.rem_euclid(86_400_000.0)));
-        if let Value::Obj(o) = &this {
-            set_internal(o, "__date_ms", Value::Num(ms));
-        }
-        Ok(Value::Num(ms))
+        Ok(store_date_value(&this, ms))
     });
     it.def_method(&proto, "setMonth", 2, |i, this, a| {
         date_set_multi(i, &this, 1, a, 2)
