@@ -36,6 +36,15 @@ pub struct AgentChannels {
     pub broadcast_rx: Option<std::sync::mpsc::Receiver<(u64, usize)>>,
 }
 
+/// An opaque reference to an existing shared block. Hosts can send this
+/// between agents without exposing process-wide registry keys to JavaScript.
+#[derive(Clone, Copy)]
+pub struct SharedBufferHandle {
+    id: u64,
+    max_byte_length: usize,
+    growable: bool,
+}
+
 /// Process-global backing store for SharedArrayBuffer memory, keyed by a unique id so it can be
 /// shared across agent threads (each agent runs its own single-threaded `Interp`).
 pub type SharedMem = Arc<Mutex<Vec<u8>>>;
@@ -2687,6 +2696,34 @@ impl Interp {
     pub fn is_proxy_value(&self, v: &Value) -> bool {
         self.object_addr(v)
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
+    }
+
+    pub fn shared_buffer_handle(&self, value: &Value) -> Option<SharedBufferHandle> {
+        let object = value.as_obj()?;
+        let id = *self.shared_buffers.get(&(Rc::as_ptr(object) as usize))?;
+        let (max_byte_length, growable) = object.borrow().buffer_limits()?;
+        Some(SharedBufferHandle {
+            id,
+            max_byte_length,
+            growable,
+        })
+    }
+
+    /// Create a realm-local wrapper. Only the view length is local, while
+    /// indexed reads and Atomics access the same block as the sender.
+    pub fn make_shared_buffer(&mut self, handle: SharedBufferHandle) -> Value {
+        let block = shared_mem_get(handle.id).expect("registered shared block");
+        let len = block.lock().unwrap().len();
+        let object = Object::new(self.extra_protos.get("SharedArrayBuffer").cloned());
+        let ptr = Rc::as_ptr(&object) as usize;
+        self.gc_pin(&object);
+        self.array_buffers.insert(ptr, vec![0; len]);
+        object.borrow_mut().exotic = Exotic::SharedArrayBuffer {
+            max_byte_length: handle.max_byte_length,
+            growable: handle.growable,
+        };
+        self.shared_buffers.insert(ptr, handle.id);
+        Value::Obj(object)
     }
 
     pub fn is_array_buffer(&self, v: &Value) -> bool {

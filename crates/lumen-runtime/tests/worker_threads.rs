@@ -79,6 +79,56 @@ fn run_script(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn worker_data_shares_memory_and_preserves_view_identity() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const buffer = new SharedArrayBuffer(16);
+        const view = new Int32Array(buffer, 4, 2);
+        Atomics.store(view, 1, 41);
+        const worker = new Worker(`
+            const { workerData, parentPort } = require("node:worker_threads");
+            const { view, buffer, alias } = workerData;
+            if (view !== alias || view.buffer !== buffer || !(buffer instanceof SharedArrayBuffer))
+                throw Error("lost identity");
+            if (view.byteOffset !== 4 || view.length !== 2) throw Error("wrong view");
+            parentPort.postMessage(Atomics.add(view, 1, 1));
+        `, { eval: true, workerData: { view, buffer, alias: view } });
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", old => console.log(old, Atomics.load(view, 1)));
+        "#,
+    );
+    assert_eq!(lines, ["41 42"]);
+}
+
+#[test]
+fn shared_memory_round_trips_while_array_buffers_are_copied() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const worker = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            parentPort.once("message", ({ shared, copy }) => {
+                shared[0] = 11;
+                copy[0] = 12;
+                parentPort.postMessage({ shared, copy });
+            });
+        `, { eval: true });
+        const shared = new Uint8Array(new SharedArrayBuffer(8));
+        const copy = new Uint8Array(8);
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", reply => {
+            console.log(shared[0], copy[0], reply.copy[0]);
+            reply.shared[1] = 13;
+            console.log(shared[1], reply.shared.buffer === shared.buffer);
+        });
+        worker.postMessage({ shared, copy });
+        "#,
+    );
+    assert_eq!(lines, ["11 0 12", "13 false"]);
+}
+
+#[test]
 fn worker_terminate_stops_busy_js_loop() {
     let lines = run_script(
         r#"
