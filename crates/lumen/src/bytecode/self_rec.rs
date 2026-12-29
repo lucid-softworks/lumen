@@ -116,7 +116,7 @@ impl Plan {
             max_depth,
             &mut budget,
         )?;
-        if out.abs() > EXACT {
+        if !(-EXACT..=EXACT).contains(&out) {
             return None;
         }
         Some(Value::Num(out as f64))
@@ -279,7 +279,7 @@ fn eval_linear2(
     depth: usize,
     budget: &mut u64,
 ) -> Option<i64> {
-    if *budget == 0 || depth == 0 || n.abs() > EXACT {
+    if *budget == 0 || depth == 0 || !(-EXACT..=EXACT).contains(&n) {
         return None;
     }
     *budget -= 1;
@@ -321,5 +321,5 @@ fn eval_linear2(
             a.checked_mul(b)?
         }
     };
-    (r.abs() <= EXACT).then_some(r)
+    (-EXACT..=EXACT).contains(&r).then_some(r)
 }

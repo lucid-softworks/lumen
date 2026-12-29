@@ -91,6 +91,8 @@ fn self_rec_preserves_negative_zero_and_shadowed_param() {
         ("function c(n) { return n < 1 ? 1 : c(n - 1) + c(n - 1); } c(19);", "524288"),
         // Out-of-range recursive arguments must bail out before the base case to match JS Number rounding.
         ("function f(n) { return n < -2 ? n : f(n - 9007199254740991) - f(n - 9007199254740990); } f(-2);", "0"),
+        // Product equal to i64::MIN (-2^63) must not panic in debug or bypass the range check in release.
+        ("function f(n) { return n < 2147483649 ? n : f(n - 1) * f(n - 6442450945); } f(2147483649) === -(2 ** 63);", "true"),
     ];
     for (src, want) in cases {
         let mut interp = Engine::new();
