@@ -364,6 +364,52 @@ fn compat_response_rejects_live_null_chunks_without_queueing_them() {
 }
 
 #[test]
+fn compat_response_reports_write_after_end_before_checking_the_chunk() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let mut runtime = Runtime::new();
+    let out = Captured::default();
+    runtime.engine().ctx().op_state().put(ConsoleOut {
+        out: Box::new(out.clone()),
+        err: Box::new(Captured::default()),
+    });
+    let port = start_server(
+        &mut runtime,
+        include_str!("fixtures/http2_write_after_end.cjs"),
+    );
+    let client = std::thread::spawn(move || {
+        Command::new("node")
+            .args([
+                "-e",
+                include_str!("fixtures/http2_write_after_end_client.cjs"),
+                &port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    });
+    runtime.run_to_completion();
+    let child = client.join().unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&child.stdout).trim(),
+        "http2 write after end: 7"
+    );
+    let output = String::from_utf8(out.0.borrow().clone()).unwrap();
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.starts_with("write after end "))
+            .count(),
+        7
+    );
+}
+
+#[test]
 fn raw_server_stream_rejects_invalid_chunks_before_queueing() {
     if Command::new("node").arg("--version").output().is_err() {
         return;
