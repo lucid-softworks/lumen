@@ -163,6 +163,14 @@ fn main() {
 // Bypass GlobalAlloc so a heap-only limit cannot pass this test.
 #[cfg(target_os = "macos")]
 fn check_vm_limit() {
+    // A medium allocation during engine teardown must fit without reserving
+    // an entire malloc region. Exercise growth across the allocator boundary.
+    let mut buffer = vec![1u8; 1024];
+    buffer.resize(163_840, 2);
+    assert_eq!(std::hint::black_box(&buffer)[1023], 1);
+    assert_eq!(buffer[163_839], 2);
+    drop(buffer);
+
     use std::ffi::c_void;
     unsafe extern "C" {
         fn mmap(

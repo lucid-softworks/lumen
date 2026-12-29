@@ -13,8 +13,15 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static ALLOCATOR: Budget = Budget;
 
-// SAFETY: Every successful allocation comes from System with the original
-// layout. GlobalAlloc's default realloc accounts for both buffers during growth.
+// A medium libmalloc allocation can require a new region as large as the
+// entire VM budget. Map these buffers individually so the kernel charges
+// only their page-rounded size. Both supported Macs have pages >= 4 KiB.
+fn direct_mapping(layout: Layout) -> bool {
+    layout.size() >= 15 * 1024 && layout.align() <= 4096
+}
+
+// SAFETY: The layout alone selects the matching allocator and deallocator.
+// GlobalAlloc's default realloc accounts for both buffers during growth.
 unsafe impl GlobalAlloc for Budget {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let limit = LIMIT.load(Ordering::Relaxed);
@@ -26,7 +33,20 @@ unsafe impl GlobalAlloc for Budget {
         {
             return null_mut();
         }
-        let ptr = unsafe { System.alloc(layout) };
+        let ptr = if direct_mapping(layout) {
+            const READ_WRITE: i32 = 3;
+            const PRIVATE_ANON: i32 = 0x1002;
+            // SAFETY: The kernel chooses a page-aligned address for a private
+            // writable mapping. MAP_FAILED is not a usable allocation.
+            let addr = unsafe { mmap(null_mut(), layout.size(), READ_WRITE, PRIVATE_ANON, -1, 0) };
+            if addr as isize == -1 {
+                null_mut()
+            } else {
+                addr.cast()
+            }
+        } else {
+            unsafe { System.alloc(layout) }
+        };
         if ptr.is_null() {
             LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         }
@@ -34,7 +54,12 @@ unsafe impl GlobalAlloc for Budget {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) };
+        if direct_mapping(layout) {
+            // SAFETY: GlobalAlloc requires the original pointer and layout.
+            unsafe { munmap(ptr.cast(), layout.size()) };
+        } else {
+            unsafe { System.dealloc(ptr, layout) };
+        }
         LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
     }
 }
@@ -43,6 +68,15 @@ type Ref = *const c_void;
 
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: i32,
+        flags: i32,
+        fd: i32,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> i32;
     fn SecTaskCreateFromSelf(allocator: Ref) -> Ref;
     fn SecTaskCopyValueForEntitlement(task: Ref, name: Ref, error: *mut Ref) -> Ref;
 }
