@@ -2690,6 +2690,20 @@ impl Interp {
         matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
     }
 
+    /// The primitive in the internal slot of a boxed value such as `Object(1)`. `None` for any
+    /// other value. Hosts read the slot so that no `valueOf` runs and ordinary objects cost little.
+    pub fn boxed_primitive(&self, v: &Value) -> Option<Value> {
+        let Value::Obj(object) = v else { return None };
+        Some(match &object.borrow().exotic {
+            Exotic::BoolWrap(value) => Value::Bool(*value),
+            Exotic::NumWrap(value) => Value::Num(*value),
+            Exotic::StrWrap(value) => Value::Str((**value).clone()),
+            Exotic::SymWrap(value) => Value::Sym(value.clone()),
+            Exotic::BigIntWrap(value) => Value::BigInt((**value).clone()),
+            _ => return None,
+        })
+    }
+
     /// Store a private host intrinsic with the lifetime of its realm. Retired realms and
     /// their host values are collected together once no escaped object/function reaches them.
     pub fn set_realm_value_for_host(&mut self, global: &Value, key: &'static str, value: Value) {

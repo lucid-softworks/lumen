@@ -134,17 +134,9 @@ function dataViewBytes(value) {
   return new Uint8Array(buffer, viewOffset.call(value), viewLength.call(value));
 }
 
-// Captured now so that neither an object's own `valueOf` nor a later prototype change is used.
-const boxedValueReaders = [Number, String, Boolean, Symbol, BigInt].map((type) => type.prototype.valueOf);
-
 // The primitive inside a boxed value. Undefined for anything else, including an object that only
-// claims a boxed tag through Symbol.toStringTag: every reader throws on those.
-function boxedValue(v) {
-  for (const read of boxedValueReaders) {
-    try { return read.call(v); } catch { /* Not this kind of box. */ }
-  }
-  return undefined;
-}
+// claims a boxed tag through Symbol.toStringTag. Reads the internal slot, so no `valueOf` runs.
+const boxedValue = (v) => __node.boxedPrimitive(v);
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
