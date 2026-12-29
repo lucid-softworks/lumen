@@ -102,7 +102,7 @@ dependencies = [
 [[package]]
 name = "lucid-url"
 version = "0.1.0"
-source = "git+https://github.com/lucid-softworks/url?rev=026cebc9fea6fabf42fb4fb6d66a51cb1fb8cf71#026cebc9fea6fabf42fb4fb6d66a51cb1fb8cf71"
+source = "git+https://github.com/lucid-softworks/url?rev=306938dd9ae4da7ad3ffed4926e6006e425be1ba#306938dd9ae4da7ad3ffed4926e6006e425be1ba"
 
 [[package]]
 name = "lumen"
