@@ -24,7 +24,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lumen_host::{CompletionSender, Ctx, TaskId, TaskRegistry, ThreadPool, Value};
 
@@ -68,7 +68,7 @@ struct WatchedSocket {
     server: u64,
     task: TaskId,
     probe_allowed: bool,
-    fin_seen: bool,
+    next_probe: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -507,7 +507,7 @@ pub(crate) fn op_server_watch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Re
             server,
             task,
             probe_allowed,
-            fin_seen: false,
+            next_probe: None,
         },
     );
     if !live.watching {
@@ -528,13 +528,13 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
     loop {
         std::thread::sleep(DISCONNECT_POLL);
         let mut live = sockets.lock().expect("socket registry poisoned");
-        let watched: Vec<(u64, u64, bool, bool)> = live
+        let watched: Vec<_> = live
             .watched
             .iter()
-            .map(|(&id, entry)| (id, entry.server, entry.probe_allowed, entry.fin_seen))
+            .map(|(&id, entry)| (id, entry.server, entry.probe_allowed, entry.next_probe))
             .collect();
         let mut gone = Vec::new();
-        for (id, server, probe_allowed, fin_seen) in watched {
+        for (id, server, probe_allowed, next_probe) in watched {
             let Some(stream) = live
                 .by_server
                 .get(&server)
@@ -544,13 +544,14 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
                 continue;
             };
             let sent = live.prefix_sent.get(&id).copied().unwrap_or(0);
-            let watch_fin = probe_allowed && !fin_seen;
+            let watch_fin = probe_allowed && next_probe.is_none();
             let (disconnected, write_closed) = peer_state(stream, watch_fin);
             if disconnected {
                 gone.push(id);
                 continue;
             }
-            if (fin_seen || write_closed) && probe_allowed && sent < PROBE_STEPS {
+            let due = next_probe.map_or(write_closed, |at| Instant::now() >= at);
+            if due && probe_allowed && sent < RESPONSE_PROBE_PREFIX.len() {
                 // FIN alone is ambiguous: shutdown(SHUT_WR) and close() look the same until we
                 // write. Sending the next byte of the real HTTP/1.1 status line lets a fully
                 // closed peer's TCP stack send a reset, while a half-closed peer simply buffers
@@ -564,7 +565,15 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
                 } else {
                     live.prefix_sent.insert(id, sent + 1);
                     if let Some(entry) = live.watched.get_mut(&id) {
-                        entry.fin_seen = true;
+                        // A reader can drain a probe and close later without another FIN.
+                        // Space out subsequent rounds to conserve the finite status prefix.
+                        let count = sent + 1;
+                        let delay = if count.is_multiple_of(PROBE_STEPS) {
+                            Duration::from_millis(250 << (count / PROBE_STEPS - 1))
+                        } else {
+                            Duration::ZERO
+                        };
+                        entry.next_probe = Some(Instant::now() + delay);
                     }
                 }
             }
