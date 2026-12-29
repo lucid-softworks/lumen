@@ -281,6 +281,26 @@
   // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
   const referencedPorts = new Set();
   const nodeListeners = new WeakMap();
+  function addPortListener(port, type, fn, once) {
+    if (typeof fn !== "function") throw new TypeError("listener must be a function");
+    let list = nodeListeners.get(port);
+    if (!list) nodeListeners.set(port, list = []);
+    const wrapped = event => {
+      if (once) {
+        // Remove this registration before calling user code, even if the
+        // same function was registered again for the same event.
+        port.removeEventListener(type, wrapped);
+        list.splice(list.indexOf(entry), 1);
+      }
+      if (type === "close") fn.call(port);
+      else fn.call(port, type === "message" ? event.data : event);
+    };
+    const entry = { type, fn, wrapped };
+    list.push(entry);
+    port.addEventListener(type, wrapped);
+    return port;
+  }
+
   // The worker channel has a native transport and EventEmitter listeners.
   // Brand the actual endpoint independently of the mutable module exports.
   let workerEndpoint = null;
@@ -330,16 +350,10 @@
       }
     }
     on(type, fn) {
-      if (typeof fn !== "function") throw new TypeError("listener must be a function");
-      const wrapped = event => {
-        if (type === "close") fn.call(this);
-        else fn.call(this, type === "message" ? event.data : event);
-      };
-      let list = nodeListeners.get(this);
-      if (!list) nodeListeners.set(this, list = []);
-      list.push({ type, fn, wrapped });
-      this.addEventListener(type, wrapped);
-      return this;
+      return addPortListener(this, type, fn, false);
+    }
+    once(type, fn) {
+      return addPortListener(this, type, fn, true);
     }
     off(type, fn) {
       const list = nodeListeners.get(this);
