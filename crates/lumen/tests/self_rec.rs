@@ -81,17 +81,21 @@ fn self_rec_accelerates_numeric_recursion_and_preserves_edge_cases() {
 #[test]
 fn self_rec_preserves_negative_zero_and_shadowed_param() {
     let cases = [
-        "function f(n) { return n === 0 ? -n : f(n - 1); } Object.is(f(2), -0);",
-        "function m(n) { return n === 0 ? n * -2 : m(n - 1); } Object.is(m(2), -0);",
-        "function ml(n) { return n === 0 ? -2 * n : ml(n - 1); } Object.is(ml(2), -0);",
-        "function m2(a, b) { return a === 0 ? a * b : m2(a - 1, b); } Object.is(m2(2, -3), -0);",
+        ("function f(n) { return n === 0 ? -n : f(n - 1); } Object.is(f(2), -0);", "true"),
+        ("function m(n) { return n === 0 ? n * -2 : m(n - 1); } Object.is(m(2), -0);", "true"),
+        ("function ml(n) { return n === 0 ? -2 * n : ml(n - 1); } Object.is(ml(2), -0);", "true"),
+        ("function m2(a, b) { return a === 0 ? a * b : m2(a - 1, b); } Object.is(m2(2, -3), -0);", "true"),
+        // Linear2 multiplication producing -0: f(0)*f(2) = 0*(-1*1) = -0, so 1/f(3) === -Infinity.
+        ("function f(n) { return n < 2 ? n : f(n - 3) * f(n - 1); } 1 / f(3);", "-Infinity"),
+        // Linear2 with constant base case.
+        ("function c(n) { return n < 1 ? 1 : c(n - 1) + c(n - 1); } c(19);", "524288"),
     ];
-    for src in cases {
+    for (src, want) in cases {
         let mut interp = Engine::new();
         interp.set_tier(Tier::Interp);
         interp.set_tier_threshold(0);
         let expected = eval_ok(&mut interp, src);
-        assert_eq!(expected, "true", "interp baseline failed for {src}");
+        assert_eq!(expected, want, "interp baseline failed for {src}");
 
         let mut jit = Engine::new();
         jit.set_tier(Tier::Jit);
