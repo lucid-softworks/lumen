@@ -197,6 +197,57 @@ function addTrailers(message, headers) {
   }
 }
 
+function checkOutgoingChunk(chunk) {
+  if (chunk === null) {
+    throw Object.assign(new TypeError("May not write null values to stream"), { code: "ERR_STREAM_NULL_VALUES" });
+  }
+  if (typeof chunk !== "string" && !(chunk instanceof Uint8Array)) {
+    throw Object.assign(
+      new TypeError(`The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${describeReceived(chunk)}`),
+      { code: "ERR_INVALID_ARG_TYPE" },
+    );
+  }
+}
+
+function isOutgoingDestroyed(message) {
+  return Boolean(message.destroyed || message.aborted || message._writableState?.destroyed);
+}
+
+// Validate the chunk before checking destroyed state or fixing headers. Node
+// rejects invalid chunks and drops writes to destroyed messages without
+// marking headersSent, while an unknown encoding still fixes headers first.
+function outgoingWrite(message, chunk, encoding, cb) {
+  if (typeof encoding === "function") { cb = encoding; encoding = null; }
+  checkOutgoingChunk(chunk);
+  if (isOutgoingDestroyed(message)) {
+    if (typeof cb === "function") queueMicrotask(() => cb(message._destroyedWriteError()));
+    return false;
+  }
+  message._implicitHeader();
+  return Writable.prototype.write.call(message, chunk, encoding, cb);
+}
+
+// Node's OutgoingMessage.end() ignores falsy chunks (0, false, "", null,
+// undefined). On a destroyed message, a truthy chunk is dropped before fixing
+// headers, while end() without a chunk still fixes headers.
+function outgoingEnd(message, chunk, encoding, cb) {
+  if (typeof chunk === "function") { cb = chunk; chunk = null; }
+  else if (typeof encoding === "function") { cb = encoding; encoding = null; }
+  const hasChunk = Boolean(chunk);
+  if (hasChunk) checkOutgoingChunk(chunk);
+  if (isOutgoingDestroyed(message)) {
+    if (!hasChunk) message._implicitHeader();
+    return message;
+  }
+  if (hasChunk) {
+    Writable.prototype.end.call(message, chunk, encoding, cb);
+  } else {
+    message._implicitHeader();
+    Writable.prototype.end.call(message, null, undefined, cb);
+  }
+  return message;
+}
+
 // As in Node, a message without a socket applies the timeout when it gets one.
 function setSocketTimeout(message, ms, callback) {
   if (callback) message.on("timeout", callback);
@@ -359,15 +410,13 @@ defineMethods(ServerResponse, class extends Writable {
   addTrailers(headers) { addTrailers(this, headers); }
   setTimeout(ms, callback) { return setSocketTimeout(this, ms, callback); }
 
-  // Validate the status while the request handler can still catch the error.
+  // Validate the chunk and status while the caller can still catch the error.
   // Writable queues _write and _final, which would throw after the handler returns.
   write(chunk, encoding, cb) {
-    this._implicitHeader();
-    return super.write(chunk, encoding, cb);
+    return outgoingWrite(this, chunk, encoding, cb);
   }
   end(chunk, encoding, cb) {
-    this._implicitHeader();
-    return super.end(chunk, encoding, cb);
+    return outgoingEnd(this, chunk, encoding, cb);
   }
   _write(chunk, encoding, cb) {
     if (chunk != null && chunk.length !== 0) {
@@ -721,28 +770,11 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     const { method, path } = this;
     this._sentHead = { method, path, headers: headerPairs(this._headers) };
   }
-  // Writable throws on a rejected call. Node rejects a bad chunk before it fixes the head, but
-  // reports an unknown encoding afterwards, so only that error still fixes it. A destroyed or
-  // aborted request drops a chunk before fixing the head. end() writes its chunk through here.
-  // _write and _final are deferred, so neither runs before the head is fixed.
   write(chunk, encoding, cb) {
-    const dead = this.destroyed || this.aborted;
-    let accepted;
-    try {
-      accepted = super.write(chunk, encoding, cb);
-    } catch (error) {
-      if (!dead && error.code === "ERR_UNKNOWN_ENCODING") this._implicitHeader();
-      throw error;
-    }
-    if (!dead) this._implicitHeader();
-    return accepted;
+    return outgoingWrite(this, chunk, encoding, cb);
   }
   end(chunk, encoding, cb) {
-    super.end(chunk, encoding, cb);
-    // end() without a chunk fixes the head even on a destroyed or aborted request.
-    const dropped = chunk && typeof chunk !== "function" && (this.destroyed || this.aborted);
-    if (!dropped) this._implicitHeader();
-    return this;
+    return outgoingEnd(this, chunk, encoding, cb);
   }
 
   // fetch consumes the transport. An Upgrade request instead hands the open
