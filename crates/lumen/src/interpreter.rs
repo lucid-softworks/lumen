@@ -8078,7 +8078,6 @@ impl Interp {
             slots: std::ptr::null(),
             slots_packed: std::cell::Cell::new(std::ptr::null()),
             n_slots: 0,
-            env: std::ptr::null(),
             raw_args: Some((raw_snapshot.as_ptr(), raw_snapshot.len())),
             argc,
             surplus: (std::ptr::null(), 0),

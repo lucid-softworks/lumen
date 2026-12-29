@@ -250,7 +250,8 @@ fn arguments_reflect_the_running_activation_across_tiers() {
             same(identity(10), false, 'identity');
         }
 
-        // Captured parameter mutation.
+        // Captured (context-backed) parameter keeps original passed value on fn.arguments,
+        // matching V8/Node (`[i + 5, i]`).
         function captured(a) {
             var read = function () { return a; };
             a = a + 5;
@@ -259,7 +260,7 @@ fn arguments_reflect_the_running_activation_across_tiers() {
         for (var i = 0; i < 200; i++) {
             var cr = captured(i);
             same(cr[0], i + 5, 'captured closure');
-            same(cr[1], i + 5, 'captured arguments');
+            same(cr[1], i, 'captured arguments');
         }
 
         // Duplicate parameter names: only the last occurrence aliases the parameter.
@@ -396,6 +397,141 @@ fn arguments_reflect_the_running_activation_across_tiers() {
         same(observedRunArgs[2], 3, 'block guard-miss arguments[2]');
         same(observedRunArgs[3], 'surplus', 'block guard-miss surplus arg');
         same(Block.prototype.run.arguments, null, 'block run inactive');
+        "#,
+    );
+}
+
+#[test]
+fn context_backed_parameters_keep_original_arguments_like_node() {
+    check(
+        r#"
+        function pair(actual, expected, label) {
+            same(JSON.stringify(actual), JSON.stringify(expected), label);
+        }
+
+        // Captured parameter reassigned directly (hot across all tiers): Node gives [8, 1].
+        function capturedAssign(x) {
+            const read = () => x;
+            x = 8;
+            return [read(), capturedAssign.arguments[0]];
+        }
+        for (let i = 0; i < 1000; i++) pair(capturedAssign(1), [8, 1], 'capturedAssign');
+
+        // Captured parameter mutated via mapped `arguments[0] = 4`: Node gives [4, 4, 1].
+        function capturedArgWrite(x) {
+            const read = () => x;
+            arguments[0] = 4;
+            return [x, read(), capturedArgWrite.arguments[0]];
+        }
+        for (let i = 0; i < 200; i++) pair(capturedArgWrite(1), [4, 4, 1], 'capturedArgWrite');
+
+        // Uncaptured parameter mutated via mapped `arguments[0] = 4`: Node gives [4, 1].
+        function mappedArgWrite(x) {
+            arguments[0] = 4;
+            return [x, mappedArgWrite.arguments[0]];
+        }
+        for (let i = 0; i < 200; i++) pair(mappedArgWrite(1), [4, 1], 'mappedArgWrite');
+
+        // Mentioning `arguments` context-allocates simple params even when mutated via `x = 8`.
+        function mappedMention(x, y) {
+            void arguments;
+            x = 8;
+            y = 20;
+            return [x, y, mappedMention.arguments[0], mappedMention.arguments[1]];
+        }
+        for (let i = 0; i < 200; i++) pair(mappedMention(1, 2), [8, 20, 1, 2], 'mappedMention');
+
+        // Mixed: `x` captured (context-backed -> original 1), `y` ordinary local slot (-> 20).
+        function mixed(x, y) {
+            const read = () => x;
+            x = 10;
+            y = 20;
+            return [read(), y, mixed.arguments[0], mixed.arguments[1]];
+        }
+        for (let i = 0; i < 500; i++) pair(mixed(1, 2), [10, 20, 1, 20], 'mixed');
+
+        // Captured duplicate parameters keep both original passed arguments: [99, 1, 2].
+        function dupCaptured(a, a) {
+            const read = () => a;
+            a = 99;
+            return [read(), dupCaptured.arguments[0], dupCaptured.arguments[1]];
+        }
+        for (let i = 0; i < 300; i++) pair(dupCaptured(1, 2), [99, 1, 2], 'dupCaptured');
+
+        // Captured parameter mutated inside closure before reading fn.arguments.
+        function closureWrite(x) {
+            const set = (v) => { x = v; };
+            set(9);
+            return [x, closureWrite.arguments[0]];
+        }
+        for (let i = 0; i < 500; i++) pair(closureWrite(1), [9, 1], 'closureWrite');
+
+        // Object argument retained in positional slot even after captured binding is overwritten.
+        function capturedObject(x) {
+            const read = () => x;
+            x = { v: 2 };
+            return [read().v, capturedObject.arguments[0]];
+        }
+        for (let i = 0; i < 300; i++) {
+            const orig = { v: i };
+            const res = capturedObject(orig);
+            same(res[0], 2, 'capturedObject mutated');
+            same(res[1], orig, 'capturedObject original');
+        }
+
+        // Helper callee observing caller's arguments: captured -> 1, ordinary -> 8.
+        function readCapCaller() { return capCaller.arguments[0]; }
+        function capCaller(x) { const r = () => x; x = 8; return [r(), readCapCaller()]; }
+        function readPlainCaller() { return plainCaller.arguments[0]; }
+        function plainCaller(x) { x = 8; return [x, readPlainCaller()]; }
+        for (let i = 0; i < 500; i++) {
+            pair(capCaller(1), [8, 1], 'capCaller');
+            pair(plainCaller(1), [8, 8], 'plainCaller');
+        }
+
+        // Inner shadowed `x` does NOT context-allocate outer parameter `x`.
+        function innerParamShadow(x) {
+            const g = (x) => x;
+            x = 8;
+            return [g(2), x, innerParamShadow.arguments[0]];
+        }
+        function innerBlockShadow(x) {
+            { let x = 2; const g = () => x; void g; }
+            x = 8;
+            return [x, innerBlockShadow.arguments[0]];
+        }
+        for (let i = 0; i < 300; i++) {
+            pair(innerParamShadow(1), [2, 8, 8], 'innerParamShadow');
+            pair(innerBlockShadow(1), [8, 8], 'innerBlockShadow');
+        }
+
+        // Direct eval and `with` referencing `x` context-allocate `x`; `with` not mentioning `x` does not.
+        function directEval(x) { eval(''); x = 8; return [x, directEval.arguments[0]]; }
+        function nestedEval(x) { function inner() { eval(''); } x = 8; return [x, nestedEval.arguments[0]]; }
+        function withRef(x) { with ({}) { x = 8; } return [x, withRef.arguments[0]]; }
+        function withNoRef(x) { with ({}) {} x = 8; return [x, withNoRef.arguments[0]]; }
+        for (let i = 0; i < 50; i++) {
+            pair(directEval(1), [8, 1], 'directEval');
+            pair(nestedEval(1), [8, 1], 'nestedEval');
+            pair(withRef(1), [8, 1], 'withRef');
+            pair(withNoRef(1), [8, 8], 'withNoRef');
+        }
+
+        // Shadowed `arguments` vs bare/initialized `var arguments` vs arrow capturing `arguments`.
+        function paramNamedArguments(arguments) { arguments = 8; return [arguments, paramNamedArguments.arguments[0]]; }
+        function bareVarArguments(x) { var arguments; x = 8; return [x, bareVarArguments.arguments[0]]; }
+        function initVarArguments(x) { var arguments = 5; x = 8; return [x, initVarArguments.arguments[0]]; }
+        function letArguments(x) { let arguments = 5; x = 8; return [x, letArguments.arguments[0]]; }
+        function fnArguments(x) { function arguments() {} x = 8; return [x, fnArguments.arguments[0]]; }
+        function arrowUsesArguments(x) { const a = () => arguments[0]; x = 8; return [x, a(), arrowUsesArguments.arguments[0]]; }
+        for (let i = 0; i < 50; i++) {
+            pair(paramNamedArguments(1), [8, 8], 'paramNamedArguments');
+            pair(bareVarArguments(1), [8, 8], 'bareVarArguments');
+            pair(initVarArguments(1), [8, 1], 'initVarArguments');
+            pair(letArguments(1), [8, 8], 'letArguments');
+            pair(fnArguments(1), [8, 8], 'fnArguments');
+            pair(arrowUsesArguments(1), [8, 8, 1], 'arrowUsesArguments');
+        }
         "#,
     );
 }

@@ -1064,21 +1064,6 @@ impl Chunk {
     pub(crate) fn n_params(&self) -> usize {
         self.n_params
     }
-    /// If parameter `index` is captured into the activation environment and is the last
-    /// parameter with its name (matching sloppy duplicate-parameter shadowing), return its name.
-    pub(crate) fn captured_param_name(&self, index: usize) -> Option<&str> {
-        let mut found: Option<&str> = None;
-        for init in &self.cap_inits {
-            if let CapInit::Param(k, name) = init {
-                if *k as usize == index {
-                    found = Some(&**name);
-                } else if *k as usize > index && found == Some(&**name) {
-                    return None;
-                }
-            }
-        }
-        found
-    }
 
     pub(crate) fn compiled_regexp_literal(
         &self,
@@ -5423,7 +5408,6 @@ pub fn run(
         slots: slots.as_ptr(),
         slots_packed: std::cell::Cell::new(std::ptr::null()),
         n_slots: slots.len(),
-        env: Rc::as_ptr(&env),
         raw_args: Some((orig_args.as_ptr(), orig_args.len())),
         argc: orig_args.len(),
         surplus: (std::ptr::null(), 0),
@@ -6472,7 +6456,6 @@ impl VmCoro {
             slots: self.slots.as_ptr(),
             slots_packed: std::cell::Cell::new(std::ptr::null()),
             n_slots: self.slots.len(),
-            env: Rc::as_ptr(&self.env),
             raw_args: None,
             argc: 0,
             surplus: (std::ptr::null(), 0),

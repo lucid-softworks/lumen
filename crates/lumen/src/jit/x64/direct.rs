@@ -182,7 +182,6 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
         slots,
         slots_packed: std::cell::Cell::new(ptr::null()),
         n_slots: count,
-        env: ic.env,
         raw_args: None,
         argc,
         surplus: (ptr::null(), 0),

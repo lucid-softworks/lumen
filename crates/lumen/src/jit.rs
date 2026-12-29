@@ -22751,7 +22751,6 @@ pub fn run(
         slots: ctx.slots,
         slots_packed: std::cell::Cell::new(&ctx.slots_packed as *const bool),
         n_slots,
-        env: Rc::as_ptr(&env),
         raw_args: Some((orig_args.as_ptr(), orig_args.len())),
         argc: orig_args.len(),
         surplus: (std::ptr::null(), 0),
@@ -22971,7 +22970,6 @@ pub(crate) unsafe fn run_moved_shared(
         slots: slots_ptr,
         slots_packed: std::cell::Cell::new(caller_packed_ptr),
         n_slots,
-        env: Rc::as_ptr(unsafe { &*env }),
         raw_args: (chunk.has_activation_properties() && !chunk.simple_params())
             .then_some((raw_snapshot.as_ptr(), raw_snapshot.len())),
         argc,
@@ -23260,7 +23258,6 @@ unsafe fn run_moved_inner(
         slots: slots_ptr,
         slots_packed: std::cell::Cell::new(&ctx.slots_packed as *const bool),
         n_slots,
-        env: Rc::as_ptr(env),
         raw_args: (chunk.has_activation_properties() && !chunk.simple_params())
             .then_some((raw_snapshot.as_ptr(), raw_snapshot.len())),
         argc,
