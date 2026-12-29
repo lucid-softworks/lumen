@@ -4,7 +4,7 @@
 //! truncation, and bulk-memory (0xFC) ops. Traps (OOB, divide-by-zero, unreachable, indirect-call
 //! type mismatch) surface as `Err(String)` → a JS `WebAssembly.RuntimeError`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use super::parse::{FuncType, Module, ValType};
@@ -91,11 +91,58 @@ pub struct Label {
     pub end_ip: usize,
 }
 
-/// A table entity: funcref slots holding store function addresses (so a table can reference
-/// functions from any instance — the basis for imported/shared tables).
+/// Keep JavaScript objects in the traced realm registry, never in the store.
+#[derive(Clone, Copy)]
+pub enum TableSlot {
+    Null,
+    Function(usize),
+    External { start: usize, fill: bool },
+}
+
+/// A growth operation establishes one default for the new range. Keeping
+/// overrides separate avoids allocating or initializing billions of slots
+/// when a module declares a large minimum or a caller grows a sparse table.
 pub struct TableEntity {
-    pub elems: Vec<Option<usize>>,
+    pub external: bool,
+    pub len: usize,
     pub max: Option<u32>,
+    writes: HashMap<usize, TableSlot>,
+    fills: BTreeMap<usize, TableSlot>,
+}
+
+impl TableEntity {
+    pub fn get(&self, i: usize) -> Option<TableSlot> {
+        if i >= self.len {
+            return None;
+        }
+        Some(
+            self.writes
+                .get(&i)
+                .copied()
+                .or_else(|| self.fills.range(..=i).next_back().map(|(_, v)| *v))
+                .unwrap_or(TableSlot::Null),
+        )
+    }
+
+    pub fn set(&mut self, i: usize, slot: TableSlot) -> Result<(), &'static str> {
+        if i >= self.len {
+            return Err("table index out of bounds");
+        }
+        self.writes.insert(i, slot);
+        Ok(())
+    }
+
+    pub fn grow(&mut self, delta: usize, fill: TableSlot) -> Option<usize> {
+        let old = self.len;
+        let new = old
+            .checked_add(delta)
+            .filter(|n| *n <= self.max.unwrap_or(u32::MAX) as usize)?;
+        if new > old {
+            self.fills.insert(old, fill);
+            self.len = new;
+        }
+        Some(old)
+    }
 }
 
 pub struct MemEntity {
@@ -534,14 +581,16 @@ impl Store {
                         .table_addrs
                         .get(table_idx)
                         .ok_or("wasm: bad table index")?;
+                    if self.tables[table_addr].external {
+                        return Err("wasm: indirect call requires a funcref table".into());
+                    }
                     // Table slots hold store function addresses, so an imported/shared table can
                     // dispatch to functions from any instance.
-                    let addr = self.tables[table_addr]
-                        .elems
-                        .get(elem as usize)
-                        .copied()
-                        .ok_or("wasm: undefined element (indirect call)")?
-                        .ok_or("wasm: uninitialized table element")?;
+                    let Some(TableSlot::Function(addr)) =
+                        self.tables[table_addr].get(elem as usize)
+                    else {
+                        return Err("wasm: uninitialized table element".into());
+                    };
                     let expected = inst
                         .module
                         .types
@@ -665,9 +714,12 @@ impl Store {
         });
         self.memories.len() - 1
     }
-    pub fn alloc_table(&mut self, min: usize, max: Option<u32>) -> usize {
+    pub fn alloc_table(&mut self, min: usize, max: Option<u32>, external: bool) -> usize {
         self.tables.push(TableEntity {
-            elems: vec![None; min],
+            external,
+            len: min,
+            writes: HashMap::new(),
+            fills: BTreeMap::new(),
             max,
         });
         self.tables.len() - 1
@@ -697,8 +749,13 @@ impl Store {
                     self.funcs.push(FuncEntity::Host { id, ty });
                     func_addrs.push(self.funcs.len() - 1);
                 }
-                crate::wasm::ImportKind::Table(_) => {
-                    table_addrs.push(imports.table_addr.ok_or("wasm: missing table import")?);
+                crate::wasm::ImportKind::Table(ty) => {
+                    let addr = imports.table_addr.ok_or("wasm: missing table import")?;
+                    let table = self.tables.get(addr).ok_or("wasm: invalid table import")?;
+                    if table.external != matches!(ty.elem, ValType::ExternRef) {
+                        return Err("wasm: incompatible table element type".into());
+                    }
+                    table_addrs.push(addr);
                 }
                 crate::wasm::ImportKind::Memory(_) => {
                     mem_addrs.push(imports.mem_addr.ok_or("wasm: missing memory import")?);
@@ -731,7 +788,11 @@ impl Store {
             mem_addrs.push(a);
         }
         for t in &module.tables {
-            let a = self.alloc_table(t.limits.min as usize, t.limits.max);
+            let a = self.alloc_table(
+                t.limits.min as usize,
+                t.limits.max,
+                matches!(t.elem, ValType::ExternRef),
+            );
             table_addrs.push(a);
         }
         // Defined globals: each init expr sees the globals resolved so far (by value).
@@ -763,16 +824,16 @@ impl Store {
                 .table_addrs
                 .get(seg.table as usize)
                 .ok_or("wasm: element segment references missing table")?;
+            if self.tables[table_addr].external {
+                return Err("wasm: function segment requires a funcref table".into());
+            }
             for (k, &f) in seg.func_indices.iter().enumerate() {
                 let slot = offset + k;
                 let faddr = *inst
                     .func_addrs
                     .get(f as usize)
                     .ok_or("wasm: elem func index out of range")?;
-                if slot >= self.tables[table_addr].elems.len() {
-                    return Err("wasm: element segment out of table bounds".into());
-                }
-                self.tables[table_addr].elems[slot] = Some(faddr);
+                self.tables[table_addr].set(slot, TableSlot::Function(faddr))?;
             }
         }
         // Active data segments.
