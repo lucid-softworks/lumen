@@ -685,8 +685,34 @@ impl Interp {
         if let Some(code) = entry {
             result = code(self, env, body);
         } else {
+            let compiled_tier = matches!(
+                self.tier,
+                crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+            );
+            let last_expr = (compiled_tier && module.is_none())
+                .then(|| body.iter().rposition(|s| matches!(s, Stmt::Expr(_))))
+                .flatten();
             for (index, stmt) in body.iter().enumerate() {
-                match self.exec_stmt(stmt, env) {
+                let outcome = if compiled_tier
+                    && (module.is_some() || last_expr.is_some_and(|pos| pos > index))
+                {
+                    let loc = matches!(
+                        stmt,
+                        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+                    )
+                    .then(|| {
+                        module
+                            .and_then(|key| self.module_recs.get(key))
+                            .and_then(|rec| rec.locations.as_ref())
+                            .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                    })
+                    .flatten();
+                    self.try_run_top_loop(stmt, env, loc)
+                        .unwrap_or_else(|| self.exec_stmt(stmt, env))
+                } else {
+                    self.exec_stmt(stmt, env)
+                };
+                match outcome {
                     Ok(v) => {
                         if !matches!(v, Value::Empty) {
                             last = v;
