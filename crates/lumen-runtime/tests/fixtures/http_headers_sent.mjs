@@ -164,10 +164,55 @@ try {
     const req = http.request({ ...options, method: "POST", path: "/echo" });
     const reply = read(req);
     assert.throws(() => req[method]({}), { code: "ERR_INVALID_ARG_TYPE" }, method);
+    // The chunk is checked before the encoding.
+    assert.throws(() => req[method]({}, "no-such-encoding"), { code: "ERR_INVALID_ARG_TYPE" }, method);
     assert.equal(req.headersSent, false, method);
     req.setHeader("X-Test", "retry");
     req.end();
     assert.equal((await reply).body, `POST /echo ${options.host}:${options.port} retry`, method);
+  }
+
+  // An unknown encoding is different: Node has fixed the headers by the time it reports it.
+  {
+    const req = http.request({ ...options, method: "POST", path: "/echo" });
+    const reply = read(req);
+    assert.throws(() => req.write("x", "no-such-encoding"), { code: "ERR_UNKNOWN_ENCODING" });
+    assert.equal(req.headersSent, true);
+    assert.throws(() => req.setHeader("X-Test", "late"), sent("set"));
+    req.end();
+    assert.equal((await reply).body, `POST /echo ${options.host}:${options.port} undefined`);
+  }
+  // end() fixes them too. Node does not throw here and fails once it flushes, so the
+  // request is destroyed before that.
+  {
+    const req = http.request({ ...options, method: "POST", path: "/echo" });
+    req.on("error", () => {});
+    try {
+      req.end("x", "no-such-encoding");
+    } catch (error) {
+      assert.equal(error.code, "ERR_UNKNOWN_ENCODING");
+    }
+    assert.equal(req.headersSent, true, "end");
+    assert.throws(() => req.setHeader("X-Test", "late"), sent("set"));
+    req.destroy();
+  }
+
+  // A chunk written to a destroyed or aborted request is dropped before the headers are fixed.
+  // end() without a chunk still fixes them.
+  for (const stop of ["destroy", "abort"]) {
+    for (const [call, fixes] of [
+      [(req) => req.write("x"), false],
+      [(req) => req.end("x"), false],
+      [(req) => req.end(), true],
+      [(req) => req.end(""), true],
+      [(req) => req.end(() => {}), true],
+    ]) {
+      const req = http.request({ ...options, method: "POST", path: "/echo" });
+      req.on("error", () => {});
+      req[stop]();
+      call(req);
+      assert.equal(req.headersSent, fixes, `${stop}, ${call}`);
+    }
   }
 
   // The first write(), flushHeaders() or end() fixes what a client request sends. Changing a

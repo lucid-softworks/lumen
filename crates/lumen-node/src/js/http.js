@@ -719,16 +719,27 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     const { method, path } = this;
     this._sentHead = { method, path, headers: headerPairs(this._headers) };
   }
-  // Writable throws on a rejected chunk, so the head is fixed only after it accepts the call.
+  // Writable throws on a rejected call. Node rejects a bad chunk before it fixes the head, but
+  // reports an unknown encoding afterwards, so only that error still fixes it. A destroyed or
+  // aborted request drops a chunk before fixing the head. end() writes its chunk through here.
   // _write and _final are deferred, so neither runs before the head is fixed.
   write(chunk, encoding, cb) {
-    const accepted = super.write(chunk, encoding, cb);
-    this._implicitHeader();
+    const dead = this.destroyed || this.aborted;
+    let accepted;
+    try {
+      accepted = super.write(chunk, encoding, cb);
+    } catch (error) {
+      if (!dead && error.code === "ERR_UNKNOWN_ENCODING") this._implicitHeader();
+      throw error;
+    }
+    if (!dead) this._implicitHeader();
     return accepted;
   }
   end(chunk, encoding, cb) {
     super.end(chunk, encoding, cb);
-    this._implicitHeader();
+    // end() without a chunk fixes the head even on a destroyed or aborted request.
+    const dropped = chunk && typeof chunk !== "function" && (this.destroyed || this.aborted);
+    if (!dropped) this._implicitHeader();
     return this;
   }
 
