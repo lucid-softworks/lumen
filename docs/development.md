@@ -247,6 +247,27 @@ The allowlist controls module resolution in this runtime. Host globals (includin
 `console`, `process`, and `fetch`), internal dependencies, and separate worker runtimes
 remain available. Use it for trusted scripts only.
 
+### Precompiling an embedder's startup scripts
+
+Hosts using the `lumen` crate with the `embed` feature can keep a JavaScript
+function returned by a startup script, such as an HTTP dispatcher. In `build.rs`,
+call `lumen::compile_snapshot` on the script and `lumen::embedded_index` on the
+resulting bytes. Save both outputs under `OUT_DIR` and emit a
+`cargo:rerun-if-changed` line for each source file.
+
+```rust
+let result = engine.eval_embedded_snapshot_value(
+    include_bytes!(concat!(env!("OUT_DIR"), "/serve.snap")),
+    include!(concat!(env!("OUT_DIR"), "/serve.index.rs")),
+);
+```
+
+Use only trusted bytes paired with their own index from the same build.
+The outer result reports snapshot errors. The inner result contains the raw
+JavaScript value or thrown exception. As with `eval_value`, the host decides
+when to drain microtasks. See [the runtime bootstrap](../crates/lumen-runtime/src/bootstrap.rs)
+for an example of embedding multiple scripts.
+
 ## Usage
 
 For a local release on Linux x86-64 with glibc, install Node and the LLVM

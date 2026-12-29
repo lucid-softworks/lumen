@@ -21404,6 +21404,36 @@ fn direct_await_preserves_jobs_and_observable_resolution() {
 
 #[cfg(feature = "embed")]
 #[test]
+fn embed_map_entries_use_internal_slots() {
+    use crate::embed::Value;
+    let mut engine = Engine::new();
+    let map = engine
+        .eval_value(
+            r#"
+            const map = new Map([["first", 1], ["second", 2]]);
+            map.delete("first");
+            map.set("first", 3);
+            map[Symbol.iterator] = () => { throw Error("unexpected iteration"); };
+            map;
+            "#,
+        )
+        .unwrap()
+        .ok()
+        .unwrap();
+    let entries = engine.ctx().map_entries(&map).ok().unwrap();
+    assert!(matches!(
+        entries.as_slice(),
+        [(Value::Str(a), Value::Num(2.0)), (Value::Str(b), Value::Num(3.0))]
+            if a.as_str() == "second" && b.as_str() == "first"
+    ));
+    for src in ["new Set()", "new WeakMap()", "new Proxy(map, {})", "null"] {
+        let value = engine.eval_value(src).unwrap().ok().unwrap();
+        assert!(engine.ctx().map_entries(&value).is_err(), "{src}");
+    }
+}
+
+#[cfg(feature = "embed")]
+#[test]
 fn direct_await_single_job_stepping() {
     let mut e = Engine::new();
     e.interp.tier = crate::bytecode::Tier::Bytecode;

@@ -757,7 +757,7 @@ __builtins.set("sys", __builtins.get("util"));
   proc.getBuiltinModule = function (id) {
     if (id === "sqlite") return undefined; // Node exposes this builtin only with the node: prefix.
     const name = typeof id === "string" && id.startsWith("node:") ? id.slice(5) : id;
-    return __allowsBuiltin(name) && __builtins.has(name) ? __builtins.get(name) : undefined;
+    return __allowsBuiltin(name) && __builtins.has(name) ? __loadBuiltin(name) : undefined;
   };
 
   // Real: parse a .env file (default ".env") and assign into process.env. Throws if unreadable.
@@ -909,7 +909,7 @@ __builtins.set("sys", __builtins.get("util"));
         throw new TypeError("Unsupported spawn_sync stdio descriptor");
       });
       // Binding argv includes argv[0]. The public API adds that itself.
-      const result = __builtins.get("child_process").spawnSync(file, args.slice(1), {
+      const result = __loadBuiltin("child_process").spawnSync(file, args.slice(1), {
         cwd, env, stdio: modes, input: stdio?.[0]?.input,
       });
       if (result.error) {
@@ -1381,7 +1381,7 @@ __builtins.set("process", globalThis.process);
   // Each file has a separate hook queue, module cache and exit status.
   test.run = function run(options = {}) {
     const { Readable } = __builtins.get("stream");
-    const { execFile } = __builtins.get("child_process");
+    const { execFile } = __loadBuiltin("child_process");
     const path = __builtins.get("path");
     const fs = __builtins.get("fs");
     const cwd = path.resolve(options.cwd ?? process.cwd());

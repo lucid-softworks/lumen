@@ -3,7 +3,6 @@
 // descriptors, so applications that depend on shared listening handles get an explicit error.
 {
   const EventEmitter = __builtins.get("events");
-  const childProcess = __builtins.get("child_process");
 
   const SCHED_NONE = 1;
   const SCHED_RR = 2;
@@ -91,7 +90,7 @@
     if (isWorkerProcess()) throw new Error("cluster.fork may only be called from the primary process");
     if (!cluster.settings.exec) cluster.setupPrimary();
     const id = nextWorkerId++;
-    const child = childProcess.fork(cluster.settings.exec, cluster.settings.args, {
+    const child = __loadBuiltin("child_process").fork(cluster.settings.exec, cluster.settings.args, {
       execArgv: cluster.settings.execArgv,
       silent: cluster.settings.silent,
       env: {

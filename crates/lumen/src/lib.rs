@@ -274,7 +274,21 @@ impl Engine {
         index: EmbeddedIndex,
         strict: bool,
     ) -> Result<Completion, ParseError> {
-        self.run_snapshot(snapshot::decode_embedded(bytes, index), strict)
+        // The web and Node bootstrap wrappers run once. Compiling their loops
+        // would scan nested closures and decode otherwise deferred bodies.
+        // Restore the caller's tier before any application code runs, including
+        // when the snapshot fails validation and the host falls back to source.
+        self.with_bootstrap_tier(|engine| {
+            engine.run_snapshot(snapshot::decode_embedded(bytes, index), strict)
+        })
+    }
+
+    fn with_bootstrap_tier<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let tier = self.interp.tier;
+        self.interp.tier = bytecode::Tier::Interp;
+        let result = run(self);
+        self.interp.tier = tier;
+        result
     }
 
     fn run_snapshot(
@@ -357,8 +371,23 @@ impl Engine {
         key: &str,
         loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
     ) -> Result<Completion, ParseError> {
+        self.eval_module_attrs_with_cleanup(src, key, loader, || {})
+    }
+
+    /// Like [`Engine::eval_module_attrs`], with a hook to discard transient
+    /// loader state once the static graph has been fetched, including on a
+    /// parse error. Dynamic imports during evaluation use the same loader.
+    pub fn eval_module_attrs_with_cleanup(
+        &mut self,
+        src: &str,
+        key: &str,
+        loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
+        after_parse: impl FnOnce(),
+    ) -> Result<Completion, ParseError> {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
-        let result = self.interp.load_module(key, src);
+        let parsed = self.interp.parse_and_register(key, Some(src.to_owned()));
+        after_parse();
+        let result = parsed.and_then(|()| self.interp.link_and_evaluate(key));
         if !self.interp.is_interrupted() {
             self.interp.finish_agent_turn();
         }
@@ -483,15 +512,36 @@ impl Engine {
             line: e.line,
             at_eof: e.at_eof,
         })?;
-        let directive_strict = matches!(
+        Ok(self.run_value(&body))
+    }
+
+    /// Run trusted, build-time bootstrap code with [`Engine::eval_value`]
+    /// semantics. Returns the actual JS value (for example a dispatcher
+    /// function) or exception, leaving microtasks for the host to drain.
+    /// Supply only the static bytes and matching [`embedded_index`] generated
+    /// at build time. A decode error is reported before executing any code.
+    pub fn eval_embedded_snapshot_value(
+        &mut self,
+        bytes: &'static [u8],
+        index: EmbeddedIndex,
+    ) -> Result<Result<embed::Value, embed::Value>, ParseError> {
+        let body = snapshot::decode_embedded(bytes, index).map_err(|message| ParseError {
+            message,
+            line: 0,
+            at_eof: false,
+        })?;
+        Ok(self.with_bootstrap_tier(|engine| engine.run_value(&body)))
+    }
+
+    fn run_value(&mut self, body: &[ast::Stmt]) -> Result<embed::Value, embed::Value> {
+        self.interp.strict = matches!(
             body.first(),
             Some(ast::Stmt::Expr(ast::Expr::Str(s))) if &**s == "use strict"
         );
-        self.interp.strict = directive_strict;
-        Ok(match self.interp.run_program(&body) {
+        match self.interp.run_program(body) {
             Ok(Value::Empty) => Ok(Value::Undefined),
             result => result,
-        })
+        }
     }
 
     /// Define `globalThis.<name>` as a native function (non-enumerable, like built-ins).

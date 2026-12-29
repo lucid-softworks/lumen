@@ -305,6 +305,11 @@ impl Interp {
     pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
         // Phase 1: parse the whole graph (so every module's export tables exist before any linking).
         self.parse_and_register(key, Some(src.to_string()))?;
+        self.link_and_evaluate(key)
+    }
+
+    /// The complete graph must already have been parsed and registered.
+    pub(crate) fn link_and_evaluate(&mut self, key: &str) -> Result<Value, Abrupt> {
         // Phase 2: link (hoist bindings, wire live imports, build namespaces) depth-first.
         self.link_module(key)?;
         // Phase 3: evaluate module bodies depth-first. A graph containing top-level await

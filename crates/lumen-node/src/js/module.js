@@ -437,7 +437,7 @@ function loadViaHooks(module, filename) {
 
 function loadModule(filename, parent) {
   if (filename.startsWith("node:")) {
-    return { exports: __builtins.get(checkedBuiltinName(filename)), filename, loaded: true };
+    return { exports: __loadBuiltin(checkedBuiltinName(filename)), filename, loaded: true };
   }
   const cached = cache.get(filename);
   if (cached) return cached;
@@ -733,7 +733,7 @@ function nearestPackageScope(start) {
 // The generated callback captures the original fixed list of export names.
 const builtinRefresh = new Map();
 function syncBuiltinESMExports() {
-  for (const [name, refresh] of builtinRefresh) refresh(__builtins.get(name));
+  for (const [name, refresh] of builtinRefresh) refresh(__loadBuiltin(name));
 }
 
 // Source-maps: lumen carries no per-frame source information (see the placeholder CallSites in
@@ -900,7 +900,9 @@ async function runImportHooks(specifier, parentURL, importAttributes = {}) {
   function fetchSource(name, parent, attributes) {
     const type = attributes?.type;
     const [key, source] = __fetchImportSource(name, parent, type);
-    const builtin = Object.hasOwn(__esmBuiltinExports, key);
+    const builtin = key === "bun" || key === "bun:sqlite" ||
+      (key.startsWith("node:") && !key.slice(5).includes(":") &&
+       key !== "node:bun" && __builtins.has(key.slice(5)));
     const url = builtin ? key : pathToFileUrl(key);
     const format = builtin ? "builtin" : (["json", "text", "bytes"].includes(type) ? type : "module");
     sources.set(url, {key, source, format});
@@ -1037,7 +1039,7 @@ globalThis.__resolveCommonJS = defaultResolveFilename;
 // generates synthetic module source without executing a JS loop for every exported key.
 globalThis.__esmBuiltin = (name, refresh) => {
   if (!__allowsBuiltin(name)) return undefined;
-  const value = __builtins.get(name);
+  const value = __loadBuiltin(name);
   if (refresh) {
     refresh(value);
     if (name !== "bun" && !name.startsWith("bun:")) builtinRefresh.set(name, refresh);
@@ -1058,26 +1060,7 @@ const PROCESS_EXPORTS = [
   "setuid", "seteuid", "setgid", "setegid", "setgroups", "initgroups",
 ];
 
-// Derive the Node names from the same registry as require(), excluding Bun
-// modules and the duplicate node:module alias.
-const __BUILTIN_NAMES = [...__builtins.keys()].filter(name => name !== "bun" && !name.includes(":"));
-const __esmBuiltinExports = {};
-// Bun specifiers are ESM keys in their own right. Keep the builder's Node list separate.
-for (const name of [...__BUILTIN_NAMES, "bun", "bun:sqlite"]) {
-  const key = name === "bun" || name.startsWith("bun:") ? name : "node:" + name;
-  // Reserve disabled names so the ESM resolver cannot fall back to node_modules.
-  if (!__allowsBuiltin(name)) {
-    __esmBuiltinExports[key] = null;
-    continue;
-  }
-  const m = __builtins.get(name);
-  // Synthetic exports read every property at evaluation time. Keep service clients lazy.
-  if (name === "bun") {
-    __esmBuiltinExports[key] = Object.keys(m).filter(k => !["redis", "s3", "sql", "postgres"].includes(k));
-    continue;
-  }
-  __esmBuiltinExports[key] = name === "process" ? PROCESS_EXPORTS : m && (typeof m === "object" || typeof m === "function") ? Object.keys(m) : [];
-}
-globalThis.__esmBuiltinNames = Object.keys(__esmBuiltinExports).join(",");
-globalThis.__esmBuiltinExports = __esmBuiltinExports;
-globalThis.__builtinNames = __BUILTIN_NAMES.join(",");
+// Capture names once, before user code can mutate CommonJS exports.
+globalThis.__builtinNames = __node.captureBuiltinExports(
+  __builtins, __builtinAllowlist, PROCESS_EXPORTS.join(",")
+);

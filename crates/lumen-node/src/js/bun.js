@@ -11,14 +11,11 @@
 const proc = globalThis.process;
 const nodeZlib = __builtins.get("zlib");
 const nodeCrypto = __builtins.get("crypto");
-const nodeChild = __builtins.get("child_process");
 const nodeFs = __builtins.get("fs");
 const nodeUrl = __builtins.get("url");
 const nodeUtil = __builtins.get("util");
 const nodePath = __builtins.get("path");
-const nodeDns = __builtins.get("dns");
 const nodeNet = __builtins.get("net");
-const nodeDgram = __builtins.get("dgram");
 
 // ---- byte helpers -----------------------------------------------------------------------------
 function toU8(x) {
@@ -379,7 +376,7 @@ function openInEditor(path, options = {}) {
     if (line) parts.push(`+${line}`);
     parts.push(path);
   }
-  nodeChild.spawn(command, parts, { stdio: "ignore" }).unref();
+  __loadBuiltin("child_process").spawn(command, parts, { stdio: "ignore" }).unref();
 }
 
 function plugin(definition) {
@@ -729,7 +726,7 @@ class ShellPromise {
   _run() {
     if (this._promise) return this._promise;
     this._promise = new Promise((resolve, reject) => {
-      nodeChild.exec(this._cmd, { cwd: this._cwd, env: this._env, encoding: "buffer" }, (err, so, se) => {
+      __loadBuiltin("child_process").exec(this._cmd, { cwd: this._cwd, env: this._env, encoding: "buffer" }, (err, so, se) => {
         const stdout = Buffer.from(so || []);
         const stderr = Buffer.from(se || []);
         const exitCode = err ? (typeof err.code === "number" ? err.code : 1) : 0;
@@ -794,7 +791,7 @@ function normalizeSpawnArgs(cmd, options) {
 }
 function spawn(cmd, options) {
   const { file, args, opts } = normalizeSpawnArgs(cmd, options);
-  const child = nodeChild.spawn(file, args, {
+  const child = __loadBuiltin("child_process").spawn(file, args, {
     cwd: opts.cwd,
     env: opts.env,
     stdio: [
@@ -828,7 +825,7 @@ function spawnSync(cmd, options) {
   const { file, args, opts } = normalizeSpawnArgs(cmd, options);
   const input = opts.stdin != null && (typeof opts.stdin === "string" || ArrayBuffer.isView(opts.stdin))
     ? Buffer.from(toU8(opts.stdin)) : undefined;
-  const r = nodeChild.spawnSync(file, args, { cwd: opts.cwd, env: opts.env, input });
+  const r = __loadBuiltin("child_process").spawnSync(file, args, { cwd: opts.cwd, env: opts.env, input });
   const stdout = Buffer.from(r.stdout || []);
   const stderr = Buffer.from(r.stderr || []);
   const exitCode = r.status == null ? 0 : r.status;
@@ -999,7 +996,7 @@ function serve(options) {
 const dns = {
   async lookup(hostname, options) {
     const opts = typeof options === "number" ? { family: options } : (options || {});
-    const res = await nodeDns.promises.lookup(String(hostname), { all: true, family: opts.family || 0 });
+    const res = await __loadBuiltin("dns").promises.lookup(String(hostname), { all: true, family: opts.family || 0 });
     const arr = Array.isArray(res) ? res : [res];
     return arr.map((r) => ({ address: r.address, family: r.family }));
   },
@@ -1614,7 +1611,7 @@ function secretCommand(action, options) {
     const args = action === "get" ? ["find-generic-password", "-s", item.service, "-a", item.name, "-w"]
       : action === "set" ? ["add-generic-password", "-U", "-s", item.service, "-a", item.name, "-w", item.value]
       : ["delete-generic-password", "-s", item.service, "-a", item.name];
-    const result = nodeChild.spawnSync(command, args);
+    const result = __loadBuiltin("child_process").spawnSync(command, args);
     if (result.status === 0) return action === "get" ? Buffer.from(result.stdout).toString("utf8").replace(/\r?\n$/, "") : true;
     if ((action === "get" || action === "delete") && [44, 45].includes(result.status)) return action === "get" ? null : false;
     throw new Error(`macOS Keychain ${action} failed: ${Buffer.from(result.stderr || []).toString("utf8").trim()}`);
@@ -1625,7 +1622,7 @@ function secretCommand(action, options) {
     const args = action === "get" ? ["lookup", "service", item.service, "name", item.name]
       : action === "set" ? ["store", `--label=${item.service}`, "service", item.service, "name", item.name]
       : ["clear", "service", item.service, "name", item.name];
-    const result = nodeChild.spawnSync(command, args, action === "set" ? { input: item.value } : undefined);
+    const result = __loadBuiltin("child_process").spawnSync(command, args, action === "set" ? { input: item.value } : undefined);
     if (result.status === 0) return action === "get" ? Buffer.from(result.stdout).toString("utf8").replace(/\r?\n$/, "") || null : true;
     if (action === "get" || action === "delete") return action === "get" ? null : false;
     throw new Error(`Secret Service ${action} failed: ${Buffer.from(result.stderr || []).toString("utf8").trim()}`);
@@ -2023,7 +2020,7 @@ function bunUdpSocket(options = {}) {
   const handlers = options.socket || {};
   const family = options.hostname && String(options.hostname).includes(":") ? "udp6" : "udp4";
   return new Promise((resolve, reject) => {
-    const socket = nodeDgram.createSocket(family);
+    const socket = __loadBuiltin("dgram").createSocket(family);
     socket.data = options.data;
     socket.on("message", (message, rinfo) => {
       if (handlers.data) handlers.data(socket, message, rinfo.port, rinfo.address);

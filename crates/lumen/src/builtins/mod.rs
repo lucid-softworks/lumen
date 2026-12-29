@@ -3078,6 +3078,50 @@ fn ordered_enum_keys(o: &Gc) -> Vec<crate::lstr::LStr> {
         .collect()
 }
 
+impl Interp {
+    /// Return Object.keys in enumeration order without building a JS array.
+    /// Proxy traps and module namespace errors are observable as in Object.keys.
+    pub fn enumerable_own_keys(&mut self, value: &Value) -> Result<Vec<Value>, Value> {
+        let i = self;
+        let o = to_object_arg(i, value.clone(), "Object.keys")?;
+        ab(i.defer_trigger(&o, None))?;
+        if proxy_pair(i, &Value::Obj(o.clone())).is_some() {
+            return proxy_enum_string_keys(i, &Value::Obj(o.clone()));
+        }
+        // A TypedArray's enumerable own keys are its integer indices plus string expandos.
+        if let Some(info) = ta_info(i, &o) {
+            let n = i.ta_len(&info).unwrap_or(0);
+            let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
+            for k in ordered_enum_keys(&o) {
+                if k.parse::<usize>().is_err() {
+                    keys.push(Value::Str(k));
+                }
+            }
+            return Ok(keys);
+        }
+        let names = ordered_enum_keys(&o);
+        // A module namespace's Object.keys reads each binding's [[GetOwnProperty]], throwing for an
+        // uninitialized export.
+        let ptr = Rc::as_ptr(&o) as usize;
+        if i.is_namespace(ptr) {
+            for k in &names {
+                if let Some(res) = i.namespace_own_property(ptr, k) {
+                    ab(res)?;
+                }
+            }
+        }
+        Ok(names.into_iter().map(Value::Str).collect())
+    }
+
+    /// Snapshot a Map's internal entries in insertion order without invoking
+    /// user-defined iterators. Reject non-Maps, including weak collections.
+    #[cfg(feature = "embed")]
+    pub fn map_entries(&self, value: &Value) -> Result<Vec<(Value, Value)>, Value> {
+        let ptr = collections::brand::coll_ptr_kind(self, value, Some("Map"))?;
+        Ok(self.map_data[&ptr].iter().cloned().collect())
+    }
+}
+
 /// The property key for `@@toStringTag` (`Symbol.toStringTag`), if Symbol is installed.
 pub(crate) fn to_string_tag_key(i: &Interp) -> Option<String> {
     let sym = i.global.borrow().props.get("Symbol").map(|p| p.value())?;
@@ -3917,35 +3961,7 @@ fn install_object(it: &mut Interp) {
         Ok(Value::Obj(result))
     });
     it.def_method(&ctor, "keys", 1, |i, _this, args| {
-        let o = to_object_arg(i, arg(args, 0), "Object.keys")?;
-        ab(i.defer_trigger(&o, None))?;
-        if proxy_pair(i, &Value::Obj(o.clone())).is_some() {
-            let keys = proxy_enum_string_keys(i, &Value::Obj(o.clone()))?;
-            return Ok(i.make_array(keys));
-        }
-        // A TypedArray's enumerable own keys are its integer indices plus string expandos.
-        if let Some(info) = ta_info(i, &o) {
-            let n = i.ta_len(&info).unwrap_or(0);
-            let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
-            for k in ordered_enum_keys(&o) {
-                if k.parse::<usize>().is_err() {
-                    keys.push(Value::Str(k));
-                }
-            }
-            return Ok(i.make_array(keys));
-        }
-        let names = ordered_enum_keys(&o);
-        // A module namespace's Object.keys reads each binding's [[GetOwnProperty]], throwing for an
-        // uninitialized export.
-        let ptr = Rc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            for k in &names {
-                if let Some(res) = i.namespace_own_property(ptr, k) {
-                    ab(res)?;
-                }
-            }
-        }
-        let keys: Vec<Value> = names.into_iter().map(Value::Str).collect();
+        let keys = i.enumerable_own_keys(&arg(args, 0))?;
         Ok(i.make_array(keys))
     });
     it.def_method(&ctor, "getOwnPropertyNames", 1, |i, _this, args| {

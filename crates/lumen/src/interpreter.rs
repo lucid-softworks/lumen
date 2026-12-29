@@ -3309,17 +3309,9 @@ impl Interp {
     }
 
     pub fn make_native(&self, name: &str, len: usize, f: NativeFn) -> Gc {
-        let obj = Object::new(Some(self.function_proto.clone()));
-        {
-            let mut b = obj.borrow_mut();
-            b.call = Callable::Native(f);
-            b.props.insert(
-                "length",
-                Property::data(Value::Num(len as f64), false, false, true),
-            );
-            b.props
-                .insert("name", Property::data(Value::str(name), false, false, true));
-        }
+        let props = Self::function_props(len, Value::str(name), false, false);
+        let obj = Object::new_with_parts(Some(self.function_proto.clone()), props, Exotic::None);
+        obj.borrow_mut().call = Callable::Native(f);
         obj
     }
 
@@ -3461,77 +3453,61 @@ impl Interp {
         self.make_named_function(func, env, None)
     }
 
-    fn function_maps(
-        func: &Function,
-        has_prototype: bool,
-        is_generator: bool,
-    ) -> &(Props, Option<Props>) {
-        // Per-FUNCTION map templates (see `ast::Function::fn_maps`): the shape transitions, key
-        // hashing, and the name string are paid once; every closure instance clones the finished
-        // maps (entry-vector copy, refcount bumps) and patches the two identity-dependent values
-        // in place — value writes never touch the shape.
+    fn function_map(func: &Function, has_prototype: bool) -> &Props {
         func.fn_maps.get_or_init(|| {
             let arity = func
                 .params
                 .iter()
                 .take_while(|p| p.default.is_none() && !p.rest)
                 .count();
-            let name = func.name.clone().unwrap_or_default();
-            // Distinct functions have the same initial descriptors. Share only
-            // primitive placeholders across realms, never names or object edges.
-            use crate::value::{fn_key, Props};
-            thread_local! {
-                static BASE: Props = {
-                    let mut map = Props::new();
-                    for key in [fn_key(0), fn_key(1)] {
-                        map.insert(key, Property::data(Value::Undefined, false, false, true));
-                    }
-                    map
-                };
-                static ACTIVATION: Props = {
-                    let mut map = BASE.with(Clone::clone);
-                    for key in [fn_key(4), fn_key(5)] {
-                        map.insert(key, Property::activation());
-                    }
-                    map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
-                    map
-                };
-                static WITH_PROTOTYPE: Props = {
-                    let mut map = BASE.with(Clone::clone);
-                    map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
-                    map
-                };
-                static PROTOTYPE: Props = {
-                    let mut map = Props::new();
-                    map.insert(fn_key(3), Property::builtin(Value::Undefined));
-                    map
-                };
-            }
-            let mut p = if func.has_activation_properties() {
-                ACTIVATION.with(Clone::clone)
-            } else if has_prototype {
-                WITH_PROTOTYPE.with(Clone::clone)
-            } else {
-                BASE.with(Clone::clone)
-            };
-            p.entry_at_mut(0)
-                .unwrap()
-                .1
-                .set_value(Value::Num(arity as f64));
-            p.entry_at_mut(1)
-                .unwrap()
-                .1
-                .set_value(Value::from_string(name));
-            // Generator prototypes inherit their methods and have no own constructor.
-            let pp = has_prototype.then(|| {
-                if is_generator {
-                    Props::new()
-                } else {
-                    PROTOTYPE.with(Clone::clone)
-                }
-            });
-            (p, pp)
+            Self::function_props(
+                arity,
+                Value::str(func.name.as_deref().unwrap_or_default()),
+                func.has_activation_properties(),
+                has_prototype,
+            )
         })
+    }
+
+    fn function_props(arity: usize, name: Value, activation: bool, has_prototype: bool) -> Props {
+        // Distinct functions have the same initial descriptors. Share only
+        // primitive placeholders across realms, never names or object edges.
+        use crate::value::{fn_key, Props};
+        thread_local! {
+            static BASE: Props = {
+                let mut map = Props::new();
+                for key in [fn_key(0), fn_key(1)] {
+                    map.insert(key, Property::data(Value::Undefined, false, false, true));
+                }
+                map
+            };
+            static ACTIVATION: Props = {
+                let mut map = BASE.with(Clone::clone);
+                for key in [fn_key(4), fn_key(5)] {
+                    map.insert(key, Property::activation());
+                }
+                map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
+                map
+            };
+            static WITH_PROTOTYPE: Props = {
+                let mut map = BASE.with(Clone::clone);
+                map.insert(fn_key(2), Property::data(Value::Undefined, true, false, false));
+                map
+            };
+        }
+        let mut p = if activation {
+            ACTIVATION.with(Clone::clone)
+        } else if has_prototype {
+            WITH_PROTOTYPE.with(Clone::clone)
+        } else {
+            BASE.with(Clone::clone)
+        };
+        p.entry_at_mut(0)
+            .unwrap()
+            .1
+            .set_value(Value::Num(arity as f64));
+        p.entry_at_mut(1).unwrap().1.set_value(name);
+        p
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -3542,7 +3518,7 @@ impl Interp {
         object_proto: Gc,
         inferred_name: Option<&Value>,
     ) -> Value {
-        Self::function_maps(&func, true, false);
+        Self::function_map(&func, true);
         let obj = Object::new(Some(fn_proto));
         crate::value::Props::defer_function_properties(
             &obj,
@@ -3595,8 +3571,7 @@ impl Interp {
                 inferred_name,
             );
         }
-        let (fn_map, proto_map) = Self::function_maps(&func, has_prototype, is_generator);
-        let mut props = fn_map.clone();
+        let mut props = Self::function_map(&func, has_prototype).clone();
         // NamedEvaluation applies only to anonymous expressions. Patch the
         // fresh map, leaving the shared template and descriptor flags intact.
         if let Some(name) = inferred_name {
@@ -3616,14 +3591,12 @@ impl Interp {
                 _ => None,
             }
             .or_else(|| Some(self.object_proto.clone()));
-            let mut props = proto_map.as_ref().expect("prototype template").clone();
-            if !is_generator {
-                props
-                    .entry_at_mut(0)
-                    .expect("constructor slot")
-                    .1
-                    .set_value(Value::Obj(obj.clone()));
-            }
+            // Generator prototypes inherit their methods and have no own constructor.
+            let props = if is_generator {
+                Props::new()
+            } else {
+                Props::constructor_prototype(obj.clone())
+            };
             let proto = Object::new_with_parts(proto_parent, props, Exotic::None);
             // `prototype` ends the template, after `arguments` and `caller` if present.
             let prototype_slot = if func.has_activation_properties() {

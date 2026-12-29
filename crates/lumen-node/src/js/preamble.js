@@ -140,6 +140,23 @@ const boxedValue = (v) => __node.boxedPrimitive(v);
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
+// Deferred entries expose only their ESM export names during bootstrap.
+// Keep factories private and replace the entry before any caller receives it.
+const __builtinFactories = Object.create(null);
+const __builtinGet = __builtins.get.bind(__builtins);
+const __builtinSet = __builtins.set.bind(__builtins);
+function __deferBuiltin(name, names, factory) {
+  __builtinFactories[name] = factory;
+  __builtinSet(name, names);
+}
+function __loadBuiltin(name) {
+  const entry = __builtinGet(name);
+  if (typeof entry !== "string") return entry;
+  const value = __builtinFactories[name]();
+  __builtinSet(name, value);
+  delete __builtinFactories[name];
+  return value;
+}
 // Private opt-in for transports whose abort signal requires a protocol-specific
 // error wrapper. Weak keys do not retain closed streams or expose a public hook.
 const transportAbortHandlers = new WeakMap();
@@ -149,7 +166,8 @@ const http2WriteAdmissions = new WeakMap();
 const http2CompatibilityDestinations = new WeakMap();
 
 // Internal dependencies still use the full registry. Filter public lookups only.
-const __allowedBuiltins = globalThis.__lumenAllowedBuiltins === undefined
-  ? null : new Set(globalThis.__lumenAllowedBuiltins.split(","));
+const __builtinAllowlist = globalThis.__lumenAllowedBuiltins;
+const __allowedBuiltins = __builtinAllowlist === undefined
+  ? null : new Set(__builtinAllowlist.split(","));
 delete globalThis.__lumenAllowedBuiltins;
 const __allowsBuiltin = name => __allowedBuiltins === null || __allowedBuiltins.has(name);

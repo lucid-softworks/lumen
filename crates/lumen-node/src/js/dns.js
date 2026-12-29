@@ -28,6 +28,19 @@
     resolveNaptr: "NAPTR", resolveCaa: "CAA", resolveTlsa: "TLSA", resolveAny: "ANY",
   };
 
+  const RESOLVER_METHODS = ["resolve", "reverse", ...Object.keys(RESOLVERS)];
+  const common = "lookup lookupService getServers setServers setDefaultResultOrder getDefaultResultOrder Resolver " +
+    RESOLVER_METHODS.join(" ") + " " + Object.keys(ERROR_CODES).join(" ");
+  const isInteger = Number.isInteger;
+  const bind = Function.prototype.call.bind(Function.prototype.bind);
+  // Capture the system configuration at startup, as for the eager default resolver.
+  let initialServers = __dns.getServers();
+  let promisesModule;
+  __deferBuiltin("dns/promises", common, () => {
+    __loadBuiltin("dns");
+    return promisesModule;
+  });
+  __deferBuiltin("dns", common + " ADDRCONFIG ALL V4MAPPED promises", () => {
   // A Node-shaped DNS error for a query type we have no backing for. Carries the `code`/`syscall`/
   // `hostname` fields Node code branches on, and only surfaces when the resolver is *called*.
   function notImplError(syscall, hostname) {
@@ -160,12 +173,12 @@
   // ---- Resolver (an independent server list + the resolve* methods) ----
   class Resolver {
     constructor(options) {
-      this._servers = __dns.getServers();
+      this._servers = initialServers ?? __dns.getServers();
       this._timeout = options?.timeout ?? -1;
       this._tries = options?.tries ?? 1;
-      if (!Number.isInteger(this._timeout) || this._timeout < -1 || this._timeout > 2147483647)
+      if (!isInteger(this._timeout) || this._timeout < -1 || this._timeout > 2147483647)
         throw new RangeError("Invalid DNS timeout");
-      if (!Number.isInteger(this._tries) || this._tries < 1 || this._tries > 2147483647)
+      if (!isInteger(this._tries) || this._tries < 1 || this._tries > 2147483647)
         throw new RangeError("Invalid DNS tries");
     }
     getServers() {
@@ -196,7 +209,10 @@
       reverseImpl(ip, callback, this);
     }
   }
-  for (const [method, rrtype] of Object.entries(RESOLVERS)) {
+  // The first two methods are implemented directly on the class.
+  for (let i = 2; i < RESOLVER_METHODS.length; i++) {
+    const method = RESOLVER_METHODS[i];
+    const rrtype = RESOLVERS[method];
     Resolver.prototype[method] = function (hostname, options, callback) {
       if (arguments.length < 3) callback = options;
       rawResolve(hostname, rrtype, callback, this);
@@ -205,9 +221,12 @@
 
   // Top-level functions are bound to a shared default Resolver, as in Node.
   const defaultResolver = new Resolver();
-  const RESOLVER_METHODS = ["resolve", "reverse", ...Object.keys(RESOLVERS)];
+  initialServers = undefined;
   const bound = {};
-  for (const m of RESOLVER_METHODS) bound[m] = defaultResolver[m].bind(defaultResolver);
+  for (let i = 0; i < RESOLVER_METHODS.length; i++) {
+    const m = RESOLVER_METHODS[i];
+    bound[m] = bind(defaultResolver[m], defaultResolver);
+  }
   const getServers = () => defaultResolver.getServers();
   const setServers = (servers) => defaultResolver.setServers(servers);
 
@@ -242,7 +261,8 @@
       return this._resolver.cancel();
     }
   }
-  for (const m of RESOLVER_METHODS) {
+  for (let i = 0; i < RESOLVER_METHODS.length; i++) {
+    const m = RESOLVER_METHODS[i];
     PromiseResolver.prototype[m] = function (...args) {
       return promisify(this._resolver[m].bind(this._resolver))(...args);
     };
@@ -273,10 +293,14 @@
     Resolver: PromiseResolver,
     ...ERROR_CODES,
   };
-  for (const m of RESOLVER_METHODS) promises[m] = promisify(bound[m]);
+  for (let i = 0; i < RESOLVER_METHODS.length; i++) {
+    const m = RESOLVER_METHODS[i];
+    promises[m] = promisify(bound[m]);
+  }
 
   dns.promises = promises;
 
-  __builtins.set("dns", dns);
-  __builtins.set("dns/promises", promises);
+  promisesModule = promises;
+  return dns;
+  });
 }

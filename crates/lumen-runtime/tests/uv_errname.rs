@@ -8,7 +8,17 @@ fn uv_errname() {
             import util from "node:util";
             const uv = process.binding("uv");
             const { errname } = uv;
-            if (errname(-2) !== "ENOENT") throw Error("missing ENOENT");
+            const keys = Object.keys, set = Map.prototype.set;
+            try {
+                Object.keys = Map.prototype.set = () => { throw Error("late lookup"); };
+                if (errname(-2) !== "ENOENT") throw Error("missing ENOENT");
+            } finally {
+                Object.keys = keys;
+                Map.prototype.set = set;
+            }
+            const copy = util.getSystemErrorMap();
+            copy.delete(-2);
+            if (util.getSystemErrorMessage(-2) !== "no such file or directory") throw Error("lost entry");
             for (const n of [-13, -9, -123456]) {
                 if (errname(n) !== util.getSystemErrorName(n)) throw Error("errno " + n);
             }

@@ -6,6 +6,7 @@
 
 const EventEmitter = __builtins.get("events");
 
+__deferBuiltin("child_process", "spawn exec execFile execFileSync execSync spawnSync fork _forkChild ChildProcess", () => {
 // Normalize the stdio option to a 3-tuple of "pipe" | "inherit" | "ignore".
 function normalizeStdio(stdio, sync = false) {
   if (stdio === "inherit") return ["inherit", "inherit", "inherit"];
@@ -440,7 +441,7 @@ function fork(modulePath, args, options) {
 // The child-side channel is installed by the process bootstrap in stdlib_extras.js.
 function _forkChild() {}
 
-__builtins.set("child_process", {
+return {
   spawn,
   exec,
   execFile,
@@ -450,4 +451,5 @@ __builtins.set("child_process", {
   fork,
   _forkChild,
   ChildProcess,
+};
 });

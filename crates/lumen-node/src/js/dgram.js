@@ -10,6 +10,7 @@
 
 const EventEmitter = __builtins.get("events");
 
+__deferBuiltin("dgram", "Socket createSocket _createSocketHandle", () => {
 function normalizeSendArgs(args) {
   // send(msg[, offset, length][, port][, address][, callback]) — on a connected socket the
   // port/address slots are omitted, so (msg, offset, length, callback) is valid (Node-verified).
@@ -284,8 +285,9 @@ function _createSocketHandle() {
   throw new Error("node:dgram raw socket handles are not supported in lumen (use dgram.createSocket)");
 }
 
-__builtins.set("dgram", {
+return {
   Socket,
   createSocket,
   _createSocketHandle,
+};
 });
