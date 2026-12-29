@@ -39,11 +39,11 @@ const singleHeaders = new Set([
 
 function copyIncomingHeaders(message, headers, joinDuplicates) {
   const fields = headers._map;
-  for (const [name, { name: rawName, value, values }] of fields) {
+  for (const [name, { value, values }] of fields) {
     if (name === "set-cookie") message.headers[name] = [...values];
     else message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
-    for (const item of values) message.rawHeaders.push(rawName, item);
   }
+  for (const [name, value] of headers._wirePairs()) message.rawHeaders.push(name, value);
 }
 
 function IncomingMessage(socket) {
@@ -84,12 +84,26 @@ function addUpgradeHeader(headers, name, value, joinDuplicates) {
   else if (joinDuplicates || !singleHeaders.has(name)) headers[name] += (name === "cookie" ? "; " : ", ") + value;
 }
 
-function checkHeadersMutable(message) {
+function checkHeadersMutable(message, action = "set") {
   if (message.headersSent) {
-    const err = new Error("Cannot set headers after they are sent to the client");
+    const err = new Error(`Cannot ${action} headers after they are sent to the client`);
     err.code = "ERR_HTTP_HEADERS_SENT";
     throw err;
   }
+}
+
+function checkHeaderNameType(name) {
+  if (typeof name !== "string") {
+    const err = new TypeError('The "name" argument must be of type string');
+    err.code = "ERR_INVALID_ARG_TYPE";
+    throw err;
+  }
+}
+
+function removeHeader(message, name) {
+  checkHeaderNameType(name);
+  checkHeadersMutable(message, "remove");
+  message._headers.delete(name.toLowerCase());
 }
 
 function setHeaders(message, fields) {
@@ -122,12 +136,14 @@ function storeHeader(map, name, value) {
 function getValidatedHeader(entry) {
   const validated = validatedHeaders.get(entry);
   if (validated) return validated;
-  validateHeaderName(entry?.name);
-  return { name: entry.name, texts: validateHeaderTexts(entry.name, entry.value) };
+  const name = entry?.name;
+  validateHeaderName(name);
+  const value = entry.value;
+  return { name, texts: validateHeaderTexts(name, value) };
 }
 
 function appendHeader(message, name, value) {
-  checkHeadersMutable(message);
+  checkHeadersMutable(message, "append");
   validateHeaderName(name);
   const existing = message._headers.get(name.toLowerCase());
   if (!existing) return message.setHeader(name, value);
@@ -224,6 +240,8 @@ function ServerResponse(req) {
   this._hasHeaderCache = false;
   this._directHeaders = null;
   this._chunks = [];
+  // Status line and header fields as writeHead() sent them; later changes do not reach the wire.
+  this._sentHead = null;
   this.socket = req ? req.socket : {};
   this.connection = this.socket;
   this._served = false; // set for the server's own responses
@@ -233,13 +251,14 @@ function ServerResponse(req) {
 }
 defineMethods(ServerResponse, class extends Writable {
   setHeader(name, value) {
-    if (this.headersSent) throw new Error("Cannot set headers after they are sent to the client");
+    checkHeadersMutable(this);
     storeHeader(this._headers, name, value);
     this._hasHeaderCache = true;
     return this;
   }
   getHeader(name) {
-    const h = this._headers.get(String(name).toLowerCase());
+    checkHeaderNameType(name);
+    const h = this._headers.get(name.toLowerCase());
     return h ? h.value : undefined;
   }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
@@ -249,8 +268,8 @@ defineMethods(ServerResponse, class extends Writable {
     for (const h of this._headers.values()) out[h.name.toLowerCase()] = h.value;
     return out;
   }
-  hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
-  removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
+  hasHeader(name) { checkHeaderNameType(name); return this._headers.has(name.toLowerCase()); }
+  removeHeader(name) { removeHeader(this, name); }
   setHeaders(fields) { return setHeaders(this, fields); }
   appendHeader(name, value) { return appendHeader(this, name, value); }
 
@@ -261,7 +280,7 @@ defineMethods(ServerResponse, class extends Writable {
     if (!this.headersSent) this.writeHead(this.statusCode);
   }
   writeHead(statusCode, statusMessage, headers) {
-    checkHeadersMutable(this);
+    checkHeadersMutable(this, "write");
     // Node checks the coerced integer but reports the original value on failure.
     const code = statusCode | 0;
     if (code < 100 || code > 999) {
@@ -320,7 +339,25 @@ defineMethods(ServerResponse, class extends Writable {
     this.emit("__writeHead");
     this._directHeaders = direct;
     this.headersSent = true;
+    this._sentHead = this._snapshotHead();
     return this;
+  }
+  // Direct writeHead() fields are not in _headers, so an empty cache can still have fields to send.
+  _snapshotHead() {
+    // A private pre-send hook may still have added progressive fields.
+    // Preserve those additions and let them replace any conflicting direct
+    // fields, just as a hook could override them before this split.
+    let headers = this._directHeaders;
+    if (headers === null) headers = headerPairs(this._headers);
+    else if (this._headers.size) {
+      headers = headers.filter(([name]) => !this._headers.has(name.toLowerCase()))
+        .concat(headerPairs(this._headers));
+    }
+    return {
+      status: this.statusCode,
+      statusText: this.statusMessage,
+      headers: headers.length ? headers : undefined,
+    };
   }
   flushHeaders() { this._implicitHeader(); }
   writeContinue(callback) { writeInformation(this, 100, {}, callback); }
@@ -353,7 +390,9 @@ defineMethods(ServerResponse, class extends Writable {
   }
   _write(chunk, encoding, cb) {
     if (chunk != null && chunk.length !== 0) {
-      this._chunks.push(chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), encoding || "utf8"));
+      const borrowed = chunk instanceof Uint8Array;
+      if (!this._chunks.length) this._ownsFirstChunk = !borrowed;
+      this._chunks.push(borrowed ? chunk : Buffer.from(String(chunk), encoding || "utf8"));
     }
     cb();
   }
@@ -362,24 +401,10 @@ defineMethods(ServerResponse, class extends Writable {
     // Snapshot caller-owned bytes before finish listeners can mutate them.
     // A single write needs no iterator, length pass or concatenation.
     const body = this._chunks.length === 1
-      ? Buffer.from(this._chunks[0])
+      ? (this._ownsFirstChunk ? this._chunks[0] : Buffer.from(this._chunks[0]))
       : Buffer.concat(this._chunks);
     // Hand the collected response to the Lumen.serve bridge.
-    // A private pre-send hook may still have added progressive fields.
-    // Preserve those additions and let them replace any conflicting direct
-    // fields, just as a hook could override them before this split.
-    let headers = this._directHeaders;
-    if (headers === null) headers = headerPairs(this._headers);
-    else if (this._headers.size) {
-      headers = headers.filter(([name]) => !this._headers.has(name.toLowerCase()))
-        .concat(headerPairs(this._headers));
-    }
-    this._output = {
-      status: this.statusCode,
-      statusText: this.statusMessage,
-      headers: headers.length ? headers : undefined,
-      body,
-    };
+    this._output = { ...(this._sentHead ?? this._snapshotHead()), body };
     if (this._resolveDone) this._resolveDone(this._output);
     cb();
   }
@@ -481,6 +506,9 @@ defineMethods(Server, class extends NetServer {
     }
     const res = new ServerResponse(req);
     res._served = true;
+    // Registered first, so the request's own 'finish' listeners see it cleared, as in Node.
+    socket._httpMessage = res;
+    res.once("finish", () => { socket._httpMessage = null; });
 
     // Feed the (already buffered) request body into the Readable, then EOF.
     const bodyBuf = request.method === "GET" || request.method === "HEAD"
@@ -629,15 +657,16 @@ defineMethods(OutgoingMessage, class extends Writable {
   appendHeader(name, value) { return appendHeader(this, name, value); }
 
   setHeader(name, value) {
+    checkHeadersMutable(this);
     storeHeader(this._headers, name, value);
     return this;
   }
-  getHeader(name) { const h = this._headers.get(String(name).toLowerCase()); return h ? h.value : undefined; }
+  getHeader(name) { checkHeaderNameType(name); const h = this._headers.get(name.toLowerCase()); return h ? h.value : undefined; }
   getHeaderNames() { return [...this._headers.values()].map((h) => h.name.toLowerCase()); }
   getRawHeaderNames() { return [...this._headers.values()].map((h) => h.name); }
   getHeaders() { const out = Object.create(null); for (const h of this._headers.values()) out[h.name.toLowerCase()] = h.value; return out; }
-  hasHeader(name) { return this._headers.has(String(name).toLowerCase()); }
-  removeHeader(name) { this._headers.delete(String(name).toLowerCase()); }
+  hasHeader(name) { checkHeaderNameType(name); return this._headers.has(name.toLowerCase()); }
+  removeHeader(name) { removeHeader(this, name); }
   addTrailers(headers) { addTrailers(this, headers); }
   setTimeout(ms, callback) { return setSocketTimeout(this, ms, callback); }
 });
@@ -718,20 +747,57 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   }
   _final(cb) { this._send(); cb(); }
 
+  // The first write(), flushHeaders() or end() fixes the request line and header fields, the
+  // latter as strings: changing a value array afterwards does not reach the wire. The connection
+  // destination is fixed earlier, at construction (requestDestinations). Both transports send
+  // this copy, and they run later.
+  _implicitHeader() {
+    if (this.headersSent) return;
+    this.headersSent = true;
+    const { method, path } = this;
+    this._sentHead = { method, path, headers: headerPairs(this._headers) };
+  }
+  // Writable throws on a rejected call. Node rejects a bad chunk before it fixes the head, but
+  // reports an unknown encoding afterwards, so only that error still fixes it. A destroyed or
+  // aborted request drops a chunk before fixing the head. end() writes its chunk through here.
+  // _write and _final are deferred, so neither runs before the head is fixed.
+  write(chunk, encoding, cb) {
+    const dead = this.destroyed || this.aborted;
+    let accepted;
+    try {
+      accepted = super.write(chunk, encoding, cb);
+    } catch (error) {
+      if (!dead && error.code === "ERR_UNKNOWN_ENCODING") this._implicitHeader();
+      throw error;
+    }
+    if (!dead) this._implicitHeader();
+    return accepted;
+  }
+  end(chunk, encoding, cb) {
+    super.end(chunk, encoding, cb);
+    // end() without a chunk fixes the head even on a destroyed or aborted request.
+    const dropped = chunk && typeof chunk !== "function" && (this.destroyed || this.aborted);
+    if (!dropped) this._implicitHeader();
+    return this;
+  }
+
   // fetch consumes the transport. An Upgrade request instead hands the open
   // socket and any bytes following the 101 headers directly to the caller.
   _sendUpgrade(address) {
     const { host, port } = requestDestinations.get(this);
     if (this._bodyChunks.length) throw new Error("Upgrade requests with a body are unsupported");
-    if (!HTTP_TOKEN.test(this.method) || /[^\x21-\x7e]/.test(this.path))
+    const { method, path, headers } = this._sentHead;
+    if (!HTTP_TOKEN.test(method) || /[^\x21-\x7e]/.test(path))
       throw new TypeError("Invalid HTTP request line");
-    if (!this.hasHeader("host")) this.setHeader("Host", host + ":" + port);
-    let request = this.method + " " + this.path + " HTTP/1.1\r\n";
-    for (const entry of this._headers.values()) {
-      const { name, texts } = getValidatedHeader(entry);
-      for (const text of texts) {
-        request += name + ": " + text + "\r\n";
-      }
+    // headersSent is already true, and nothing is on the wire yet.
+    if (!this.hasHeader("host")) {
+      const value = host + ":" + port;
+      storeHeader(this._headers, "Host", value);
+      headers.push(["Host", value]);
+    }
+    let request = method + " " + path + " HTTP/1.1\r\n";
+    for (const [name, value] of headers) {
+      request += name + ": " + value + "\r\n";
     }
     const socket = this._opts.createConnection
       ? this._opts.createConnection({ ...this._opts, host: address, port })
@@ -818,8 +884,9 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
 
   async _send() {
     if (this.aborted || this.destroyed) return;
-    this.headersSent = true;
+    this._implicitHeader();
     const { host, port, protocol } = requestDestinations.get(this);
+    const { method, path, headers: fields } = this._sentHead;
     let address;
     if (this._opts.lookup || this._opts.blockList) {
       try { address = await this._resolveAddress(); }
@@ -831,14 +898,12 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
       try { this._sendUpgrade(address || host); } catch (error) { this.destroy(error); }
       return;
     }
-    const url = `${protocol}//${host}${port ? ":" + port : ""}${this.path}`;
+    const url = `${protocol}//${host}${port ? ":" + port : ""}${path}`;
     const headers = new Headers();
-    for (const entry of this._headers.values()) {
-      const { name, texts } = getValidatedHeader(entry);
-      if (CLIENT_SKIP_HEADERS.has(name.toLowerCase())) continue;
-      for (const text of texts) headers.append(name, text);
+    for (const [name, value] of fields) {
+      if (!CLIENT_SKIP_HEADERS.has(name.toLowerCase())) headers.append(name, value);
     }
-    const noBody = this.method === "GET" || this.method === "HEAD";
+    const noBody = method === "GET" || method === "HEAD";
     let total = 0;
     for (const c of this._bodyChunks) total += c.length;
     const body = noBody || total === 0 ? undefined : Buffer.concat(this._bodyChunks, total);
@@ -846,7 +911,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     let fetchRes;
     try {
       fetchRes = await fetch(url, {
-        method: this.method,
+        method,
         headers,
         body,
         signal: this._controller.signal,
@@ -866,7 +931,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
     res.statusCode = fetchRes.status;
     res.statusMessage = fetchRes.statusText || STATUS_CODES[fetchRes.status] || "";
     res.url = url;
-    res.method = this.method;
+    res.method = method;
     copyIncomingHeaders(res, fetchRes.headers, this._opts.joinDuplicateHeaders);
 
     this.res = res;
@@ -906,7 +971,7 @@ defineMethods(ClientRequest, class extends OutgoingMessage {
   }
 
   // Fetch cannot expose the raw socket, so these Node affordances throw honestly.
-  flushHeaders() { this.headersSent = true; }
+  flushHeaders() { this._implicitHeader(); }
 });
 ClientRequest._defaultProtocol = "http:";
 
@@ -1003,13 +1068,11 @@ __builtins.set("http", http);
 
 // The client supports TLS, but Lumen.serve has no TLS listener. Never
 // substitute a plaintext server for either HTTPS construction path.
-class HttpsServer {
-  constructor() {
-    const error = new Error("HTTPS servers are unavailable because Lumen lacks server-side TLS");
-    error.code = "ERR_HTTPS_SERVER_UNSUPPORTED";
-    throw error;
-  }
-}
+const HttpsServer = function Server() {
+  const error = new Error("HTTPS servers are unavailable because Lumen lacks server-side TLS");
+  error.code = "ERR_HTTPS_SERVER_UNSUPPORTED";
+  throw error;
+};
 
 __builtins.set("https", {
   Server: HttpsServer,

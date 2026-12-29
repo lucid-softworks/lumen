@@ -80,6 +80,27 @@ try {
     await handled;
   });
 
+  await stage("disconnect after reading the FIN probe", async () => {
+    let signal;
+    const handled = serveOnce("/drain-probe", async request => {
+      signal = request.signal;
+      await within(aborted(signal), "abort after draining probe");
+    });
+    const socket = await connect(get("/drain-probe"));
+    try {
+      await until(() => signal !== undefined, "handler started");
+      socket.end();
+      await until(() => socket.text.length > 0, "first probe");
+      await sleep(150);
+      assert.ok("HTTP/1.1 ".startsWith(socket.text));
+      assert.equal(signal.aborted, false);
+    } finally {
+      socket.destroy();
+    }
+    await handled;
+    assert.equal(signal.aborted, true);
+  });
+
   // FIN after a complete request only closes the client's sending side. Keep the request alive
   // long enough to check its signal, then send the complete response to the half-closed client.
   await stage("half-close after complete request", async () => {

@@ -14,7 +14,8 @@ const server = http2.createServer((req, res) => {
   const delayed = route === "/error-later";
   const crossLater = route.includes("-later-") || route.endsWith("-later");
   const pendingFirst = route.endsWith("-later-pending");
-  const errorReset = delayed || route === "/raw-error" || route === "/compat-error";
+  const corkedEnd = route === "/compat-error-corked-end";
+  const errorReset = corkedEnd || delayed || route === "/raw-error" || route === "/compat-error";
   const callback = name => reason => callbacks.push([name, reason]);
   req.on("aborted", () => {
     aborts.push(["request", raw.closed, raw.rstCode]);
@@ -34,7 +35,7 @@ const server = http2.createServer((req, res) => {
     closeCount++;
     setTimeout(() => {
       const code = remote || signal ? 8 : errorReset ? 2 : 0;
-      assert.deepStrictEqual(aborts, [["request", true, code], ["raw", true, code]]);
+      assert.deepStrictEqual(aborts, corkedEnd ? [] : [["request", true, code], ["raw", true, code]]);
       assert.strictEqual(raw.rstCode, code);
       assert.strictEqual(raw.destroyed, true);
       assert.strictEqual(closeCount, 1);
@@ -63,13 +64,15 @@ const server = http2.createServer((req, res) => {
     // Confirm server has installed its listeners before the peer resets.
     res.flushHeaders();
   } else if (errorReset) {
-    const output = route === "/compat-error" ? res : raw;
+    const output = route.startsWith("/compat-") ? res : raw;
+    if (corkedEnd) output.cork();
     output.write("a", reason => {
       callback("a")(reason);
       if (delayed) raw.destroy(error);
     });
     if (!delayed) {
       output.write("b", callback("b"));
+      if (corkedEnd) output.end("c");
       raw.destroy(error);
     }
   } else if (crossLater) {

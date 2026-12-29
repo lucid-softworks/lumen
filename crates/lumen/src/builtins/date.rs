@@ -687,18 +687,36 @@ fn iso_string(t: f64) -> Option<String> {
         return None;
     }
     let (y, mo, d, h, mi, s, ml, _) = ms_to_parts(t);
-    // Years outside 0..=9999 use the signed six-digit extended form.
-    let ys = if (0..=9999).contains(&y) {
-        format!("{y:04}")
-    } else if y < 0 {
-        format!("-{:06}", -y)
+    // TimeClip bounds the year to at most six digits. Fill the common
+    // suffix once, including the leading zeroes of each field.
+    fn pair(n: i64) -> [u8; 2] {
+        [b'0' + (n / 10) as u8, b'0' + (n % 10) as u8]
+    }
+    let mut out = *b"+000000-00-00T00:00:00.000Z";
+    let year = y.abs();
+    let start = if (0..=9999).contains(&y) {
+        3
     } else {
-        format!("+{y:06}")
+        if y < 0 {
+            out[0] = b'-';
+        }
+        out[1..3].copy_from_slice(&pair(year / 10000));
+        0
     };
-    Some(format!(
-        "{ys}-{:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ml:03}Z",
-        mo + 1
-    ))
+    out[3..5].copy_from_slice(&pair(year / 100 % 100));
+    out[5..7].copy_from_slice(&pair(year % 100));
+    out[8..10].copy_from_slice(&pair(mo + 1));
+    out[11..13].copy_from_slice(&pair(d));
+    out[14..16].copy_from_slice(&pair(h));
+    out[17..19].copy_from_slice(&pair(mi));
+    out[20..22].copy_from_slice(&pair(s));
+    out[23] += (ml / 100) as u8;
+    out[24..26].copy_from_slice(&pair(ml % 100));
+    Some(
+        std::str::from_utf8(&out[start..])
+            .expect("ASCII date")
+            .to_owned(),
+    )
 }
 
 pub(super) fn install_date(it: &mut Interp) {

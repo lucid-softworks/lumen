@@ -341,6 +341,8 @@ fn mutating_exposed_header_record_does_not_alter_wire_values() {
 
         let clientRawHeaders = null;
         let handlerError = null;
+        let manualNameReads = 0;
+        let manualValueReads = 0;
         const server = http.createServer((req, res) => {
           try {
             if (req.url === "/client") {
@@ -367,8 +369,18 @@ fn mutating_exposed_header_record_does_not_alter_wire_values() {
             recB.texts = ["wrong2"];
             recB.value = "wrong2";
 
-            // Fallback when a raw record is inserted directly into _headers.
-            res._headers.set("x-manual", { name: "X-Manual", value: "manual-ok" });
+            // Fallback when a raw record is inserted directly into _headers:
+            // entry.name and entry.value must each be read once.
+            res._headers.set("x-manual", {
+              get name() {
+                manualNameReads += 1;
+                return manualNameReads === 1 ? "X-Manual" : "bad name";
+              },
+              get value() {
+                manualValueReads += 1;
+                return manualValueReads === 1 ? "manual-ok" : "bad\r\nInjected: yes";
+              },
+            });
 
             res.end("ok");
           } catch (err) {
@@ -394,12 +406,16 @@ fn mutating_exposed_header_record_does_not_alter_wire_values() {
           const { port } = server.address();
           const raw = await exchange(port, "/");
           if (handlerError) throw handlerError;
+          assert.strictEqual(manualNameReads, 1);
+          assert.strictEqual(manualValueReads, 1);
           assert.ok(raw.includes("\r\nX-A: first\r\n"), raw);
           assert.ok(raw.includes("\r\nX-B: b1\r\nX-B: b2\r\n"), raw);
           assert.ok(raw.includes("\r\nX-Manual: manual-ok\r\n"), raw);
-          assert.ok(!/changed|wrong|Injected|X-Mutated/i.test(raw), raw);
+          assert.ok(!/changed|wrong|Injected|X-Mutated|bad name/i.test(raw), raw);
 
           // ClientRequest _send path: mutate exposed records after setHeader / appendHeader.
+          let clientManualNameReads = 0;
+          let clientManualValueReads = 0;
           await new Promise((resolve, reject) => {
             const req = http.request(
               { host: "127.0.0.1", port, path: "/client" },
@@ -421,9 +437,22 @@ fn mutating_exposed_header_record_does_not_alter_wire_values() {
             recCB.texts = ["wrong2"];
             recCB.value = "wrong2";
 
+            req._headers.set("x-cmanual", {
+              get name() {
+                clientManualNameReads += 1;
+                return clientManualNameReads === 1 ? "X-CManual" : "bad name";
+              },
+              get value() {
+                clientManualValueReads += 1;
+                return clientManualValueReads === 1 ? "cmanual-ok" : "bad\r\nInjected: yes";
+              },
+            });
+
             req.on("error", reject);
             req.end();
           });
+          assert.strictEqual(clientManualNameReads, 1);
+          assert.strictEqual(clientManualValueReads, 1);
           const seen = [];
           for (let i = 0; i < clientRawHeaders.length; i += 2) {
             seen.push(`${clientRawHeaders[i].toLowerCase()}: ${clientRawHeaders[i + 1]}`);
@@ -433,10 +462,13 @@ fn mutating_exposed_header_record_does_not_alter_wire_values() {
             seen.includes("x-cb: cb1, cb2") || (seen.includes("x-cb: cb1") && seen.includes("x-cb: cb2")),
             JSON.stringify(seen),
           );
-          assert.ok(!seen.some((h) => /changed|wrong|x-cmutated/i.test(h)), JSON.stringify(seen));
+          assert.ok(seen.includes("x-cmanual: cmanual-ok"), JSON.stringify(seen));
+          assert.ok(!seen.some((h) => /changed|wrong|x-cmutated|bad name/i.test(h)), JSON.stringify(seen));
 
           // ClientRequest _sendUpgrade path: mutate exposed record after setHeader.
           const upPort = upgradeServer.address().port;
+          let upManualNameReads = 0;
+          let upManualValueReads = 0;
           await new Promise((resolve, reject) => {
             const req = http.request({
               host: "127.0.0.1",
@@ -450,12 +482,25 @@ fn mutating_exposed_header_record_does_not_alter_wire_values() {
             recUp.texts = ["changed\r\nInjected: yes"];
             recUp.value = "changed\r\nInjected: yes";
             recUp.name = "X-UpMutated";
+            req._headers.set("x-upmanual", {
+              get name() {
+                upManualNameReads += 1;
+                return upManualNameReads === 1 ? "X-UpManual" : "bad name";
+              },
+              get value() {
+                upManualValueReads += 1;
+                return upManualValueReads === 1 ? "upmanual-ok" : "bad\r\nInjected: yes";
+              },
+            });
             req.on("upgrade", (_res, socket) => { socket.destroy(); resolve(); });
             req.on("error", reject);
             req.end();
           });
+          assert.strictEqual(upManualNameReads, 1);
+          assert.strictEqual(upManualValueReads, 1);
           assert.ok(upgradeRawRequest.includes("\r\nX-Up: ufirst\r\n"), upgradeRawRequest);
-          assert.ok(!/changed|Injected|X-UpMutated/i.test(upgradeRawRequest), upgradeRawRequest);
+          assert.ok(upgradeRawRequest.includes("\r\nX-UpManual: upmanual-ok\r\n"), upgradeRawRequest);
+          assert.ok(!/changed|Injected|X-UpMutated|bad name/i.test(upgradeRawRequest), upgradeRawRequest);
 
           // Manually inserted invalid _headers record must still be rejected on send.
           const badRes = new http.ServerResponse({});
