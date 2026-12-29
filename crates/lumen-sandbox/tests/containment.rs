@@ -20,12 +20,29 @@ fn main() {}
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn main() {
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    unsafe extern "C" {
+        fn dup2(source: i32, target: i32) -> i32;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, len: usize) -> isize;
+    }
+    const EXTRA: i32 = 123;
     use std::process::Command;
 
     if let Ok(probe) = std::env::var("LUMEN_TEST_SECCOMP") {
+        let mut byte = 0u8;
+        if probe == "descriptor" {
+            // SAFETY: the buffer holds one byte. Confirm the inherited pipe is live.
+            assert_eq!(unsafe { read(EXTRA, (&raw mut byte).cast(), 1) }, 1);
+        }
         linux::restrict(2, 128 * 1024 * 1024).unwrap();
         match probe.as_str() {
+            "descriptor" => {
+                // read is permitted, but close_range must have removed this pipe.
+                let closed = unsafe { read(EXTRA, (&raw mut byte).cast(), 1) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(9);
+                std::process::exit(i32::from(!closed));
+            }
             "file" => {
                 let _ = std::fs::File::open("/etc/passwd");
             }
@@ -37,6 +54,24 @@ fn main() {
         // Neither operation should return, even with an error.
         std::process::exit(1);
     }
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    std::io::Write::write_all(&mut writer, b"ab").unwrap();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    let fd = reader.as_raw_fd();
+    // SAFETY: dup2 is async-signal-safe and reader stays open through spawn.
+    unsafe {
+        command.pre_exec(move || {
+            if dup2(fd, EXTRA) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert!(command
+        .env("LUMEN_TEST_SECCOMP", "descriptor")
+        .status()
+        .unwrap()
+        .success());
     for probe in ["file", "network"] {
         let status = Command::new(std::env::current_exe().unwrap())
             .env("LUMEN_TEST_SECCOMP", probe)
@@ -61,7 +96,7 @@ fn main() {
     use std::net::{TcpListener, TcpStream};
 
     let exe = std::env::current_exe().unwrap();
-    if exe.file_stem().unwrap() == "worker" {
+    if exe.file_stem().unwrap() == "worker" || exe.file_stem().unwrap() == "lumen-sandbox" {
         #[cfg(target_os = "macos")]
         {
             macos::restrict(2, 128 * 1024 * 1024).unwrap();

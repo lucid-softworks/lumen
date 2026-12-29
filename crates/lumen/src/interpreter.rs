@@ -1178,6 +1178,8 @@ pub struct Interp {
     /// Live interpreter recursion depth (expression eval + calls). Bounded by [`MAX_EVAL_DEPTH`]
     /// so runaway recursion throws a RangeError instead of overflowing the native stack.
     pub(crate) depth: u32,
+    /// Zero on ordinary engines. Each worker stack records its own native guard.
+    pub(crate) worker_stack_floor: usize,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
     /// constructor object's pointer (`Rc::as_ptr(..) as usize`). Lets `construct`/`super` run field
     /// initializers without attaching engine data to the `Object` itself.
@@ -2033,6 +2035,7 @@ impl Interp {
             console: Vec::new(),
             strict: false,
             depth: 0,
+            worker_stack_floor: 0,
             class_info: Default::default(),
             eval_fn: None,
             eval_realm_fns: Default::default(),
@@ -9272,8 +9275,7 @@ impl Interp {
             i.tco_ok = saved_tco;
             outcome
         });
-        let ptr = self as *mut Interp;
-        let coro = match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
+        let coro = match crate::coroutine::spawn_coroutine(self, crate::coroutine::SendBody(body)) {
             Ok(c) => c,
             Err(_) => {
                 return Err(Abrupt::Throw(
@@ -9432,8 +9434,7 @@ impl Interp {
             i.tco_ok = saved_tco;
             outcome
         });
-        let ptr = self as *mut Interp;
-        match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
+        match crate::coroutine::spawn_coroutine(self, crate::coroutine::SendBody(body)) {
             Ok(c) => Ok(c),
             Err(_) => Err(Abrupt::Throw(
                 self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG),

@@ -7332,8 +7332,7 @@ fn array_from_async(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, V
             Err(e) => crate::coroutine::Suspend::Throw(e),
         },
     );
-    let ptr = i as *mut Interp;
-    let coro = match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
+    let coro = match crate::coroutine::spawn_coroutine(i, crate::coroutine::SendBody(body)) {
         Ok(c) => c,
         Err(_) => {
             // No threads (wasm32): reject the returned promise rather than trapping.

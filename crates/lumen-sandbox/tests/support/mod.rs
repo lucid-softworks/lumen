@@ -8,7 +8,26 @@ pub fn stage(binary: &Path) -> PathBuf {
         .unwrap()
         .join(format!("sandbox-test-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
-    let path = dir.join(format!("worker{}", std::env::consts::EXE_SUFFIX));
+    #[cfg(windows)]
+    let path = dir.join("worker.exe");
+    #[cfg(target_os = "macos")]
+    let bundle = dir.join("Worker.app");
+    #[cfg(target_os = "macos")]
+    let path = {
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+        // Each test executable has a distinct ad-hoc signing identity. Keep
+        // the native probe and JS worker in separate App Sandbox containers.
+        let id = if binary.file_stem().unwrap() == "lumen-sandbox" {
+            "script"
+        } else {
+            "probe"
+        };
+        let plist = include_str!("../../Info.plist")
+            .replace("org.lumenjs.sandbox", &format!("org.lumenjs.sandbox.{id}"));
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        contents.join("MacOS/lumen-sandbox")
+    };
     std::fs::copy(binary, &path).unwrap();
     #[cfg(target_os = "macos")]
     let status = Command::new("/usr/bin/codesign")
@@ -16,12 +35,11 @@ pub fn stage(binary: &Path) -> PathBuf {
             "--force",
             "--sign",
             "-",
-            "--identifier",
-            "org.lumenjs.sandbox-test",
+            "--generate-entitlement-der",
             "--entitlements",
             concat!(env!("CARGO_MANIFEST_DIR"), "/sandbox.entitlements"),
         ])
-        .arg(&path)
+        .arg(&bundle)
         .status()
         .unwrap();
     #[cfg(windows)]

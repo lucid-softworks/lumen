@@ -94,6 +94,7 @@ pub fn restrict(cpu: u32, bytes: u64) -> io::Result<()> {
             0, 1, // read, write
             11, 12, 25, 28, // munmap, brk, mremap, madvise
             60, 231, // exit, exit_group
+            35, 230, // nanosleep, clock_nanosleep (timed Atomics.waitAsync)
             14, 202, 228, 318, // rt_sigprocmask, futex, clock_gettime, getrandom
         ],
     );
@@ -106,6 +107,7 @@ pub fn restrict(cpu: u32, bytes: u64) -> io::Result<()> {
             63, 64, // read, write
             215, 214, 216, 233, // munmap, brk, mremap, madvise
             93, 94, // exit, exit_group
+            101, 115, // nanosleep, clock_nanosleep
             135, 98, 113, 278, // rt_sigprocmask, futex, clock_gettime, getrandom
         ],
     );

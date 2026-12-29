@@ -188,3 +188,123 @@ fn unprovisioned_worker_refuses_to_evaluate() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
 }
+
+#[test]
+fn callback_names_and_payloads_use_unicode_scalars() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let limits = Limits::default();
+    let mut sandbox = Sandbox::new(worker(), limits);
+    sandbox.expose("\u{10f800}", move |s| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(s, "\u{10f800}");
+        Ok(s.to_owned())
+    });
+    for script in [
+        r#"hostCall("\ud800", "bad")"#,
+        r#"hostCall("\u{10f800}", "\udfff")"#,
+        r#"hostCall("\u{10f801}", "bad")"#,
+    ] {
+        assert!(matches!(
+            sandbox.eval(script, limits),
+            Err(Error::JavaScript(_))
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+    let result = sandbox
+        .eval(
+            r#"hostCall("\u{10f800}", "\u{10f800}").codePointAt(0)"#,
+            limits,
+        )
+        .unwrap();
+    assert_eq!(result, 0x10f800_u32.to_string());
+    assert_eq!(
+        sandbox.eval(r#""\u{10f800}""#, limits).unwrap(),
+        "\u{10f800}"
+    );
+    assert!(
+        matches!(sandbox.eval(r#""\ud800""#, limits), Err(Error::JavaScript(s)) if s.contains("ill-formed Unicode"))
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn callback_can_finish_after_worker_deadline_but_cannot_resume_script() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let limits = Limits {
+        wall_time: Duration::from_millis(500),
+        ..Limits::default()
+    };
+    let mut sandbox = Sandbox::new(worker(), limits);
+    sandbox.expose("slow", move |_| {
+        std::thread::sleep(Duration::from_millis(600));
+        counter.fetch_add(1, Ordering::Relaxed);
+        Ok(String::new())
+    });
+    assert!(matches!(
+        sandbox.eval("hostCall('slow', ''); hostCall('slow', '')", limits),
+        Err(Error::Timeout)
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn interpreter_recursion_throws_catchable_range_errors() {
+    let limits = Limits::default();
+    let sandbox = Sandbox::new(worker(), limits);
+    for source in [
+        "function f() { return f() + 1 } try { f() } catch (e) { e.name }",
+        "let o = { get x() { return this.x; } }; try { o.x } catch (e) { e.name }",
+        "let o = {}; for (let i=0; i<10000; ++i) o = new Proxy(o, {}); try { o.x } catch (e) { e.name }",
+    ] {
+        assert_eq!(sandbox.eval(source, limits).unwrap(), "RangeError", "{source}");
+    }
+}
+
+#[test]
+fn worker_has_no_test_harness() {
+    let limits = Limits::default();
+    assert_eq!(
+        Sandbox::new(worker(), limits)
+            .eval("typeof $262", limits)
+            .unwrap(),
+        "undefined"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_coroutines_and_timed_waits_work_without_threads() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let limits = Limits::default();
+    let mut sandbox = Sandbox::new(worker(), limits);
+    sandbox.expose("done", move |s| {
+        assert_eq!(s, "ok");
+        counter.fetch_add(1, Ordering::Relaxed);
+        Ok(String::new())
+    });
+    assert_eq!(sandbox.eval("function* g() { yield 1; yield 2; } let a = g(), b = g(); a.next().value + b.next().value + a.next().value", limits).unwrap(), "4");
+    sandbox
+        .eval(
+            "(async () => { await 1; hostCall('done', 'ok') })()",
+            limits,
+        )
+        .unwrap();
+    sandbox.eval("Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5).value.then(v => hostCall('done', v === 'timed-out' ? 'ok' : 'bad'))", limits).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(sandbox.eval("function* g() { yield 1 } let keep = []; try { for (;;) keep.push(g()); } catch (e) { e.message }", limits).unwrap(), "could not allocate a coroutine stack");
+}

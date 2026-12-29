@@ -20,9 +20,16 @@ can enforce the deadline and authorize calls.
   installing the binary. Use your distribution identity when shipping.
 
   ```sh
-  codesign --force --sign - --identifier org.lumenjs.sandbox \
-    --entitlements crates/lumen-sandbox/sandbox.entitlements target/release/lumen-sandbox
+  app=target/release/LumenSandbox.app
+  mkdir -p "$app/Contents/MacOS"
+  cp crates/lumen-sandbox/Info.plist "$app/Contents/"
+  cp target/release/lumen-sandbox "$app/Contents/MacOS/"
+  codesign --force --sign - --generate-entitlement-der \
+    --entitlements crates/lumen-sandbox/sandbox.entitlements "$app"
   ```
+
+  Install the entire bundle. Use the absolute path to
+  `LumenSandbox.app/Contents/MacOS/lumen-sandbox` as the worker path.
 
 - **64-bit Windows 10 or later** requires permission to create AppContainer
   profiles and nested jobs. Install `target\release\lumen-sandbox.exe` where
@@ -77,14 +84,17 @@ budget between checks. The virtual address limit is enforced by the kernel.
 App Sandbox permits access to the worker's own persistent container and some
 system resources. Windows permits resources accessible to AppContainers. The
 supervisor requests deletion of each private profile on worker shutdown.
+The worker removes the test harness global `$262` before evaluation.
 Linux blocks opening files, creating sockets, spawning threads or processes and
-creating executable mappings. Features requiring forbidden operations can fail
+creating executable mappings. Generators and async functions use 8 MiB fiber
+stacks on Linux, charged against the address-space limit. Allocation failure
+throws or rejects without trying to start a thread. Features requiring forbidden operations can fail
 or terminate a worker.
 
 Each request can lower the policy limits. Zero is invalid. Defaults are one
 second of CPU time, 128 MiB of memory as defined above and three elapsed seconds.
-The host watchdog starts after process creation and kills and reaps the worker
-at the deadline, including while the worker waits for a callback.
+The wall budget starts after worker creation. At the deadline the watchdog kills
+and reaps the worker, including while the worker waits for a callback.
 
 The result is the engine's string rendering of the script completion.
 `Error::JavaScript` carries parse errors and uncaught throws. `Error::Timeout`
@@ -95,8 +105,11 @@ text as untrusted.
 ## Host access and deployment
 
 The only bridge is synchronous `hostCall(name, input)`. Both arguments and the
-reply are strings. The host checks the name on every call. Unknown names and
-callback errors throw in JavaScript. Each evaluation allows up to 1,024 calls.
+reply are strings. The wire carries UTF-8 with no normalization. Names and inputs
+must be well-formed Unicode. A lone UTF-16 surrogate throws a TypeError before
+dispatch. Private-use characters round-trip unchanged. The host checks the
+exact name on every call. Unknown names and callback errors throw in JavaScript.
+An ill-formed script result returns a JavaScript error. Each evaluation allows up to 1,024 calls.
 Source, names, arguments, replies and results each have a 1 MiB UTF-8 limit.
 Exceeding a protocol limit ends the request.
 

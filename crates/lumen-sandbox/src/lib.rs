@@ -19,6 +19,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_pipe;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -160,6 +162,12 @@ impl Sandbox {
         // Never rely on the guest reaching an interrupt check or closing a pipe.
         // Dropping the sender (including on callback panic) also triggers cleanup.
         let start = Instant::now();
+        #[cfg(windows)]
+        let output = windows_pipe::Reader {
+            pipe: output,
+            start,
+            wall,
+        };
         std::thread::scope(|scope| {
             let (done, stop) = mpsc::channel::<()>();
             let watchdog = std::thread::Builder::new().spawn_scoped(scope, move || {
