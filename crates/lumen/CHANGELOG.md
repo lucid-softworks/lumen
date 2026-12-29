@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.23](https://github.com/lucid-softworks/lumen/compare/v0.1.22...v0.1.23) - 2026-12-29
+
+### Fixed
+
+- *(util)* show the value of boxed primitives in inspect ([#1509](https://github.com/lucid-softworks/lumen/pull/1509))
+- *(web)* normalize URL Web IDL scalar strings ([#1445](https://github.com/lucid-softworks/lumen/pull/1445))
+- *(node)* validate Writable chunks before queue admission ([#1513](https://github.com/lucid-softworks/lumen/pull/1513))
+- *(node)* preserve ClientRequest connection destination ([#1512](https://github.com/lucid-softworks/lumen/pull/1512))
+- *(url)* normalize href in url.parse ([#1510](https://github.com/lucid-softworks/lumen/pull/1510))
+- *(node)* send HTTP statuses from 600 to 999 to the client ([#1508](https://github.com/lucid-softworks/lumen/pull/1508))
+- *(node)* stop HTTP/2 responses after stream destruction ([#1494](https://github.com/lucid-softworks/lumen/pull/1494))
+- *(http2)* drop connection header in Http2ServerResponse ([#1500](https://github.com/lucid-softworks/lumen/pull/1500))
+
 ## [0.1.22](https://github.com/lucid-softworks/lumen/compare/v0.1.21...v0.1.22) - 2026-12-28
 
 ### Fixed
