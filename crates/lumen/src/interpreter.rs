@@ -10235,7 +10235,19 @@ impl Interp {
         }
         let mut last = Value::Undefined;
         for (index, stmt) in body.iter().enumerate() {
-            match self.exec_stmt(stmt, &env) {
+            let outcome = if matches!(
+                self.tier,
+                crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+            ) && body[index + 1..]
+                .iter()
+                .any(|s| matches!(s, Stmt::Expr(_)))
+            {
+                self.try_run_top_loop(stmt, &env)
+                    .unwrap_or_else(|| self.exec_stmt(stmt, &env))
+            } else {
+                self.exec_stmt(stmt, &env)
+            };
+            match outcome {
                 Ok(v) => {
                     if !matches!(v, Value::Empty) {
                         last = v;
@@ -10254,6 +10266,170 @@ impl Interp {
             }
         }
         Ok(last)
+    }
+
+    fn try_run_top_loop(&mut self, stmt: &Stmt, env: &Env) -> Option<Result<Value, Abrupt>> {
+        use crate::ast::{ArrayElem, DeclKind, ForInit, PropDef, PropKey};
+        fn expr_safe(e: &Expr) -> bool {
+            match e {
+                Expr::Paren(x) | Expr::ToStr(x) | Expr::OptionalChain(x) => expr_safe(x),
+                Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null
+                | Expr::Undefined
+                | Expr::Ident(_)
+                | Expr::Regex { .. } => true,
+                Expr::This
+                | Expr::Super
+                | Expr::Yield { .. }
+                | Expr::Await(_)
+                | Expr::Func(_)
+                | Expr::Class(_)
+                | Expr::ImportCall { .. }
+                | Expr::ImportMeta
+                | Expr::NewTarget
+                | Expr::PrivateIn { .. } => false,
+                Expr::Unary { arg, .. } | Expr::Update { arg, .. } => expr_safe(arg),
+                Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
+                    expr_safe(left) && expr_safe(right)
+                }
+                Expr::Assign { target, value, .. } => expr_safe(target) && expr_safe(value),
+                Expr::Cond { test, cons, alt } => {
+                    expr_safe(test) && expr_safe(cons) && expr_safe(alt)
+                }
+                Expr::Array(elems) => elems.iter().all(|el| match el {
+                    ArrayElem::Item(x) | ArrayElem::Spread(x) => expr_safe(x),
+                    ArrayElem::Hole => true,
+                }),
+                Expr::Object(props) => props.iter().all(|p| match p {
+                    PropDef::KeyValue { key, value } => {
+                        let k_ok = match key {
+                            PropKey::Computed(k) => expr_safe(k),
+                            _ => true,
+                        };
+                        k_ok && expr_safe(value)
+                    }
+                    PropDef::Spread(x) | PropDef::Proto(x) => expr_safe(x),
+                    PropDef::Cover { .. }
+                    | PropDef::Method { .. }
+                    | PropDef::Getter { .. }
+                    | PropDef::Setter { .. } => false,
+                }),
+                Expr::Call { callee, args, .. } => {
+                    if matches!(callee.as_ref(), Expr::Ident(name) if name.as_ref() == "eval") {
+                        return false;
+                    }
+                    expr_safe(callee)
+                        && args.iter().all(|el| match el {
+                            ArrayElem::Item(x) | ArrayElem::Spread(x) => expr_safe(x),
+                            ArrayElem::Hole => true,
+                        })
+                }
+                Expr::New { callee, args } => {
+                    expr_safe(callee)
+                        && args.iter().all(|el| match el {
+                            ArrayElem::Item(x) | ArrayElem::Spread(x) => expr_safe(x),
+                            ArrayElem::Hole => true,
+                        })
+                }
+                Expr::Member { obj, .. } => expr_safe(obj),
+                Expr::Index { obj, index, .. } => expr_safe(obj) && expr_safe(index),
+                Expr::Seq(es) => es.iter().all(expr_safe),
+                Expr::TaggedTemplate { tag, parts } => {
+                    expr_safe(tag) && parts.subs.iter().all(expr_safe)
+                }
+            }
+        }
+        fn stmt_safe(s: &Stmt) -> bool {
+            match s {
+                Stmt::Expr(e) | Stmt::Throw(e) => expr_safe(e),
+                Stmt::VarDecl { kind, decls } => {
+                    !matches!(kind, DeclKind::Var)
+                        && decls.iter().all(|(_, init)| init.as_ref().is_none_or(expr_safe))
+                }
+                Stmt::If { test, cons, alt } => {
+                    expr_safe(test) && stmt_safe(cons) && alt.as_deref().is_none_or(stmt_safe)
+                }
+                Stmt::Block(b) => b.statements.iter().all(stmt_safe),
+                Stmt::While { test, body } | Stmt::DoWhile { body, test } => {
+                    expr_safe(test) && stmt_safe(body)
+                }
+                Stmt::For {
+                    init,
+                    test,
+                    update,
+                    body,
+                } => {
+                    let init_ok = match init.as_deref() {
+                        None => true,
+                        Some(ForInit::Expr(e)) => expr_safe(e),
+                        Some(ForInit::VarDecl { kind, decls }) => {
+                            !matches!(kind, DeclKind::Var)
+                                && decls
+                                    .iter()
+                                    .all(|(_, v)| v.as_ref().is_none_or(expr_safe))
+                        }
+                    };
+                    init_ok
+                        && test.as_deref().is_none_or(expr_safe)
+                        && update.as_deref().is_none_or(expr_safe)
+                        && stmt_safe(body)
+                }
+                Stmt::Break(None) | Stmt::Continue(None) | Stmt::Empty | Stmt::Debugger => true,
+                Stmt::Switch { disc, cases } => {
+                    expr_safe(disc)
+                        && cases.iter().all(|c| {
+                            c.test.as_ref().is_none_or(expr_safe)
+                                && c.body.iter().all(stmt_safe)
+                        })
+                }
+                Stmt::Try {
+                    block,
+                    handler,
+                    finalizer,
+                } => {
+                    block.statements.iter().all(stmt_safe)
+                        && handler
+                            .as_deref()
+                            .is_none_or(|(_, b)| b.statements.iter().all(stmt_safe))
+                        && finalizer
+                            .as_ref()
+                            .is_none_or(|b| b.statements.iter().all(stmt_safe))
+                }
+                _ => false,
+            }
+        }
+        if !matches!(
+            stmt,
+            Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+        ) || !stmt_safe(stmt)
+        {
+            return None;
+        }
+        let func = Rc::new(Function {
+            name: None,
+            params: Vec::new(),
+            body: crate::ast::FunctionBody::from(vec![stmt.clone()]),
+            is_arrow: false,
+            is_strict: self.strict,
+            expr_body: false,
+            is_generator: false,
+            is_async: false,
+            is_method: false,
+            is_fn_expr: false,
+            source: None,
+            scan: std::cell::Cell::new(0),
+            hoist: std::cell::OnceCell::new(),
+            calls: std::cell::Cell::new(1),
+            code: std::cell::OnceCell::new(),
+            code2: std::cell::OnceCell::new(),
+            fn_maps: std::cell::OnceCell::new(),
+        });
+        let chunk = crate::bytecode::compile(&func)?;
+        let this_val = Value::Obj(self.global.clone());
+        Some(self.run_compiled_chunk(&func, &chunk, env, this_val, &[], false))
     }
 
     /// Hoist `var` and function declarations into `scope`. `let`/`const` get TDZ bindings created
