@@ -88,18 +88,39 @@ function makeWritable(childId, ipc = false) {
   // Child stdin is a socket with the readable side disabled. Keep the
   // readable encoding independent from the encoding used by write().
   const { Duplex, Writable } = __builtins.get("stream");
+  let writing = false;
+  let closed = false;
+  const closeStdin = () => {
+    if (closed) return;
+    __child.closeStdin(childId, ipc);
+    closed = true;
+  };
+  const finishWriting = () => {
+    writing = false;
+    if (stream.destroyed) closeStdin();
+  };
   const stream = new Duplex({
     write(chunk, enc, cb) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof enc === "string" ? enc : "utf8");
-      __child.write(childId, bytes, () => cb(), (e) => cb(e), ipc);
+      const done = (error) => {
+        finishWriting();
+        cb(error);
+      };
+      writing = true;
+      try { __child.write(childId, bytes, () => done(), done, ipc); }
+      catch (error) { finishWriting(); throw error; }
     },
     final(cb) {
-      __child.closeStdin(childId, ipc);
+      closeStdin();
       cb();
     },
   });
   stream.readable = false;
   stream._readableState.ended = true;
+  // The native write holds the writer lock until its completion callback.
+  stream._writableState.destroyResource = () => {
+    if (!writing) closeStdin();
+  };
   stream.destroy = Writable.prototype.destroy;
   return pipeHandle(stream, childId, ipc ? 4 : 0);
 }

@@ -88,13 +88,14 @@ function notSupported() {
 }
 
 class ClientHttp2Stream extends Duplex {
+  closed = false;
+
   constructor(session, id, headers, options = {}) {
     super({});
     this.session = session;
     this.id = id;
     this.sentHeaders = headers;
     this.rstCode = 0;
-    this.closed = false;
     this.destroyed = false;
     this._queuedData = [];
     this._headersEnded = !!options.endStream;
@@ -493,6 +494,8 @@ const deliveredServerCloses = new WeakSet();
 const headerEndedServerStreams = new WeakSet();
 
 class ServerHttp2Stream extends Duplex {
+  closed = false;
+
   constructor(session, id, headers) {
     super({});
     this.session = session;
@@ -501,7 +504,6 @@ class ServerHttp2Stream extends Duplex {
     this._localWindowSize = session.localSettings.initialWindowSize;
     this.sentHeaders = undefined;
     this.headersSent = false;
-    this.closed = false;
     this.destroyed = false;
     this.rstCode = 0;
     transportAbortHandlers.set(this, reason => this.destroy(new Http2AbortError(reason)));
