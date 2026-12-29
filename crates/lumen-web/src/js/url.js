@@ -166,6 +166,17 @@ function portDigits(text) {
   const digits = /^[0-9]+/.exec(text)?.[0];
   return digits !== undefined && Number(digits) <= 65535 ? digits : undefined;
 }
+// Escape characters that reparsing the recomposed href would trim or treat as a delimiter.
+function encodeSuffix(text, isQuery, isSpecial) {
+  return text
+    .replace(/[\t\n\r]/g, "")
+    .replace(/[\x00-\x20\x7f"#<>`']|[^\x21-\x7e]/gu, (ch) => {
+      if (ch === "#" && !isQuery) return ch;
+      if (ch === "`" && isQuery) return ch;
+      if (ch === "'" && !isSpecial) return ch;
+      return encodeURIComponent(ch);
+    });
+}
 
 // Object URLs are scoped to the creating realm. Revoking a URL only
 // removes the lookup, leaving responses already created from it intact.
@@ -286,9 +297,13 @@ class URL {
     return this._c.port;
   }
   set port(v) {
-    v = urlSetterText(v);
+    v = urlUSVString(v);
     if (!this._c.host || this._c.scheme === "file") return;
-    const port = v === "" ? v : portDigits(v);
+    if (v === "") {
+      this._recompose({ port: "" });
+      return;
+    }
+    const port = portDigits(v.replace(/[\t\n\r]/g, ""));
     if (port !== undefined) this._recompose({ port });
   }
   get pathname() {
@@ -311,14 +326,26 @@ class URL {
   }
   set search(v) {
     v = urlUSVString(v);
-    this._recompose({ query: v === "" || v.startsWith("?") ? v : `?${v}` });
+    if (v === "") {
+      this._recompose({ query: "" });
+      return;
+    }
+    const raw = v.startsWith("?") ? v.slice(1) : v;
+    const query = encodeSuffix(raw, true, SPECIAL_SCHEMES.has(this._c.scheme));
+    this._recompose({ query: `?${query}` });
   }
   get hash() {
     return this._c.fragment.length > 1 ? this._c.fragment : "";
   }
   set hash(v) {
     v = urlUSVString(v);
-    this._recompose({ fragment: v === "" || v.startsWith("#") ? v : `#${v}` });
+    if (v === "") {
+      this._recompose({ fragment: "" });
+      return;
+    }
+    const raw = v.startsWith("#") ? v.slice(1) : v;
+    const fragment = encodeSuffix(raw, false, false);
+    this._recompose({ fragment: `#${fragment}` });
   }
   get searchParams() {
     if (!this._searchParams) {

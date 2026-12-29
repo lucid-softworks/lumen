@@ -2,7 +2,7 @@ use lumen_runtime::Runtime;
 
 #[test]
 fn url_setters_apply_valid_values_and_ignore_the_rest() {
-    let source = r#"
+    let source = r##"
         const check = (base, name, value, expected) => {
             const url = new URL(base);
             url[name] = value;
@@ -44,7 +44,28 @@ fn url_setters_apply_valid_values_and_ignore_the_rest() {
         check(base, "hostname", "b?x", "http://b:81/p?q#h");
         check("foo://h:1/p", "hostname", "b\\c", "foo://h:1/p");
         for (const value of ["", "b:1", "a b", "x@y"]) check(base, "hostname", value, base);
-    "#;
+
+        check("https://domain.com:3000", "port", "\n\n\t\t", "https://domain.com:3000/");
+        check("https://domain.com:3000", "port", "8080\n", "https://domain.com:8080/");
+        check("https://domain.com:3000", "port", "80\t80", "https://domain.com:8080/");
+
+        check("http://example.net", "search", " ", "http://example.net/?%20");
+        check("http://example.net", "search", "? ", "http://example.net/?%20");
+        check("http://example.net", "search", "\0", "http://example.net/?%00");
+        check("http://example.net", "search", "a\tb\nc\rd", "http://example.net/?abcd");
+        check("http://example.net", "search", "a#b", "http://example.net/?a%23b");
+        check("a:/", "search", "a#b", "a:/?a%23b");
+        check("a:/", "search", " ", "a:/?%20");
+        check("http://example.net?a=1#h", "search", "", "http://example.net/#h");
+        check("http://example.net?a=1", "search", "?", "http://example.net/?");
+
+        check("http://example.net", "hash", "\0", "http://example.net/#%00");
+        check("http://example.net", "hash", " ", "http://example.net/#%20");
+        check("http://example.net", "hash", " x ", "http://example.net/#%20x%20");
+        check("http://example.net", "hash", "a\tb\nc\rd", "http://example.net/#abcd");
+        check("http://example.net#a", "hash", "", "http://example.net/");
+        check("http://example.net#a", "hash", "#", "http://example.net/#");
+    "##;
     Runtime::new()
         .eval_module(source, "url_setters.mjs")
         .unwrap();
