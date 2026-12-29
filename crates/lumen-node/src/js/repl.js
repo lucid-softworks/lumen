@@ -39,6 +39,7 @@
     if (options.breakEvalOnSigint) this.breakEvalOnSigint = true;
     this.displayPrompt();
   }
+
   defineMethods(REPLServer, class extends readline.Interface {
     _defaultEval(command, _context, filename, callback) {
       try {

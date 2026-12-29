@@ -241,10 +241,10 @@ impl CollectionData {
             return true;
         }
         let hash = key_hash(key);
-        let Some(&head) = self.index.get(&hash) else {
+        let std::collections::hash_map::Entry::Occupied(mut head) = self.index.entry(hash) else {
             return false;
         };
-        let mut slot = head;
+        let mut slot = *head.get();
         let mut previous = NO_SLOT;
         while slot != NO_SLOT {
             let entry = &self.entries[slot];
@@ -253,9 +253,9 @@ impl CollectionData {
                 if previous != NO_SLOT {
                     self.entries[previous].next = next;
                 } else if next == NO_SLOT {
-                    self.index.remove(&hash);
+                    head.remove();
                 } else {
-                    self.index.insert(hash, next);
+                    head.insert(next);
                 }
                 self.entries[slot].pair = None;
                 self.live_len -= 1;
@@ -367,6 +367,22 @@ mod tests {
     use crate::value::{Object, Value};
     use std::hash::{Hash, Hasher};
     use std::rc::Rc;
+
+    #[test]
+    fn rotating_string_cache_keeps_latest_values() {
+        let mut data = CollectionData::default();
+        for n in 0..1024 {
+            let key = Value::str(&format!("item{}", n % 64));
+            assert_eq!(data.remove(&key), n >= 64);
+            assert!(!data.remove(&key));
+            data.insert(key, Value::Num(n as f64));
+        }
+        assert_eq!(data.live_len, 64);
+        let mut cursor = 0;
+        for n in 960..1024 {
+            assert!(matches!(data.next(&mut cursor), Some((_, Value::Num(v))) if *v == n as f64));
+        }
+    }
 
     #[test]
     fn fifo_eviction_preserves_cursors_and_interior_holes() {

@@ -60,6 +60,35 @@ fn repl_evaluates_streamed_commands_and_multiline_input() {
 }
 
 #[test]
+fn repl_server_supports_direct_calls_and_legacy_inheritance() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+      const { REPLServer } = require("node:repl");
+      const { Interface } = require("node:readline");
+      const { PassThrough } = require("node:stream");
+      const { inherits } = require("node:util");
+      function Legacy(options) { REPLServer.apply(this, arguments); }
+      inherits(Legacy, REPLServer);
+      for (const legacy of [false, true]) {
+        const input = new PassThrough(), output = new PassThrough();
+        const options = { input, output, prompt: "test> ", terminal: false };
+        const server = legacy ? new Legacy(options) : REPLServer(options);
+        if (!(server instanceof REPLServer) || !(server instanceof Interface) ||
+            server.constructor !== (legacy ? Legacy : REPLServer) || server.getPrompt() !== "test> ")
+          throw new Error("wrong REPL receiver");
+        let receiver;
+        server.defineCommand("probe", function () { receiver = this; });
+        input.emit("data", ".probe\n");
+        server.close();
+        if (receiver !== server) throw new Error("command ran on another receiver");
+      }
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).expect("source parses") {
+        panic!("uncaught {name}: {message}");
+    }
+}
+
+#[test]
 fn repl_server_is_callable_without_new_and_via_util_inherits() {
     Runtime::new()
         .eval_module(
