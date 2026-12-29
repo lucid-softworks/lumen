@@ -39,8 +39,8 @@ the receiver's creation context. Stores do not cross worker-thread boundaries.
 `node:v8` exposes `promiseHooks.createHook`, `onInit`, `onBefore`, `onAfter`, and `onSettled`.
 Registrations can coexist and each returns an independent stop function. Hook callbacks must be
 synchronous. Removing the last hook restores the engine's promise optimizations after the current
-resource has unwound. Exceptions from V8-style promise hooks use Lumen's asynchronous exception
-reporting path.
+resource has unwound. Exceptions from V8-style promise hooks reach the runtime's callback error
+reporter after the current subscribers finish, before the promise operation resumes.
 
 See [the runnable examples](../examples/async-context/README.md) for concurrent HTTP requests,
 a custom work queue, lifecycle tracing, and promise observation.

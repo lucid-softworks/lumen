@@ -104,18 +104,20 @@ const __asyncContext = (() => {
 
   function emitPromise(name, ...args) {
     if (promiseHooks.size === 0) return;
-    // The engine collects exceptions for delivery after the microtask checkpoint. One failing
-    // subscriber must not prevent the other subscribers from observing this event.
+    // Let all subscribers finish before reporting their exceptions within this operation.
+    let errors;
+    let errorCount = 0;
     for (const hook of Array.from(promiseHooks)) {
       const callback = hook[name];
       if (callback) {
         try {
           Reflect.apply(callback, undefined, args);
         } catch (error) {
-          ops.queueMicrotask(() => { throw error; });
+          (errors ??= { __proto__: null })[errorCount++] = error;
         }
       }
     }
+    for (let i = 0; i < errorCount; i++) ops.reportPromiseHookError(errors[i]);
   }
 
   function hasDestroyHook() {
