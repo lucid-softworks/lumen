@@ -1,5 +1,8 @@
 //! Private worker executable. Only the supervisor supplies the wall deadline.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[path = "linux.rs"]
 mod platform;
 #[cfg(target_os = "macos")]
@@ -8,14 +11,20 @@ mod platform;
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod windows_worker;
 #[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 ))]
 mod wire;
 
 #[cfg(not(any(
-    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 )))]
@@ -25,7 +34,10 @@ fn main() {
 }
 
 #[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 ))]

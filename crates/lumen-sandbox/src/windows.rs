@@ -191,6 +191,19 @@ pub(super) fn spawn(
         return Err(io::Error::other("invalid worker path"));
     }
     path.push(0);
+    // CreateProcessW resolves the AppContainer profile under LOCALAPPDATA.
+    // Pass only required system paths, never the host's full environment.
+    let mut environment = Vec::new();
+    for key in ["LOCALAPPDATA", "SystemRoot"] {
+        let value = std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| io::Error::other(format!("missing {key} for AppContainer")))?;
+        environment.extend(key.encode_utf16());
+        environment.push(b'=' as u16);
+        environment.extend(value.encode_wide());
+        environment.push(0);
+    }
+    environment.push(0);
     let (stdin, input) = io::pipe()?;
     let (output, stdout) = io::pipe()?;
     let handles = [stdin.as_raw_handle(), stdout.as_raw_handle()];
@@ -293,7 +306,7 @@ pub(super) fn spawn(
             null_mut(),
             1,
             0x80000 | 0x400 | 0x8000000,
-            [0u16; 2].as_ptr(),
+            environment.as_ptr(),
             directory.as_ptr(),
             &mut startup,
             &mut info,

@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
-[target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), target_os = "macos", all(windows, target_pointer_width = "64")))'.dependencies]
+[target.'cfg(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), target_os = "macos", all(windows, target_pointer_width = "64")))'.dependencies]
 lumen = { path = "../lumen", features = ["embed"] }
 
 [lints]

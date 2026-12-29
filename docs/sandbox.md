@@ -1,7 +1,7 @@
 # Running isolated JavaScript from Rust
 
 The experimental `lumen-sandbox` workspace crate runs each script in a fresh
-process on Linux x86-64, macOS or 64-bit Windows. A setup failure stops the
+process on Linux (x86-64 or ARM64), macOS or 64-bit Windows. A setup failure stops the
 request. The regular CLI, `Engine::eval`, and Node's `vm` keep their existing
 behavior.
 
@@ -12,7 +12,7 @@ as a path dependency in your Rust host. Supply the host with a trusted absolute
 path to the matching executable. Launch it through the library so the supervisor
 can enforce the deadline and authorize calls.
 
-- **Linux x86-64** requires seccomp filters, `close_range` (Linux 5.9 or newer)
+- **Linux (x86-64 or ARM64)** requires seccomp filters, `close_range` (Linux 5.9 or newer)
   and a mounted `/proc`. Install `target/release/lumen-sandbox`.
 - **macOS** requires a worker signed with the supplied App Sandbox entitlement.
   The worker checks the entitlement on startup. Use a dedicated signing identifier
@@ -53,17 +53,27 @@ fn run() -> Result<String, Error> {
 ## Resource limits
 
 Each worker runs the interpreter with two communication pipes, no runtime
-extensions and no JIT. The host clears the inherited environment. Isolation and
+extensions and no JIT. The host clears the inherited environment, passing only
+`LOCALAPPDATA` and `SystemRoot` on Windows for AppContainer startup. Isolation and
 memory accounting depend on the platform.
 
 | Platform | OS isolation | CPU seconds | `address_space_bytes` |
 | --- | --- | --- | --- |
-| Linux x86-64 | seccomp syscall allowlist | `RLIMIT_CPU` | Virtual address space including code, stack and heap via `RLIMIT_AS` |
-| macOS | App Sandbox without network or user-file entitlements | `RLIMIT_CPU` | Live Rust allocation requests, including transient reallocation buffers |
+| Linux (x86-64 or ARM64) | seccomp syscall allowlist | `RLIMIT_CPU` | Virtual address space including code, stack and heap via `RLIMIT_AS` |
+| macOS | App Sandbox without network or user-file entitlements | `RLIMIT_CPU` | Process footprint plus a hard limit on virtual memory growth |
 | Windows x64 and ARM64 | Fresh AppContainer with no capabilities and a one-process Job Object | Job user-mode CPU time | Job per-process committed memory |
 
-On macOS the allocator budget excludes the stack, allocator overhead, mapped
-files and native allocations. It cannot guarantee a whole-process memory ceiling.
+macOS reserves large virtual ranges at launch. Before reading the script, the
+worker subtracts its startup physical footprint from the budget and adds the
+remainder to the current virtual size. It sets that ceiling as both the soft and
+hard `RLIMIT_AS` for the whole process. This covers new mappings outside Rust's
+allocator. The allocator also limits live Rust allocations.
+
+Pages already mapped at startup can become resident without a new mapping.
+The supervisor therefore checks the process's physical footprint every 2 ms
+and terminates an over-budget worker. Physical memory can briefly exceed the
+budget between checks. The virtual address limit is enforced by the kernel.
+
 App Sandbox permits access to the worker's own persistent container and some
 system resources. Windows permits resources accessible to AppContainers. The
 supervisor requests deletion of each private profile on worker shutdown.

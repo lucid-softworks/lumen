@@ -1,5 +1,5 @@
 //! The signed worker enters App Sandbox at exec. Check its entitlement before
-//! reading guest data. Darwin does not enforce RLIMIT_AS like Linux.
+//! reading guest data. Charge startup footprint and bound all further mappings.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::{c_char, c_void};
 use std::io;
@@ -56,8 +56,8 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     fn setrlimit(resource: i32, limits: *const [u64; 2]) -> i32;
-    fn getdtablesize() -> i32;
-    fn close(fd: i32) -> i32;
+    static mach_task_self_: u32;
+    fn task_info(task: u32, flavor: u32, info: *mut u32, count: *mut u32) -> i32;
     fn signal(sig: i32, handler: usize) -> usize;
     fn sigprocmask(how: i32, set: *const u32, old: *mut u32) -> i32;
 }
@@ -87,17 +87,53 @@ fn sandboxed() -> bool {
     }
 }
 
+// TASK_VM_INFO revision 1, through phys_footprint (mach/task_info.h).
+#[repr(C)]
+#[derive(Default)]
+struct VmInfo {
+    virtual_size: u64,
+    regions: i32,
+    page_size: i32,
+    counters: [u64; 16],
+    phys_footprint: u64,
+}
+
+fn limit_address_space(bytes: u64) -> io::Result<()> {
+    const TASK_VM_INFO: u32 = 22;
+    const COUNT: u32 = (size_of::<VmInfo>() / size_of::<u32>()) as u32;
+    const RLIMIT_AS: i32 = 5;
+    let mut info = VmInfo::default();
+    let mut count = COUNT;
+    // SAFETY: task_info counts 32-bit words. The self port is borrowed.
+    let status = unsafe {
+        task_info(
+            mach_task_self_,
+            TASK_VM_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    if status != 0 || count != COUNT || info.phys_footprint == 0 || info.phys_footprint >= bytes {
+        return Err(io::Error::other(
+            "cannot fit worker startup in memory budget",
+        ));
+    }
+    // dyld reserves a large virtual range even for a tiny process. Charge the
+    // physical startup footprint and allow only the remainder as VM growth.
+    let ceiling = info
+        .virtual_size
+        .checked_add(bytes - info.phys_footprint)
+        .ok_or_else(|| io::Error::other("worker address space limit overflow"))?;
+    // SAFETY: Darwin rlimit has two u64 fields. Lower both before reading JS.
+    if unsafe { setrlimit(RLIMIT_AS, &[ceiling; 2]) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn restrict(cpu: u32, bytes: u64) -> io::Result<()> {
-    // SAFETY: single-threaded startup. Only stdio belongs to the worker.
-    // Darwin rlimit consists of two u64s and sigset_t is a u32.
+    // SAFETY: Darwin rlimit consists of two u64s and sigset_t is a u32.
     unsafe {
-        let max = getdtablesize();
-        if max < 3 {
-            return Err(io::Error::last_os_error());
-        }
-        for fd in 3..max {
-            close(fd);
-        }
         const SIGXCPU: i32 = 24;
         const RLIMIT_NPROC: i32 = 7;
         if signal(SIGXCPU, 0) == usize::MAX
@@ -114,6 +150,7 @@ pub fn restrict(cpu: u32, bytes: u64) -> io::Result<()> {
             "missing App Sandbox entitlement or invalid budget",
         ));
     }
+    limit_address_space(bytes)?;
     LIMIT.store(bytes as usize, Ordering::Relaxed);
     Ok(())
 }

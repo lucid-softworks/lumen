@@ -1,10 +1,15 @@
 //! One isolated Lumen process per evaluation. See docs/sandbox.md for the threat model.
 #![cfg(any(
-    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 ))]
 
+#[cfg(target_os = "macos")]
+mod macos_host;
 mod wire;
 
 use std::collections::HashMap;
@@ -21,7 +26,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub cpu_seconds: u32,
-    /// Linux virtual address space, Windows committed memory, macOS live Rust heap.
+    /// Linux virtual address space, Windows committed memory, macOS footprint and VM growth.
     pub address_space_bytes: u64,
     pub wall_time: Duration,
 }
@@ -83,7 +88,10 @@ fn spawn(
     cpu: u32,
     bytes: u64,
 ) -> io::Result<(Worker, impl Write, impl Read)> {
-    let child = Command::new(binary)
+    let mut command = Command::new(binary);
+    #[cfg(target_os = "macos")]
+    macos_host::close_on_exec(&mut command)?;
+    let child = command
         .args([cpu.to_string(), bytes.to_string()])
         .env_clear()
         .current_dir("/")
@@ -155,17 +163,23 @@ impl Sandbox {
         std::thread::scope(|scope| {
             let (done, stop) = mpsc::channel::<()>();
             let watchdog = std::thread::Builder::new().spawn_scoped(scope, move || {
-                let expired = matches!(
-                    stop.recv_timeout(wall.saturating_sub(start.elapsed())),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                );
-                drop(worker);
-                expired
+                #[cfg(target_os = "macos")]
+                return macos_host::watch(worker, stop, start, wall, bytes);
+
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let expired = matches!(
+                        stop.recv_timeout(wall.saturating_sub(start.elapsed())),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    );
+                    drop(worker);
+                    Ok::<_, io::Error>(expired)
+                }
             })?;
             let result = self.exchange(source, input, output, start, wall);
             let elapsed = start.elapsed();
             drop(done);
-            if watchdog.join().unwrap() || elapsed >= wall {
+            if watchdog.join().unwrap()? || elapsed >= wall {
                 Err(Error::Timeout)
             } else {
                 result

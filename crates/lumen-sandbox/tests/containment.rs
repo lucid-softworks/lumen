@@ -1,15 +1,24 @@
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[path = "../src/linux.rs"]
 mod linux;
 
 #[cfg(not(any(
-    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
     target_os = "macos",
     all(windows, target_pointer_width = "64")
 )))]
 fn main() {}
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn main() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Command;
@@ -54,7 +63,10 @@ fn main() {
     let exe = std::env::current_exe().unwrap();
     if exe.file_stem().unwrap() == "worker" {
         #[cfg(target_os = "macos")]
-        macos::restrict(2, 128 * 1024 * 1024).unwrap();
+        {
+            macos::restrict(2, 128 * 1024 * 1024).unwrap();
+            check_vm_limit();
+        }
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).unwrap();
         let (address, path) = line.trim_end().split_once(' ').unwrap();
@@ -69,12 +81,13 @@ fn main() {
     std::fs::File::create_new(&private).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     #[cfg(windows)]
-    let (_child, mut input, mut output) = windows::spawn(&worker, 2, 128 * 1024 * 1024).unwrap();
+    let (_child, mut input, output) = windows::spawn(&worker, 2, 128 * 1024 * 1024).unwrap();
     #[cfg(target_os = "macos")]
-    let (mut child, mut input, mut output) = {
+    let (mut child, mut input, output) = {
         use std::process::{Command, Stdio};
         let mut child = Command::new(&worker)
             .env_clear()
+            .current_dir("/")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -91,9 +104,42 @@ fn main() {
     )
     .unwrap();
     let mut result = String::new();
-    output.read_to_string(&mut result).unwrap();
+    output.take(1024).read_to_string(&mut result).unwrap();
     #[cfg(target_os = "macos")]
-    assert!(child.wait().unwrap().success());
+    {
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "signed containment probe exited with {status}"
+        );
+    }
     std::fs::remove_file(private).unwrap();
     assert_eq!(result, "denied");
+}
+
+// Bypass GlobalAlloc so a heap-only limit cannot pass this test.
+#[cfg(target_os = "macos")]
+fn check_vm_limit() {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+    // SAFETY: anonymous private mappings at kernel-selected addresses. No
+    // pointers are dereferenced and the small mapping is released immediately.
+    unsafe {
+        let map = |len| mmap(std::ptr::null_mut(), len, 3, 0x1002, -1, 0);
+        let small = map(16384);
+        assert_ne!(small as isize, -1);
+        assert_eq!(munmap(small, 16384), 0);
+        assert_eq!(map(256 * 1024 * 1024) as isize, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(12)); // ENOMEM
+    }
 }
