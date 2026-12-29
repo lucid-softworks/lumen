@@ -145,11 +145,10 @@ fn top_level_loop_preserves_error_locations() {
         ] {
             let ext = if mode == "module" { "mjs" } else { "js" };
             let path = std::env::temp_dir().join(format!(
-                "lumen-top-loop-{}-{}-{}-{}.{}",
+                "lumen-top-loop-{}-{}-{}.{}",
                 std::process::id(),
                 mode,
                 label,
-                std::thread::current().name().unwrap(),
                 ext
             ));
             std::fs::write(&path, src).unwrap();
