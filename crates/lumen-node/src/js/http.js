@@ -581,9 +581,9 @@ function validateHeaderText(name, value) {
 }
 function validateHeaderTexts(name, value) {
   if (Array.isArray(value)) {
-    const texts = new Array(value.length);
+    const texts = [];
     for (let i = 0; i < value.length; i++) {
-      texts[i] = validateHeaderText(name, value[i]);
+      texts.push(validateHeaderText(name, value[i]));
     }
     return texts;
   }

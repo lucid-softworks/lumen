@@ -250,3 +250,75 @@ fn set_header_and_append_header_convert_each_value_once() {
         }
     "#);
 }
+
+#[test]
+fn shrinking_header_array_during_conversion_emits_dense_wire_fields() {
+    run(r#"
+        import assert from "node:assert/strict";
+        import http from "node:http";
+        import net from "node:net";
+
+        const exchange = (port, path = "/") => new Promise((resolve, reject) => {
+          let data = "";
+          const socket = net.connect(port, "127.0.0.1", () =>
+            socket.write(`GET ${path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`));
+          socket.on("data", chunk => { data += chunk; });
+          socket.on("close", () => resolve(data)).on("error", reject);
+        });
+
+        let clientShrinkValues = null;
+        let handlerError = null;
+        const server = http.createServer((req, res) => {
+          try {
+            if (req.url === "/client") {
+              clientShrinkValues = [];
+              for (let i = 0; i < req.rawHeaders.length; i += 2) {
+                if (req.rawHeaders[i].toLowerCase() === "x-client-shrink") {
+                  clientShrinkValues.push(req.rawHeaders[i + 1]);
+                }
+              }
+              res.end("ok");
+              return;
+            }
+            const values = [
+              { toString() { values.length = 1; return "first"; } },
+              "second",
+            ];
+            res.setHeader("X-Test", values);
+            res.end("ok");
+          } catch (err) {
+            handlerError = err;
+            res.end("err");
+          }
+        });
+
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        try {
+          const { port } = server.address();
+          const raw = await exchange(port, "/");
+          if (handlerError) throw handlerError;
+          const head = raw.split("\r\n\r\n")[0];
+          const xTestLines = head
+            .split("\r\n")
+            .filter((line) => /^x-test:/i.test(line));
+          assert.deepStrictEqual(xTestLines, ["X-Test: first"], raw);
+
+          await new Promise((resolve, reject) => {
+            const req = http.request(
+              { host: "127.0.0.1", port, path: "/client" },
+              (res) => { res.resume(); res.on("end", resolve); },
+            );
+            const cValues = [
+              { toString() { cValues.length = 1; return "cfirst"; } },
+              "csecond",
+            ];
+            req.setHeader("X-Client-Shrink", cValues);
+            req.on("error", reject);
+            req.end();
+          });
+          assert.deepStrictEqual(clientShrinkValues, ["cfirst"]);
+        } finally {
+          server.close();
+        }
+    "#);
+}
