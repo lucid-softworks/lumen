@@ -39,11 +39,11 @@ const singleHeaders = new Set([
 
 function copyIncomingHeaders(message, headers, joinDuplicates) {
   const fields = headers._map;
-  for (const [name, { name: rawName, value, values }] of fields) {
+  for (const [name, { value, values }] of fields) {
     if (name === "set-cookie") message.headers[name] = [...values];
     else message.headers[name] = !joinDuplicates && singleHeaders.has(name) ? values[0] : value;
-    for (const item of values) message.rawHeaders.push(rawName, item);
   }
+  for (const [name, value] of headers._wirePairs()) message.rawHeaders.push(name, value);
 }
 
 function IncomingMessage(socket) {
