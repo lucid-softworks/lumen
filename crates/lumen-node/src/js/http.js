@@ -378,14 +378,28 @@ defineMethods(ServerResponse, class extends Writable {
   addTrailers(headers) { addTrailers(this, headers); }
   setTimeout(ms, callback) { return setSocketTimeout(this, ms, callback); }
 
-  // Writable rejects a bad chunk before it reaches _write, so a rejected call leaves the head
-  // open, as in Node. _write only buffers, so the head can be fixed once the chunk is accepted.
-  // end() goes through write() for its chunk, because _final can finish the response before the
-  // head is fixed.
+  // Order matters: a rejected call must leave both the head and the body untouched, as in Node.
+  // 1. The chunk is validated first, with the same checks Writable applies, so a bad chunk fails
+  //    before the head is fixed.
+  // 2. The head is validated and fixed by _implicitHeader(), so an invalid status throws here,
+  //    before the chunk is queued. A handler that recovers cannot then send the discarded bytes.
+  // 3. Only then is the chunk admitted by Writable. Its encoding is checked there, after the head
+  //    is fixed, as Node does; an unknown encoding therefore leaves headersSent true.
+  // end() writes its chunk through here, because _final can finish the response before the head
+  // is fixed. end() without a chunk calls _implicitHeader() directly.
   write(chunk, encoding, cb) {
-    const accepted = super.write(chunk, encoding, cb);
+    if (chunk === null) {
+      const err = new TypeError("May not write null values to stream");
+      err.code = "ERR_STREAM_NULL_VALUES";
+      throw err;
+    }
+    if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
+      const err = new TypeError('The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView.');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
     this._implicitHeader();
-    return accepted;
+    return super.write(chunk, encoding, cb);
   }
   end(chunk, encoding, cb) {
     if (typeof chunk === "function") cb = chunk, chunk = null;
