@@ -1,16 +1,34 @@
 //! Private worker executable. Only the supervisor supplies the wall deadline.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod linux;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "linux.rs"]
+mod platform;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod platform;
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod windows_worker;
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
 mod wire;
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+)))]
 fn main() {
-    eprintln!("lumen-sandbox requires Linux x86-64");
+    eprintln!("unsupported lumen-sandbox platform");
     std::process::exit(1);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
 fn main() {
     use lumen::embed::{Ctx, Value};
     use lumen::{Completion, Engine};
@@ -37,10 +55,15 @@ fn main() {
     }
 
     fn run() -> io::Result<()> {
-        let mut args = std::env::args().skip(1);
-        let cpu: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let bytes: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        linux::restrict(cpu, bytes)?;
+        #[cfg(windows)]
+        windows_worker::verify()?;
+        #[cfg(unix)]
+        {
+            let mut args = std::env::args().skip(1);
+            let cpu: u32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let bytes: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            platform::restrict(cpu, bytes)?;
+        }
         let source = wire::receive(&mut io::stdin().lock())?;
         let mut engine = Engine::new();
         engine.set_tier(lumen::bytecode::Tier::Interp);

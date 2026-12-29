@@ -1,16 +1,38 @@
 # Running isolated JavaScript from Rust
 
-The experimental `lumen-sandbox` workspace crate runs one script per Linux x86-64
-process. It requires seccomp filters, `close_range` (Linux 5.9 or newer), and
-a mounted `/proc`. Setup failures stop evaluation. Other platforms have no
-sandbox API. The regular CLI, `Engine::eval`, and Node's `vm` keep their existing
+The experimental `lumen-sandbox` workspace crate runs each script in a fresh
+process on Linux x86-64, macOS or 64-bit Windows. A setup failure stops the
+request. The regular CLI, `Engine::eval`, and Node's `vm` keep their existing
 behavior.
 
-Build the matching worker with `cargo build --release -p lumen-sandbox`. Add
-`crates/lumen-sandbox` as a path dependency in your Rust host. Install
-`target/release/lumen-sandbox` at a trusted absolute path that guests cannot
-modify. Use the library to launch it. Running the worker directly omits the
-supervisor and its wall deadline.
+## Install the worker
+
+Build with `cargo build --release -p lumen-sandbox`. Add `crates/lumen-sandbox`
+as a path dependency in your Rust host. Supply the host with a trusted absolute
+path to the matching executable. Launch it through the library so the supervisor
+can enforce the deadline and authorize calls.
+
+- **Linux x86-64** requires seccomp filters, `close_range` (Linux 5.9 or newer)
+  and a mounted `/proc`. Install `target/release/lumen-sandbox`.
+- **macOS** requires a worker signed with the supplied App Sandbox entitlement.
+  The worker checks the entitlement on startup. Use a dedicated signing identifier
+  and keep the worker's container free of secrets. For a local build, sign before
+  installing the binary. Use your distribution identity when shipping.
+
+  ```sh
+  codesign --force --sign - --identifier org.lumenjs.sandbox \
+    --entitlements crates/lumen-sandbox/sandbox.entitlements target/release/lumen-sandbox
+  ```
+
+- **64-bit Windows 10 or later** requires permission to create AppContainer
+  profiles and nested jobs. Install `target\release\lumen-sandbox.exe` where
+  AppContainers can read and execute it. For a private build directory you can
+  grant the All Application Packages group read and execute access to just
+  the worker. Keep the executable and its directory protected from modification.
+
+  ```powershell
+  icacls.exe target\release\lumen-sandbox.exe /grant '*S-1-15-2-1:(RX)'
+  ```
 
 ```rust
 use lumen_sandbox::{Error, Limits, Sandbox};
@@ -30,21 +52,29 @@ fn run() -> Result<String, Error> {
 
 ## Resource limits
 
-Each evaluation starts a fresh interpreter with an empty environment and two
-pipes. The worker applies limits and a syscall allowlist before reading source.
-It has no runtime extensions or JIT. The filter blocks opening files, creating
-sockets, spawning processes or threads, and making executable mappings.
-Features that need forbidden syscalls can terminate the worker.
+Each worker runs the interpreter with two communication pipes, no runtime
+extensions and no JIT. The host clears the inherited environment. Isolation and
+memory accounting depend on the platform.
 
-For each limit the smaller of the host policy and the request wins. Zero is
-invalid. Defaults are one second of CPU time, 128 MiB of virtual address space,
-and three seconds of elapsed time.
+| Platform | OS isolation | CPU seconds | `address_space_bytes` |
+| --- | --- | --- | --- |
+| Linux x86-64 | seccomp syscall allowlist | `RLIMIT_CPU` | Virtual address space including code, stack and heap via `RLIMIT_AS` |
+| macOS | App Sandbox without network or user-file entitlements | `RLIMIT_CPU` | Live Rust allocation requests, including transient reallocation buffers |
+| Windows x64 and ARM64 | Fresh AppContainer with no capabilities and a one-process Job Object | Job user-mode CPU time | Job per-process committed memory |
 
-- Linux `RLIMIT_CPU` counts process CPU time in whole seconds.
-- `RLIMIT_AS` covers the entire worker including the executable, stack and heap.
-  Allow space for startup. This measures virtual memory, which can exceed resident RAM.
-- A host watchdog kills and reaps the worker at the wall deadline, including
-  while it waits for a callback. The clock starts after process creation.
+On macOS the allocator budget excludes the stack, allocator overhead, mapped
+files and native allocations. It cannot guarantee a whole-process memory ceiling.
+App Sandbox permits access to the worker's own persistent container and some
+system resources. Windows permits resources accessible to AppContainers. The
+supervisor requests deletion of each private profile on worker shutdown.
+Linux blocks opening files, creating sockets, spawning threads or processes and
+creating executable mappings. Features requiring forbidden operations can fail
+or terminate a worker.
+
+Each request can lower the policy limits. Zero is invalid. Defaults are one
+second of CPU time, 128 MiB of memory as defined above and three elapsed seconds.
+The host watchdog starts after process creation and kills and reaps the worker
+at the deadline, including while the worker waits for a callback.
 
 The result is the engine's string rendering of the script completion.
 `Error::JavaScript` carries parse errors and uncaught throws. `Error::Timeout`

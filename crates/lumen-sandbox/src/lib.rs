@@ -1,12 +1,19 @@
 //! One isolated Lumen process per evaluation. See docs/sandbox.md for the threat model.
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
 
 mod wire;
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+mod windows;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +21,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub cpu_seconds: u32,
+    /// Linux virtual address space, Windows committed memory, macOS live Rust heap.
     pub address_space_bytes: u64,
     pub wall_time: Duration,
 }
@@ -58,14 +66,40 @@ impl From<io::Error> for Error {
 type Callback = dyn Fn(&str) -> Result<String, String> + Send + Sync;
 
 // Reap even if spawning the watchdog fails or a callback unwinds.
+#[cfg(unix)]
 struct Worker(std::process::Child);
 
+#[cfg(unix)]
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
+
+#[cfg(unix)]
+fn spawn(
+    binary: &std::path::Path,
+    cpu: u32,
+    bytes: u64,
+) -> io::Result<(Worker, impl Write, impl Read)> {
+    let child = Command::new(binary)
+        .args([cpu.to_string(), bytes.to_string()])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut worker = Worker(child);
+    let input = worker.0.stdin.take().unwrap();
+    let output = worker.0.stdout.take().unwrap();
+
+    Ok((worker, input, output))
+}
+
+#[cfg(windows)]
+use windows::spawn;
 
 /// Reusable host policy. No JavaScript state survives between requests.
 pub struct Sandbox {
@@ -113,17 +147,7 @@ impl Sandbox {
             )
             .into());
         }
-        let child = Command::new(&self.binary)
-            .args([cpu.to_string(), bytes.to_string()])
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut worker = Worker(child);
-        let mut input = worker.0.stdin.take().unwrap();
-        let mut output = worker.0.stdout.take().unwrap();
+        let (worker, input, output) = spawn(&self.binary, cpu, bytes)?;
 
         // Never rely on the guest reaching an interrupt check or closing a pipe.
         // Dropping the sender (including on callback panic) also triggers cleanup.
@@ -138,7 +162,7 @@ impl Sandbox {
                 drop(worker);
                 expired
             })?;
-            let result = self.exchange(source, &mut input, &mut output, start, wall);
+            let result = self.exchange(source, input, output, start, wall);
             let elapsed = start.elapsed();
             drop(done);
             if watchdog.join().unwrap() || elapsed >= wall {

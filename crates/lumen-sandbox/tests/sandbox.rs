@@ -1,14 +1,30 @@
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    target_os = "macos",
+    all(windows, target_pointer_width = "64")
+))]
 
 use lumen_sandbox::{Error, Limits, Sandbox};
 use std::time::Duration;
 
-const WORKER: &str = env!("CARGO_BIN_EXE_lumen-sandbox");
+#[cfg(any(windows, target_os = "macos"))]
+mod support;
+
+fn worker() -> &'static std::path::Path {
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_lumen-sandbox"));
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        static COPY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        COPY.get_or_init(|| support::stage(binary))
+    }
+    #[cfg(target_os = "linux")]
+    binary
+}
 
 #[test]
 fn isolated_realms_and_script_errors() {
     let limits = Limits::default();
-    let sandbox = Sandbox::new(WORKER, limits);
+    let sandbox = Sandbox::new(worker(), limits);
     assert_eq!(
         sandbox.eval("globalThis.secret = 42", limits).unwrap(),
         "42"
@@ -33,7 +49,7 @@ fn isolated_realms_and_script_errors() {
 #[test]
 fn only_explicit_callbacks_are_available() {
     let limits = Limits::default();
-    let mut sandbox = Sandbox::new(WORKER, limits);
+    let mut sandbox = Sandbox::new(worker(), limits);
     sandbox.expose("echo", |s| Ok(format!("[{s}]")));
     sandbox.expose("fail", |_| Err("rejected".into()));
     assert_eq!(
@@ -59,14 +75,16 @@ fn wall_deadline_uses_the_tighter_budget_and_reaps_the_worker() {
         ..limits
     };
     for (policy, request) in [(limits, short), (short, limits)] {
-        let sandbox = Sandbox::new(WORKER, policy);
+        let sandbox = Sandbox::new(worker(), policy);
         assert!(matches!(
             sandbox.eval("for (;;) {}", request),
             Err(Error::Timeout)
         ));
     }
     assert_eq!(
-        Sandbox::new(WORKER, limits).eval("6 * 7", limits).unwrap(),
+        Sandbox::new(worker(), limits)
+            .eval("6 * 7", limits)
+            .unwrap(),
         "42"
     );
 }
@@ -77,7 +95,7 @@ fn cpu_limit_stops_a_busy_worker_before_the_wall_deadline() {
         wall_time: Duration::from_secs(15),
         ..Limits::default()
     };
-    let sandbox = Sandbox::new(WORKER, limits);
+    let sandbox = Sandbox::new(worker(), limits);
     assert!(matches!(
         sandbox.eval(
             "while (true) {}",
@@ -93,7 +111,7 @@ fn cpu_limit_stops_a_busy_worker_before_the_wall_deadline() {
 #[test]
 fn address_space_limit_contains_allocation_failure() {
     let limits = Limits::default();
-    let sandbox = Sandbox::new(WORKER, limits);
+    let sandbox = Sandbox::new(worker(), limits);
     let script = "new ArrayBuffer(64 * 1024 * 1024).byteLength";
     let small = Limits {
         address_space_bytes: 48 * 1024 * 1024,
@@ -107,7 +125,7 @@ fn address_space_limit_contains_allocation_failure() {
 #[test]
 fn rejects_oversized_frames_and_zero_limits() {
     let limits = Limits::default();
-    let sandbox = Sandbox::new(WORKER, limits);
+    let sandbox = Sandbox::new(worker(), limits);
     assert!(matches!(
         sandbox.eval(&" ".repeat(1_048_577), limits),
         Err(Error::Worker(_))
@@ -136,7 +154,7 @@ fn host_call_budget_caps_callback_side_effects() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();
     let limits = Limits::default();
-    let mut sandbox = Sandbox::new(WORKER, limits);
+    let mut sandbox = Sandbox::new(worker(), limits);
     sandbox.expose("count", move |_| {
         counter.fetch_add(1, Ordering::Relaxed);
         Ok(String::new())
@@ -146,4 +164,24 @@ fn host_call_budget_caps_callback_side_effects() {
         Err(Error::Worker(_))
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 1024);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn unprovisioned_worker_refuses_to_evaluate() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    // Cargo's untouched binary has neither a macOS App Sandbox signature nor
+    // a Windows AppContainer. Supply a valid frame so EOF cannot mask a failure.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lumen-sandbox"))
+        .args(["2", "134217728"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(b"\x01\0\0\0x");
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
 }
