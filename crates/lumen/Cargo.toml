@@ -79,3 +79,7 @@ required-features = ["embed"]
 [[test]]
 name = "weak_collection_gc"
 required-features = ["embed"]
+
+[[test]]
+name = "owned_uint8array"
+required-features = ["embed"]

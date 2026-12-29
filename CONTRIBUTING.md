@@ -58,7 +58,7 @@ Only completed runs for the current commit on the PR where you comment qualify. 
 
 ## Development
 
-Follow the [development guide](docs/development.md) to build and test Lumen. Implement features without adding external dependencies. CI checks Cargo and npm manifests and lockfiles for new packages, including transitive dependencies.
+Follow the [development guide](docs/development.md) to build and test Lumen. Implement features without adding external dependencies. Cargo Git dependencies from `https://github.com/lucid-softworks/<repo>` count as first-party. CI checks Cargo and npm manifests and lockfiles for new packages, including transitive dependencies.
 
 ## Maintainer setup
 
