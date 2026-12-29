@@ -100,6 +100,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "lucid-url"
+version = "0.1.0"
+source = "git+https://github.com/lucid-softworks/url?rev=026cebc9fea6fabf42fb4fb6d66a51cb1fb8cf71#026cebc9fea6fabf42fb4fb6d66a51cb1fb8cf71"
+
+[[package]]
 name = "lumen"
 version = "0.1.23"
 dependencies = [
@@ -197,6 +202,7 @@ dependencies = [
 name = "lumen-web"
 version = "0.1.23"
 dependencies = [
+ "lucid-url",
  "lumen",
  "lumen-host",
  "lumen-tls",
