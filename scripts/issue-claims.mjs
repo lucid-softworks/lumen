@@ -1,4 +1,5 @@
 const limit = 5;
+const exemptUserId = 105922175; // ImLunaHey. GitHub IDs survive account renames.
 
 async function* closingIssues(github, repo, number) {
   // Let GitHub interpret closing keywords and ignore unrelated mentions.
@@ -120,7 +121,8 @@ export async function handleClaims({ repository, issue, comment, pull_request: p
       if (!pr) await postComment({ ...target, body: 'This issue is already claimed.' });
       continue;
     }
-    if (!mine) {
+    const countsTowardLimit = !mine && user.id !== exemptUserId;
+    if (countsTowardLimit) {
       count ??= await openClaims(github, repo, user);
       if (count >= limit) {
         await postComment({
@@ -147,6 +149,6 @@ export async function handleClaims({ repository, issue, comment, pull_request: p
       });
     }
     await syncLabels(api, repo, current, true);
-    if (!mine) count++;
+    if (countsTowardLimit) count++;
   }
 }
