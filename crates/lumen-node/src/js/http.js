@@ -214,15 +214,21 @@ function describeHttpChunk(value) {
   return `type ${typeof value} (${String(value)})`;
 }
 
+const typedArrayTag = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  Symbol.toStringTag,
+).get;
+
 // Node's OutgoingMessage accepts only strings, Buffers, and real Uint8Arrays
-// (not DataView, other TypedArrays such as Uint16Array, or fake prototype objects).
+// (not DataView, other TypedArrays such as Uint16Array — even with a spoofed
+// Uint8Array prototype — or fake prototype objects).
 function validateHttpChunk(chunk) {
   if (chunk === null) {
     throw Object.assign(new TypeError("May not write null values to stream"), {
       code: "ERR_STREAM_NULL_VALUES",
     });
   }
-  if (typeof chunk !== "string" && !(chunk instanceof Uint8Array && ArrayBuffer.isView(chunk))) {
+  if (typeof chunk !== "string" && typedArrayTag.call(chunk) !== "Uint8Array") {
     throw Object.assign(
       new TypeError(
         `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${describeHttpChunk(chunk)}`,

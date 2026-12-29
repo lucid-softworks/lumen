@@ -10,13 +10,14 @@ const server = http.createServer((req, res) => {
   try {
     if (req.url === "/res-views") {
       const fakeView = Object.create(Uint8Array.prototype);
-      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, 0, false, undefined]) {
+      const spoofedView = Object.setPrototypeOf(new Uint16Array([42]), Uint8Array.prototype);
+      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, spoofedView, 0, false, undefined]) {
         assert.throws(() => res.write(bad), badType);
         assert.equal(res.headersSent, false);
       }
       assert.throws(() => res.write(null), badNull);
       assert.equal(res.headersSent, false);
-      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView]) {
+      for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, spoofedView]) {
         assert.throws(() => res.end(bad), badType);
         assert.equal(res.headersSent, false);
       }
@@ -150,7 +151,8 @@ try {
 
   // ClientRequest chunk validation, falsy end(), and empty end() with unknown encoding.
   const fakeView = Object.create(Uint8Array.prototype);
-  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, 0, false, undefined]) {
+  const spoofedView = Object.setPrototypeOf(new Uint16Array([42]), Uint8Array.prototype);
+  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, spoofedView, 0, false, undefined]) {
     const req = http.request(options);
     req.on("error", () => {});
     assert.throws(() => req.write(bad), badType);
@@ -164,7 +166,7 @@ try {
     assert.equal(req.headersSent, false);
     req.destroy();
   }
-  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView]) {
+  for (const bad of [new Uint16Array([120]), new DataView(new ArrayBuffer(1)), fakeView, spoofedView]) {
     const req = http.request(options);
     req.on("error", () => {});
     assert.throws(() => req.end(bad), badType);
