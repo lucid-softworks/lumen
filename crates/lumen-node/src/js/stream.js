@@ -396,6 +396,7 @@ function destroyWritable(stream, error) {
     // A write handed to the implementation owns its callback until it completes.
     if (!state.active?.dispatched || state.active.kind === "finish") cancelPendingWrites(state);
   }
+  state.destroyResource?.();
   queueMicrotask(() => {
     if (error) stream.emit("error", error);
     stream.emit("close");
