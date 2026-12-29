@@ -85,7 +85,8 @@ budget between checks. The virtual address limit is enforced by the kernel.
 App Sandbox permits access to the worker's own persistent container and some
 system resources. Windows permits resources accessible to AppContainers. The
 supervisor requests deletion of each private profile on worker shutdown.
-The worker removes the test harness global `$262` before evaluation.
+Before evaluation the worker removes the test harness global `$262` and
+`ShadowRealm`, which would create a separate interpreter without worker limits.
 Linux blocks opening files, creating sockets, spawning threads or processes and
 creating executable mappings. Generators and async functions use 8 MiB fiber
 stacks on Linux, charged against the address-space limit. Allocation failure

@@ -308,13 +308,37 @@ fn interpreter_recursion_throws_catchable_range_errors() {
 }
 
 #[test]
-fn worker_has_no_test_harness() {
+fn bound_function_dispatch_checks_the_native_stack() {
+    let limits = Limits::default();
+    let sandbox = Sandbox::new(worker(), limits);
+    // Reset the name to avoid quadratic storage for repeated "bound " prefixes.
+    for operation in ["f()", "new f()", "({}) instanceof f"] {
+        let source = format!(
+            r#"
+            let f = function() {{}};
+            for (let i = 0; i < 2000; ++i) {{
+                f = f.bind(null);
+                Object.defineProperty(f, "name", {{value: ""}});
+            }}
+            try {{ {operation}; "ok" }} catch (e) {{ e.name }}
+        "#
+        );
+        let result = sandbox.eval(&source, limits).unwrap();
+        assert!(
+            matches!(result.as_str(), "ok" | "RangeError"),
+            "{operation}: {result}"
+        );
+    }
+}
+
+#[test]
+fn worker_has_no_unrestricted_realm_or_test_harness() {
     let limits = Limits::default();
     assert_eq!(
         Sandbox::new(worker(), limits)
-            .eval("typeof $262", limits)
+            .eval("[typeof $262, typeof ShadowRealm].join(',')", limits)
             .unwrap(),
-        "undefined"
+        "undefined,undefined"
     );
 }
 
@@ -344,4 +368,14 @@ fn linux_coroutines_and_timed_waits_work_without_threads() {
     sandbox.eval("Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5).value.then(v => hostCall('done', v === 'timed-out' ? 'ok' : 'bad'))", limits).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(sandbox.eval("function* g() { yield 1 } let keep = []; try { for (;;) keep.push(g()); } catch (e) { e.message }", limits).unwrap(), "could not allocate a coroutine stack");
+}
+
+#[cfg(windows)]
+#[test]
+fn large_source_and_callback_reply_survive_partial_pipe_writes() {
+    let limits = Limits::default();
+    let mut sandbox = Sandbox::new(worker(), limits);
+    sandbox.expose("large", |_| Ok("x".repeat(1 << 20)));
+    let source = format!("/*{}*/hostCall('large', '').length", " ".repeat(512 * 1024));
+    assert_eq!(sandbox.eval(&source, limits).unwrap(), "1048576");
 }

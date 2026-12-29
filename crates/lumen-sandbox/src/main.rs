@@ -87,9 +87,11 @@ fn main() {
     fn initialize() -> io::Result<Engine> {
         let mut engine = Engine::new();
         engine.configure_sandbox_worker();
-        if !matches!(engine.eval("delete globalThis.$262", false), Ok(Completion::Value(s)) if s == "true")
+        if !matches!(engine.eval("delete globalThis.$262 && delete globalThis.ShadowRealm", false), Ok(Completion::Value(s)) if s == "true")
         {
-            return Err(io::Error::other("could not remove test harness"));
+            return Err(io::Error::other(
+                "could not remove unrestricted realm access",
+            ));
         }
         engine.define_global("hostCall", 2, call);
         Ok(engine)

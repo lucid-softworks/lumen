@@ -163,6 +163,8 @@ impl Sandbox {
         // Dropping the sender (including on callback panic) also triggers cleanup.
         let start = Instant::now();
         #[cfg(windows)]
+        let input = windows_pipe::Writer::new(input, start, wall)?;
+        #[cfg(windows)]
         let output = windows_pipe::Reader {
             pipe: output,
             start,

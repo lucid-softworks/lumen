@@ -5479,6 +5479,7 @@ impl Interp {
             // A bound-function parent constructs through its target with the bound arguments
             // prepended (BoundFunction [[Construct]]).
             Callable::Bound(bound) => {
+                self.poll_execution()?;
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
                 self.run_constructor_on(&Value::Obj(bound.target), this, &all)
@@ -7203,6 +7204,7 @@ impl Interp {
             _ => None,
         };
         if let Some(target) = bound_target {
+            self.poll_execution()?;
             // OrdinaryHasInstance unwraps to InstanceofOperator(O, BC), not back into
             // OrdinaryHasInstance: a custom @@hasInstance on the target must still be observed.
             let target = Value::Obj(target);
