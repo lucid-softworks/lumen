@@ -70,7 +70,11 @@ pub(super) fn install_json(it: &mut Interp) {
             ),
             _ => String::new(),
         };
-        let mut out = String::new();
+        let mut out = if matches!(value, Value::Obj(_)) {
+            String::with_capacity(64)
+        } else {
+            String::new()
+        };
         if opts.func.is_none()
             && opts.keys.is_none()
             && gap.is_empty()
