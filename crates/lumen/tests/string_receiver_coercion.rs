@@ -113,6 +113,26 @@ fn repeat_truncates_count_before_range_check() {
     }
 }
 
+#[test]
+fn to_well_formed_preserves_pairs_next_to_lone_surrogates() {
+    let source = r#"
+        function check(input, expected) {
+            const fixed = input.toWellFormed();
+            if (fixed !== expected) throw new Error('wrong replacement: ' + JSON.stringify(fixed));
+            if (!fixed.isWellFormed() || fixed.toWellFormed() !== fixed) throw new Error('not stable');
+        }
+        check('\u{10ffff}\ud800', '\u{10ffff}\ufffd');
+        check('\udfff\u{10f800}', '\ufffd\u{10f800}');
+        check('\ud800\udbfe\udc00\udfff', '\ufffd\u{10f800}\ufffd');
+        check('\udc00x\ud800\ud800\udc00', '\ufffdx\ufffd\u{10000}');
+        check('\u{10f800}\u{10ffff}', '\u{10f800}\u{10ffff}');
+        'passed'
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        check(source, tier);
+    }
+}
+
 fn check(source: &str, tier: Tier) {
     let mut engine = Engine::new();
     engine.set_tier(tier);

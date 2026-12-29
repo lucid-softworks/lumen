@@ -99,6 +99,8 @@ pub struct TableEntity {
 }
 
 pub struct MemEntity {
+    /// Even grow(0) replaces the JS buffer on success.
+    pub grown: bool,
     pub bytes: Vec<u8>,
     pub max: Option<u32>,
 }
@@ -145,6 +147,7 @@ pub struct Store {
 pub trait Host {
     fn call_host(
         &mut self,
+        store: &mut Store,
         id: usize,
         args: &[Val],
         results: &[ValType],
@@ -214,7 +217,19 @@ fn skip_blocktype(code: &[u8], ip: &mut usize) -> Result<(), String> {
     Ok(())
 }
 
+// Local indices, branch depths and memory offsets commonly fit in one byte.
+// Inline that case without copying the whole decoding loop into every opcode.
+#[inline]
 fn read_uleb(code: &[u8], ip: &mut usize) -> Result<u64, String> {
+    if let Some(&b @ 0..=127) = code.get(*ip) {
+        *ip += 1;
+        return Ok(u64::from(b));
+    }
+    read_uleb_long(code, ip)
+}
+
+#[inline(never)]
+fn read_uleb_long(code: &[u8], ip: &mut usize) -> Result<u64, String> {
     let mut result = 0u64;
     let mut shift = 0;
     loop {
@@ -228,7 +243,18 @@ fn read_uleb(code: &[u8], ip: &mut usize) -> Result<u64, String> {
     }
 }
 
+#[inline]
 fn read_sleb(code: &[u8], ip: &mut usize) -> Result<i64, String> {
+    if let Some(&b @ 0..=127) = code.get(*ip) {
+        *ip += 1;
+        // Move the seven-bit sign into bit 7 before the arithmetic shift.
+        return Ok(i64::from((b << 1) as i8 >> 1));
+    }
+    read_sleb_long(code, ip)
+}
+
+#[inline(never)]
+fn read_sleb_long(code: &[u8], ip: &mut usize) -> Result<i64, String> {
     let mut result = 0i64;
     let mut shift = 0;
     loop {
@@ -375,7 +401,7 @@ impl Store {
             FuncEntity::Host { id, ty } => {
                 let (id, nres) = (*id, ty.results.len());
                 let results = ty.results.clone();
-                let r = host.call_host(id, &args, &results)?;
+                let r = host.call_host(self, id, &args, &results)?;
                 if r.len() != nres {
                     return Err("wasm: host function returned wrong arity".into());
                 }
@@ -436,10 +462,8 @@ impl Store {
                     });
                 }
                 0x05 => {
-                    // else: reached only by falling out of the `then` arm → jump to end
-                    if let Some(c) = ctrl.last() {
-                        ip = c.end_ip;
-                    }
+                    // end_ip points past the matching end, so retire the if label here.
+                    ip = ctrl.pop().ok_or("wasm: unexpected else")?.end_ip;
                 }
                 0x0b => {
                     // end
@@ -628,12 +652,14 @@ impl Store {
         if new_pages > 65536 {
             return -1;
         }
+        mem.grown = true;
         mem.bytes.resize(new_pages as usize * PAGE_SIZE, 0);
         old_pages as i32
     }
 
     pub fn alloc_memory(&mut self, min_pages: usize, max: Option<u32>) -> usize {
         self.memories.push(MemEntity {
+            grown: false,
             bytes: vec![0u8; min_pages * PAGE_SIZE],
             max,
         });
@@ -972,7 +998,12 @@ fn do_branch(
         ctrl[target_idx].end_ip
     };
     // Keep the top `arity` values, drop the rest down to the label's base height.
-    let kept: Vec<Val> = stack.split_off(stack.len() - arity);
+    let start = stack
+        .len()
+        .checked_sub(arity)
+        .filter(|&start| start >= height)
+        .ok_or("wasm: stack underflow on branch")?;
+    let kept = stack.split_off(start);
     stack.truncate(height);
     stack.extend(kept);
     // Popping to (and including) the target frame; a loop keeps its own frame.
@@ -1342,4 +1373,42 @@ pub fn eval_const_expr(code: &[u8], globals: &[Val]) -> Result<Val, String> {
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod immediate_tests {
+    use super::*;
+
+    #[test]
+    fn single_byte_immediates_leave_the_next_opcode_untouched() {
+        for byte in 0..=127 {
+            let code = [0x41, byte, 0x0b];
+            let mut ip = 1;
+            assert_eq!(read_uleb(&code, &mut ip).unwrap(), u64::from(byte));
+            assert_eq!(ip, 2);
+            ip = 1;
+            let expected = i64::from(byte) - if byte >= 64 { 128 } else { 0 };
+            assert_eq!(read_sleb(&code, &mut ip).unwrap(), expected);
+            assert_eq!(ip, 2);
+        }
+    }
+
+    #[test]
+    fn continued_immediates_consume_exactly_the_encoded_bytes() {
+        let code = [0x80, 0x01, 0xbf, 0x7f, 0x80];
+        let mut ip = 0;
+        assert_eq!(read_uleb(&code, &mut ip).unwrap(), 128);
+        assert_eq!(read_sleb(&code, &mut ip).unwrap(), -65);
+        assert_eq!(ip, 4);
+        assert_eq!(
+            read_sleb(&code, &mut ip).unwrap_err(),
+            "wasm: truncated SLEB"
+        );
+        assert_eq!(ip, 5);
+        assert_eq!(
+            read_uleb(&code, &mut ip).unwrap_err(),
+            "wasm: truncated LEB"
+        );
+        assert_eq!(ip, 5);
+    }
 }

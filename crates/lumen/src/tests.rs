@@ -3,6 +3,9 @@
 
 use crate::{Completion, Engine};
 
+mod async_context;
+mod promise_hooks;
+
 fn run(src: &str) -> String {
     match Engine::new().eval(src, false).expect("parse") {
         Completion::Value(v) => v,
@@ -636,6 +639,54 @@ fn dates() {
     );
     assert_eq!(run("typeof Date.now()"), "number");
     assert_eq!(run("new Date(Date.UTC(2023,11,25)).getUTCDay()"), "1"); // Monday
+}
+
+#[test]
+fn date_value_is_an_internal_slot() {
+    let source = r#"
+        function check(condition, message) {
+            if (!condition) throw new Error(message);
+        }
+        function testDateSlot() {
+            class SpecialDate extends Date {}
+            const date = new SpecialDate(0);
+            check(Reflect.ownKeys(date).length === 0, "new Date has no own keys");
+            check(Object.prototype.toString.call(date) === "[object Date]", "Date tag");
+            Object.defineProperty(date, "__date_ms", {
+                get() { throw new Error("ordinary property accessed"); }
+            });
+            date[Symbol.toPrimitive] = () => { throw new Error("Date coerced while cloning"); };
+            Object.freeze(date);
+
+            check(date.getTime() === 0, "Date getter reads the slot");
+            check(date.setTime(1500) === 1500, "setTime on a frozen Date");
+            check(date.setUTCMilliseconds(250) === 1250, "UTC setter on a frozen Date");
+            check(date.setYear(2001) === date.getTime() && date.getFullYear() === 2001, "Annex B setter");
+            check(new Date(date).getTime() === date.getTime(), "clone reads the slot");
+            check(Number.isNaN(new Date(new Date(NaN)).getTime()), "clone an invalid Date");
+
+            const fake = { __date_ms: 1, valueOf() { return 42; } };
+            check(Object.prototype.toString.call(fake) === "[object Object]", "ordinary object tag");
+            check(new Date(fake).getTime() === 42, "ordinary object still coerces");
+            for (const receiver of [fake, Object.create(date), new Proxy(date, {})]) {
+                let error;
+                try { Date.prototype.getTime.call(receiver); } catch (e) { error = e; }
+                check(error instanceof TypeError, "Date slot is specific to the receiver");
+            }
+            return "passed";
+        }
+        testDateSlot()
+    "#;
+    use crate::bytecode::Tier;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).expect("parse") {
+            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?} threw {name}: {message}"),
+        }
+    }
 }
 
 #[test]
@@ -1616,6 +1667,12 @@ fn missing_methods_batch2() {
     assert_eq!(run("Uint8Array.from('123').join(',')"), "1,2,3");
     assert_eq!(run("escape('a b+')"), "a%20b+");
     assert_eq!(run("unescape('a%20b%75')"), "a bu");
+    // Characters that aren't escaped stay as they are, outside the BMP too.
+    assert_eq!(run(r"unescape('😀%41') === '😀A'"), "true");
+    assert_eq!(run(r"unescape('a\ud83db%41') === 'a\ud83dbA'"), "true");
+    assert_eq!(run(r"unescape('\ud83d%uDE00') === '😀'"), "true");
+    // Only hex digits form an escape, not a sign.
+    assert_eq!(run("unescape('%+1%u+123%u12%4')"), "%+1%u+123%u12%4");
     assert_eq!(run("'a'.localeCompare('b')"), "-1");
     assert_eq!(run("(255).toLocaleString()"), "255");
 }
@@ -7939,13 +7996,16 @@ fn regex_validation() {
 }
 #[test]
 fn poison_pill() {
-    // Function.prototype.caller/arguments: the getter reflects the call stack for an ordinary
-    // sloppy function (null while inactive — legacy web compat) and throws for strict ones; the
-    // setter always throws.
+    // A sloppy function owns read-only caller/arguments properties that reflect the call stack
+    // (null while inactive). Strict functions reach the Function.prototype accessors, which throw.
     assert_eq!(run("function f(){}; String(f.caller)"), "null");
     assert_eq!(run("function f(){}; String(f.arguments)"), "null");
     assert_eq!(
-        throws("function f(){}; 'use strict'; f.caller = 1"),
+        run("function f(){}; f.caller = 1; String(f.caller)"),
+        "null"
+    );
+    assert_eq!(
+        throws("function f(){}; (function(){ 'use strict'; f.caller = 1 })()"),
         "TypeError"
     );
     assert_eq!(
@@ -9678,6 +9738,11 @@ fn tagged_templates() {
     assert_eq!(run("typeof String.raw"), "function");
     assert_eq!(run("String.raw`a\\nb`"), "a\\nb");
     assert_eq!(run("String.raw`${1}+${2}`"), "1+2");
+    // `raw` is converted to an object, so a string gives its characters.
+    assert_eq!(run("String.raw({ raw: 'text' }, 1, 2)"), "t1e2xt");
+    assert_eq!(run("String.raw({ raw: 5 }, 1)"), "");
+    assert_eq!(throws("String.raw({ raw: null })"), "TypeError");
+    assert_eq!(throws("String.raw({})"), "TypeError");
 }
 #[test]
 fn bigint_prop_names() {
@@ -9734,6 +9799,24 @@ fn split_limit_and_radix() {
     assert_eq!(run("'abc'.split('',2).join('|')"), "a|b");
     assert_eq!(run("'abc'.split(/(?:)/).length"), "3");
     assert_eq!(run("'a,b,c'.split(',').length"), "3");
+    // The limit is ToUint32, also for numbers that don't fit in 64 bits.
+    for separator in ["','", "/,/"] {
+        for (limit, length) in [
+            ("Number.MAX_VALUE", "0"),
+            ("2 ** 63", "0"),
+            ("2 ** 84", "0"),
+            ("-(2 ** 64)", "0"),
+            ("2 ** 63 + 2 ** 11", "3"),
+            ("2 ** 32 + 2", "2"),
+            ("-1", "3"),
+        ] {
+            assert_eq!(
+                run(&format!("'a,b,c'.split({separator}, {limit}).length")),
+                length,
+                "{separator} {limit}"
+            );
+        }
+    }
     assert_eq!(run("(255).toString(16)"), "ff");
     assert_eq!(run("(3.5).toString(2)"), "11.1");
     assert_eq!(run("(0.5).toString(2)"), "0.1");
@@ -11581,6 +11664,20 @@ fn array_concat_slice_holes() {
     );
     assert_eq!(run("[1,2,3].slice(1).join(',')"), "2,3");
 }
+#[test]
+fn array_slice_late_accessor_restarts_without_duplicate_reads() {
+    assert_eq!(
+        run(r#"
+            const tokens = [{}, {}, {}, {}];
+            let calls = 0;
+            Object.defineProperty(tokens, 3, {get() { calls++; return tokens[1]; }});
+            const tail = tokens.slice(1);
+            calls === 1 && tail[0] === tokens[1] && tail[2] === tail[0]
+        "#),
+        "true"
+    );
+}
+
 #[test]
 fn array_slice_keeps_boxed_receiver_for_indexed_reads() {
     assert_eq!(
@@ -13536,6 +13633,21 @@ fn object_freeze_seal_integrity() {
 }
 
 #[test]
+fn array_includes_truncates_from_index() {
+    // A fraction between -1 and 0 is 0, for arrays and array-likes.
+    assert_eq!(run("[1, 2, 3].includes(1, -0.5)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(1, '-0.9')"), "true");
+    assert_eq!(
+        run("Array.prototype.includes.call({ length: 2, 0: 'a' }, 'a', -0.5)"),
+        "true"
+    );
+    // Other negative fractions still count from the end.
+    assert_eq!(run("[1, 2, 3].includes(3, -1.9)"), "true");
+    assert_eq!(run("[1, 2, 3].includes(2, -1.9)"), "false");
+    assert_eq!(run("[1, 2, 3].includes(1, 0.9)"), "true");
+}
+
+#[test]
 fn object_define_properties_spec() {
     // create/defineProperties handle symbol-keyed descriptors and ToObject(Properties).
     assert_eq!(
@@ -13545,6 +13657,16 @@ fn object_define_properties_spec() {
     // A null Properties argument throws (ToObject(null)).
     assert_eq!(throws("Object.create({}, null)"), "TypeError");
     assert_eq!(throws("Object.defineProperties({}, null)"), "TypeError");
+    // The elements of a typed array are entries too, and a number isn't a descriptor.
+    assert_eq!(throws("Object.create({}, new Uint8Array(1))"), "TypeError");
+    assert_eq!(
+        throws("Object.defineProperties({}, new BigInt64Array(1))"),
+        "TypeError"
+    );
+    assert_eq!(
+        run("var p = new Uint8Array(0); p.x = {value: 3}; Object.create({}, p).x"),
+        "3"
+    );
     // Only enumerable descriptor entries are applied.
     assert_eq!(
         run("Object.defineProperties({}, Object.defineProperty({}, 'skip', {value:{value:1}, enumerable:false})).hasOwnProperty('skip')"),
@@ -13989,6 +14111,26 @@ fn typedarray_identity_and_names() {
     assert_eq!(run("Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype),'length').get.name"), "get length");
     // toLocaleString on an out-of-bounds view throws.
     assert_eq!(throws("var b=new ArrayBuffer(16,{maxByteLength:16}); var a=new Int32Array(b,0,4); b.resize(4); a.toLocaleString()"), "TypeError");
+}
+
+#[test]
+fn built_in_iterator_state_is_not_reachable_from_js() {
+    let source = r#"
+        [
+            () => [1, 2, 3].values(),
+            () => new Uint8Array(3).values(),
+            () => new Map([[1, 2], [3, 4], [5, 6]]).entries(),
+            () => new Set([1, 2, 3]).values(),
+            () => 'abc'[Symbol.iterator](),
+            () => 'aaa'.matchAll(/a/g),
+        ].map((make) => {
+            const frozen = Object.freeze(make());
+            let steps = 0;
+            for (const value of frozen) if (++steps > 3) break;
+            return Reflect.ownKeys(make()).length + ':' + steps + ':' + frozen.next().done;
+        }).join()
+    "#;
+    assert_eq!(run(source), ["0:3:true"; 6].join(","));
 }
 
 #[test]
@@ -18148,6 +18290,42 @@ fn gc_retries_private_host_buffers_after_a_burst_of_reads() {
 }
 
 #[test]
+fn dataview_keeps_its_buffer_alive_and_allows_cycles_to_be_collected() {
+    let mut engine = Engine::new();
+    engine.interp.gc_collect();
+    let views = engine.interp.data_views.len();
+    let buffers = engine.interp.array_buffers.len();
+    let result = engine
+        .eval(
+            r#"
+            function viewWithCycle() {
+                const buffer = new ArrayBuffer(1);
+                const view = new DataView(buffer);
+                buffer.view = view;
+                view.setUint8(0, 42);
+                return view;
+            }
+            let retained = viewWithCycle();
+            for (let i = 0; i < 3; ++i) viewWithCycle();
+            "ready"
+            "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "ready"));
+    engine.interp.gc_collect();
+    assert_eq!(engine.interp.data_views.len(), views + 1);
+    assert_eq!(engine.interp.array_buffers.len(), buffers + 1);
+    let result = engine
+        .eval(
+            "retained.buffer.view === retained && retained.getUint8(0) === 42",
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "true"));
+}
+
+#[test]
 fn gc_evicts_unreachable_pinned_objects_and_keeps_live_neighbors() {
     let mut engine = Engine::new();
     let counts = |e: &Engine| {
@@ -18374,7 +18552,7 @@ fn restricted_caller_arguments_shared_accessor() {
         ),
         "true"
     );
-    // ...but reading it through an ordinary sloppy function reflects the stack (inactive: null),
+    // ...but a sloppy function's own property reflects the stack (inactive: null),
     assert_eq!(run("function f() {} String(f.caller)"), "null");
     // while strict functions and Function.prototype itself throw.
     assert_eq!(
@@ -20606,7 +20784,7 @@ fn closure_fields_survive_collection_and_prototype_materialization() {
         )
         .unwrap();
     assert!(matches!(result, Completion::Value(v) if
-        v == "length,name,prototype,id,label,active/item99/99/98//true/true/106"));
+        v == "length,name,arguments,caller,prototype,id,label,active/item99/99/98//true/true/106"));
 }
 
 #[test]
@@ -20645,7 +20823,7 @@ fn ordinary_function_properties_survive_collection_and_redefinition() {
     };
     assert_eq!(
         value,
-        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,prototype"
+        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,arguments,caller,prototype"
     );
 }
 
@@ -21705,4 +21883,69 @@ fn typed_array_prototype_stops_canonical_numeric_lookup_before_proxy() {
             Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
         }
     }
+}
+
+#[test]
+fn property_checks_preserve_key_coercion_and_proxy_receivers() {
+    assert_eq!(
+        run(r#"
+        const sym = Symbol("key");
+        const log = [];
+        const key = { [Symbol.toPrimitive](hint) { log.push(hint); return sym; } };
+        const target = { get [sym]() { return this.value; }, undefined: 1 };
+        const proxy = new Proxy(target, {
+            get(t, k, r) { log.push(k === sym); return Reflect.get(t, k, r); }
+        });
+        const values = [
+            Reflect.get(proxy, key, {value: 42}),
+            key in target, Object.hasOwn(target, key),
+            Reflect.has(target, key), Reflect.get(target),
+            Reflect.deleteProperty(target, key), Reflect.has(target, sym)
+        ];
+        values.join() + "|" + log.join()
+        "#),
+        "42,true,true,true,1,true,false|string,true,string,string,string,string"
+    );
+}
+
+#[test]
+fn reflection_borrows_string_arguments_without_copying() {
+    let mut engine = Engine::new();
+    let key = crate::value::Value::str("someProperty");
+    assert!(matches!(
+        engine.interp.property_key_view(&key),
+        Ok(std::borrow::Cow::Borrowed("someProperty"))
+    ));
+    assert_eq!(
+        run(r#"
+            let key = "original";
+            let o = { get original() { key = "next"; return 42; } };
+            const a = Reflect.get(o, key);
+            Object.defineProperty(o, key, {value: 7});
+            [a, Object.getOwnPropertyDescriptor(o, key).value,
+             Reflect.has(o, "original"), o.hasOwnProperty(key)].join()
+        "#),
+        "42,7,true,true"
+    );
+}
+
+#[test]
+fn reflect_get_checks_live_descriptors_after_coercion() {
+    assert_eq!(
+        run(r#"
+        const parent = { x: 1 };
+        const target = Object.create(parent);
+        const receiver = { x: 9 };
+        const before = Reflect.get(target, "x", receiver);
+        const key = { toString() {
+            Object.defineProperty(parent, "x", { get() { return this.x; } });
+            return "x";
+        }};
+        const after = Reflect.get(target, key, receiver);
+        const proxy = new Proxy({}, { get(t, k, r) { return r.x + 1; } });
+        Object.setPrototypeOf(target, proxy);
+        [before, after, Reflect.get(target, "x", receiver)].join()
+        "#),
+        "1,9,10"
+    );
 }

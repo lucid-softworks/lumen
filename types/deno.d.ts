@@ -20,6 +20,8 @@ declare namespace Deno {
     class IsADirectory extends Error {}
   }
   const env: { get(key: string): string | undefined };
+  function readFile(path: string | URL): Promise<Uint8Array>;
+  function readFileSync(path: string | URL): Uint8Array;
   function readTextFile(path: string | URL): Promise<string>;
   function readTextFileSync(path: string | URL): string;
 }

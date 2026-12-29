@@ -324,6 +324,15 @@ impl Engine {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
     }
 
+    /// Register a lookup mapping a module cache key back to its resolved filesystem path
+    /// for `import.meta.filename` and `import.meta.dirname`.
+    pub fn set_module_path_resolver(
+        &mut self,
+        resolver: impl Fn(&str) -> Option<String> + 'static,
+    ) {
+        self.interp.module_path_resolver = Some(std::rc::Rc::new(resolver));
+    }
+
     /// The default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub fn set_import_base(&mut self, base: &str) {
         self.interp.set_import_base_for_host(base);
@@ -418,7 +427,7 @@ pub mod embed {
     pub use crate::host::{OpState, ResourceId, ResourceTable};
     /// The context a [`NativeFn`] receives: a curated view of the interpreter. Only the
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.
-    pub use crate::interpreter::Interp as Ctx;
+    pub use crate::interpreter::{Interp as Ctx, PromiseHooks};
     /// Decode the engine's internal string representation into JavaScript UTF-16 units.
     pub use crate::jstr::{from_units as string_from_utf16, units as string_utf16_units};
     /// JS values. Matching/constructing the primitive variants is supported API; object

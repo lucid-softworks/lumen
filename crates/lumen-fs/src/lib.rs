@@ -130,23 +130,25 @@ fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
 fn op_read_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(Value::from_string(
+        Ok(bytes) => Ok(Value::from_string(lumen_host::scalar_to_engine_string(
             String::from_utf8_lossy(&bytes).into_owned(),
-        )),
+        ))),
         Err(e) => Err(io_error(ctx, "readFileSync", &path, e)),
     }
 }
 
 fn op_write_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
-    std::fs::write(&path, data).map_err(|e| io_error(ctx, "writeFileSync", &path, e))?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data);
+    std::fs::write(&path, data.as_bytes()).map_err(|e| io_error(ctx, "writeFileSync", &path, e))?;
     Ok(Value::Undefined)
 }
 
 fn op_append_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data);
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -207,16 +209,18 @@ impl FsHandle {
     }
 }
 
-fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+/// Decode a path argument without replacing non-UTF-8 bytes in Unix buffer views.
+pub fn path_arg(ctx: &mut Ctx, args: &[Value], index: usize) -> Result<std::path::PathBuf, Value> {
     #[cfg(unix)]
-    let path = if let Some(bytes) = args.first().and_then(|v| ctx.typed_array_bytes(v)) {
+    if let Some(bytes) = args.get(index).and_then(|v| ctx.typed_array_bytes(v)) {
         use std::os::unix::ffi::OsStringExt;
-        std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes))
-    } else {
-        std::path::PathBuf::from(arg_string(ctx, args, 0)?)
-    };
-    #[cfg(not(unix))]
-    let path = std::path::PathBuf::from(arg_string(ctx, args, 0)?);
+        return Ok(std::ffi::OsString::from_vec(bytes).into());
+    }
+    Ok(arg_string(ctx, args, index)?.into())
+}
+
+fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let path = path_arg(ctx, args, 0)?;
     let mode = match args.get(1) {
         None | Some(Value::Undefined) => "r".to_string(),
         Some(v) => ctx.coerce_string(v)?.to_string(),
@@ -758,10 +762,7 @@ extern "C" {
 fn op_read_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
     let (resolve, reject) = settle_args(ctx, args, "__fs_async.read")?;
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_read);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_read, "FSREQPROMISE")?;
     let spawn = spawn_handle(ctx);
     spawn.spawn_blocking(id, move || {
         Box::new(
@@ -776,12 +777,10 @@ fn op_read_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 /// `(path, data, resolve, reject)`.
 fn op_write_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data).into_owned();
     let (resolve, reject) = settle_args(ctx, &args[1..], "__fs_async.write")?;
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_write);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "FSREQPROMISE")?;
     let spawn = spawn_handle(ctx);
     spawn.spawn_blocking(id, move || {
         Box::new(std::fs::write(&path, data).map_err(|e| format!("writeFile '{path}': {e}")))
@@ -811,7 +810,9 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
         .downcast::<Result<String, String>>()
         .expect("read payload")
     {
-        Ok(text) => Ok(vec![Value::from_string(text)]),
+        Ok(text) => Ok(vec![Value::from_string(
+            lumen_host::scalar_to_engine_string(text),
+        )]),
         Err(message) => Err(ctx.make_error("Error", message)),
     }
 }

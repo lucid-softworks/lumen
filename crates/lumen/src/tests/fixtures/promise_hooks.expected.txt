@@ -1,0 +1,241 @@
+## then
+init P1
+settled P1
+-- then
+init P2 <- P1
+before P2
+cb
+settled P2
+after P2
+## ctor
+init P1
+executor
+settled P1
+## pendingThen
+init P1
+init P2 <- P1
+-- resolve
+settled P1
+before P2
+cb
+settled P2
+after P2
+## reject
+init P1
+settled P1
+init P2 <- P1
+before P2
+cb
+settled P2
+after P2
+## thenable
+init P1
+init P2 <- P1
+before P1
+thenable.then
+settled P1
+after P1
+before P2
+cb
+settled P2
+after P2
+## resolveWithPromise
+init P1
+settled P1
+-- outer
+init P2
+init P3 <- P2
+before P2
+init P4 <- P1
+after P2
+before P4
+settled P2
+settled P4
+after P4
+before P3
+cb
+settled P3
+after P3
+## asyncFn
+init P1
+body
+init P2 <- P1
+settled P2
+init P3 <- P2
+init P4 <- P1
+before P3
+after await
+settled P1
+settled P3
+after P3
+before P4
+cb
+settled P4
+after P4
+## asyncAwaitPromise
+init P1
+settled P1
+-- call
+init P2
+init P3 <- P1
+before P3
+resumed
+settled P2
+settled P3
+after P3
+## asyncThrow
+init P1
+init P2 <- P1
+settled P2
+init P3 <- P2
+init P4 <- P1
+before P3
+settled P1
+settled P3
+after P3
+before P4
+caught
+settled P4
+after P4
+## asyncAwaitRejected
+init P1
+init P2
+settled P2
+init P3 <- P2
+before P3
+caught
+settled P1
+settled P3
+after P3
+## asyncReturnPromise
+init P1
+init P2
+settled P2
+init P3 <- P1
+before P1
+init P4 <- P2
+after P1
+before P4
+settled P1
+settled P4
+after P4
+before P3
+cb
+settled P3
+after P3
+## all
+init P1
+settled P1
+init P2
+init P3 <- P1
+init P4
+settled P4
+init P5 <- P4
+init P6 <- P2
+before P3
+settled P3
+after P3
+before P5
+settled P2
+settled P5
+after P5
+before P6
+cb
+settled P6
+after P6
+## race
+init P1
+settled P1
+init P2
+init P3 <- P1
+init P4 <- P2
+before P3
+settled P2
+settled P3
+after P3
+before P4
+cb
+settled P4
+after P4
+## finally
+init P1
+settled P1
+init P2 <- P1
+before P2
+fin
+init P3
+settled P3
+init P4 <- P3
+after P2
+before P4
+settled P4
+after P4
+before P2
+init P5 <- P4
+after P2
+before P5
+settled P2
+settled P5
+after P5
+## registerDuringSettlement
+init P1
+init P2 <- P1
+settled P1
+init P3 <- P1
+before P2
+old reaction
+settled P2
+after P2
+before P3
+new reaction
+settled P3
+after P3
+## handleDuringRejection
+init P1
+settled P1
+init P2 <- P1
+before P2
+caught in settlement hook
+settled P2
+after P2
+## asyncGen
+init P1
+init P2
+init P3 <- P2
+settled P3
+init P4 <- P3
+init P5 <- P2
+before P4
+settled P2
+settled P4
+after P4
+before P5
+v1
+init P6
+init P7 <- P6
+settled P7
+init P8 <- P7
+init P9 <- P6
+settled P5
+after P5
+before P8
+init P10 <- P6
+settled P10
+init P11 <- P10
+settled P8
+after P8
+before P11
+settled P6
+settled P11
+after P11
+before P9
+v2
+init P12
+settled P12
+init P13 <- P12
+settled P9
+after P9
+before P13
+settled P1
+settled P13
+after P13

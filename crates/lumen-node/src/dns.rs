@@ -36,10 +36,13 @@ pub fn op_lookup(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
     let hostname = arg_str(ctx, args, 0)?;
     let family = arg_num(args, 1) as u8;
     let (resolve, reject) = settle_pair(ctx, args, 2, "__dns.lookup")?;
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_addr_list);
+    let id = TaskRegistry::register(
+        ctx,
+        resolve,
+        Some(reject),
+        decode_addr_list,
+        "GETADDRINFOREQWRAP",
+    )?;
     spawn_handle(ctx).spawn_blocking(id, move || Box::new(system_lookup(&hostname, family)));
     Ok(Value::Undefined)
 }
@@ -119,10 +122,7 @@ pub fn op_resolve(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     });
     let tries = args.get(5).and_then(Value::as_num_opt).unwrap_or(1.0) as u32;
     let servers: Vec<_> = args.iter().skip(6).filter_map(server_address).collect();
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_records);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_records, "QUERYWRAP")?;
     spawn_handle(ctx).spawn_blocking(id, move || {
         Box::new(udp_resolve(&name, &rrtype, &servers, timeout, tries))
     });

@@ -8,7 +8,8 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use lumen_host::{
-    ops, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState, TaskRegistry, Value,
+    ops, AsyncScope, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState,
+    TaskRegistry, Value,
 };
 
 use crate::console::{write_output, OutputCounts};
@@ -253,14 +254,26 @@ const JS_INIT: &str = r#"(() => {
     };
     process.initgroups = (user, extraGroup) => proc.initgroups(String(user), Number(extraGroup));
   }
-  // Portable signal numbers (identical on Linux/macOS); named signals outside this set fall back
-  // to SIGTERM's number so `process.kill(pid)` still delivers a terminating signal.
-  const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGABRT: 6, SIGFPE: 8,
-    SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
   const rawKill = proc.kill;
-  process.kill = (pid, sig = "SIGTERM") => {
-    const n = typeof sig === "number" ? sig : (SIGNALS[sig] ?? 15);
-    rawKill(pid | 0, n);
+  process.kill = (pid, sig) => {
+    // An unusual pid must not turn into 0, which would signal the whole process group.
+    if (pid != (pid | 0)) {
+      throw Object.assign(new TypeError('The "pid" argument must be of type number'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    const util = process.getBuiltinModule("util");
+    if (sig !== (sig | 0)) {
+      const { signals } = process.getBuiltinModule("os").constants;
+      const name = sig || "SIGTERM";
+      if (typeof name !== "string" || !Object.hasOwn(signals, name)) {
+        const shown = typeof name === "string" ? name : util.inspect(name);
+        throw Object.assign(new TypeError(`Unknown signal: ${shown}`), { code: "ERR_UNKNOWN_SIGNAL" });
+      }
+      sig = signals[name];
+    }
+    const errno = rawKill(pid | 0, sig);
+    if (errno !== 0) throw util._errnoException(-errno, "kill");
     return true;
   };
 })();"#;
@@ -382,10 +395,7 @@ fn op_read_stdin(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
             ))
         }
     };
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs task registry")
-        .register(resolve, Some(reject), decode_stdin_read);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_stdin_read, "PIPEWRAP")?;
     let sender = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -605,24 +615,21 @@ fn op_exit(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
     std::process::exit(code);
 }
 
-/// CLI ticks run before the unhandled-rejection checkpoint. Other embedders
-/// retain the regular callback-queue ordering.
+/// Drain nested ticks together before checking unhandled rejections.
 #[derive(Default)]
-pub(crate) struct CliNextTicks(pub(crate) VecDeque<(Value, Vec<Value>)>);
+pub(crate) struct NextTicks(pub(crate) VecDeque<(Value, Vec<Value>, AsyncScope)>);
 
-/// Queued on the loop's callback queue: runs next turn, before timers. (Node runs nextTick
-/// callbacks even sooner — between microtask checkpoints — but "before any timer" is the
-/// part programs rely on; noted as a deliberate approximation.)
 fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let callback = match args.first() {
         Some(cb) if cb.is_callable() => cb.clone(),
         _ => return Err(ctx.make_error("TypeError", "process.nextTick expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    if let Some(ticks) = ctx.host_mut::<CliNextTicks>() {
-        ticks.0.push_back((callback, extra));
+    let scope = AsyncScope::context_only(ctx);
+    if let Some(ticks) = ctx.host_mut::<NextTicks>() {
+        ticks.0.push_back((callback, extra, scope));
     } else {
-        CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+        CallbackQueue::enqueue(ctx, callback, extra);
     }
     Ok(Value::Undefined)
 }
@@ -645,18 +652,20 @@ fn op_abort(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Valu
     std::process::abort();
 }
 
-/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)`. Real on unix; a no-op that
-/// reports failure elsewhere (lumen ships unix-first). The JS wrapper maps signal names to numbers.
+/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)` and return its errno, or 0. Real
+/// on unix; a no-op that reports failure elsewhere (lumen ships unix-first). The JS wrapper maps
+/// signal names to numbers.
 #[cfg(unix)]
 fn op_kill(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let pid = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))? as i32;
     let sig = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))? as i32;
     let rc = unsafe { ffi::kill(pid, sig) };
-    if rc == 0 {
-        Ok(Value::Undefined)
+    let errno = if rc == 0 {
+        0
     } else {
-        Err(ctx.make_error("Error", format!("kill {pid} failed (errno set)")))
-    }
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    };
+    Ok(Value::Num(errno.into()))
 }
 #[cfg(not(unix))]
 fn op_kill(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {

@@ -16,7 +16,8 @@ pub(super) fn run(i: &mut Interp, callee: &Value, args: &[Value]) -> Option<Resu
         _ => return None,
     };
     let f = &user.func;
-    if i.multi_realm() {
+    // Hooks observe the promises and jobs that inlining removes.
+    if i.multi_realm() || i.promise_hooks.is_some() {
         return None;
     }
     let inline = f.body.guarded.get_or_init(|| lower(f)).as_ref()?;

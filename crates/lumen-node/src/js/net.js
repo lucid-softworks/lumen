@@ -7,49 +7,42 @@
 // gaps because Rust std has no cross-platform named-pipe or owned-fd socket API.
 
 // ---- IP validators (also used by BlockList / SocketAddress) -----------------------------------
-const v4re = /^(\d{1,3}\.){3}\d{1,3}$/;
-const v6re = /^([0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}$/i;
-function isIPv4(s) { return typeof s === "string" && v4re.test(s) && s.split(".").every((n) => Number(n) <= 255); }
-function isIPv6(s) {
-  if (typeof s !== "string") return false;
-  return s.includes("::") ? (v6re.test(s) && s.split("::").length <= 2) : v6re.test(s);
+const v4part = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+const v4re = new RegExp(`^(?:${v4part}\\.){3}${v4part}$`);
+function isIPv4(s) { return v4re.test(s); }
+// The eight 16-bit groups of an IPv6 address, or null if it is not one. The last two groups can be
+// written as an IPv4 address, and a zone can follow the address.
+function ipv6Groups(s) {
+  const match = /^([0-9a-f:.]+)(?:%[0-9a-z.:-]+)?$/i.exec(s);
+  if (!match) return null;
+  let address = match[1];
+  if (address.includes(".")) {
+    const start = address.lastIndexOf(":") + 1;
+    const v4 = address.slice(start);
+    if (!isIPv4(v4)) return null;
+    const [a, b, c, d] = v4.split(".").map(Number);
+    address = `${address.slice(0, start)}${(a << 8 | b).toString(16)}:${(c << 8 | d).toString(16)}`;
+  }
+  const halves = address.split("::").map((half) => (half ? half.split(":") : []));
+  const [head, tail = []] = halves;
+  const missing = 8 - head.length - tail.length;
+  if (halves.length > 2 || (halves.length === 2 ? missing < 1 : missing !== 0)) return null;
+  const groups = [...head, ...Array(missing).fill("0"), ...tail];
+  return groups.every((group) => /^[0-9a-f]{1,4}$/i.test(group)) ? groups.map((group) => parseInt(group, 16)) : null;
 }
+function isIPv6(s) { return ipv6Groups(s) !== null; }
 function isIP(s) { return isIPv4(s) ? 4 : isIPv6(s) ? 6 : 0; }
 
 // ---- IP <-> BigInt (BlockList arithmetic) -----------------------------------------------------
+// IPv4 addresses become IPv4-mapped IPv6 ones (::ffff:a.b.c.d), so both forms match the same rules.
 function ipv4ToBig(s) {
-  const parts = String(s).split(".");
-  if (parts.length !== 4) throw new Error(`Invalid IPv4 address: ${s}`);
-  let n = 0n;
-  for (const p of parts) {
-    const v = Number(p);
-    if (!Number.isInteger(v) || v < 0 || v > 255) throw new Error(`Invalid IPv4 address: ${s}`);
-    n = (n << 8n) | BigInt(v);
-  }
-  return n;
+  if (!isIPv4(s)) throw new Error(`Invalid IPv4 address: ${s}`);
+  return String(s).split(".").reduce((n, part) => (n << 8n) | BigInt(part), 0xffffn);
 }
 function ipv6ToBig(s) {
-  s = String(s);
-  let head, tail;
-  if (s.includes("::")) {
-    const halves = s.split("::");
-    head = halves[0] ? halves[0].split(":") : [];
-    tail = halves[1] ? halves[1].split(":") : [];
-  } else {
-    head = s.split(":");
-    tail = [];
-  }
-  const missing = 8 - head.length - tail.length;
-  if (missing < 0) throw new Error(`Invalid IPv6 address: ${s}`);
-  const groups = [...head, ...Array(s.includes("::") ? Math.max(0, missing) : 0).fill("0"), ...tail];
-  if (groups.length !== 8) throw new Error(`Invalid IPv6 address: ${s}`);
-  let n = 0n;
-  for (const g of groups) {
-    const v = parseInt(g || "0", 16);
-    if (Number.isNaN(v) || v < 0 || v > 0xffff) throw new Error(`Invalid IPv6 address: ${s}`);
-    n = (n << 16n) | BigInt(v);
-  }
-  return n;
+  const groups = ipv6Groups(s);
+  if (!groups) throw new Error(`Invalid IPv6 address: ${s}`);
+  return groups.reduce((n, group) => (n << 16n) | BigInt(group), 0n);
 }
 function ipToBig(address, family) {
   return String(family).toLowerCase() === "ipv6" ? ipv6ToBig(address) : ipv4ToBig(address);
@@ -92,7 +85,7 @@ class BlockList {
     if (address instanceof SocketAddress) { family = address.family; address = address.address; }
     family = this._normFamily(family);
     const a = ipToBig(address, family);
-    this._rules.unshift({ kind: "address", family, a });
+    this._rules.unshift({ kind: "address", a });
     this._strings.unshift(`Address: ${famLabel(family)} ${address}`);
   }
   addRange(start, end, family = "ipv4") {
@@ -101,7 +94,7 @@ class BlockList {
     family = this._normFamily(family);
     const s = ipToBig(start, family), e = ipToBig(end, family);
     if (e < s) throw new Error("The value of \"start\" is out of range. It must be <= end");
-    this._rules.unshift({ kind: "range", family, s, e });
+    this._rules.unshift({ kind: "range", s, e });
     this._strings.unshift(`Range: ${famLabel(family)} ${start}-${end}`);
   }
   addSubnet(network, prefix, family = "ipv4") {
@@ -110,10 +103,9 @@ class BlockList {
     const bits = family === "ipv6" ? 128 : 32;
     prefix = prefix | 0;
     if (prefix < 0 || prefix > bits) throw new RangeError(`Invalid prefix: ${prefix}`);
-    const full = (1n << BigInt(bits)) - 1n;
-    const mask = prefix === 0 ? 0n : (full << BigInt(bits - prefix)) & full;
+    const mask = ((1n << 128n) - 1n) ^ ((1n << BigInt(bits - prefix)) - 1n);
     const base = ipToBig(network, family) & mask;
-    this._rules.unshift({ kind: "subnet", family, base, mask });
+    this._rules.unshift({ kind: "subnet", base, mask });
     this._strings.unshift(`Subnet: ${famLabel(family)} ${network}/${prefix}`);
   }
   check(address, family) {
@@ -123,7 +115,6 @@ class BlockList {
     let n;
     try { n = ipToBig(address, family); } catch { return false; }
     for (const r of this._rules) {
-      if (r.family !== family) continue;
       if (r.kind === "address" && n === r.a) return true;
       if (r.kind === "range" && n >= r.s && n <= r.e) return true;
       if (r.kind === "subnet" && (n & r.mask) === r.base) return true;
@@ -188,35 +179,35 @@ function pumpSocket(socket) {
   });
 }
 
-class Socket extends Duplex {
-  constructor(options = {}) {
-    if (options === null || typeof options !== "object") options = {};
-    if (options.fd !== undefined) fdNotSupported("new Socket({ fd })");
-    super({});
-    this._id = null;
-    this.connecting = false;
-    this.pending = true;
-    this.destroyed = false;
-    this.allowHalfOpen = !!options.allowHalfOpen;
-    this.remoteAddress = undefined;
-    this.remotePort = undefined;
-    this.remoteFamily = undefined;
-    this.localAddress = undefined;
-    this.localPort = undefined;
-    this.localFamily = undefined;
-    this.bytesRead = 0;
-    this.bytesWritten = 0;
-    this._sawEof = false;
-    this._closeEmitted = false;
-    this._hadError = false;
-    this._timeoutMs = 0;
-    this._timeoutTimer = null;
-    this._pendingNoDelay = undefined;
-    this._pendingKeepAlive = undefined;
-    this._attempt = 0;
-    this._deferRead = !!options._deferRead;
-  }
-
+function Socket(options) {
+  if (!(this instanceof Socket)) return new Socket(options);
+  if (options === null || typeof options !== "object") options = {};
+  if (options.fd !== undefined) fdNotSupported("new Socket({ fd })");
+  Duplex.call(this, {});
+  this._id = null;
+  this.connecting = false;
+  this.pending = true;
+  this.destroyed = false;
+  this.allowHalfOpen = !!options.allowHalfOpen;
+  this.remoteAddress = undefined;
+  this.remotePort = undefined;
+  this.remoteFamily = undefined;
+  this.localAddress = undefined;
+  this.localPort = undefined;
+  this.localFamily = undefined;
+  this.bytesRead = 0;
+  this.bytesWritten = 0;
+  this._sawEof = false;
+  this._closeEmitted = false;
+  this._hadError = false;
+  this._timeoutMs = 0;
+  this._timeoutTimer = null;
+  this._pendingNoDelay = undefined;
+  this._pendingKeepAlive = undefined;
+  this._attempt = 0;
+  this._deferRead = !!options._deferRead;
+}
+defineMethods(Socket, class extends Duplex {
   // Adopt an already-connected native descriptor (server accept / finished connect).
   _adopt(desc) {
     this._id = desc[0];
@@ -417,21 +408,21 @@ class Socket extends Duplex {
     return r && w ? "open" : r ? "readOnly" : w ? "writeOnly" : "closed";
   }
   get bufferSize() { return 0; }
+});
+
+function Server(options, connectionListener) {
+  if (!(this instanceof Server)) return new Server(options, connectionListener);
+  EventEmitter.init.call(this);
+  if (typeof options === "function") { connectionListener = options; options = {}; }
+  options = options || {};
+  this._id = null;
+  this.listening = false;
+  this._connections = new Set();
+  this._closing = false;
+  this.allowHalfOpen = !!options.allowHalfOpen;
+  if (connectionListener) this.on("connection", connectionListener);
 }
-
-class Server extends EventEmitter {
-  constructor(options, connectionListener) {
-    super();
-    if (typeof options === "function") { connectionListener = options; options = {}; }
-    options = options || {};
-    this._id = null;
-    this.listening = false;
-    this._connections = new Set();
-    this._closing = false;
-    this.allowHalfOpen = !!options.allowHalfOpen;
-    if (connectionListener) this.on("connection", connectionListener);
-  }
-
+defineMethods(Server, class extends EventEmitter {
   listen(...args) {
     let options = {}, cb = null;
     if (args.length && typeof args[0] === "object" && args[0] !== null) {
@@ -519,7 +510,7 @@ class Server extends EventEmitter {
   }
   ref() { if (this._id !== null) __net.serverRef(this._id, false); return this; }
   unref() { if (this._id !== null) __net.serverRef(this._id, true); return this; }
-}
+});
 
 function connect(...args) {
   let options, cb;

@@ -1,3 +1,5 @@
+mod async_context;
+
 use super::*;
 use std::cell::RefCell;
 use std::io::Write;
@@ -210,7 +212,7 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
         const { EventEmitter } = require("node:events");
         const emit = EventEmitter.prototype.emit;
         const descriptor = Object.getOwnPropertyDescriptor(EventEmitter.prototype, "emit");
-        if (emit.name !== "emit" || emit.length !== 1 || descriptor.enumerable ||
+        if (emit.name !== "emit" || emit.length !== 1 || !descriptor.enumerable ||
             !descriptor.writable || !descriptor.configurable) throw Error("descriptor");
         const symbol = Symbol("data");
         const table = Object.create(null);
@@ -252,6 +254,56 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
             "true"
         ]
     );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_emitter_prototype_methods_are_enumerable() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const EventEmitter = require("node:events");
+        const proto = EventEmitter.prototype;
+        const methods = [
+            "setMaxListeners",
+            "getMaxListeners",
+            "addListener",
+            "on",
+            "prependListener",
+            "once",
+            "prependOnceListener",
+            "removeListener",
+            "off",
+            "removeAllListeners",
+            "listeners",
+            "rawListeners",
+            "listenerCount",
+            "eventNames",
+            "emit",
+        ];
+        const ctorDesc = Object.getOwnPropertyDescriptor(proto, "constructor");
+        if (ctorDesc.enumerable) throw Error("constructor enumerable");
+        const target = Object.assign({}, proto);
+        if (Object.prototype.hasOwnProperty.call(target, "constructor")) {
+            throw Error("constructor copied");
+        }
+        for (const name of methods) {
+            const desc = Object.getOwnPropertyDescriptor(proto, name);
+            if (!desc || !desc.enumerable || !desc.writable || !desc.configurable) {
+                throw Error("bad descriptor: " + name);
+            }
+            if (typeof target[name] !== "function") {
+                throw Error("missing copied method: " + name);
+            }
+        }
+        const seen = [];
+        target.on("ping", (v) => seen.push(v));
+        target.emit("ping", 42);
+        console.log(typeof target.on, typeof target.emit, seen.join(","));
+        "#,
+    );
+    assert_eq!(out.lines(), ["function function 42"]);
     assert!(err.lines().is_empty());
 }
 
@@ -719,7 +771,9 @@ fn spawn_blocking_completion_settles_on_the_loop() {
             let n = *payload.downcast::<u64>().expect("u64 payload");
             Ok(vec![Value::Num((n * 2) as f64)])
         },
-    );
+    )
+    .unwrap_or_else(|_| panic!("task registration failed"));
+
     // The in-flight task must hold the loop open until its completion arrives.
     rt.run_to_completion();
     assert_eq!(out.lines(), ["got 42"]);
@@ -2695,6 +2749,43 @@ fn websocket_text_and_binary_round_trip() {
 }
 
 #[test]
+fn websocket_sends_scalar_text_and_close_reasons() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\ud800-\ud83d\ude00-\udc00");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\ufffd-\ud83d\ude00-\ufffd");
+            // 41 replacement characters use exactly the 123 bytes allowed for a reason.
+            const reason = "\ud800".repeat(41);
+            try { ws.close(1000, reason + "x"); } catch (err) { console.log(err.name); }
+            ws.close(1000, reason);
+        };
+        ws.onclose = (e) => console.log(e.code, e.reason === "\ufffd".repeat(41), e.wasClean);
+        "#,
+    );
+    assert_eq!(lines, ["true", "SyntaxError", "1000 true true"]);
+}
+
+#[test]
+fn websocket_preserves_scalars_in_the_surrogate_escape_range() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\u{10f800}");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\u{10f800}");
+            ws.close(1000, "\u{10ffff}");
+        };
+        ws.onclose = (e) => console.log(e.reason === "\u{10ffff}");
+        "#,
+    );
+    assert_eq!(lines, ["true", "true"]);
+}
+
+#[test]
 fn websocket_transparent_ping_pong() {
     // The server pings on connect; the client must answer with a pong transparently (no user
     // event), which the server then reports back as a text message.
@@ -4044,12 +4135,15 @@ fn completions_yield_to_the_next_immediate_batch_in_both_loops() {
                 false,
             )
             .unwrap();
-        let state = rt.engine.ctx().op_state();
-        let task = state.get_mut::<TaskRegistry>().unwrap().register(
+        let task = TaskRegistry::register(
+            rt.engine.ctx(),
             Value::Undefined,
             None,
             |_, _| unreachable!(),
-        );
+            "LUMENWORK",
+        )
+        .unwrap_or_else(|_| panic!("register completion test task"));
+        let state = rt.engine.ctx().op_state();
         let sender = state.get::<CompletionSender>().unwrap();
         for n in 0..=COMPLETIONS_PER_TURN {
             assert!(sender.post(task, n == COMPLETIONS_PER_TURN, move |ctx, _| {
@@ -4288,4 +4382,31 @@ fn runtime_drop_releases_the_realm_and_codec_helpers() {
         Rc::downgrade(value.as_obj().unwrap())
     };
     assert!(global.upgrade().is_none(), "runtime kept its global alive");
+}
+
+#[test]
+fn nested_ticks_share_cli_priority() {
+    for cli in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        if cli {
+            rt.throw_unhandled_rejections();
+        }
+        eval_ok(
+            &mut rt,
+            r#"
+            process.nextTick(() => {
+                console.log("first");
+                Promise.resolve().then(() => console.log("promise"));
+                queueMicrotask(() => console.log("microtask"));
+                process.nextTick(() => console.log("nested"));
+            });
+            process.nextTick(() => console.log("second"));
+        "#,
+        );
+        assert_eq!(
+            out.lines(),
+            ["first", "second", "nested", "promise", "microtask"]
+        );
+        assert!(err.lines().is_empty());
+    }
 }

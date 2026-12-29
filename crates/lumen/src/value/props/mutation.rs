@@ -311,9 +311,18 @@ impl Props {
         self.proto_slot.set(NO_SLOT);
         if let Some(index) = self.elems.index_mut() {
             index.remove(key);
-            // Re-index everything after the removed slot.
-            for (j, (k, _)) in self.entries.iter().enumerate().skip(i) {
-                index.insert(k.clone(), j);
+            // index_mut rebases front deletions. A middle deletion changes only
+            // slot numbers, so avoid hashing and cloning every shifted key.
+            // For short tails (or a mostly empty table), touch just the suffix.
+            let shifted = self.entries.len() - i;
+            if shifted > index.capacity() / 8 {
+                for slot in index.values_mut() {
+                    *slot -= usize::from(*slot > i);
+                }
+            } else {
+                for (j, (k, _)) in self.entries.iter().enumerate().skip(i) {
+                    index.insert(k.clone(), j);
+                }
             }
         }
         if self.mirror_flags & MIRROR_OK != 0 {
@@ -443,6 +452,27 @@ fn borrowed_data_names_match_generic_insertion() {
                 );
             }
             assert_eq!(cached.entries.len(), generic.entries.len());
+        }
+    }
+}
+
+#[test]
+fn deleting_from_indexed_objects_preserves_order_and_shared_snapshots() {
+    let mut props = Props::new();
+    let mut keys: Vec<_> = (0..128).map(|n| format!("item{n}")).collect();
+    for key in &keys {
+        props.insert_data(key, Value::from_string(key.clone()));
+    }
+    let original = props.clone();
+    // Exercise the front offset, large and small suffixes, and a tail delete.
+    for at in [0, 0, 36, 120, 123, 1, 60] {
+        let removed = keys.remove(at);
+        assert!(props.remove(&removed));
+        assert!(props.get(&removed).is_none());
+        assert!(original.get(&removed).is_some());
+        for (slot, key) in keys.iter().enumerate() {
+            assert_eq!(props.slot_of(key), Some(slot));
+            assert!(matches!(props.get(key).unwrap().value(), Value::Str(s) if &*s == key));
         }
     }
 }

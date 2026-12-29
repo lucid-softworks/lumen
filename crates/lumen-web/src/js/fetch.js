@@ -2,13 +2,22 @@
 // can be consumed once, either through `text()`/`json()`/… or by reading its `.body` ReadableStream
 // (see streams.js). The two share one "consumed" flag.
 
-function normalizeHeaderName(name) {
-  name = String(name);
+function validateHeaderNameString(name) {
   if (name === "" || /[^\x21-\x7e]/.test(name) || /[()<>@,;:\\"/[\]?={} \t]/.test(name)) {
     throw new TypeError(`invalid header name '${name}'`);
   }
+}
+
+function normalizeHeaderName(name) {
+  name = String(name);
+  validateHeaderNameString(name);
   return name.toLowerCase();
 }
+
+const headerFields = new WeakMap();
+// Keep the original field sequence for the HTTP bridge, independently of
+// the combined map used by public Headers methods.
+const rawHeaderFields = new WeakMap();
 
 // Convert a headers init to a list of string entries, reading each member of it once.
 function headerEntries(init) {
@@ -17,8 +26,15 @@ function headerEntries(init) {
   }
   const method = init[Symbol.iterator];
   if (method == null) return Object.keys(init).map((k) => [k, String(init[k])]);
-  // Preserve the iterable overload without looking up a user-defined getter twice.
-  const pairs = { [Symbol.iterator]: () => Reflect.apply(method, init, []) };
+  let iterate = method;
+  const fields = headerFields.get(init);
+  if (fields && method === headersIterator) {
+    // The default iterator calls entries(). Respect an override without reading
+    // a user-defined entries getter a second time.
+    iterate = init.entries;
+    if (iterate === headersEntries) return headerWirePairs(fields, true);
+  }
+  const pairs = { [Symbol.iterator]: () => Reflect.apply(iterate, init, []) };
   const entries = [];
   for (const pair of pairs) {
     if (pair === null || (typeof pair !== "object" && typeof pair !== "function")) {
@@ -40,10 +56,71 @@ function normalizeHeaderValue(value) {
   return value;
 }
 
+// Iterators keep a position in the live sorted list. Share the sorted names
+// until a mutation changes membership, but read each value at the time of next().
+const sortedHeaderNames = new WeakMap();
+const headerIteratorPrototype = Object.create(Iterator.prototype, {
+  [Symbol.toStringTag]: { value: "Headers Iterator", configurable: true },
+});
+function headerIterator(map, kind) {
+  let index = 0;
+  return {
+    __proto__: headerIteratorPrototype,
+    next() {
+      let sorted = sortedHeaderNames.get(map);
+      // Size catches additions. Deletion invalidates explicitly because
+      // delete followed by append can restore the old size with new names.
+      if (!sorted || sorted.names.length !== map.size) {
+        const names = [...map.keys()].sort();
+        sorted = { names, cookieIndex: names.indexOf("set-cookie") };
+        sortedHeaderNames.set(map, sorted);
+      }
+      // Each cookie occupies a position in the live list. Recompute the
+      // offset on every step because set/append can change only its length.
+      const { names, cookieIndex } = sorted;
+      let position = index;
+      if (cookieIndex >= 0 && index >= cookieIndex) {
+        const count = map.get("set-cookie").values.length;
+        position = Math.max(cookieIndex, index - count + 1);
+      }
+      if (position >= names.length) return { value: undefined, done: true };
+      const key = names[position];
+      const field = map.get(key);
+      const value = key === "set-cookie" ? field.values[index - cookieIndex] : field.value;
+      index++;
+      return { value: kind === "keys" ? key : kind === "values" ? value : [key, value], done: false };
+    },
+  };
+}
+
+// Keep insertion order and spelling. Copies and node:http preserve each
+// Set-Cookie field, while fetch sends a single combined request field.
+function headerWirePairs(fields, separateCookies) {
+  const pairs = [];
+  for (const [key, { name, value, values }] of fields) {
+    if (separateCookies && key === "set-cookie") {
+      for (const cookie of values) pairs.push([name, cookie]);
+    } else pairs.push([name, value]);
+  }
+  return pairs;
+}
+
+// The headers of a redirect or error response can't be changed.
+const immutableHeaders = new WeakSet();
+function withImmutableHeaders(response) {
+  immutableHeaders.add(response.headers);
+  return response;
+}
+function checkHeadersMutable(headers) {
+  if (immutableHeaders.has(headers)) throw new TypeError("immutable");
+}
+
 class Headers {
   constructor(init) {
     uncloneableObjects.add(this);
-    this._map = new Map(); // lower-name -> { name, value }
+    Object.defineProperty(this, "_map", { value: new Map(), writable: true, configurable: true });
+    headerFields.set(this, this._map);
+    rawHeaderFields.set(this, []);
     if (init === undefined) return;
     for (const entry of headerEntries(init)) {
       if (entry.length !== 2) throw new TypeError("Headers: init pair needs two items");
@@ -51,52 +128,96 @@ class Headers {
     }
   }
   append(name, value) {
-    const key = normalizeHeaderName(name);
+    name = String(name);
+    validateHeaderNameString(name);
     value = normalizeHeaderValue(value);
+    checkHeadersMutable(this);
+    const key = name.toLowerCase();
+    rawHeaderFields.get(this).push([name, value]);
     const existing = this._map.get(key);
-    this._map.set(key, { name: key, value: existing ? `${existing.value}, ${value}` : value });
+    const values = existing ? [...existing.values, value] : [value];
+    this._map.set(key, {
+      name: existing ? existing.name : name,
+      value: values.join(key === "cookie" ? "; " : ", "),
+      values,
+    });
   }
   delete(name) {
-    this._map.delete(normalizeHeaderName(name));
+    name = normalizeHeaderName(name);
+    checkHeadersMutable(this);
+    if (this._map.delete(name)) {
+      sortedHeaderNames.delete(this._map);
+      rawHeaderFields.set(this, rawHeaderFields.get(this).filter(([key]) => key.toLowerCase() !== name));
+    }
   }
   get(name) {
     const hit = this._map.get(normalizeHeaderName(name));
     return hit ? hit.value : null;
   }
+  getSetCookie() {
+    const field = this._map.get("set-cookie");
+    return field ? [...field.values] : [];
+  }
   has(name) {
     return this._map.has(normalizeHeaderName(name));
   }
   set(name, value) {
-    const key = normalizeHeaderName(name);
-    this._map.set(key, { name: key, value: normalizeHeaderValue(value) });
+    name = String(name);
+    validateHeaderNameString(name);
+    value = normalizeHeaderValue(value);
+    checkHeadersMutable(this);
+    const key = name.toLowerCase();
+    const pairs = rawHeaderFields.get(this);
+    if (this._map.has(key)) {
+      // Like Map.set, replace in place rather than moving the field to the end.
+      let replaced = false;
+      rawHeaderFields.set(this, pairs.flatMap(pair => {
+        if (pair[0].toLowerCase() !== key) return [pair];
+        if (replaced) return [];
+        replaced = true;
+        return [[name, value]];
+      }));
+    } else pairs.push([name, value]);
+    this._map.set(key, { name, value, values: [value] });
   }
   forEach(fn, thisArg) {
     for (const [k, v] of this) fn.call(thisArg, v, k, this);
   }
-  *entries() {
-    // Sorted by name, per spec.
-    const keys = [...this._map.keys()].sort();
-    for (const k of keys) yield [k, this._map.get(k).value];
-  }
-  *keys() {
-    for (const [k] of this) yield k;
-  }
-  *values() {
-    for (const [, v] of this) yield v;
-  }
+  entries() { return headerIterator(this._map, "entries"); }
+  keys() { return headerIterator(this._map, "keys"); }
+  values() { return headerIterator(this._map, "values"); }
   [Symbol.iterator]() {
     return this.entries();
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options, inspect) {
+    const fields = Object.fromEntries(headerWirePairs(this._map));
+    return "Headers " + inspect(fields, { ...options, depth });
   }
   _pairs() {
     return [...this].map(([k, v]) => [k, v]);
   }
+  // Return a snapshot of the wire fields without regrouping repeated names.
+  _wirePairs() {
+    return rawHeaderFields.get(this).map(([name, value]) => [name, value]);
+  }
 }
+
+const headersIterator = Headers.prototype[Symbol.iterator];
+const headersEntries = Headers.prototype.entries;
+const requestRedirects = new WeakMap();
 
 const kRequestMode = Symbol("requestMode");
 const kRequestCache = Symbol("requestCache");
 const kCredentials = Symbol("requestCredentials");
 const kNetwork = Symbol("networkBody");
 const kIntegrity = Symbol("integrity");
+const requestSignals = new WeakMap();
+
+function createRequestSignal(request) {
+  const signal = new AbortSignal(kSignalCreate);
+  requestSignals.set(request, signal);
+  return signal;
+}
 
 // Clones share the read promise at their current position. A branch only
 // retains chunks that it has not passed yet. Observing closed can also start a read.
@@ -423,6 +544,9 @@ class Request {
       throw new TypeError("Request signal must be an AbortSignal");
     }
     if (input instanceof Request) {
+      // A prototype lookalike or Proxy has no Request internal slots. Reject
+      // rather than silently reset an inherited manual/error redirect policy.
+      if (!requestRedirects.has(input)) throw new TypeError("Invalid Request receiver");
       this.url = input.url;
       this.method = init.method ? String(init.method).toUpperCase() : input.method;
       this.headers = new Headers(init.headers || input.headers);
@@ -435,11 +559,19 @@ class Request {
       }
       if (signal === undefined) sourceSignal = input.signal;
     } else {
-      this.url = new URL(String(input)).href;
+      this.url = new URL(input).href;
       this.method = init.method ? String(init.method).toUpperCase() : "GET";
       this.headers = new Headers(init.headers);
       initBody(this, init.body);
     }
+    const redirect = init.redirect;
+    const redirectMode = redirect === undefined
+      ? (requestRedirects.get(input) ?? "follow")
+      : String(redirect);
+    if (!["follow", "error", "manual"].includes(redirectMode)) {
+      throw new TypeError("invalid request redirect mode");
+    }
+    requestRedirects.set(this, redirectMode);
     const integrity = init.integrity;
     this[kIntegrity] = integrity === undefined
       ? (input instanceof Request ? input[kIntegrity] : "")
@@ -482,9 +614,7 @@ class Request {
     ) {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
-    this.signal = abortSignals.has(sourceSignal)
-      ? followAbortSignal(sourceSignal)
-      : new AbortSignal(kSignalCreate);
+    if (abortSignals.has(sourceSignal)) requestSignals.set(this, followAbortSignal(sourceSignal));
     this[kConsumed] = false;
     const source = input instanceof Request ? input : init instanceof Request ? init : null;
     const conn = source && serverConnections.get(source);
@@ -497,7 +627,22 @@ class Request {
     if (!(this instanceof Request)) throw new TypeError("Invalid Request receiver");
     return "half";
   }
+  // Without a source the signal is created on first read, because most served requests never use it.
+  get signal() {
+    if (!requestRedirects.has(this)) throw new TypeError("Invalid Request receiver");
+    const existing = requestSignals.get(this);
+    if (existing) return existing;
+    const signal = createRequestSignal(this);
+    const conn = serverConnections.get(this);
+    if (conn?.request === this) __watchDisconnect(conn);
+    return signal;
+  }
   get integrity() { return this[kIntegrity]; }
+  get redirect() {
+    const mode = requestRedirects.get(this);
+    if (mode === undefined) throw new TypeError("Invalid Request receiver");
+    return mode;
+  }
   get credentials() {
     return this[kCredentials];
   }
@@ -523,7 +668,17 @@ class Request {
   }
 }
 Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
+Object.defineProperty(Request.prototype, "redirect", { enumerable: true });
+Object.defineProperty(Request.prototype, "signal", { enumerable: true });
 bodyMixin(Request.prototype);
+
+// The constructor accepts only 200 to 599, but a server can send any status up to 999.
+function receivedResponse(body, init) {
+  if (!(init.status > 599)) return new Response(body, init);
+  const response = new Response(body, { ...init, status: 200 });
+  response.status = init.status;
+  return response;
+}
 
 class Response {
   constructor(body = null, init = {}) {
@@ -561,7 +716,7 @@ class Response {
     if (this[kConsumed]) throw new TypeError("cannot clone a used Response");
     if (this.type === "error" && this.status === 0) return Response.error();
     this._materialize();
-    const r = new Response(this._bodyBytes, {
+    const r = receivedResponse(this._bodyBytes, {
       status: this.status,
       statusText: this.statusText,
       headers: this.headers,
@@ -573,18 +728,30 @@ class Response {
     }
     r.url = this.url;
     r.redirected = this.redirected;
-    return r;
+    return immutableHeaders.has(this.headers) ? withImmutableHeaders(r) : r;
   }
   static json(data, init) {
     const r = new Response(JSON.stringify(data), init);
     if (!r.headers.has("content-type")) r.headers.set("content-type", "application/json");
     return r;
   }
+  static redirect(url, status = 302) {
+    if (arguments.length === 0) {
+      throw new TypeError("Response.redirect: 1 argument required, but 0 found.");
+    }
+    url = `${url}`;
+    status = Number(status) & 0xffff;
+    const location = new URL(url).href;
+    if (![301, 302, 303, 307, 308].includes(status)) {
+      throw new RangeError(`Invalid status code ${status}`);
+    }
+    return withImmutableHeaders(new Response(null, { status, headers: { location } }));
+  }
   static error() {
     const r = new Response(null, { status: 200 });
     r.status = 0;
     r.type = "error";
-    return r;
+    return withImmutableHeaders(r);
   }
 }
 bodyMixin(Response.prototype);
@@ -639,23 +806,9 @@ function fetch(input, init = {}) {
     // Set transport defaults on fetch's private Request, not the caller's Headers.
     if (!request.headers.has("accept-language")) request.headers.set("accept-language", "*");
     request.headers.set("sec-fetch-mode", request[kRequestMode]);
-    let headerPairs = request.headers._pairs();
-    const names = init?.[Symbol.for("lumen.http.headerNames")];
-    if (names) {
-      // Node preserves insertion order and spelling. Keep values from the
-      // validated Request and leave the public Headers iterator sorted.
-      const remaining = new Map(headerPairs);
-      headerPairs = [];
-      for (const original of names) {
-        const name = String(original);
-        const key = normalizeHeaderName(name);
-        if (remaining.has(key)) {
-          headerPairs.push([name, remaining.get(key)]);
-          remaining.delete(key);
-        }
-      }
-      headerPairs.push(...remaining);
-    }
+    const redirect = requestRedirects.get(request);
+    const headerPairs = headerWirePairs(headerFields.get(request.headers),
+      init?.[Symbol.for("lumen.http.separateCookies")] === true);
     let bodyBytes;
     try {
       request._materialize(); // drain a deferred stream body now that we're actually sending
@@ -689,6 +842,7 @@ function fetch(input, init = {}) {
     }
     // A supplied dispatcher owns the entire exchange. Never retry directly
     // on a dispatch error, since that can bypass the caller's connection policy.
+    // This adapter handles one dispatch; only the built-in client follows redirects.
     if (dispatcher != null) {
       const chunks = [];
       let size = 0;
@@ -717,11 +871,18 @@ function fetch(input, init = {}) {
             if (settled && signal?.aborted) abort(signal.reason);
           },
           onHeaders(status, raw, resume, statusText) {
+            if (settled) return false;
             if (status < 200) return true;
+            if (redirect === "error" && [301, 302, 303, 307, 308].includes(status)) {
+              const cause = new Error("unexpected redirect");
+              fail(cause);
+              if (cancelDispatch) cancelDispatch(cause);
+              return false;
+            }
             try {
-              const headers = new Headers();
-              for (let i = 0; i < raw.length; i += 2) headers.append(decode(raw[i]), decode(raw[i + 1]));
-              response = new Response(null, { status, statusText, headers });
+              const headers = [];
+              for (let i = 0; i < raw.length; i += 2) headers.push([decode(raw[i]), decode(raw[i + 1])]);
+              response = receivedResponse(null, { status, statusText, headers });
               response.url = request.url;
             } catch (error) { fail(error); }
             return true;
@@ -776,14 +937,14 @@ function fetch(input, init = {}) {
       bodyBytes,
       (raw) => {
         if (settled) return; // aborted first
-        const response = new Response(null, {
+        const response = receivedResponse(null, {
           status: raw.status,
           statusText: raw.statusText,
           headers: raw.headers,
         });
         if (raw.readBody) response[kNetwork] = {read: raw.readBody, signal};
         response.url = raw.url;
-        response.redirected = raw.url !== request.url;
+        response.redirected = raw.redirected;
         complete(response);
       },
       (err) => {
@@ -794,7 +955,8 @@ function fetch(input, init = {}) {
       },
       init?.[Symbol.for("lumen.http.connectAddress")],
       proxy,
-      proxy && (env.no_proxy ?? env.NO_PROXY ?? "")
+      proxy && (env.no_proxy ?? env.NO_PROXY ?? ""),
+      redirect
     );
   });
 }
