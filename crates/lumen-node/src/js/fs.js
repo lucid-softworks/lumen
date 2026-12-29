@@ -4,17 +4,17 @@
 
 // Node's `Stats` and, for `{ bigint: true }`, `BigIntStats`. Built from the raw fields
 // `__node.stat`/`lstat`/native fstat return.
-class StatsBase {
-  constructor(raw) {
-    this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode; this.nlink = raw.nlink;
-    this.uid = raw.uid; this.gid = raw.gid; this.rdev = raw.rdev; this.size = raw.size;
-    this.blksize = raw.blksize; this.blocks = raw.blocks;
-    this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
-    this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
-    this.atime = new Date(Number(raw.atimeMs)); this.mtime = new Date(Number(raw.mtimeMs));
-    this.ctime = new Date(Number(raw.ctimeMs)); this.birthtime = new Date(Number(raw.birthtimeMs));
-    this._kind = raw.kind;
-  }
+function StatsBase(raw) {
+  this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode; this.nlink = raw.nlink;
+  this.uid = raw.uid; this.gid = raw.gid; this.rdev = raw.rdev; this.size = raw.size;
+  this.blksize = raw.blksize; this.blocks = raw.blocks;
+  this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
+  this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
+  this.atime = new Date(Number(raw.atimeMs)); this.mtime = new Date(Number(raw.mtimeMs));
+  this.ctime = new Date(Number(raw.ctimeMs)); this.birthtime = new Date(Number(raw.birthtimeMs));
+  this._kind = raw.kind;
+}
+defineMethods(StatsBase, class {
   isFile() { return this._kind === "file"; }
   isDirectory() { return this._kind === "dir"; }
   isSymbolicLink() { return this._kind === "symlink"; }
@@ -22,8 +22,39 @@ class StatsBase {
   isCharacterDevice() { return false; }
   isFIFO() { return false; }
   isSocket() { return false; }
+});
+// The deprecated public constructor accepts positional fields and initializes
+// the receiver, including when called by a util.inherits-style subclass.
+// Internal stat results use the raw metadata path below.
+function Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks,
+               atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
+  this.dev = dev; this.mode = mode; this.nlink = nlink;
+  this.uid = uid; this.gid = gid; this.rdev = rdev; this.blksize = blksize;
+  this.ino = ino; this.size = size; this.blocks = blocks;
+  this.atimeMs = atimeMs; this.mtimeMs = mtimeMs;
+  this.ctimeMs = ctimeMs; this.birthtimeMs = birthtimeMs;
 }
-class Stats extends StatsBase {}
+defineMethods(Stats, class extends StatsBase {
+  isFile() { return (this.mode & 0xf000) === 0x8000; }
+  isDirectory() { return (this.mode & 0xf000) === 0x4000; }
+  isSymbolicLink() { return (this.mode & 0xf000) === 0xa000; }
+  isBlockDevice() { return process.platform !== "win32" && (this.mode & 0xf000) === 0x6000; }
+  isCharacterDevice() { return (this.mode & 0xf000) === 0x2000; }
+  isFIFO() { return process.platform !== "win32" && (this.mode & 0xf000) === 0x1000; }
+  isSocket() { return process.platform !== "win32" && (this.mode & 0xf000) === 0xc000; }
+});
+for (const name of ["atime", "mtime", "ctime", "birthtime"]) {
+  // The public constructor accepts milliseconds without coercing them yet.
+  const setDate = (stat, value) => {
+    Object.defineProperty(stat, name, { value, writable: true, enumerable: true, configurable: true });
+    return value;
+  };
+  Object.defineProperty(Stats.prototype, name, {
+    enumerable: true, configurable: true,
+    get() { return setDate(this, new Date(Math.round(Number(this[name + "Ms"])))); },
+    set(value) { setDate(this, value); },
+  });
+}
 class BigIntStats extends StatsBase {
   constructor(raw) {
     super(raw);
@@ -33,7 +64,10 @@ class BigIntStats extends StatsBase {
 }
 
 function makeStats(raw, bigint = false) {
-  return bigint ? new BigIntStats(raw) : new Stats(raw);
+  if (bigint) return new BigIntStats(raw);
+  const stat = Object.create(Stats.prototype);
+  StatsBase.call(stat, raw);
+  return stat;
 }
 
 // A Dirent (readdir withFileTypes).
@@ -834,7 +868,7 @@ function copyEntry(src, dest, o, asyncCopy) {
   }
 
   // A pipe or socket must not reach the unlink step. Stats exposes POSIX mode
-  // bits even though its convenience methods don't yet recognize special files.
+  // bits even for BigIntStats, whose convenience methods do not recognize special files.
   const srcType = Number(srcIdentity.mode) & 0o170000;
   if (srcType === 0o010000 || srcType === 0o140000) {
     const fifo = srcType === 0o010000;
@@ -1137,32 +1171,33 @@ function normalizeStreamOpts(options) {
   return options || {};
 }
 
-class ReadStream extends StreamMod.Readable {
-  constructor(path, options) {
-    const o = normalizeStreamOpts(options);
-    super({ encoding: o.encoding, highWaterMark: o.highWaterMark });
-    this.path = path;
-    this.flags = o.flags || "r";
-    this.bytesRead = 0;
-    this.pos = o.start;
-    this._end = o.end == null ? Infinity : o.end;
-    this._chunk = o.highWaterMark || 65536;
-    this._autoClose = o.autoClose !== false;
-    this._ownFd = o.fd == null;
-    try {
-      this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-    } catch (e) {
-      this.fd = null;
-      process.nextTick(() => this.emit("error", e));
-      return;
-    }
-    process.nextTick(() => {
-      if (this.fd == null) return;
-      this.emit("open", this.fd);
-      this.emit("ready");
-      this._pump();
-    });
+function ReadStream(path, options) {
+  if (!(this instanceof ReadStream)) return new ReadStream(path, options);
+  const o = normalizeStreamOpts(options);
+  StreamMod.Readable.call(this, { encoding: o.encoding, highWaterMark: o.highWaterMark });
+  this.path = path;
+  this.flags = o.flags || "r";
+  this.bytesRead = 0;
+  this.pos = o.start;
+  this._end = o.end == null ? Infinity : o.end;
+  this._chunk = o.highWaterMark || 65536;
+  this._autoClose = o.autoClose !== false;
+  this._ownFd = o.fd == null;
+  try {
+    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
+  } catch (e) {
+    this.fd = null;
+    process.nextTick(() => this.emit("error", e));
+    return;
   }
+  process.nextTick(() => {
+    if (this.fd == null) return;
+    this.emit("open", this.fd);
+    this.emit("ready");
+    this._pump();
+  });
+}
+defineMethods(ReadStream, class extends StreamMod.Readable {
   _pump() {
     try {
       // Without start, use the shared cursor and count end from the first byte read.
@@ -1193,35 +1228,36 @@ class ReadStream extends StreamMod.Readable {
     if (cb) this.once("close", cb);
     if (this.fd != null && this._ownFd) { try { nodeFs.closeSync(this.fd); } catch {} this.fd = null; }
   }
-}
+});
 
-class WriteStream extends StreamMod.Writable {
-  constructor(path, options) {
-    const o = normalizeStreamOpts(options);
-    super({ defaultEncoding: o.encoding });
-    this._writableState.cancelFileWrites = true;
-    this.path = path;
-    this.flags = o.flags || "w";
-    this.bytesWritten = 0;
-    this.pos = o.start;
-    this._autoClose = o.autoClose !== false;
-    this._ownFd = o.fd == null;
-    try {
-      this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-    } catch (e) {
-      this.fd = null;
-      process.nextTick(() => this.emit("error", e));
-      return;
-    }
-    this.on("finish", () => {
-      if (this._autoClose) this.destroy();
-    });
-    process.nextTick(() => {
-      if (this.fd == null || this._writableState.destroyed) return;
-      this.emit("open", this.fd);
-      if (!this._writableState.destroyed) this.emit("ready");
-    });
+function WriteStream(path, options) {
+  if (!(this instanceof WriteStream)) return new WriteStream(path, options);
+  const o = normalizeStreamOpts(options);
+  StreamMod.Writable.call(this, { defaultEncoding: o.encoding });
+  this._writableState.cancelFileWrites = true;
+  this.path = path;
+  this.flags = o.flags || "w";
+  this.bytesWritten = 0;
+  this.pos = o.start;
+  this._autoClose = o.autoClose !== false;
+  this._ownFd = o.fd == null;
+  try {
+    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
+  } catch (e) {
+    this.fd = null;
+    process.nextTick(() => this.emit("error", e));
+    return;
   }
+  this.on("finish", () => {
+    if (this._autoClose) this.destroy();
+  });
+  process.nextTick(() => {
+    if (this.fd == null || this._writableState.destroyed) return;
+    this.emit("open", this.fd);
+    if (!this._writableState.destroyed) this.emit("ready");
+  });
+}
+defineMethods(WriteStream, class extends StreamMod.Writable {
   _write(chunk, encoding, cb) {
     try {
       const buf = toBuffer(chunk, encoding);
@@ -1251,7 +1287,7 @@ class WriteStream extends StreamMod.Writable {
     if (cb) this.once("close", cb);
     this.end();
   }
-}
+});
 
 nodeFs.createReadStream = function (path, options) { return new ReadStream(path, options); };
 nodeFs.createWriteStream = function (path, options) { return new WriteStream(path, options); };

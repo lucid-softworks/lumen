@@ -118,3 +118,33 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
         }
     }
 }
+
+#[test]
+fn slash_dates_use_month_day_year_at_local_midnight() {
+    let source = r#"
+        for (const [text, expected] of [
+            ['07/01/2020', new Date(2020, 6, 1).getTime()],
+            [' 1/2/2026 ', new Date(2026, 0, 2).getTime()],
+            ['2/29/2024', new Date(2024, 1, 29).getTime()],
+            ['1/2/0049', new Date(2049, 0, 2).getTime()],
+            ['1/2/0050', new Date(1950, 0, 2).getTime()],
+            ['13/01/2020', NaN], ['0/1/2020', NaN], ['1/0/2020', NaN],
+            ['01/32/2020', NaN], ['1//2020', NaN], ['1/1/2020/', NaN],
+            ['1/1/2020x', NaN], ['1/1/+020', NaN]
+        ]) {
+            for (const actual of [Date.parse(text), new Date(text).getTime()]) {
+                if (!Object.is(actual, expected)) throw new Error(text + ': ' + actual);
+            }
+        }
+        'passed'
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}

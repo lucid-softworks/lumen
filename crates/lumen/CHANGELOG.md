@@ -7,6 +7,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.23](https://github.com/lucid-softworks/lumen/compare/v0.1.22...v0.1.23) - 2026-12-29
+
+### Fixed
+
+- *(util)* show the value of boxed primitives in inspect ([#1509](https://github.com/lucid-softworks/lumen/pull/1509))
+- *(web)* normalize URL Web IDL scalar strings ([#1445](https://github.com/lucid-softworks/lumen/pull/1445))
+- *(node)* validate Writable chunks before queue admission ([#1513](https://github.com/lucid-softworks/lumen/pull/1513))
+- *(node)* preserve ClientRequest connection destination ([#1512](https://github.com/lucid-softworks/lumen/pull/1512))
+- *(url)* normalize href in url.parse ([#1510](https://github.com/lucid-softworks/lumen/pull/1510))
+- *(node)* send HTTP statuses from 600 to 999 to the client ([#1508](https://github.com/lucid-softworks/lumen/pull/1508))
+- *(node)* stop HTTP/2 responses after stream destruction ([#1494](https://github.com/lucid-softworks/lumen/pull/1494))
+- *(http2)* drop connection header in Http2ServerResponse ([#1500](https://github.com/lucid-softworks/lumen/pull/1500))
+
+## [0.1.22](https://github.com/lucid-softworks/lumen/compare/v0.1.21...v0.1.22) - 2026-12-28
+
+### Fixed
+
+- *(engine)* parse legacy month/day/year dates at midnight ([#1502](https://github.com/lucid-softworks/lumen/pull/1502))
+- *(engine)* preserve valid surrogate pairs in String.prototype.toWellFormed ([#1491](https://github.com/lucid-softworks/lumen/pull/1491))
+- *(node)* validate HTTP/2 response status before sending headers ([#1498](https://github.com/lucid-softworks/lumen/pull/1498))
+- *(node)* reject null HTTP/2 compatibility response chunks ([#1493](https://github.com/lucid-softworks/lumen/pull/1493))
+- *(node)* add Http2ServerResponse appendHeader and case-insensitive writeHead ([#1489](https://github.com/lucid-softworks/lumen/pull/1489))
+- *(node)* reject null HTTP/2 response header values ([#1490](https://github.com/lucid-softworks/lumen/pull/1490))
+- *(node)* keep direct writeHead fields out of the header cache ([#1437](https://github.com/lucid-softworks/lumen/pull/1437))
+- *(web)* preserve Unicode scalar values in WebSocket frames ([#1495](https://github.com/lucid-softworks/lumen/pull/1495))
+- *(web)* decode valid URLSearchParams escapes alongside malformed input ([#1492](https://github.com/lucid-softworks/lumen/pull/1492))
+
+## [0.1.21](https://github.com/lucid-softworks/lumen/compare/v0.1.20...v0.1.21) - 2026-12-28
+
+### Fixed
+
+- *(engine)* give sloppy functions own arguments and caller ([#1235](https://github.com/lucid-softworks/lumen/pull/1235))
+- *(node)* support callable hash, hmac, stats and secure context constructors ([#1438](https://github.com/lucid-softworks/lumen/pull/1438))
+- *(node)* add Writable end-state properties and write-after-end error code ([#1432](https://github.com/lucid-softworks/lumen/pull/1432))
+- *(node)* allow tls, fs, dgram, tty, child_process, readline and zlib constructors to be called without new ([#1426](https://github.com/lucid-softworks/lumen/pull/1426))
+- *(node)* add ServerResponse informational and trailer methods ([#1421](https://github.com/lucid-softworks/lumen/pull/1421))
+- *(web)* preserve served requests on client half-close ([#1360](https://github.com/lucid-softworks/lumen/pull/1360))
+- *(fetch)* convert redirect status before URL parsing ([#1387](https://github.com/lucid-softworks/lumen/pull/1387))
+
+### Performance
+
+- *(engine)* trace retired realm anchors without rescanning the heap ([#1478](https://github.com/lucid-softworks/lumen/pull/1478))
+- *(engine)* borrow string keys and accelerate ordinary Reflect.get reads ([#1477](https://github.com/lucid-softworks/lumen/pull/1477))
+- *(engine)* speed up controlled loops, accessors and object updates ([#1472](https://github.com/lucid-softworks/lumen/pull/1472))
+- *(engine)* move typed array bytes in place for copyWithin ([#1381](https://github.com/lucid-softworks/lumen/pull/1381))
+- *(web)* inline single-byte WebAssembly immediates ([#1443](https://github.com/lucid-softworks/lumen/pull/1443))
+
+## [0.1.20](https://github.com/lucid-softworks/lumen/compare/v0.1.19...v0.1.20) - 2026-12-28
+
+### Added
+
+- *(embed)* support HTMLDDA semantics for host callables ([#1383](https://github.com/lucid-softworks/lumen/pull/1383))
+- *(web)* add Response.redirect ([#1377](https://github.com/lucid-softworks/lumen/pull/1377))
+- *(web)* add TextEncoder.encodeInto ([#1376](https://github.com/lucid-softworks/lumen/pull/1376))
+
+### Fixed
+
+- *(engine)* keep built-in state in internal slots ([#1366](https://github.com/lucid-softworks/lumen/pull/1366))
+- *(iterator)* keep the state of built-in iterators out of their properties ([#1336](https://github.com/lucid-softworks/lumen/pull/1336))
+- *(http)* preserve header spelling in raw headers and server replies ([#1355](https://github.com/lucid-softworks/lumen/pull/1355))
+- *(node)* keep response header order instead of sorting by name ([#1346](https://github.com/lucid-softworks/lumen/pull/1346))
+- *(os)* support primitive conversion of scalar getters ([#1430](https://github.com/lucid-softworks/lumen/pull/1430))
+- *(timers)* reject invalid promise timer options before scheduling ([#1429](https://github.com/lucid-softworks/lumen/pull/1429))
+- *(timers)* preserve the abort reason as the cause of AbortError ([#1428](https://github.com/lucid-softworks/lumen/pull/1428))
+- *(diagnostics_channel)* preserve results when tracing has no subscribers ([#1423](https://github.com/lucid-softworks/lumen/pull/1423))
+- *(diagnostics_channel)* validate channel names and subscription callbacks ([#1418](https://github.com/lucid-softworks/lumen/pull/1418))
+- *(trace_events)* distinguish empty categories from invalid tracing options ([#1417](https://github.com/lucid-softworks/lumen/pull/1417))
+- *(diagnostics_channel)* resolve traceCallback positions from the end ([#1416](https://github.com/lucid-softworks/lumen/pull/1416))
+- *(os)* validate PID bounds and report non-integer priorities as range errors ([#1415](https://github.com/lucid-softworks/lumen/pull/1415))
+- *(url)* normalize legacy URL strings before formatting ([#1353](https://github.com/lucid-softworks/lumen/pull/1353))
+- *(diagnostics_channel)* publish inside bound stores before running the callback ([#1414](https://github.com/lucid-softworks/lumen/pull/1414))
+- *(trace_events)* keep shared categories enabled until the last owner disables ([#1413](https://github.com/lucid-softworks/lumen/pull/1413))
+- *(assert)* validate match inputs without coercing non-strings ([#1412](https://github.com/lucid-softworks/lumen/pull/1412))
+- *(node)* compare RegExp lastIndex and enumerable properties on dates and regexps ([#1411](https://github.com/lucid-softworks/lumen/pull/1411))
+- *(util)* reject invalid callbacks before calling the original function ([#1410](https://github.com/lucid-softworks/lumen/pull/1410))
+- *(path)* validate basename arguments and strip whole-path suffixes ([#1409](https://github.com/lucid-softworks/lumen/pull/1409))
+- *(querystring)* stringify array values by index ([#1408](https://github.com/lucid-softworks/lumen/pull/1408))
+- *(events)* make EventEmitter.prototype methods enumerable ([#1403](https://github.com/lucid-softworks/lumen/pull/1403))
+- *(node)* decode Writable strings before queuing writes ([#1402](https://github.com/lucid-softworks/lumen/pull/1402))
+- *(crypto)* validate the arguments of the random functions ([#1401](https://github.com/lucid-softworks/lumen/pull/1401))
+- *(crypto)* reject Hash and Hmac updates after digest ([#1400](https://github.com/lucid-softworks/lumen/pull/1400))
+- *(node)* validate the StringDecoder encoding and pass strings through ([#1399](https://github.com/lucid-softworks/lumen/pull/1399))
+- *(node)* allow stream, http and net constructors to be called without new ([#1395](https://github.com/lucid-softworks/lumen/pull/1395))
+- *(events)* allow EventEmitter to be called without new ([#1391](https://github.com/lucid-softworks/lumen/pull/1391))
+- *(querystring)* honor default separators, maxKeys and custom coders ([#1375](https://github.com/lucid-softworks/lumen/pull/1375))
+- *(node:http)* reject duplicate Content-Length on upgrade responses ([#1361](https://github.com/lucid-softworks/lumen/pull/1361))
+- *(url)* apply the missing URL setters and ignore invalid values ([#1379](https://github.com/lucid-softworks/lumen/pull/1379))
+- *(process)* send the requested signal from process.kill ([#1374](https://github.com/lucid-softworks/lumen/pull/1374))
+- *(tls)* keep the TLS server test from hanging and load OpenSSL 4 ([#1365](https://github.com/lucid-softworks/lumen/pull/1365))
+- *(http)* preserve response header insertion order on the wire ([#1354](https://github.com/lucid-softworks/lumen/pull/1354))
+- *(web)* validate WebAssembly data count in section order ([#1385](https://github.com/lucid-softworks/lumen/pull/1385))
+
+### Testing
+
+- *(cli)* accept a connection reset in the TCP listener exit test ([#1422](https://github.com/lucid-softworks/lumen/pull/1422))
+- *(async_hooks)* wait for destroy hooks without a 5 ms timer ([#1419](https://github.com/lucid-softworks/lumen/pull/1419))
+
 ## [0.1.19](https://github.com/lucid-softworks/lumen/compare/v0.1.18...v0.1.19) - 2026-12-26
 
 ### Fixed

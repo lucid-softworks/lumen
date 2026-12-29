@@ -55,11 +55,22 @@ let failure, finished;
 const server = http.createServer((req, res) => {
   // Reports the request as it arrived. "/late" is a path assigned too late to be sent.
   if (req.url === "/echo" || req.url === "/late")
-    return res.end(`${req.method} ${req.url} ${req.headers["x-test"]}`);
+    return res.end(`${req.method} ${req.url} ${req.headers.host} ${req.headers["x-test"]}`);
   finished = new Promise((resolve) => res.on("finish", () => resolve(req.socket._httpMessage)));
   try {
     assert.equal(req.socket._httpMessage, res);
     assertNameTypes(res);
+    if (req.url === "/direct") {
+      // With no header set before it, writeHead() sends its fields without storing them.
+      res.writeHead(203, { "x-direct": "yes", "set-cookie": ["a=1", "b=2"] });
+      assert.equal(res.getHeader("x-direct"), undefined, "getHeader() of a direct field");
+      assert.equal(res.hasHeader("x-direct"), false);
+      assert.deepStrictEqual(res.getHeaderNames(), []);
+      assert.throws(() => res.setHeader("x-direct", "late"), sent("set"));
+      res.statusCode = 500;
+      res.end("c");
+      return;
+    }
     res.setHeader("x-kept", "1");
     const cookies = ["a=1"];
     res.setHeader("set-cookie", cookies);
@@ -122,6 +133,13 @@ try {
     assert.equal(reply.body, body, path);
   }
 
+  const direct = await read(http.get({ ...options, path: "/direct" }));
+  await handled();
+  assert.equal(direct.res.statusCode, 203);
+  assert.equal(direct.res.headers["x-direct"], "yes", "a direct field reaches the client");
+  assert.deepStrictEqual(direct.res.headers["set-cookie"], ["a=1", "b=2"]);
+  assert.equal(direct.body, "c");
+
   // A client request shares the header methods.
   for (const send of [(req) => req.flushHeaders(), (req) => req.write("x"), (req) => req.end()]) {
     const req = http.request({ ...options, method: "POST", path: "/writeHead" });
@@ -142,49 +160,63 @@ try {
   }
 
   // The first write(), flushHeaders() or end() fixes what a client request sends. Changing a
-  // header's value array or the request line afterwards does not reach the wire.
+  // header's value array, the request line or the destination afterwards does not reach the wire.
   const change = (req, values) => {
     values.push("late");
     req.method = "PUT";
     req.path = "/late";
+    req.protocol = "ftp:";
+    req.host = "invalid.invalid";
+    req.port = 1;
   };
   const fixers = {
     write: ["POST", (req) => req.write("x")],
     flushHeaders: ["POST", (req) => req.flushHeaders()],
     end: ["GET", (req) => req.end()],
   };
-  for (const [name, [method, send]] of Object.entries(fixers)) {
-    const values = ["first"];
-    const req = http.request({ ...options, method, path: "/echo" });
-    const reply = read(req);
-    req.setHeader("X-Test", values);
-    send(req);
-    change(req, values);
-    if (name !== "end") req.end();
-    assert.equal((await reply).body, `${method} /echo first`, name);
-  }
+  // A lookup option makes the client resolve the name itself, before either transport.
+  const looked = [];
+  const lookup = (name, opts, cb) => {
+    looked.push(name);
+    if (opts.all) cb(null, [{ address: "127.0.0.1", family: 4 }]);
+    else cb(null, "127.0.0.1", 4);
+  };
+  for (const route of [{}, { host: "lumen.test", lookup }]) {
+    const authority = `${route.host ?? options.host}:${options.port}`;
+    for (const [name, [method, send]] of Object.entries(fixers)) {
+      const values = ["first"];
+      const req = http.request({ ...options, ...route, method, path: "/echo" });
+      const reply = read(req);
+      req.setHeader("X-Test", values);
+      send(req);
+      change(req, values);
+      if (name !== "end") req.end();
+      assert.equal((await reply).body, `${method} /echo ${authority} first`, name);
+    }
 
-  // An Upgrade request takes another transport, and adds its own Host header. write() is
-  // left out because an Upgrade request with a body is not supported.
-  for (const name of ["flushHeaders", "end"]) {
-    const upgraded = new Promise((resolve) => server.once("upgrade", (req, socket) => {
-      socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
-      resolve([req.method, req.url, req.headers.host, req.headers["x-test"]]);
-    }));
-    const values = ["first"];
-    const req = http.request({ ...options, path: "/echo", headers: { Connection: "Upgrade", Upgrade: "x" } });
-    const switched = new Promise((resolve, reject) => {
-      req.on("error", reject);
-      req.on("upgrade", (_res, socket) => { socket.destroy(); resolve(); });
-      req.on("response", (res) => reject(new Error(`no upgrade: ${res.statusCode}`)));
-    });
-    req.setHeader("X-Test", values);
-    fixers[name][1](req);
-    change(req, values);
-    if (name !== "end") req.end();
-    await switched;
-    assert.deepStrictEqual(await upgraded, ["GET", "/echo", `127.0.0.1:${options.port}`, "first"], name);
+    // An Upgrade request takes another transport, and adds its own Host header. write() is
+    // left out because an Upgrade request with a body is not supported.
+    for (const name of ["flushHeaders", "end"]) {
+      const upgraded = new Promise((resolve) => server.once("upgrade", (req, socket) => {
+        socket.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n");
+        resolve([req.method, req.url, req.headers.host, req.headers["x-test"]]);
+      }));
+      const values = ["first"];
+      const req = http.request({ ...options, ...route, path: "/echo", headers: { Connection: "Upgrade", Upgrade: "x" } });
+      const switched = new Promise((resolve, reject) => {
+        req.on("error", reject);
+        req.on("upgrade", (_res, socket) => { socket.destroy(); resolve(); });
+        req.on("response", (res) => reject(new Error(`no upgrade: ${res.statusCode}`)));
+      });
+      req.setHeader("X-Test", values);
+      fixers[name][1](req);
+      change(req, values);
+      if (name !== "end") req.end();
+      await switched;
+      assert.deepStrictEqual(await upgraded, ["GET", "/echo", authority, "first"], name);
+    }
   }
+  assert.deepStrictEqual(looked, Array(5).fill("lumen.test"));
 } finally {
   server.close();
 }

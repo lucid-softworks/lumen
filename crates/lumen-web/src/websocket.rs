@@ -660,6 +660,17 @@ fn arm_read(ctx: &mut Ctx, id: u64, mut reader: WsReader) -> Result<(), Value> {
     Ok(())
 }
 
+// A real scalar in Lumen's surrogate-escape range must re-enter the engine
+// as a UTF-16 pair, or a peer echoing it back would create a lone surrogate.
+fn received_text(text: String) -> Value {
+    if text.as_bytes().contains(&0xf4) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        Value::from_string(lumen_host::string_from_utf16(&units))
+    } else {
+        Value::from_string(text)
+    }
+}
+
 fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
     let ReadResult {
         id,
@@ -671,10 +682,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
             if let Some(r) = reader {
                 arm_read(ctx, id, r)?;
             }
-            Ok(vec![
-                Value::from_string("text".into()),
-                Value::from_string(s),
-            ])
+            Ok(vec![Value::from_string("text".into()), received_text(s)])
         }
         Ok(WsEvent::Binary(b)) => {
             let arr = ctx.make_uint8array(&b)?;
@@ -701,7 +709,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
             Ok(vec![
                 Value::from_string("close".into()),
                 Value::Num(code as f64),
-                Value::from_string(reason),
+                received_text(reason),
                 Value::Bool(true),
             ])
         }
@@ -743,7 +751,10 @@ pub(crate) fn op_ws_send(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<
     let (opcode, bytes) = match args.get(1) {
         Some(v) => match ctx.typed_array_bytes(v) {
             Some(b) => (0x2u8, b),
-            None => (0x1u8, ctx.coerce_string(v)?.to_string().into_bytes()),
+            None => {
+                let text = ctx.coerce_string(v)?;
+                (0x1u8, super::scalar_text(&text).into_owned().into_bytes())
+            }
         },
         None => return Err(ctx.make_error("TypeError", "send: missing data")),
     };
@@ -801,9 +812,7 @@ pub(crate) fn op_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result
         Some(Value::Num(n)) => *n as u16,
         _ => 1000,
     };
-    let reason = ctx
-        .coerce_string(args.get(2).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let reason = ctx.coerce_string(args.get(2).unwrap_or(&Value::Undefined))?;
     let (writer, masked) = {
         let reg = ws_registry(ctx);
         let Some(e) = reg.socks.get_mut(&id) else {
@@ -815,7 +824,7 @@ pub(crate) fn op_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result
         (e.writer.clone(), e.masked)
     };
     if let Some(w) = writer {
-        let payload = close_payload(code, &reason);
+        let payload = close_payload(code, &super::scalar_text(&reason));
         let frame = if masked {
             encode_frame(0x8, &payload, [0x1f, 0x2e, 0x3d, 0x4c])
         } else {

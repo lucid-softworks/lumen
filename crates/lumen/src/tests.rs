@@ -7996,13 +7996,16 @@ fn regex_validation() {
 }
 #[test]
 fn poison_pill() {
-    // Function.prototype.caller/arguments: the getter reflects the call stack for an ordinary
-    // sloppy function (null while inactive — legacy web compat) and throws for strict ones; the
-    // setter always throws.
+    // A sloppy function owns read-only caller/arguments properties that reflect the call stack
+    // (null while inactive). Strict functions reach the Function.prototype accessors, which throw.
     assert_eq!(run("function f(){}; String(f.caller)"), "null");
     assert_eq!(run("function f(){}; String(f.arguments)"), "null");
     assert_eq!(
-        throws("function f(){}; 'use strict'; f.caller = 1"),
+        run("function f(){}; f.caller = 1; String(f.caller)"),
+        "null"
+    );
+    assert_eq!(
+        throws("function f(){}; (function(){ 'use strict'; f.caller = 1 })()"),
         "TypeError"
     );
     assert_eq!(
@@ -18535,7 +18538,7 @@ fn restricted_caller_arguments_shared_accessor() {
         ),
         "true"
     );
-    // ...but reading it through an ordinary sloppy function reflects the stack (inactive: null),
+    // ...but a sloppy function's own property reflects the stack (inactive: null),
     assert_eq!(run("function f() {} String(f.caller)"), "null");
     // while strict functions and Function.prototype itself throw.
     assert_eq!(
@@ -20767,7 +20770,7 @@ fn closure_fields_survive_collection_and_prototype_materialization() {
         )
         .unwrap();
     assert!(matches!(result, Completion::Value(v) if
-        v == "length,name,prototype,id,label,active/item99/99/98//true/true/106"));
+        v == "length,name,arguments,caller,prototype,id,label,active/item99/99/98//true/true/106"));
 }
 
 #[test]
@@ -20806,7 +20809,7 @@ fn ordinary_function_properties_survive_collection_and_redefinition() {
     };
     assert_eq!(
         value,
-        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,prototype"
+        "true/true/true/true/true/42/true/false/false/2/F/true/length,name,arguments,caller,prototype"
     );
 }
 
@@ -21866,4 +21869,69 @@ fn typed_array_prototype_stops_canonical_numeric_lookup_before_proxy() {
             Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
         }
     }
+}
+
+#[test]
+fn property_checks_preserve_key_coercion_and_proxy_receivers() {
+    assert_eq!(
+        run(r#"
+        const sym = Symbol("key");
+        const log = [];
+        const key = { [Symbol.toPrimitive](hint) { log.push(hint); return sym; } };
+        const target = { get [sym]() { return this.value; }, undefined: 1 };
+        const proxy = new Proxy(target, {
+            get(t, k, r) { log.push(k === sym); return Reflect.get(t, k, r); }
+        });
+        const values = [
+            Reflect.get(proxy, key, {value: 42}),
+            key in target, Object.hasOwn(target, key),
+            Reflect.has(target, key), Reflect.get(target),
+            Reflect.deleteProperty(target, key), Reflect.has(target, sym)
+        ];
+        values.join() + "|" + log.join()
+        "#),
+        "42,true,true,true,1,true,false|string,true,string,string,string,string"
+    );
+}
+
+#[test]
+fn reflection_borrows_string_arguments_without_copying() {
+    let mut engine = Engine::new();
+    let key = crate::value::Value::str("someProperty");
+    assert!(matches!(
+        engine.interp.property_key_view(&key),
+        Ok(std::borrow::Cow::Borrowed("someProperty"))
+    ));
+    assert_eq!(
+        run(r#"
+            let key = "original";
+            let o = { get original() { key = "next"; return 42; } };
+            const a = Reflect.get(o, key);
+            Object.defineProperty(o, key, {value: 7});
+            [a, Object.getOwnPropertyDescriptor(o, key).value,
+             Reflect.has(o, "original"), o.hasOwnProperty(key)].join()
+        "#),
+        "42,7,true,true"
+    );
+}
+
+#[test]
+fn reflect_get_checks_live_descriptors_after_coercion() {
+    assert_eq!(
+        run(r#"
+        const parent = { x: 1 };
+        const target = Object.create(parent);
+        const receiver = { x: 9 };
+        const before = Reflect.get(target, "x", receiver);
+        const key = { toString() {
+            Object.defineProperty(parent, "x", { get() { return this.x; } });
+            return "x";
+        }};
+        const after = Reflect.get(target, key, receiver);
+        const proxy = new Proxy({}, { get(t, k, r) { return r.x + 1; } });
+        Object.setPrototypeOf(target, proxy);
+        [before, after, Reflect.get(target, "x", receiver)].join()
+        "#),
+        "1,9,10"
+    );
 }

@@ -398,7 +398,8 @@ function loadViaHooks(module, filename) {
     if (url.startsWith("node:")) return { format: "builtin", source: null, shortCircuit: true };
     const p = url.startsWith("file://") ? fileUrlToPath(url) : url;
     const format = requireFormat(p);
-    const source = format === "addon" ? null : __node.readText(p);
+    const source = format === "addon" ? null :
+      format === "json" ? __node.readJsonText(p) : __node.readText(p);
     return { format, source, shortCircuit: true };
   };
   const run = chainHooks("load", defaultStep);
@@ -603,7 +604,7 @@ const _extensions = {
   ".mts": loadTypeScript,
   ".cts": loadTypeScript,
   ".json": function (module, filename) {
-    module.exports = JSON.parse(__node.readText(filename));
+    module.exports = JSON.parse(__node.readJsonText(filename));
   },
   ".node": function (module, filename) {
     module.exports = __node.loadNativeAddon(filename);

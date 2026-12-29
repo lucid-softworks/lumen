@@ -31,6 +31,9 @@ jobs:
           command: release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare release PR configuration
+        if: steps.release-plz.outputs.releases_created == 'false'
+        run: bash scripts/release-pr-config.sh > "$RUNNER_TEMP/release-pr.toml"
       # Use the app only for PRs so CI starts automatically. Keep tag creation
       # on GITHUB_TOKEN to avoid triggering the release build twice.
       - name: Create release PR token
@@ -47,6 +50,7 @@ jobs:
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5
         with:
           command: release-pr
+          config: ${{ runner.temp }}/release-pr.toml
         env:
           GITHUB_TOKEN: ${{ steps.release-app.outputs.token }}
       # Tags created above use GITHUB_TOKEN, whose events never start `push`-triggered workflows

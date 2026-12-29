@@ -3,15 +3,16 @@
 {
   const { Readable, Writable } = __builtins.get("stream");
 
-  class ReadStream extends Readable {
-    constructor(fd = 0) {
-      super({});
-      this.fd = Number(fd);
-      this.isTTY = false;
-      this.isRaw = false;
-      this._input = process.stdin;
-      this._wired = false;
-    }
+  function ReadStream(fd = 0) {
+    if (!(this instanceof ReadStream)) return new ReadStream(fd);
+    Readable.call(this, {});
+    this.fd = Number(fd);
+    this.isTTY = false;
+    this.isRaw = false;
+    this._input = process.stdin;
+    this._wired = false;
+  }
+  defineMethods(ReadStream, class extends Readable {
     _wire() {
       if (this._wired) return;
       this._wired = true;
@@ -25,17 +26,18 @@
     on(event, listener) { if (event === "data" || event === "readable") this._wire(); return super.on(event, listener); }
     addListener(event, listener) { return this.on(event, listener); }
     setRawMode(mode) { this.isRaw = !!mode; return this; }
-  }
+  });
 
-  class WriteStream extends Writable {
-    constructor(fd = 1) {
-      super({});
-      this.fd = Number(fd);
-      this.isTTY = false;
-      this.columns = 80;
-      this.rows = 24;
-      this._target = this.fd === 2 ? process.stderr : process.stdout;
-    }
+  function WriteStream(fd = 1) {
+    if (!(this instanceof WriteStream)) return new WriteStream(fd);
+    Writable.call(this, {});
+    this.fd = Number(fd);
+    this.isTTY = false;
+    this.columns = 80;
+    this.rows = 24;
+    this._target = this.fd === 2 ? process.stderr : process.stdout;
+  }
+  defineMethods(WriteStream, class extends Writable {
     _write(chunk, _encoding, callback) {
       try { this._target.write(chunk); callback(); } catch (error) { callback(error); }
     }
@@ -46,7 +48,7 @@
     getColorDepth() { return 1; }
     hasColors() { return false; }
     getWindowSize() { return [this.columns, this.rows]; }
-  }
+  });
 
   __builtins.set("tty", { isatty: () => false, ReadStream, WriteStream });
 }

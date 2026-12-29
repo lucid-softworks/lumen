@@ -402,8 +402,38 @@
   const punycode = __builtins.get("punycode");
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
-    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
-    let rest = String(urlStr);
+    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: "" };
+    let rest = String(urlStr).trim();
+    // Backslashes are path separators only before the query or fragment.
+    const boundary = rest.search(/[?#]/);
+    const end = boundary < 0 ? rest.length : boundary;
+    rest = rest.slice(0, end).replace(/\\/g, "/") + rest.slice(end);
+    if (!/^javascript:/i.test(rest)) {
+      // A character that cannot belong to the authority starts the path. Preserve it there so
+      // escaping does not accidentally turn it into a valid hostname character.
+      const protocol = /^([a-z0-9.+-]+:)/i.exec(rest);
+      const authorityStart = protocol && rest.startsWith("//", protocol[1].length)
+        ? protocol[1].length + 2
+        : -1;
+      if (authorityStart >= 0) {
+        const authoritySuffix = rest.slice(authorityStart);
+        const authorityBoundary = authoritySuffix.search(/[/?#]/);
+        const authorityEnd = authorityBoundary < 0 ? rest.length : authorityStart + authorityBoundary;
+        // Node discards ASCII tabs and newlines in the authority instead of treating them as a
+        // path boundary. Remove them before looking for characters that really end the host.
+        const authority = rest.slice(authorityStart, authorityEnd).replace(/[\t\n\r]/g, "");
+        rest = rest.slice(0, authorityStart) + authority + rest.slice(authorityEnd);
+        const at = authority.lastIndexOf("@");
+        const hostStart = at >= 0 ? at + 1 : 0;
+        const unsafe = authority.slice(hostStart).search(/[ "'<>`^{}|]/);
+        if (unsafe >= 0) {
+          const pathStart = authorityStart + hostStart + unsafe;
+          rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
+        }
+      }
+      // Escape only the unsafe legacy URL characters, preserving existing escapes.
+      rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
+    }
 
     const hashIdx = rest.indexOf("#");
     if (hashIdx >= 0) { url.hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
@@ -424,7 +454,7 @@
       const bracketed = host.startsWith("[");
       const endBracket = bracketed ? host.indexOf("]") : -1;
       const colon = bracketed ? endBracket + 1 : host.indexOf(":");
-      const name = colon < 0 ? host : host.slice(0, colon);
+      const name = (colon < 0 ? host : host.slice(0, colon)).toLowerCase();
       const suffix = colon < 0 ? "" : host.slice(colon);
       if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
         const error = new TypeError("Invalid port in url");
@@ -433,7 +463,8 @@
       }
       url.port = suffix.length > 1 ? suffix.slice(1) : null;
       url.hostname = bracketed ? name.slice(1, -1) : name;
-      url.host = name + (url.port === null ? "" : suffix);
+      if (!bracketed) url.hostname = punycode.toASCII(url.hostname);
+      url.host = (bracketed ? name : url.hostname) + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
@@ -441,8 +472,9 @@
     else url.pathname = rest;
     if (url.search) url.query = parseQueryString ? querystring.parse(url.search.slice(1)) : url.search.slice(1);
     else url.query = parseQueryString ? Object.create(null) : null;
-    if (url.pathname === "" && url.host) url.pathname = "/";
+    if (url.pathname === "" && url.host && slashedProtocol.test(url.protocol)) url.pathname = "/";
     url.path = url.pathname + (url.search || "");
+    url.href = format(url);
     return url;
   }
 
@@ -466,7 +498,7 @@
   }
 
   function format(urlObj, options) {
-    if (typeof urlObj === "string") return urlObj;
+    if (typeof urlObj === "string") urlObj = legacyParse(urlObj);
     if (typeof urlObj !== "object" || urlObj === null) throw invalidArgType('The "urlObject" argument must be one of type object or string.');
     if (urlObj instanceof URL) return formatURL(urlObj, options);
     let protocol = String(urlObj.protocol || "");
@@ -1006,12 +1038,13 @@ __builtins.set("tty", {
       configurable: true,
       get() {
         const Transform = __builtins.get("stream").Transform;
-        const cls = class extends Transform {
-          constructor(options) {
-            super(options);
-            this._chunks = [];
-            this._codecOptions = options;
-          }
+        function Codec(options) {
+          if (!(this instanceof Codec)) return new Codec(options);
+          Transform.call(this, options);
+          this._chunks = [];
+          this._codecOptions = options;
+        }
+        defineMethods(Codec, class extends Transform {
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
             next();
@@ -1024,7 +1057,10 @@ __builtins.set("tty", {
               done(e);
             }
           }
-        };
+        });
+        // Node's Zstd streams are classes, which reject a call without `new`.
+        const cls = className.startsWith("Zstd") ? class extends Codec {} : Codec;
+        Object.defineProperty(cls, "name", { value: className });
         Object.defineProperty(zlib, className, {
           value: cls,
           enumerable: true,

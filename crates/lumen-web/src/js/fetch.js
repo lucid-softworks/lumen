@@ -191,6 +191,13 @@ const kRequestCache = Symbol("requestCache");
 const kCredentials = Symbol("requestCredentials");
 const kNetwork = Symbol("networkBody");
 const kIntegrity = Symbol("integrity");
+const requestSignals = new WeakMap();
+
+function createRequestSignal(request) {
+  const signal = new AbortSignal(kSignalCreate);
+  requestSignals.set(request, signal);
+  return signal;
+}
 
 // Clones share the read promise at their current position. A branch only
 // retains chunks that it has not passed yet. Observing closed can also start a read.
@@ -532,7 +539,7 @@ class Request {
       }
       if (signal === undefined) sourceSignal = input.signal;
     } else {
-      this.url = new URL(String(input)).href;
+      this.url = new URL(input).href;
       this.method = init.method ? String(init.method).toUpperCase() : "GET";
       this.headers = new Headers(init.headers);
       initBody(this, init.body);
@@ -587,9 +594,7 @@ class Request {
     ) {
       throw new TypeError(`${this.method} request cannot have a body`);
     }
-    this.signal = abortSignals.has(sourceSignal)
-      ? followAbortSignal(sourceSignal)
-      : new AbortSignal(kSignalCreate);
+    if (abortSignals.has(sourceSignal)) requestSignals.set(this, followAbortSignal(sourceSignal));
     this[kConsumed] = false;
     const source = input instanceof Request ? input : init instanceof Request ? init : null;
     const conn = source && serverConnections.get(source);
@@ -601,6 +606,16 @@ class Request {
   get duplex() {
     if (!(this instanceof Request)) throw new TypeError("Invalid Request receiver");
     return "half";
+  }
+  // Without a source the signal is created on first read, because most served requests never use it.
+  get signal() {
+    if (!requestRedirects.has(this)) throw new TypeError("Invalid Request receiver");
+    const existing = requestSignals.get(this);
+    if (existing) return existing;
+    const signal = createRequestSignal(this);
+    const conn = serverConnections.get(this);
+    if (conn?.request === this) __watchDisconnect(conn);
+    return signal;
   }
   get integrity() { return this[kIntegrity]; }
   get redirect() {
@@ -634,7 +649,16 @@ class Request {
 }
 Object.defineProperty(Request.prototype, "duplex", { enumerable: true });
 Object.defineProperty(Request.prototype, "redirect", { enumerable: true });
+Object.defineProperty(Request.prototype, "signal", { enumerable: true });
 bodyMixin(Request.prototype);
+
+// The constructor accepts only 200 to 599, but a server can send any status up to 999.
+function receivedResponse(body, init) {
+  if (!(init.status > 599)) return new Response(body, init);
+  const response = new Response(body, { ...init, status: 200 });
+  response.status = init.status;
+  return response;
+}
 
 class Response {
   constructor(body = null, init = {}) {
@@ -672,7 +696,7 @@ class Response {
     if (this[kConsumed]) throw new TypeError("cannot clone a used Response");
     if (this.type === "error" && this.status === 0) return Response.error();
     this._materialize();
-    const r = new Response(this._bodyBytes, {
+    const r = receivedResponse(this._bodyBytes, {
       status: this.status,
       statusText: this.statusText,
       headers: this.headers,
@@ -695,8 +719,9 @@ class Response {
     if (arguments.length === 0) {
       throw new TypeError("Response.redirect: 1 argument required, but 0 found.");
     }
-    const location = new URL(String(url)).href;
+    url = `${url}`;
     status = Number(status) & 0xffff;
+    const location = new URL(url).href;
     if (![301, 302, 303, 307, 308].includes(status)) {
       throw new RangeError(`Invalid status code ${status}`);
     }
@@ -837,7 +862,7 @@ function fetch(input, init = {}) {
             try {
               const headers = new Headers();
               for (let i = 0; i < raw.length; i += 2) headers.append(decode(raw[i]), decode(raw[i + 1]));
-              response = new Response(null, { status, statusText, headers });
+              response = receivedResponse(null, { status, statusText, headers });
               response.url = request.url;
             } catch (error) { fail(error); }
             return true;
@@ -892,7 +917,7 @@ function fetch(input, init = {}) {
       bodyBytes,
       (raw) => {
         if (settled) return; // aborted first
-        const response = new Response(null, {
+        const response = receivedResponse(null, {
           status: raw.status,
           statusText: raw.statusText,
           headers: raw.headers,
