@@ -349,6 +349,53 @@ fn arguments_reflect_the_running_activation_across_tiers() {
         }
         for (var i = 0; i < 300; i++) same(both(i, i + 1), true, 'both');
         same(both.arguments, null, 'both inactive');
+
+        // Fused nested-array methods keep direct kernel entry on valid inputs
+        // and still expose live fn.arguments when a guard miss runs JS (e.g. a getter).
+        function Block() { this.mask = 255; this.shift = 2; }
+        Block.prototype.unpack = function (a, b, n) {
+            for (var j = 0; j < n; ++j)
+                for (var i = 0; i < n; ++i)
+                    b[j * n + i] = ((a[j * n + i] >> this.shift) & this.mask) + (a[j * n + i] & 3);
+        };
+        Block.prototype.mix = function (a, b, n) {
+            for (var j = 0; j < n; ++j)
+                for (var i = 0; i < n; ++i)
+                    a[j * n + i] = ((b[j * n + i] << this.shift) ^ a[j * n + i]) & this.mask;
+        };
+        Block.prototype.run = function (a, b, n) {
+            this.unpack(a, b, n);
+            this.mix(a, b, n);
+        };
+        var blk = new Block();
+        var arrA = new Array(9).fill(0);
+        var arrB = new Array(9).fill(0);
+        for (var i = 0; i < 100; ++i) {
+            blk.unpack(arrA, arrB, 3);
+            blk.mix(arrA, arrB, 3);
+        }
+        function driveBlock() {
+            for (var i = 0; i < 400; ++i) blk.run(arrA, arrB, 3);
+        }
+        driveBlock();
+        arrA[1] = 7;
+        blk.run(arrA, arrB, 3);
+        same(arrA[1], 23, 'block fused a[1]');
+        same(arrB[1], 4, 'block fused b[1]');
+        var observedRunArgs = null;
+        Object.defineProperty(blk, 'mix', {
+            get: function () {
+                observedRunArgs = Block.prototype.run.arguments;
+                return Block.prototype.mix;
+            },
+        });
+        blk.run(arrA, arrB, 3, 'surplus');
+        same(observedRunArgs.length, 4, 'block guard-miss arguments length');
+        same(observedRunArgs[0], arrA, 'block guard-miss arguments[0]');
+        same(observedRunArgs[1], arrB, 'block guard-miss arguments[1]');
+        same(observedRunArgs[2], 3, 'block guard-miss arguments[2]');
+        same(observedRunArgs[3], 'surplus', 'block guard-miss surplus arg');
+        same(Block.prototype.run.arguments, null, 'block run inactive');
         "#,
     );
 }

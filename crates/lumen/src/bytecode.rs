@@ -7394,12 +7394,17 @@ impl Chunk {
             return 0;
         }
         #[cfg(lumen_arm64)]
-        if self.needs_compiled_frame {
-            return 0;
+        if code.has_direct_array() {
+            // Direct array kernels take `&Interp` and run no JavaScript, so
+            // returning `CALL_IC_ARRAY_LOOP` (with bits 0 and 3 clear) keeps
+            // the kernel entry in `H_CALL_HIT` while skipping `emit_direct_call`.
+            // Any guard miss falls through to `run_moved`, which links a
+            // `CompiledFrameGuard` when `self.needs_compiled_frame` is true.
+            return CALL_IC_ARRAY_LOOP;
         }
         #[cfg(lumen_arm64)]
-        if code.has_direct_array() {
-            return CALL_IC_ARRAY_LOOP;
+        if self.needs_compiled_frame {
+            return 0;
         }
         #[cfg(lumen_arm64)]
         if self.closure_loop().is_some()
