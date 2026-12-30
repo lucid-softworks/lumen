@@ -1166,21 +1166,33 @@ fn exports_entry(pkg_json: &str) -> Option<String> {
 /// Follow nested ESM conditions without recursing on package metadata.
 /// Keep fallback targets available if a nested object has no supported condition.
 fn export_target(target: &str) -> Option<String> {
-    let mut pending = vec![target];
-    while let Some(value) = pending.pop() {
+    // A null result blocks all pending condition fallbacks, but an array
+    // can still try its next alternative. Only conditions carry a generation.
+    let mut generation = 0usize;
+    let mut pending = vec![(target, None)];
+    while let Some((value, condition)) = pending.pop() {
+        if condition.is_some_and(|seen| seen != generation) {
+            continue;
+        }
         if let Some(path) = parse_string(value) {
             return Some(path);
         }
         // Node tries active conditions and array alternatives in manifest order.
         // Reverse only the newly pushed entries so nested fallbacks stay local.
         let start = pending.len();
-        if value.starts_with('[') {
-            pending.extend(json_members(value));
+        if value.starts_with("null") {
+            generation += 1;
+        } else if value.starts_with('[') {
+            pending.extend(json_members(value).map(|item| (item, None)));
+            if start == pending.len() {
+                generation += 1; // An empty array resolves to null.
+            }
         } else if value.starts_with('{') {
             for member in json_members(value) {
                 let (key, rest) = parse_string_prefix(member)?;
                 if matches!(key.as_str(), "node" | "import" | "default") {
-                    pending.push(rest.trim_start().strip_prefix(':')?.trim_start());
+                    let target = rest.trim_start().strip_prefix(':')?.trim_start();
+                    pending.push((target, Some(generation)));
                 }
             }
         }
@@ -1431,6 +1443,26 @@ mod tests {
             Some("./nested.js")
         );
         assert_eq!(exports_subpath(pkg, "skip").as_deref(), Some("./import.js"));
+    }
+
+    #[test]
+    fn esm_null_condition_blocks_siblings_but_not_array_alternatives() {
+        let pkg = r#"{"exports":{
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"require":null,"import":"./fallback.js"},
+            "./skip":{"node":[{"require":"./unused.cjs"}],"import":"./fallback.js"},
+            "./array":[{"node":null,"import":"./wrong.js"},{"import":"./next.js"}],
+            "./exhausted":{"node":[null,{"require":"./unused.cjs"}],"default":"./wrong.js"},
+            "./empty":{"node":[],"default":"./wrong.js"}
+        }}"#;
+        for key in ["blocked", "nested", "exhausted", "empty"] {
+            assert_eq!(exports_subpath(pkg, key), None, "{key}");
+        }
+        for key in ["inactive", "skip"] {
+            assert_eq!(exports_subpath(pkg, key).as_deref(), Some("./fallback.js"));
+        }
+        assert_eq!(exports_subpath(pkg, "array").as_deref(), Some("./next.js"));
     }
 
     #[test]
