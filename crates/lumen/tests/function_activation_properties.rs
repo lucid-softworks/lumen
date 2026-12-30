@@ -684,6 +684,64 @@ fn context_backed_parameters_keep_original_arguments_like_node() {
             pair(blockAsyncArgumentsNoHoist(1, 2, 3), [8, 8], 'blockAsyncArgumentsNoHoist');
             pair(blockLetBlockedArgumentsNoHoist(1, 2, 3), [8, 8], 'blockLetBlockedArgumentsNoHoist');
         }
+
+        // Class heritage (`extends ...`) evaluates inside the class's own binding scope:
+        // a closure in heritage referencing the class name does NOT capture an outer parameter
+        // of the same name, while an anonymous class with the same heritage DOES capture it.
+        function classHeritageNamed(x) {
+            let read;
+            const C = class x extends (read = () => x, Object) {};
+            x = 8;
+            return [read() === C, classHeritageNamed.arguments[0]];
+        }
+        function classHeritageAnon(x) {
+            let read;
+            const C = class extends (read = () => x, Object) {};
+            void C;
+            x = 8;
+            return [read(), classHeritageAnon.arguments[0]];
+        }
+        function nestedClassHeritageNamed(x) {
+            function inner() {
+                let read;
+                const C = class x extends (read = () => x, Object) {};
+                return read() === C;
+            }
+            x = 8;
+            return [inner(), nestedClassHeritageNamed.arguments[0]];
+        }
+        function nestedClassHeritageAnon(x) {
+            function inner() {
+                let read;
+                const C = class extends (read = () => x, Object) {};
+                void C;
+                return read();
+            }
+            x = 8;
+            return [inner(), nestedClassHeritageAnon.arguments[0]];
+        }
+        function blockClassDeclHeritageNamed(x) {
+            let read, C;
+            { class x extends (read = () => x, Object) {} C = x; }
+            x = 8;
+            return [read() === C, blockClassDeclHeritageNamed.arguments[0]];
+        }
+        function nestedClassDeclHeritageNamed(x) {
+            function inner() {
+                let read;
+                { class x extends (read = () => x, Object) {} return read() === x; }
+            }
+            x = 8;
+            return [inner(), nestedClassDeclHeritageNamed.arguments[0]];
+        }
+        for (let i = 0; i < 50; i++) {
+            pair(classHeritageNamed(1), [true, 8], 'classHeritageNamed');
+            pair(classHeritageAnon(1), [8, 1], 'classHeritageAnon');
+            pair(nestedClassHeritageNamed(1), [true, 8], 'nestedClassHeritageNamed');
+            pair(nestedClassHeritageAnon(1), [8, 1], 'nestedClassHeritageAnon');
+            pair(blockClassDeclHeritageNamed(1), [true, 8], 'blockClassDeclHeritageNamed');
+            pair(nestedClassDeclHeritageNamed(1), [true, 8], 'nestedClassDeclHeritageNamed');
+        }
         "#,
     );
 }

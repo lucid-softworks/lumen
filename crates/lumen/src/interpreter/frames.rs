@@ -1018,11 +1018,10 @@ impl<'a> ParamContextScan<'a> {
         }
         // Class heritage and body (methods, constructors, accessors, field initializers,
         // static blocks) are always strict mode, even without a `"use strict"` directive.
+        // The class's own binding scope opens before evaluating heritage (`extends ...`),
+        // matching ECMAScript ClassDefinitionEvaluation.
         let prev_strict = self.in_strict;
         self.in_strict = true;
-        if let Some(superclass) = &class.superclass {
-            self.visit_expr(superclass);
-        }
         let pushed = if let Some(name) = &class.name {
             let mut scope = std::collections::HashSet::new();
             scope.insert(name.clone());
@@ -1031,6 +1030,9 @@ impl<'a> ParamContextScan<'a> {
         } else {
             false
         };
+        if let Some(superclass) = &class.superclass {
+            self.visit_expr(superclass);
+        }
         for member in &class.members {
             self.visit_prop_key(&member.key);
             for dec in &member.decorators {

@@ -1934,13 +1934,11 @@ impl CaptureScan {
     }
 
     fn class(&mut self, c: &Class) -> Option<()> {
-        // Heritage, decorators, and computed keys evaluate at definition time (current depth);
-        // method bodies / field initializers / static blocks run later (inner-function depth).
+        // Decorators evaluate in the enclosing scope; the class's own binding scope opens
+        // before evaluating heritage (`extends ...`) and computed keys (at current depth),
+        // while method bodies / field initializers / static blocks run at inner-function depth.
         for d in &c.decorators {
             self.expr(d)?;
-        }
-        if let Some(sc) = &c.superclass {
-            self.expr(sc)?;
         }
         let mut names = FastSet::default();
         if let Some(n) = &c.name {
@@ -1948,6 +1946,9 @@ impl CaptureScan {
         }
         self.push_scope(names);
         let r = (|| {
+            if let Some(sc) = &c.superclass {
+                self.expr(sc)?;
+            }
             for m in &c.members {
                 for d in &m.decorators {
                     self.expr(d)?;
