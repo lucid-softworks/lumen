@@ -841,10 +841,59 @@ fn reexport_requires(src: &str) -> Vec<String> {
     out
 }
 
+/// Match data descriptors and the simple forwarding getters used by transpilers.
+/// The wrapper reads every discovered name, so including a general accessor
+/// would run user code even on a default-only import.
+fn cjs_descriptor_export(args: &str) -> Option<String> {
+    fn tokens<'a>(src: &'a str, sequence: &[&str]) -> Option<&'a str> {
+        sequence.iter().try_fold(src.trim_start(), |rest, token| {
+            Some(rest.strip_prefix(*token)?.trim_start())
+        })
+    }
+    fn ident(src: &str) -> Option<(&str, &str)> {
+        let name = read_ident(src.as_bytes(), 0);
+        let first = name.as_bytes().first()?;
+        (!first.is_ascii_digit()).then(|| (&src[..name.len()], src[name.len()..].trim_start()))
+    }
+
+    let args = args.trim_start();
+    let name = leading_string_literal(args)?;
+    let mut rest = tokens(&args[name.len() + 2..], &[",", "{"])?;
+    if let Some(after) = tokens(rest, &["enumerable"]) {
+        rest = tokens(after, &[":", "true", ","])?;
+    }
+    if let Some(after) = tokens(rest, &["value"]) {
+        return tokens(after, &[":"]).map(|_| name);
+    }
+    rest = tokens(rest, &["get"])?;
+    if let Some(after) = tokens(rest, &[":"]) {
+        rest = tokens(after, &["function"])?;
+    }
+    rest = tokens(rest, &["(", ")", "{"])?;
+    rest = rest.strip_prefix("return")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (base, after_base) = ident(rest.trim_start())?;
+    // A read through the exports object can invoke another local getter.
+    if base == "this" {
+        return None;
+    }
+    rest = after_base;
+    if let Some(after) = tokens(rest, &["."]) {
+        rest = ident(after)?.1;
+    } else if let Some(after) = tokens(rest, &["["]) {
+        let key = leading_string_literal(after)?;
+        rest = tokens(&after[key.len() + 2..], &["]"])?;
+    }
+    rest = tokens(rest.strip_prefix(';').unwrap_or(rest), &["}"])?;
+    tokens(rest.strip_prefix(',').unwrap_or(rest), &["}"]).map(|_| name)
+}
+
 /// Statically discover a CommonJS module's export names — the cjs-module-lexer heuristic. Handles
 /// the two dominant shapes: direct assignment (`exports.X =` / `module.exports.X =`) and the
 /// `Object.defineProperty(exports, "X", …)` that transpiled ESM emits. A miss just means a name
-/// isn't re-exported (same as before); a false positive is a harmless `undefined` export.
+/// isn't re-exported (same as before); a false positive can invoke a getter during import.
 fn scan_cjs_exports(src: &str, spreads: &mut Vec<String>) -> Vec<String> {
     let bytes = src.as_bytes();
     let mut names: Vec<String> = Vec::new();
@@ -866,13 +915,11 @@ fn scan_cjs_exports(src: &str, spreads: &mut Vec<String>) -> Vec<String> {
         let rest = rest
             .strip_prefix("module.exports")
             .or_else(|| rest.strip_prefix("exports"));
-        if let Some(rest) = rest {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix(',') {
-                if let Some(name) = leading_string_literal(rest.trim_start()) {
-                    add_export(&mut names, &mut seen, &name);
-                }
-            }
+        if let Some(name) = rest
+            .and_then(|rest| rest.trim_start().strip_prefix(','))
+            .and_then(cjs_descriptor_export)
+        {
+            add_export(&mut names, &mut seen, &name);
         }
     }
 
