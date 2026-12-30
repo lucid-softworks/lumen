@@ -30,11 +30,11 @@
     read() { return null; },
     write(chunk, encoding, callback) {
       if (typeof encoding === "function") callback = encoding;
-      const ok = writeFn(chunk);
+      const error = writeFn(chunk);
       if (typeof callback === "function") {
-        process.nextTick(callback, ok ? null : brokenPipeError());
+        process.nextTick(callback, error);
       }
-      return ok;
+      return error === null;
     },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
     ...(proc.isTerminal(fd === 2) ? { isTTY: true } : {}),
@@ -50,17 +50,10 @@
   Object.defineProperty(process, "_nativeRss", { value: rss, configurable: true });
   Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
 
-  function brokenPipeError() {
-    const error = new Error("write EPIPE");
-    error.code = "EPIPE";
-    error.syscall = "write";
-    return error;
-  }
-
-  proc.onOutputError(toErr => {
+  proc.onOutputError((toErr, error) => {
     const stream = toErr ? process.stderr : process.stdout;
     if (!stream.listenerCount?.("error")) return;
-    stream.emit("error", brokenPipeError());
+    stream.emit("error", error);
   });
 
   const raw = proc.hrtime;
