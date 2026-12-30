@@ -207,7 +207,7 @@ pub type Env = Rc<RefCell<Scope>>;
 
 mod frames;
 pub use frames::FnFrame;
-pub(crate) use frames::InlineFrame;
+pub(crate) use frames::{CompiledFrame, CompiledFrameGuard, InlineFrame};
 
 /// The JIT fast call's frame-buffer freelist (see `Interp::frame_pool`). A newtype so teardown
 /// frees the raw buffers (their contents are already dropped whenever a buffer is pooled).
@@ -769,10 +769,7 @@ fn block_lexical_names(stmts: &[Stmt]) -> Vec<String> {
     let mut out = Vec::new();
     for s in stmts {
         match s {
-            Stmt::VarDecl {
-                kind: DeclKind::Let | DeclKind::Const,
-                decls,
-            } => {
+            Stmt::VarDecl { kind, decls } if !matches!(kind, DeclKind::Var) => {
                 for (pat, _) in decls {
                     pattern_idents(pat, &mut out);
                 }
@@ -1398,6 +1395,8 @@ pub struct Interp {
     /// Live user-function activations, oldest first: (fn ptr, fn object, arguments object,
     /// strict). Backs the legacy SpiderMonkey `fn.caller` / `fn.arguments` reflection.
     pub(crate) fn_frames: Vec<FnFrame>,
+    /// Intrusive stack of live compiled-frame argument/slot descriptors on the Rust call stack.
+    pub(crate) compiled_frames: *const CompiledFrame,
     /// Monotonic [[AsyncEvaluationOrder]] source for module evaluation.
     pub(crate) module_async_seq: u64,
     /// Set by `yield*` just before parking: the yielded value is the inner iterator's result
@@ -2150,6 +2149,7 @@ impl Interp {
             file_diagnostics: false,
             primitive_trace: Default::default(),
             fn_frames: Vec::new(),
+            compiled_frames: std::ptr::null(),
             module_async_seq: 0,
             in_field_init_code: false,
             yield_raw_result: false,
@@ -7013,11 +7013,17 @@ impl Interp {
 
     pub(crate) fn arguments_iterator(&self) -> Option<Value> {
         self.iterator_sym.as_ref()?;
-        self.array_proto
-            .borrow()
-            .props
-            .get("values")
-            .map(|p| p.value())
+        self.extra_protos
+            .get("%ArrayValues%")
+            .cloned()
+            .map(Value::Obj)
+            .or_else(|| {
+                self.array_proto
+                    .borrow()
+                    .props
+                    .get("values")
+                    .map(|p| p.value())
+            })
     }
 
     fn make_arguments_with_iterator(
@@ -7093,6 +7099,57 @@ impl Interp {
                 self.mapped_arguments
                     .insert(Rc::as_ptr(&ao) as usize, (scope.clone(), names));
             }
+        }
+        ao
+    }
+
+    /// Unmapped snapshot arguments object for reflective `fn.arguments` reads across all tiers
+    /// (matching V8/Node semantics: live parameter values at read time, unmapped afterwards).
+    pub(crate) fn make_reflection_arguments_object(
+        &mut self,
+        func: &Rc<Function>,
+        args: &[Value],
+        fn_obj: &Gc,
+    ) -> Gc {
+        let iterator = self.arguments_iterator();
+        let ao = Object::new(Some(self.object_proto.clone()));
+        ao.borrow_mut().exotic = crate::value::Exotic::Arguments;
+        for (idx, v) in args.iter().enumerate() {
+            ao.borrow_mut().props.insert(
+                idx.to_string().as_str(),
+                Property::data(v.clone(), true, true, true),
+            );
+        }
+        ao.borrow_mut().props.insert(
+            "length",
+            Property::data(Value::Num(args.len() as f64), true, false, true),
+        );
+        if let (Some(sym), Some(v)) = (&self.iterator_sym, iterator) {
+            ao.borrow_mut()
+                .props
+                .insert(Self::sym_key(sym), Property::builtin(v));
+        }
+        let simple_params = func
+            .params
+            .iter()
+            .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
+        if func.is_strict || !simple_params {
+            if let Some(tte) = self.extra_protos.get("%ThrowTypeError%").cloned() {
+                ao.borrow_mut().props.insert(
+                    "callee",
+                    crate::value::Property::accessor_prop(
+                        Some(Value::Obj(tte.clone())),
+                        Some(Value::Obj(tte)),
+                        false,
+                        false,
+                    ),
+                );
+            }
+        } else {
+            ao.borrow_mut().props.insert(
+                "callee",
+                crate::value::Property::data(Value::Obj(fn_obj.clone()), true, false, true),
+            );
         }
         ao
     }
@@ -7990,6 +8047,27 @@ impl Interp {
             return Some(Err(e));
         }
 
+        let raw_snapshot = if chunk.has_activation_properties() {
+            unsafe { std::slice::from_raw_parts(args, argc) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut cf_node = CompiledFrame {
+            frame_index: self.fn_frames.len().saturating_sub(1),
+            chunk: chunk as *const crate::bytecode::Chunk,
+            slots: std::ptr::null(),
+            slots_packed: std::cell::Cell::new(std::ptr::null()),
+            n_slots: 0,
+            raw_args: Some((raw_snapshot.as_ptr(), raw_snapshot.len())),
+            argc,
+            surplus: (std::ptr::null(), 0),
+            prev: std::ptr::null(),
+        };
+        let _cf_guard = if chunk.has_activation_properties() {
+            unsafe { CompiledFrameGuard::push(self as *mut Interp, &mut cf_node) }
+        } else {
+            CompiledFrameGuard::inactive()
+        };
         let mut forwarded_this = std::mem::ManuallyDrop::new(this_val.clone());
         let fast = unsafe {
             self.call_jit_fast(
@@ -8010,6 +8088,8 @@ impl Interp {
                 r
             }
         };
+        drop(_cf_guard);
+        drop(raw_snapshot);
         self.depth -= 1;
         Some(result.map(|_| Value::Undefined))
     }
@@ -9009,8 +9089,11 @@ impl Interp {
             if scan & crate::ast::SCAN_ARGUMENTS != 0 {
                 let ao = self.make_arguments_object(func, args, &scope, fn_obj);
                 if let Some(frame) = self.fn_frames.last_mut() {
-                    frame.extra.get_or_insert_with(Default::default).args_obj =
-                        Value::Obj(ao.clone());
+                    let extra = frame.extra.get_or_insert_with(Default::default);
+                    extra.args_obj = Value::Obj(ao.clone());
+                    if func.has_activation_properties() {
+                        extra.lazy = Some((func.clone(), Rc::from(args), scope.clone()));
+                    }
                 }
                 scope.borrow_mut().vars.insert(
                     "arguments",
@@ -9023,7 +9106,7 @@ impl Interp {
                         deletable: false,
                     },
                 );
-            } else if !func.is_strict && !func.is_generator && !func.is_async && !func.is_method {
+            } else if func.has_activation_properties() {
                 if let Some(frame) = self.fn_frames.last_mut() {
                     frame.extra.get_or_insert_with(Default::default).lazy =
                         Some((func.clone(), Rc::from(args), scope.clone()));
@@ -10766,32 +10849,7 @@ fn collect_annexb_funcs(
             }
         }
         Stmt::Block(body) => {
-            let added = block_lexical_names(body);
-            let pushed = push_blocked(blocked, added);
-            // The block's DIRECT function declarations hoist first (their own/sibling names
-            // don't block them)...
-            for s in body {
-                if matches!(s, Stmt::FuncDecl(_)) {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-            }
-            // ...then nested statements see those names as lexical (a same-named function in
-            // an inner block would clash when var-hoisted through this one).
-            let fn_names: Vec<String> = body
-                .iter()
-                .filter_map(|s| match s {
-                    Stmt::FuncDecl(f) => f.name.clone(),
-                    _ => None,
-                })
-                .collect();
-            let pushed_fns = push_blocked(blocked, fn_names);
-            for s in body {
-                if !matches!(s, Stmt::FuncDecl(_)) {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-            }
-            blocked.truncate(blocked.len() - pushed_fns);
-            blocked.truncate(blocked.len() - pushed);
+            collect_annexb_block_stmts(body, blocked, out);
         }
         Stmt::If { cons, alt, .. } => {
             collect_annexb_funcs(cons, true, blocked, out);
@@ -10807,13 +10865,11 @@ fn collect_annexb_funcs(
         Stmt::For { init, body, .. } => {
             let mut added = Vec::new();
             if let Some(init) = init {
-                if let ForInit::VarDecl {
-                    kind: DeclKind::Let | DeclKind::Const,
-                    decls,
-                } = init.as_ref()
-                {
-                    for (pat, _) in decls {
-                        pattern_idents(pat, &mut added);
+                if let ForInit::VarDecl { kind, decls } = init.as_ref() {
+                    if !matches!(kind, DeclKind::Var) {
+                        for (pat, _) in decls {
+                            pattern_idents(pat, &mut added);
+                        }
                     }
                 }
             }
@@ -10825,7 +10881,7 @@ fn collect_annexb_funcs(
             decl, left, body, ..
         } => {
             let mut added = Vec::new();
-            if matches!(decl, Some(DeclKind::Let | DeclKind::Const)) {
+            if decl.is_some_and(|k| !matches!(k, DeclKind::Var)) {
                 pattern_idents(left, &mut added);
             }
             let pushed = push_blocked(blocked, added);
@@ -10836,7 +10892,8 @@ fn collect_annexb_funcs(
             collect_annexb_funcs(body, true, blocked, out)
         }
         Stmt::Switch { cases, .. } => {
-            // The switch block's lexicals are shared across all cases.
+            // The switch block's lexicals and direct function declarations are shared across all
+            // cases: direct function declarations hoist first, then block same-named nested ones.
             let mut added = Vec::new();
             for c in cases {
                 added.extend(block_lexical_names(&c.body));
@@ -10844,9 +10901,28 @@ fn collect_annexb_funcs(
             let pushed = push_blocked(blocked, added);
             for c in cases {
                 for s in &c.body {
-                    collect_annexb_funcs(s, true, blocked, out);
+                    if matches!(s, Stmt::FuncDecl(_)) {
+                        collect_annexb_funcs(s, true, blocked, out);
+                    }
                 }
             }
+            let fn_names: Vec<String> = cases
+                .iter()
+                .flat_map(|c| c.body.iter())
+                .filter_map(|s| match s {
+                    Stmt::FuncDecl(f) => f.name.clone(),
+                    _ => None,
+                })
+                .collect();
+            let pushed_fns = push_blocked(blocked, fn_names);
+            for c in cases {
+                for s in &c.body {
+                    if !matches!(s, Stmt::FuncDecl(_)) {
+                        collect_annexb_funcs(s, true, blocked, out);
+                    }
+                }
+            }
+            blocked.truncate(blocked.len() - pushed_fns);
             blocked.truncate(blocked.len() - pushed);
         }
         Stmt::Try {
@@ -10854,40 +10930,55 @@ fn collect_annexb_funcs(
             handler,
             finalizer,
         } => {
-            {
-                let added = block_lexical_names(block);
-                let pushed = push_blocked(blocked, added);
-                for s in block {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-                blocked.truncate(blocked.len() - pushed);
-            }
+            collect_annexb_block_stmts(block, blocked, out);
             if let Some((param, h)) = handler.as_deref() {
                 // A destructuring catch parameter blocks same-named function hoisting out of
                 // the handler; a simple `catch (f)` does not (the B.3.5 legacy var exemption).
-                let mut added = block_lexical_names(h);
+                let mut extra = Vec::new();
                 if let Some(pat) = param {
                     if !matches!(pat, Pattern::Ident(_)) {
-                        pattern_idents(pat, &mut added);
+                        pattern_idents(pat, &mut extra);
                     }
                 }
-                let pushed = push_blocked(blocked, added);
-                for s in h {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-                blocked.truncate(blocked.len() - pushed);
+                let pushed_param = push_blocked(blocked, extra);
+                collect_annexb_block_stmts(h, blocked, out);
+                blocked.truncate(blocked.len() - pushed_param);
             }
             if let Some(f) = finalizer {
-                let added = block_lexical_names(f);
-                let pushed = push_blocked(blocked, added);
-                for s in f {
-                    collect_annexb_funcs(s, true, blocked, out);
-                }
-                blocked.truncate(blocked.len() - pushed);
+                collect_annexb_block_stmts(f, blocked, out);
             }
         }
         _ => {}
     }
+}
+
+fn collect_annexb_block_stmts(body: &[Stmt], blocked: &mut Vec<String>, out: &mut Vec<HoistOp>) {
+    let added = block_lexical_names(body);
+    let pushed = push_blocked(blocked, added);
+    // The block's DIRECT function declarations hoist first (their own/sibling names
+    // don't block them)...
+    for s in body {
+        if matches!(s, Stmt::FuncDecl(_)) {
+            collect_annexb_funcs(s, true, blocked, out);
+        }
+    }
+    // ...then nested statements see those names as lexical (a same-named function in
+    // an inner block would clash when var-hoisted through this one).
+    let fn_names: Vec<String> = body
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::FuncDecl(f) => f.name.clone(),
+            _ => None,
+        })
+        .collect();
+    let pushed_fns = push_blocked(blocked, fn_names);
+    for s in body {
+        if !matches!(s, Stmt::FuncDecl(_)) {
+            collect_annexb_funcs(s, true, blocked, out);
+        }
+    }
+    blocked.truncate(blocked.len() - pushed_fns);
+    blocked.truncate(blocked.len() - pushed);
 }
 
 fn type_name(v: &Value) -> &'static str {

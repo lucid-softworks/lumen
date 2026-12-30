@@ -95,6 +95,9 @@ impl Compiler {
 
         // ---- bind the callee frame into fresh caller slots ----
         let n_params = f.params.len();
+        if f.has_activation_properties() && argc as usize > n_params {
+            return Err(Bail);
+        }
         for _ in n_params..argc as usize {
             self.emit(Op::Pop); // surplus arguments (evaluated; excess drops from the top)
         }
@@ -127,7 +130,7 @@ impl Compiler {
         };
 
         let start = self.ops.len();
-        let returns = self.emit_inline_body(w, &param_slots, this_slot)?;
+        let returns = self.emit_inline_body(w, &param_slots, argc as usize, this_slot)?;
         if w.closure_reads {
             let owner = callee_slot.ok_or(Bail)?;
             for op in &mut self.ops[start..] {
@@ -219,6 +222,7 @@ impl Compiler {
         &mut self,
         w: &InlineWay,
         param_slots: &[u16],
+        argc: usize,
         this_slot: Option<u16>,
     ) -> Result<Vec<usize>, Bail> {
         let f = &w.f;
@@ -241,7 +245,14 @@ impl Compiler {
             };
             self.scope_bind(name, param_slots[k], false);
         }
-        let frame_context = self.inline_frames.enter(t, f.is_strict, self.ops.len());
+        let arg_slots = if f.has_activation_properties() {
+            param_slots[..argc.min(param_slots.len())].to_vec()
+        } else {
+            Vec::new()
+        };
+        let frame_context = self
+            .inline_frames
+            .enter(t, f.is_strict, arg_slots, self.ops.len());
         let r = self.inline_body(f);
         self.inline_frames.leave(frame_context);
         self.call_seed_stack.pop();
