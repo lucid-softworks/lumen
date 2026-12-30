@@ -28,6 +28,7 @@ for (const [fn, expected, req, evs, raw] of [
   [(r) => { r.setHeader("Transfer-Encoding", "chunked"); r.end("cd"); }, head("200 OK", CHUNKED, DATE, KEEP) + chunks("cd")],
   [(r) => { r.setHeader("Transfer-Encoding", "notchunked"); r.end("hi"); }, head("200 OK", "Transfer-Encoding: notchunked", DATE, KEEP) + "hi"],
   [(r) => { r.setHeader("Transfer-Encoding", "gzip, chunked"); r.end("hi"); }, head("200 OK", "Transfer-Encoding: gzip, chunked", DATE, KEEP) + chunks("hi")],
+  [(r) => { r.setHeader("Transfer-Encoding", "chunked ;x=1"); r.end("hi"); }, head("200 OK", "Transfer-Encoding: chunked ;x=1", DATE, KEEP) + chunks("hi")],
   [(r) => { r.setHeader("Connection", "close"); r.end("cd"); }, head("200 OK", "Connection: close", DATE, "Content-Length: 2") + "cd"],
   [(r) => { r.sendDate = false; r.end(); }, head("200 OK", KEEP, "Content-Length: 0"), , , true],
   [(r) => { r.setHeader("Content-Length", 4); r.write(new Uint8Array([97, 98])); r.end(new Uint8Array([99, 100])); }, head("200 OK", "Content-Length: 4", DATE, KEEP) + "abcd"],
@@ -160,4 +161,40 @@ for (const [prep, after, expected, evs] of [
   res.write("a", () => events.push("write")); res.assignSocket(socket); await settle();
   assert.equal(socket.text, ""); assert.deepEqual(events, ["write"]);
   res.end(); await settle(); assert.equal(wire(socket), head("200 OK", DATE, KEEP));
+}
+// The chunk terminator carries the addTrailers() block as of end(), with the socket assigned first,
+// between the calls, or after end() (at once or later).
+const sum = (r, v = "2") => r.addTrailers({ "X-Sum": v }), hi = (r) => { r.write("hi"); sum(r); };
+const tail = (block = "X-Sum: 2\r\n") => `2\r\nhi\r\n0\r\n${block}\r\n`, NAMED = head("200 OK", "Trailer: X-Sum", DATE, KEEP, CHUNKED);
+for (const [before, finish, expected, req] of [
+  [(r) => { r.setHeader("Trailer", "X-Sum"); hi(r); }, end, NAMED + tail()],
+  [(r) => r.setHeader("Trailer", "X-Sum"), (r) => { sum(r); r.end("hi"); }, NAMED + tail()],
+  [(r) => { r.write("hi"); r.addTrailers([["X-A", "1"], ["X-B", ["2", "3"]]]); }, end, STREAMED + tail("X-A: 1\r\nX-B: 2\r\nX-B: 3\r\n")],
+  [hi, (r) => { r.end(); sum(r, "9"); }, STREAMED + tail()],
+  [(r) => r.write("hi"), (r) => { r.end(); sum(r); }, STREAMED + tail("")],
+  [(r) => { hi(r); r.addTrailers({}); }, end, STREAMED + tail("")],
+  [(r) => { r.write("hi"); assert.throws(() => r.addTrailers({ "X-Ok": "1", "X-Bad": "a\r\nX-Injected: 1" }), { code: "ERR_INVALID_CHAR" }); }, end, STREAMED + tail("X-Ok: 1\r\n")],
+  [(r) => { r.setHeader("Content-Length", 2); hi(r); }, end, head("200 OK", "Content-Length: 2", DATE, KEEP) + "hi"],
+  [sum, (r) => r.end("hi"), lenHead(2) + "hi"],
+  [hi, end, head("200 OK", DATE, "Connection: close") + "hi", { httpVersionMinor: 0 }],
+  [hi, end, head("200 OK", DATE, KEEP), { method: "HEAD" }],
+  [(r) => { r.statusCode = 204; hi(r); }, end, head("204 No Content", DATE, KEEP)],
+]) for (const assignAt of [0, 1, 2, 3]) {
+  const res = response(req), socket = sink();
+  if (assignAt === 0) res.assignSocket(socket);
+  before(res); if (assignAt === 1) res.assignSocket(socket);
+  finish(res); if (assignAt === 3) await settle(); if (assignAt > 1) res.assignSocket(socket);
+  await settle(); assert.equal(wire(socket), expected, `assignSocket at ${assignAt}`);
+}
+{
+  const { res, socket } = assigned(), next = sink();
+  res.write("a"); await settle(); res.detachSocket(socket); sum(res); res.end(); sum(res, "9"); res.assignSocket(next); await settle();
+  assert.equal(next.text, "0\r\nX-Sum: 2\r\n\r\n");
+}
+// Trailer values are written as latin1, one byte per character.
+{
+  const { res, socket } = assigned(), got = [];
+  socket._write = (c, _, cb) => { got.push(c); cb(); };
+  res.write("hi"); res.addTrailers({ "X-A": "é" }); res.end(); await settle();
+  assert.ok(Buffer.concat(got).toString("latin1").endsWith("0\r\nX-A: é\r\n\r\n"));
 }

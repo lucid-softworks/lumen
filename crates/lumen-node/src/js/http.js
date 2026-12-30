@@ -114,7 +114,7 @@ function renderHead(res) {
   let head = `HTTP/1.1 ${status} ${reason}\r\n`, hasChunked = false;
   for (const [name, value] of pairs) {
     head += `${name}: ${value}\r\n`;
-    if (name.toLowerCase() === "transfer-encoding" && String(value).split(",").some((t) => t.trim().toLowerCase() === "chunked")) hasChunked = true;
+    if (name.toLowerCase() === "transfer-encoding" && String(value).split(",").some((t) => t.split(";")[0].trim().toLowerCase() === "chunked")) hasChunked = true;
   }
   if (res.sendDate && !names.has("date")) head += `Date: ${new Date().toUTCString()}\r\n`;
   if (!names.has("connection")) head += `Connection: ${http10 || res.shouldKeepAlive === false ? "close" : "keep-alive"}\r\n`;
@@ -134,6 +134,8 @@ function frameChunk(res, bytes) {
   // The socket may be a plain Writable, which gets its chunks as they are.
   return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
+// The chunk terminator with the block addTrailers() validated. Its values are latin1.
+const lastChunk = (trailer) => trailer ? Buffer.from(`0\r\n${trailer}\r\n`, "latin1") : LAST_CHUNK;
 // The last bytes of a response. _final() waits for the socket to take them.
 function queueLast(res, bytes) {
   res.finished = true;
@@ -157,7 +159,7 @@ function queueCollected(res) {
       entry.cb = null; // the socket write runs it
     }
   }
-  if (state.ended) queueLast(res, res._chunked ? LAST_CHUNK : NO_BYTES);
+  if (state.ended) queueLast(res, res._chunked ? lastChunk(res._endTrailer) : NO_BYTES);
   else if (!res._wire.length && res._flushRequested) res._wire.push([NO_BYTES]);
   res._chunks = [];
 }
@@ -276,7 +278,7 @@ function writeInformation(res, status, fields, callback) {
   else res.once("socket", write);
 }
 
-// Node's addTrailers(). Nothing sends the rendered block yet.
+// Node's addTrailers(). Only a response with an assigned socket sends the block.
 function addTrailers(message, headers) {
   message._trailer = "";
   const isArray = Array.isArray(headers);
@@ -623,12 +625,15 @@ defineMethods(ServerResponse, class extends Writable {
     finally { if (sole) this._soleChunk = this._soleEncoding = undefined; }
   }
   _endBody(chunk, encoding, cb) {
-    if (this._wire && !this._writableState.ended) { this._sendEnd(chunk, encoding); chunk = encoding = null; }
+    if (!this._writableState.ended) {
+      if (this._wire) { this._sendEnd(chunk, encoding); chunk = encoding = null; }
+      else if (this._trailer) this._endTrailer = this._trailer; // fixed by end(), as in Node, though the socket comes later
+    }
     return Writable.prototype.end.call(this, chunk, encoding, cb);
   }
   _sendEnd(chunk, encoding) {
     let bytes = chunk == null || !this._hasBody ? NO_BYTES : frameChunk(this, toBytes(chunk, encoding));
-    if (this._chunked) bytes = Buffer.concat([bytes, LAST_CHUNK]);
+    if (this._chunked) bytes = Buffer.concat([bytes, lastChunk(this._trailer)]);
     queueLast(this, bytes);
     this._flushWire();
   }
