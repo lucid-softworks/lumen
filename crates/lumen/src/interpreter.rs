@@ -36,6 +36,15 @@ pub struct AgentChannels {
     pub broadcast_rx: Option<std::sync::mpsc::Receiver<(u64, usize)>>,
 }
 
+/// An opaque reference to an existing shared block. Hosts can send this
+/// between agents without exposing process-wide registry keys to JavaScript.
+#[derive(Clone, Copy)]
+pub struct SharedBufferHandle {
+    id: u64,
+    max_byte_length: usize,
+    growable: bool,
+}
+
 /// Process-global backing store for SharedArrayBuffer memory, keyed by a unique id so it can be
 /// shared across agent threads (each agent runs its own single-threaded `Interp`).
 pub type SharedMem = Arc<Mutex<Vec<u8>>>;
@@ -1252,8 +1261,8 @@ pub struct Interp {
     pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
     pub(crate) array_buffers: buffers::Buffers,
-    /// SharedArrayBuffer pointers → their global shared-memory id (`array_buffers` keeps a
-    /// same-length placeholder so detach/length checks still work; the bytes live in the registry).
+    /// SharedArrayBuffer pointers → global shared-memory ids. The local buffer entry
+    /// marks attachment only. Both length and contents live in the shared block.
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
     /// Immutable ArrayBuffer pointers (created via `transferToImmutable`/`sliceToImmutable`): their
     /// bytes can be read but never written, resized, detached, or transferred.
@@ -2332,16 +2341,12 @@ impl Interp {
 
     /// Read element `idx` of a TypedArray as a Number (or undefined if out of range / detached).
     pub(crate) fn ta_read(&self, info: &TaInfo, idx: usize) -> Value {
-        // Validate against the same live allocation used for the access.
-        let Some(buffer) = self.array_buffers.get(&info.buffer) else {
-            return Value::Undefined;
-        };
-        if idx >= Self::ta_view_len(info, buffer.len()).unwrap_or(0) {
-            return Value::Undefined;
-        }
-        let es = info.kind.elsize();
-        let start = info.offset + idx * es;
         let decode = |buf: &[u8]| -> Value {
+            if idx >= Self::ta_view_len(info, buf.len()).unwrap_or(0) {
+                return Value::Undefined;
+            }
+            let es = info.kind.elsize();
+            let start = info.offset + idx * es;
             if start + es <= buf.len() {
                 let bytes = &buf[start..start + es];
                 if info.kind.is_bigint() {
@@ -2359,7 +2364,9 @@ impl Interp {
             }
             return Value::Undefined;
         }
-        decode(buffer)
+        self.array_buffers
+            .get(&info.buffer)
+            .map_or(Value::Undefined, |b| decode(b))
     }
 
     /// The raw bytes of `nelems` elements starting at element `elem_start` (None when the view
@@ -2511,27 +2518,23 @@ impl Interp {
 
     /// Write Number `n` into element `idx` of a TypedArray (out-of-range writes are ignored).
     pub(crate) fn ta_write(&mut self, info: &TaInfo, idx: usize, n: f64) {
-        // Validate against the same live allocation used for the access.
-        let Some(buffer) = self.array_buffers.get_mut(&info.buffer) else {
-            return;
+        let write = |buffer: &mut [u8]| {
+            if idx >= Self::ta_view_len(info, buffer.len()).unwrap_or(0) {
+                return;
+            }
+            let es = info.kind.elsize();
+            let start = info.offset + idx * es;
+            let mut bytes = [0; 8];
+            let len = info.kind.write_into(n, &mut bytes);
+            buffer[start..start + es].copy_from_slice(&bytes[..len]);
         };
-        if idx >= Self::ta_view_len(info, buffer.len()).unwrap_or(0) {
-            return;
-        }
-        let es = info.kind.elsize();
-        let start = info.offset + idx * es;
-        let mut bytes = [0; 8];
-        let len = info.kind.write_into(n, &mut bytes);
         if let Some(&id) = self.shared_buffers.get(&info.buffer) {
             if let Some(mem) = shared_mem_get(id) {
-                let mut buf = mem.lock().unwrap();
-                if start + es <= buf.len() {
-                    buf[start..start + es].copy_from_slice(&bytes[..len]);
-                }
+                write(&mut mem.lock().unwrap());
             }
-            return;
+        } else if let Some(buffer) = self.array_buffers.get_mut(&info.buffer) {
+            write(buffer);
         }
-        buffer[start..start + es].copy_from_slice(&bytes[..len]);
     }
 
     // ----- symbols ----------------------------------------------------------------------------
@@ -2689,6 +2692,31 @@ impl Interp {
             .is_some_and(|ptr| self.proxies.contains_key(&ptr))
     }
 
+    pub fn shared_buffer_handle(&self, value: &Value) -> Option<SharedBufferHandle> {
+        let object = value.as_obj()?;
+        let id = *self.shared_buffers.get(&(Rc::as_ptr(object) as usize))?;
+        let (max_byte_length, growable) = object.borrow().buffer_limits()?;
+        Some(SharedBufferHandle {
+            id,
+            max_byte_length,
+            growable,
+        })
+    }
+
+    /// Create a realm-local wrapper without snapshotting the shared block's length.
+    pub fn make_shared_buffer(&mut self, handle: SharedBufferHandle) -> Value {
+        let object = Object::new(self.extra_protos.get("SharedArrayBuffer").cloned());
+        let ptr = Rc::as_ptr(&object) as usize;
+        self.gc_pin(&object);
+        self.array_buffers.insert(ptr, Vec::new());
+        object.borrow_mut().exotic = Exotic::SharedArrayBuffer {
+            max_byte_length: handle.max_byte_length,
+            growable: handle.growable,
+        };
+        self.shared_buffers.insert(ptr, handle.id);
+        Value::Obj(object)
+    }
+
     pub fn is_array_buffer(&self, v: &Value) -> bool {
         matches!(v, Value::Obj(o) if matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
     }
@@ -2831,7 +2859,7 @@ impl Interp {
     }
 
     /// Bytes held by this realm's ArrayBuffer backing stores, not its views. Shared
-    /// buffers have local length placeholders but share one process-wide allocation.
+    /// buffers have local wrappers but share one process-wide allocation.
     pub fn array_buffer_storage_bytes(&self) -> usize {
         let mut seen = std::collections::HashSet::new();
         self.array_buffers
@@ -3126,7 +3154,7 @@ impl Interp {
     }
 
     /// A TypedArray's `(napi element-type code, byte length, data pointer)`, or `None` for a
-    /// non-typed-array. The pointer aliases the live backing store; it is valid until the buffer
+    /// non-typed-array or a shared buffer. The pointer aliases the live backing store; it is valid until the buffer
     /// is resized or detached. For `napi_get_typedarray_info`.
     pub fn typed_array_raw(&mut self, v: &Value) -> Option<(u8, usize, *mut u8)> {
         let obj = v.as_obj()?;
@@ -3134,6 +3162,10 @@ impl Interp {
             .typed_arrays
             .get(&(Rc::as_ptr(obj) as usize))
             .copied()?;
+        // A shared allocation can move on another thread after the lock is released.
+        if self.shared_buffers.contains_key(&info.buffer) {
+            return None;
+        }
         let len = self.ta_len(&info)?;
         let (code, elem) = match info.kind {
             crate::value::TaKind::I8 => (0u8, 1usize),
@@ -3403,11 +3435,11 @@ impl Interp {
         if !matches!(info.kind, crate::value::TaKind::U8) {
             return None;
         }
-        let buf = self.array_buffers.get(&info.buffer)?;
-        let len = Self::ta_view_len(info, buf.len())?;
+        let len = self.ta_len(info)?;
         if self.shared_buffers.contains_key(&info.buffer) {
             return self.ta_read_bytes(info, 0, len).map(Cow::Owned);
         }
+        let buf = self.array_buffers.get(&info.buffer)?;
         Some(Cow::Borrowed(&buf[info.offset..info.offset + len]))
     }
 
@@ -5458,11 +5490,18 @@ impl Interp {
         Ok(true)
     }
 
+    pub(crate) fn buffer_len(&self, ptr: usize) -> Option<usize> {
+        if let Some(&id) = self.shared_buffers.get(&ptr) {
+            return Some(shared_mem_get(id)?.lock().unwrap().len());
+        }
+        Some(self.array_buffers.get(&ptr)?.len())
+    }
+
     /// A TypedArray's *current* element length, or `None` if it's out of bounds (a fixed-length view
     /// whose resizable buffer shrank below its range) or its buffer is detached. A length-tracking
     /// view recomputes its length from the buffer's current size.
     pub(crate) fn ta_len(&self, info: &TaInfo) -> Option<usize> {
-        Self::ta_view_len(info, self.array_buffers.get(&info.buffer)?.len())
+        Self::ta_view_len(info, self.buffer_len(info.buffer)?)
     }
 
     #[inline]

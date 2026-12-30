@@ -26,6 +26,7 @@ const T_REGEXP = 11;
 const T_MAP = 12;
 const T_SET = 13;
 const T_ARRAYBUFFER = 14;
+const T_SHARED_ARRAYBUFFER = 22; // index in the message’s native attachments
 const T_TYPEDARRAY = 15;
 const T_DATAVIEW = 16;
 const T_ERROR = 17;
@@ -47,6 +48,7 @@ function serializeForClone(value) {
   let buf = new Uint8Array(64);
   let len = 0;
   let dv = new DataView(buf.buffer);
+  let sharedBuffers;
   const memory = new Map(); // object -> assigned ref index
   const utf8 = new TextEncoder();
 
@@ -89,6 +91,12 @@ function serializeForClone(value) {
     if (v instanceof RegExp) { memory.set(v, ref); u8(T_REGEXP); str(v.source); return str(v.flags); }
     if (v instanceof Promise) {
       throw new DOMException("a Promise cannot be cloned", "DataCloneError");
+    }
+    if (v instanceof SharedArrayBuffer) {
+      memory.set(v, ref);
+      u8(T_SHARED_ARRAYBUFFER);
+      sharedBuffers ??= [];
+      return u32(sharedBuffers.push(v) - 1);
     }
     if (v instanceof ArrayBuffer) {
       memory.set(v, ref);
@@ -169,7 +177,9 @@ function serializeForClone(value) {
   };
 
   write(value);
-  return buf.subarray(0, len);
+  const bytes = buf.subarray(0, len);
+  if (sharedBuffers) Object.defineProperty(bytes, "__lumenSharedBuffers", { value: sharedBuffers });
+  return bytes;
 }
 
 function deserializeClone(buf) {
@@ -209,6 +219,14 @@ function deserializeClone(buf) {
       case T_REF: return memory[u32()];
       case T_DATE: { const d = new Date(f64()); memory.push(d); return d; }
       case T_REGEXP: { const source = str(); const re = new RegExp(source, str()); memory.push(re); return re; }
+      case T_SHARED_ARRAYBUFFER: {
+        const shared = buf.__lumenSharedBuffers?.[u32()];
+        if (!(shared instanceof SharedArrayBuffer)) {
+          throw new DOMException("Missing shared buffer attachment", "DataCloneError");
+        }
+        memory.push(shared);
+        return shared;
+      }
       case T_ARRAYBUFFER: {
         const len = u32();
         const ab = new ArrayBuffer(len);

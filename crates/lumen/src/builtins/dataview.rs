@@ -49,7 +49,7 @@ fn dv_put(i: &mut Interp, buf: usize, start: usize, bytes: &[u8]) {
 
 /// A valid empty view retains its offset. Only detached or out-of-bounds views return `None`.
 fn dv_view_len(i: &Interp, buf: usize, off: usize, len: usize, track: bool) -> Option<usize> {
-    let blen = i.array_buffers.get(&buf)?.len();
+    let blen = i.buffer_len(buf)?;
     if track {
         if off > blen {
             None
@@ -288,10 +288,9 @@ pub(super) fn install_dataview(it: &mut Interp) {
             None
         };
         // Re-read the (possibly mutated) buffer state after all coercions.
-        if !i.array_buffers.contains_key(&bp) {
+        let Some(buflen) = i.buffer_len(bp) else {
             return Err(i.make_error("TypeError", "ArrayBuffer is detached"));
-        }
-        let buflen = i.array_buffers[&bp].len();
+        };
         if offset > buflen {
             return Err(i.make_error("RangeError", "DataView byteOffset is out of bounds"));
         }
@@ -303,10 +302,9 @@ pub(super) fn install_dataview(it: &mut Interp) {
         // OrdinaryCreateFromConstructor does Get(newTarget, "prototype"), which can run a custom
         // proto getter that detaches or resizes the buffer — re-validate everything afterwards.
         let obj = new_from_ctor(i, "DataView")?;
-        if !i.array_buffers.contains_key(&bp) {
+        let Some(buflen) = i.buffer_len(bp) else {
             return Err(i.make_error("TypeError", "ArrayBuffer is detached"));
-        }
-        let buflen = i.array_buffers[&bp].len();
+        };
         if offset > buflen {
             return Err(i.make_error("RangeError", "DataView byteOffset is out of bounds"));
         }
