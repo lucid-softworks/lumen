@@ -23,7 +23,8 @@ impl LastUses {
         {
             return Self::default();
         }
-        let facts = Self::analyze(chunk.jit_ops(), cfg);
+        let pinned = chunk.sloppy_arg_slots_mask();
+        let facts = Self::analyze(chunk.jit_ops(), cfg, pinned);
         #[cfg(target_arch = "x86_64")]
         let facts = Self {
             initial: first_stores(chunk.jit_ops(), cfg, chunk.jit_frame().0),
@@ -41,7 +42,7 @@ impl LastUses {
         self.last.get(pc).copied().unwrap_or(false)
     }
 
-    fn analyze(ops: &[Op], cfg: &Cfg) -> Self {
+    fn analyze(ops: &[Op], cfg: &Cfg, pinned: u128) -> Self {
         let blocks = cfg.blocks();
         let mut inputs = vec![0u128; blocks.len()];
         let mut outputs = inputs.clone();
@@ -79,7 +80,7 @@ impl LastUses {
                     let mut live = outputs[k];
                     for pc in (block.start..block.end).rev() {
                         if let Op::LoadLocal(slot) = ops[pc] {
-                            last[pc] = live & bit(slot) == 0;
+                            last[pc] = (live | pinned) & bit(slot) == 0;
                         }
                         let (reads, writes) = effects[pc];
                         live = reads | (live & !writes);
@@ -261,7 +262,7 @@ mod tests {
     }
 
     fn last(ops: &[Op]) -> LastUses {
-        LastUses::analyze(ops, &graph(ops))
+        LastUses::analyze(ops, &graph(ops), 0)
     }
 
     #[cfg(target_arch = "x86_64")]

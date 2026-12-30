@@ -14,7 +14,7 @@ fn fork_drains_messages_and_disconnects_once_before_close() {
         } else {
             const {fork} = require("node:child_process");
             for (let i = 0; i < 6; ++i) {
-                const child = fork(__filename, ["child"]);
+                const child = fork(__filename, ["child"], {silent:true});
                 const log = [];
                 child.on("message", value => {
                     log.push(value);

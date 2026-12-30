@@ -156,6 +156,16 @@ pub(super) fn install_json(it: &mut Interp) {
     set_builtin(&it.global, "JSON", Value::Obj(j));
 }
 
+fn push_unicode_escape(out: &mut String, u: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\');
+    out.push('u');
+    out.push(HEX[((u >> 12) & 0x0f) as usize] as char);
+    out.push(HEX[((u >> 8) & 0x0f) as usize] as char);
+    out.push(HEX[((u >> 4) & 0x0f) as usize] as char);
+    out.push(HEX[(u & 0x0f) as usize] as char);
+}
+
 fn write_json_quote(out: &mut String, s: &str) {
     out.push('"');
     // Copy ordinary spans together. The first non-ASCII byte starts a
@@ -201,10 +211,10 @@ fn write_json_quote(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             '\u{0008}' => out.push_str("\\b"),
             '\u{000C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => push_unicode_escape(out, c as u16),
             c => match crate::jstr::smuggled(c) {
                 // Well-formed JSON.stringify: a lone surrogate is written as its \u escape.
-                Some(u) => out.push_str(&format!("\\u{u:04x}")),
+                Some(u) => push_unicode_escape(out, u),
                 None => out.push(c),
             },
         }

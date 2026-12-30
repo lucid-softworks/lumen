@@ -40,8 +40,9 @@ pub(super) fn install_globals(it: &mut Interp) {
     });
     // Annex B escape/unescape.
     global_fn(it, "escape", 1, |i, _t, a| {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let s = ab(i.to_string(&arg(a, 0)))?;
-        let mut out = String::new();
+        let mut out = String::with_capacity(s.len());
         for c in crate::jstr::units(&s) {
             let ch = c as u32;
             let keep = c < 128 && {
@@ -51,9 +52,16 @@ pub(super) fn install_globals(it: &mut Interp) {
             if keep {
                 out.push(ch as u8 as char);
             } else if ch < 256 {
-                out.push_str(&format!("%{ch:02X}"));
+                out.push('%');
+                out.push(HEX[(ch >> 4) as usize] as char);
+                out.push(HEX[(ch & 0x0f) as usize] as char);
             } else {
-                out.push_str(&format!("%u{ch:04X}"));
+                out.push('%');
+                out.push('u');
+                out.push(HEX[((ch >> 12) & 0x0f) as usize] as char);
+                out.push(HEX[((ch >> 8) & 0x0f) as usize] as char);
+                out.push(HEX[((ch >> 4) & 0x0f) as usize] as char);
+                out.push(HEX[(ch & 0x0f) as usize] as char);
             }
         }
         Ok(Value::from_string(out))

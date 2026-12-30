@@ -3,7 +3,6 @@
 use super::*;
 
 pub(super) fn install_shared_array_buffer(it: &mut Interp) {
-    // Modeled as a plain ArrayBuffer (no real sharing) — enough for tests that just need the type.
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("SharedArrayBuffer", proto.clone());
     // byteLength/maxByteLength/growable accessor getters on the prototype.
@@ -29,9 +28,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             .as_obj()
             .map(|o| Rc::as_ptr(o) as usize)
             .ok_or_else(|| i.make_error("TypeError", "not a SharedArrayBuffer"))?;
-        Ok(Value::Num(
-            i.array_buffers.get(&p).map(|b| b.len()).unwrap_or(0) as f64,
-        ))
+        Ok(Value::Num(i.buffer_len(p).unwrap_or(0) as f64))
     });
     sab_getter(it, &proto, "maxByteLength", |i, this, _| {
         require_shared_buffer(i, &this)?;
@@ -60,24 +57,14 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
         }
         let new_len = ab(i.to_number(&arg(a, 0)))?;
         let ptr = Rc::as_ptr(&o) as usize;
-        let cur = i.array_buffers.get(&ptr).map(|b| b.len()).unwrap_or(0);
-        if !new_len.is_finite() || new_len < cur as f64 || new_len as usize > max {
+        let block = crate::interpreter::shared_mem_get(i.shared_buffers[&ptr])
+            .expect("registered shared block");
+        let mut bytes = block.lock().unwrap();
+        if !new_len.is_finite() || new_len < bytes.len() as f64 || new_len as usize > max {
+            drop(bytes);
             return Err(i.make_error("RangeError", "SharedArrayBuffer grow out of range"));
         }
-        let new_len = new_len as usize;
-        i.array_buffers.resize(ptr, new_len);
-        // Element access goes through the shared block, so grow it too. The local buffer only
-        // records the length.
-        let block = i
-            .shared_buffers
-            .get(&ptr)
-            .and_then(|&id| crate::interpreter::shared_mem_get(id));
-        if let Some(block) = block {
-            let mut bytes = block.lock().unwrap();
-            if bytes.len() < new_len {
-                bytes.resize(new_len, 0);
-            }
-        }
+        bytes.resize(new_len as usize, 0);
         Ok(Value::Undefined)
     });
     if let Some(key) = well_known_key(it, "toStringTag") {
@@ -98,7 +85,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
                 )
             })?;
         let ptr = Rc::as_ptr(o) as usize;
-        let len = i.array_buffers.get(&ptr).map(|b| b.len()).unwrap_or(0) as i64;
+        let len = i.buffer_len(ptr).unwrap_or(0) as i64;
         let begin = norm_index(ab(i.to_number(&arg(a, 0)))?, len);
         let end = match arg(a, 1) {
             Value::Undefined => len,
@@ -134,7 +121,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             ));
         }
         // The new buffer must be at least `new_len` bytes.
-        let dst_byte_len = i.array_buffers.get(&nptr).map(|b| b.len()).unwrap_or(0);
+        let dst_byte_len = i.buffer_len(nptr).unwrap_or(0);
         if dst_byte_len < new_len {
             return Err(i.make_error("TypeError", "slice species buffer is too small"));
         }
@@ -185,7 +172,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
         }
         let bp = Rc::as_ptr(&obj) as usize;
         i.gc_pin(&obj);
-        i.array_buffers.insert(bp, vec![0u8; len]);
+        i.array_buffers.insert(bp, Vec::new());
         obj.borrow_mut().exotic = Exotic::SharedArrayBuffer {
             max_byte_length: max.unwrap_or(n) as usize,
             growable: max.is_some(),
@@ -1533,10 +1520,9 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
                 _ => None,
             };
             // Coercing byteOffset/length above may have detached the buffer.
-            if !i.array_buffers.contains_key(&bp) {
+            let Some(buflen) = i.buffer_len(bp) else {
                 return Err(i.make_error("TypeError", "ArrayBuffer is detached"));
-            }
-            let buflen = i.array_buffers[&bp].len();
+            };
             // A resizable ArrayBuffer or a growable SharedArrayBuffer makes an auto-length view
             // length-tracking.
             let (_, resizable) = o.borrow().buffer_limits().unwrap();
@@ -2097,7 +2083,7 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 fn b64_encode(bytes: &[u8], url: bool, pad: bool) -> String {
     let alpha = if url { B64_URL } else { B64_STD };
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -2241,8 +2227,34 @@ fn b64_decode_spec(s: &str, url: bool, handling: &str, max_len: usize) -> (usize
         }
     }
 }
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// FromHex: decode at most `max_len` bytes; `read` is the number of code units consumed.
 fn hex_decode_spec(s: &str, max_len: usize) -> (usize, Vec<u8>, bool) {
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        if !bytes.len().is_multiple_of(2) {
+            return (0, Vec::new(), true);
+        }
+        let mut out = Vec::with_capacity((bytes.len() / 2).min(max_len));
+        let mut index = 0;
+        while index < bytes.len() && out.len() < max_len {
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[index]), hex_nibble(bytes[index + 1]))
+            else {
+                return (index, out, true);
+            };
+            out.push((hi << 4) | lo);
+            index += 2;
+        }
+        return (index, out, false);
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     if !chars.len().is_multiple_of(2) {
@@ -2270,20 +2282,15 @@ fn u8_bytes(i: &mut Interp, this: &Value) -> Result<Vec<u8>, Value> {
     if !matches!(info.kind, TaKind::U8) {
         return Err(i.make_error("TypeError", "method requires a Uint8Array"));
     }
-    let buf = i
-        .array_buffers
-        .get(&info.buffer)
-        .ok_or_else(|| i.make_error("TypeError", "detached buffer"))?;
-    Ok(buf[info.offset..info.offset + info.len].to_vec())
+    i.typed_array_bytes(this)
+        .ok_or_else(|| i.make_error("TypeError", "detached buffer"))
 }
 fn make_u8array(i: &mut Interp, bytes: Vec<u8>) -> Result<Value, Value> {
     let ctor = ab(i.get_member(&Value::Obj(i.global.clone()), "Uint8Array"))?;
     let ta = ab(i.construct(ctor, &[Value::Num(bytes.len() as f64)]))?;
     if let Some(ptr) = map_ptr(&ta) {
         if let Some(info) = i.typed_arrays.get(&ptr).copied() {
-            if let Some(buf) = i.array_buffers.get_mut(&info.buffer) {
-                buf[info.offset..info.offset + bytes.len()].copy_from_slice(&bytes);
-            }
+            i.ta_write_bytes(&info, 0, &bytes);
         }
     }
     Ok(ta)
@@ -2337,10 +2344,12 @@ pub(super) fn install_uint8_base64(it: &mut Interp) {
         _ => return,
     };
     it.def_method(&proto, "toHex", 0, |i, this, _| {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let bytes = u8_bytes(i, &this)?;
         let mut s = String::with_capacity(bytes.len() * 2);
         for b in bytes {
-            s.push_str(&format!("{b:02x}"));
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
         }
         Ok(Value::from_string(s))
     });
@@ -2451,9 +2460,7 @@ fn u8_set_bytes(i: &mut Interp, info: &TaInfo, read: usize, bytes: &[u8]) -> Res
             "cannot write into a view over an immutable ArrayBuffer",
         ));
     }
-    if let Some(buf) = i.array_buffers.get_mut(&info.buffer) {
-        buf[info.offset..info.offset + bytes.len()].copy_from_slice(bytes);
-    }
+    i.ta_write_bytes(info, 0, bytes);
     let result = i.new_object();
     set_data(&result, "read", Value::Num(read as f64));
     set_data(&result, "written", Value::Num(bytes.len() as f64));
