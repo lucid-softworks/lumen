@@ -6,6 +6,7 @@
   const rss = proc.rss;
   delete globalThis.__proc;
   const process = globalThis.process;
+  Object.defineProperty(process, Symbol.toStringTag, { value: "process", writable: true });
   process[Symbol.for("lumen.loopMetrics")] = proc.loopMetrics;
 
   // Wrap the populated snapshot so startup never writes inherited values back.
