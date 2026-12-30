@@ -1310,12 +1310,20 @@ fn assemble_with_affixes(
                 )
             }
         } else {
-            crate::intl::data::plural_cardinal(
+            let scaled = exponent.unwrap_or(0) != 0 || compact.map_or(0, |(_, scale)| scale) != 0;
+            let cat = crate::intl::data::plural_cardinal(
                 o_lang(o),
                 value.abs().trunc() as u64,
                 value.is_finite() && value.fract() != 0.0,
                 0,
-            )
+            );
+            // Danish selects singular `one` for fractional magnitudes below 1 (e.g. 1E-1 time).
+            let keep_locale_singular = lang == "da" && exponent.is_some_and(|e| e < 0);
+            if scaled && cat == "one" && !keep_locale_singular {
+                "other"
+            } else {
+                cat
+            }
         };
         unit_pattern_of(o, category)
     } else {

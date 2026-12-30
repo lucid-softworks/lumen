@@ -121,6 +121,10 @@ impl<'a> Lexer<'a> {
     /// start of an expression). After a value-producing token (`)`, `]`, identifier, number, etc.)
     /// a `/` is division; otherwise it begins a regex.
     fn regex_allowed(&self) -> bool {
+        let after_dot = matches!(
+            self.out.iter().rev().nth(1).map(|t| &t.kind),
+            Some(Tok::Punct("." | "?."))
+        );
         match self.out.last().map(|t| &t.kind) {
             None => true,
             Some(Tok::Num(_) | Tok::BigInt(_) | Tok::Str(_) | Tok::Template(_) | Tok::Regex(_)) => {
@@ -130,10 +134,13 @@ impl<'a> Lexer<'a> {
             // generator bodies) they prefix an expression, so a following `/` starts a regex. They
             // are `Ident` tokens here since the lexer lacks that context; allow the regex form —
             // division right after a bare `await`/`yield` *identifier* is vanishingly rare.
+            // After `.` or `?.`, they are property names rather than expression prefixes.
             Some(kind @ (Tok::Ident(_) | Tok::OwnedIdent(_))) => {
-                matches!(kind.ident(), Some("await" | "yield"))
+                !after_dot && matches!(kind.ident(), Some("await" | "yield"))
             }
-            Some(Tok::Keyword(k)) => !matches!(*k, "this" | "super" | "true" | "false" | "null"),
+            Some(Tok::Keyword(k)) => {
+                !after_dot && !matches!(*k, "this" | "super" | "true" | "false" | "null")
+            }
             Some(Tok::Punct(p)) => match *p {
                 ")" => self.last_close_control,
                 "]" => false,
@@ -196,17 +203,24 @@ impl<'a> Lexer<'a> {
         self.declaration_position(previous.map(|t| &t.kind))
     }
 
-    fn push(&mut self, kind: Tok<'a>) {
-        match &kind {
-            Tok::Keyword(k) if *k == "function" => {
+    fn push_keyword(&mut self, word: &'static str) {
+        match word {
+            "function" => {
                 let is_expr = !self.function_is_declaration();
                 self.pending_fn.push(is_expr);
             }
-            Tok::Keyword(k) if *k == "class" => {
+            "class" => {
                 self.pending_class =
                     Some(self.declaration_position(self.out.last().map(|t| &t.kind)));
             }
-            Tok::Punct("(") => {
+            _ => {}
+        }
+        self.push(Tok::Keyword(word));
+    }
+
+    fn push_punct(&mut self, punct: &'static str) {
+        match punct {
+            "(" => {
                 let mut prev = self.out.iter().rev().map(|t| &t.kind);
                 let control = match prev.next() {
                     Some(Tok::Keyword("if" | "while" | "for" | "with")) => true,
@@ -217,10 +231,10 @@ impl<'a> Lexer<'a> {
                 self.control_parens
                     .push(control && !matches!(prev.next(), Some(Tok::Punct("." | "?."))));
             }
-            Tok::Punct(")") => {
+            ")" => {
                 self.last_close_control = self.control_parens.pop().unwrap_or(false);
             }
-            Tok::Punct("++" | "--") => {
+            "++" | "--" => {
                 // A postfix update must follow an operand on the same line.
                 // Even keywords can end a target when used as property names.
                 let property = matches!(
@@ -229,7 +243,7 @@ impl<'a> Lexer<'a> {
                 );
                 self.last_update_postfix = !self.nl_pending && (property || !self.regex_allowed());
             }
-            Tok::Punct(p) if *p == "{" => {
+            "{" => {
                 // A pending `class` head claims this `{` as its body: the closing `}` sits at
                 // statement position exactly when the class is a declaration.
                 let ends_stmt = match self.pending_class.take() {
@@ -238,11 +252,17 @@ impl<'a> Lexer<'a> {
                 };
                 self.brace_stack.push(ends_stmt);
             }
-            Tok::Punct(p) if *p == "}" => {
+            "}" => {
                 self.last_close_block = self.brace_stack.pop().unwrap_or(false);
             }
             _ => {}
         }
+        self.push(Tok::Punct(punct));
+    }
+
+    // Keep delimiter and declaration tracking off the identifier and literal paths.
+    #[inline]
+    fn push(&mut self, kind: Tok<'a>) {
         let nl = self.nl_pending;
         self.nl_pending = false;
         self.out.push(Token {
@@ -342,7 +362,7 @@ impl<'a> Lexer<'a> {
                         }
                     };
                     self.pos += 1;
-                    self.push(Tok::Punct(single));
+                    self.push_punct(single);
                 }
             }
         }
@@ -423,10 +443,10 @@ impl<'a> Lexer<'a> {
             if !bytes.get(end).is_some_and(|b| !b.is_ascii() || *b == b'\\') {
                 let word = &self.src[self.pos..end];
                 self.pos = end;
-                self.push(match keyword(word) {
-                    Some(word) => Tok::Keyword(word),
-                    None => Tok::Ident(word),
-                });
+                match keyword(word) {
+                    Some(word) => self.push_keyword(word),
+                    None => self.push(Tok::Ident(word)),
+                }
                 return Ok(());
             }
         }
@@ -477,7 +497,7 @@ impl<'a> Lexer<'a> {
         // word can't be an Identifier (the parser rejects a keyword there), but it still works as a
         // property name (keywords are accepted in those positions).
         if let Some(word) = keyword(&s) {
-            self.push(Tok::Keyword(word));
+            self.push_keyword(word);
             if had_escape {
                 self.mark_escaped();
             }
@@ -1238,12 +1258,12 @@ impl<'a> Lexer<'a> {
             && self.peek_at(2).is_some_and(|c| c.is_ascii_digit())
         {
             self.bump();
-            self.push(Tok::Punct("?"));
+            self.push_punct("?");
             return Ok(());
         }
         if let Some(p) = punctuator(&self.src.as_bytes()[self.pos..]) {
             self.pos += p.len();
-            self.push(Tok::Punct(p));
+            self.push_punct(p);
             return Ok(());
         }
         Err(self.err(format!(
@@ -1324,6 +1344,57 @@ fn is_ident_part(c: char) -> bool {
 
 #[cfg(test)]
 mod byte_offset_tests {
+    #[test]
+    fn slash_context_survives_mixed_token_emission() {
+        use super::Tok;
+        let source = r"function f(){} /abc/; if (x) /def/; obj.if(x) / 2; x++ / 3; class C {} /ghi/; \u0069f (y) /jkl/;";
+        let tokens = super::tokenize(source).unwrap_or_else(|e| panic!("{}", e.message));
+        let slashes: Vec<_> = tokens
+            .iter()
+            .filter(|t| matches!(t.kind, Tok::Regex(_) | Tok::Punct("/")))
+            .map(|t| &source[t.start as usize..t.end as usize])
+            .collect();
+        assert_eq!(slashes, ["/abc/", "/def/", "/", "/", "/ghi/", "/jkl/"]);
+        assert!(tokens
+            .iter()
+            .any(|t| t.escaped && matches!(t.kind, Tok::Keyword("if"))));
+    }
+
+    #[test]
+    fn division_after_keyword_property_name() {
+        use super::Tok;
+        let source = r#"
+            obj.if / 2;
+            obj?.if / 2;
+            obj.return / 2;
+            obj.class / 2;
+            obj.await / 2;
+            obj?.yield / 2;
+            if (true) /abc/.test("abc");
+            return /def/;
+        "#;
+        let tokens = super::tokenize(source).unwrap_or_else(|e| panic!("{}", e.message));
+        let slashes: Vec<_> = tokens
+            .iter()
+            .filter(|t| matches!(t.kind, Tok::Regex(_) | Tok::Punct("/")))
+            .map(|t| &source[t.start as usize..t.end as usize])
+            .collect();
+        assert_eq!(slashes, ["/", "/", "/", "/", "/", "/", "/abc/", "/def/"]);
+
+        crate::parser::parse_script(
+            r#"const obj = { if: 8, return: 8, class: 8, await: 8, yield: 8 };
+               obj.if / 2;
+               obj?.if / 2;
+               obj.return / 2;
+               obj.class / 2;
+               obj.await / 2;
+               obj?.yield / 2;
+               if (true) /abc/.test("abc");"#,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    }
+
     #[test]
     fn speculative_surrogate_lookahead_restores_line() {
         for padding in [0, 70000] {

@@ -430,7 +430,7 @@ function loadViaHooks(module, filename) {
   const source = hookSourceToString(result.source);
   if (result.format === "module") {
     // Use the hook's source, including edits, with the normal synchronous ESM cache.
-    module.exports = __requireEsm(filename, source);
+    module.exports = exportsForRequire(__requireEsm(filename, source));
     return true;
   }
   if (result.format === "json") {
@@ -599,10 +599,16 @@ function wrap(source) {
   return wrapper[0] + source + wrapper[1];
 }
 
+// An ESM module can explicitly choose what CommonJS callers receive.
+// Keep the original namespace intact for subsequent imports.
+function exportsForRequire(namespace) {
+  return Object.hasOwn(namespace, "module.exports") ? namespace["module.exports"] : namespace;
+}
+
 function loadAsEsm(module, filename) {
   const namespace = __requireEsm(filename);
   if (namespace === undefined) return false;
-  module.exports = namespace;
+  module.exports = exportsForRequire(namespace);
   return true;
 }
 

@@ -6,6 +6,7 @@
   const rss = proc.rss;
   delete globalThis.__proc;
   const process = globalThis.process;
+  Object.defineProperty(process, Symbol.toStringTag, { value: "process", writable: true });
   process[Symbol.for("lumen.loopMetrics")] = proc.loopMetrics;
 
   // Wrap the populated snapshot so startup never writes inherited values back.
@@ -28,7 +29,14 @@
     get bytesWritten() { return proc.bytesWritten(fd === 2); },
     // Output descriptors have no buffered input to return.
     read() { return null; },
-    write(chunk) { writeFn(chunk); return true; },
+    write(chunk, encoding, callback) {
+      if (typeof encoding === "function") callback = encoding;
+      const error = writeFn(chunk);
+      if (typeof callback === "function") {
+        process.nextTick(callback, error);
+      }
+      return error === null;
+    },
     end(chunk) { if (chunk != null) writeFn(chunk); return this; },
     ...(proc.isTerminal(fd === 2) ? { isTTY: true } : {}),
     fd,
@@ -43,12 +51,9 @@
   Object.defineProperty(process, "_nativeRss", { value: rss, configurable: true });
   Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
 
-  proc.onOutputError(toErr => {
+  proc.onOutputError((toErr, error) => {
     const stream = toErr ? process.stderr : process.stdout;
     if (!stream.listenerCount?.("error")) return;
-    const error = new Error("write EPIPE");
-    error.code = "EPIPE";
-    error.syscall = "write";
     stream.emit("error", error);
   });
 
