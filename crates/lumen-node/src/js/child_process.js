@@ -450,12 +450,21 @@ function fork(modulePath, args, options) {
     throw new TypeError("serialization must be 'json' or 'advanced'");
   }
   const env = { ...process.env, ...(options.env || {}), LUMEN_FORK_IPC: mode === "advanced" ? "advanced" : "1" };
-  return spawn(process.execPath, [String(modulePath), ...(args || []).map(String)], {
+  const [, stdout, stderr] = normalizeStdio(options.stdio ?? (options.silent ? "pipe" : "inherit"));
+  const child = spawn(process.execPath, [String(modulePath), ...(args || []).map(String)], {
     ...options,
     env,
-    stdio: ["pipe", "pipe", options.silent ? "pipe" : "inherit"],
+    stdio: ["pipe", "pipe", stderr],
     _ipc: true,
   });
+  // The transport needs a pipe for IPC even when the caller inherits stdout.
+  // Only ordinary output reaches this stream after the frame decoder.
+  if (stdout !== "pipe") {
+    if (stdout === "inherit") child.stdout.on("data", chunk => process.stdout.write(chunk));
+    else child.stdout.resume();
+    child.stdout = child.stdio[1] = null;
+  }
+  return child;
 }
 
 // The child-side channel is installed by the process bootstrap in stdlib_extras.js.
