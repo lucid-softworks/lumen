@@ -259,7 +259,7 @@ function once(emitter, name, options) {
     const signal = options && options.signal;
     if (signal && signal.aborted) return reject(abortErr(signal));
     const onEvent = (...args) => {
-      emitter.removeListener("error", onError);
+      if (typeof emitter.removeListener === "function") emitter.removeListener("error", onError);
       if (signal) signal.removeEventListener("abort", onAbort);
       resolve(args);
     };
