@@ -3619,6 +3619,49 @@ fn esm_prefers_exports_import_over_cjs_main() {
 }
 
 #[test]
+fn esm_null_export_blocks_fallback_but_unmatched_conditions_continue() {
+    use std::fs;
+    let dir = TempDir::new("esm-null-export");
+    let pkg = dir.0.join("node_modules/limited");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"node":{"require":"./unused.cjs"},"import":"./fallback.js"},
+            "./first":{"import":"./fallback.js","node":null}
+        }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("fallback.js"), "export default 'fallback'").unwrap();
+    let entry = dir.0.join("app.mjs");
+    fs::write(
+        &entry,
+        r#"
+        import inactive from "limited/inactive";
+        import first from "limited/first";
+        console.log(inactive, first);
+        for (const name of ["blocked", "nested"]) {
+            try { await import("limited/" + name); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&entry.to_string_lossy()).expect("runs");
+    assert_eq!(
+        out.lines(),
+        [
+            "fallback fallback",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        ]
+    );
+}
+
+#[test]
 fn esm_top_level_await_on_timer_settles() {
     use std::fs;
     let dir = TempDir::new("esm-tla");

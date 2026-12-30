@@ -12,8 +12,7 @@
 //! - bare package -> the `node_modules` walk; an ESM entry (`.mjs`, or `package.json`
 //!   `type:module` / `exports` import condition / `module`) loads as real ESM, else it's
 //!   default-only CJS interop via `require`. A bare subpath (`hono/logger`) resolves as a
-//!   literal file first, then via the package's `exports` map (`"./logger"` -> its
-//!   `import`/`default` target).
+//!   literal file first, then via the package's `exports` map, unless explicitly blocked.
 //!
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
 //! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
@@ -67,7 +66,11 @@ fn builtin_source<'a>(name: &str, keys: impl IntoIterator<Item = &'a str>) -> St
 
 const EXTENSIONS: [&str; 5] = [".mjs", ".js", ".jsx", ".json", ".cjs"];
 
-pub(crate) type ModulePaths = Rc<RefCell<HashMap<String, String>>>;
+#[derive(Clone, Default)]
+pub(crate) struct ModulePaths {
+    pub files: Rc<RefCell<HashMap<String, String>>>,
+    pub error: Rc<std::cell::Cell<Option<(&'static str, String)>>>,
+}
 
 /// Build the loader closure `eval_module` wants. It owns everything (`'static`); the engine
 /// caches results by the canonical key we return, so returning a stable realpath per file is
@@ -211,6 +214,17 @@ fn resolve(
     paths: &ModulePaths,
     graph: Option<&mut GraphCache>,
 ) -> Option<(String, String)> {
+    let resolve_package = |specifier: &str, from: &Path| {
+        resolve_package_from(specifier, from, |manifest, subpath| {
+            paths.error.set(Some((
+                "ERR_PACKAGE_PATH_NOT_EXPORTED",
+                format!(
+                    "Package subpath './{subpath}' is not defined by \"exports\" in {}",
+                    manifest.display()
+                ),
+            )));
+        })
+    };
     // Bun and node: specifiers are already canonical. Only Node builtins have bare aliases.
     let builtin = builtins.0.get_key_value(specifier).or_else(|| {
         if specifier == "sqlite" {
@@ -241,7 +255,7 @@ fn resolve(
         // Strip URL syntax before decoding literal filename characters.
         Some(file_url_to_path(referrer.split(['?', '#']).next()?)?)
     } else {
-        paths.borrow().get(referrer).cloned()
+        paths.files.borrow().get(referrer).cloned()
     };
     let referrer = mapped_referrer.as_deref().unwrap_or(referrer);
     let is_file_url_specifier = specifier.starts_with("file://");
@@ -269,7 +283,7 @@ fn resolve(
             // even from a real file whose name ends in the literal suffix.
             let suffix = lumen_web::serialize_file_url_suffix(suffix);
             let key = format!("{path}\0{suffix}");
-            paths.borrow_mut().insert(key.clone(), path);
+            paths.files.borrow_mut().insert(key.clone(), path);
             (key, src)
         }
     };
@@ -299,7 +313,7 @@ fn resolve(
             let base = Path::new(referrer).parent()?.join(specifier);
             resolve_file_or_dir(&normalize(&base))?
         } else {
-            resolve_node_modules(specifier, Path::new(referrer).parent()?)?.0
+            resolve_package(specifier, Path::new(referrer).parent()?)?.0
         };
         let key = std::fs::canonicalize(&file)
             .unwrap_or_else(|_| file.to_path_buf())
@@ -366,7 +380,7 @@ fn resolve(
 
     // Bare package name.
     let from = Path::new(referrer).parent()?;
-    let (file, is_esm_pkg) = resolve_node_modules(specifier, from)?;
+    let (file, is_esm_pkg) = resolve_package(specifier, from)?;
     load_as_module(&file, !is_esm_pkg).map(with_suffix)
 }
 
@@ -527,11 +541,36 @@ fn resolve_directory(dir: &Path) -> Option<PathBuf> {
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
 /// caller loads real ESM vs. a CJS default-export wrapper).
 pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
+    resolve_package_from(name, start, |_, _| {})
+}
+
+fn resolve_package_from(
+    name: &str,
+    start: &Path,
+    blocked: impl FnOnce(&Path, &str),
+) -> Option<(PathBuf, bool)> {
+    let subpath = package_subpath(name);
     let mut dir = Some(start);
     while let Some(d) = dir {
         if d.file_name().is_some_and(|n| n == "node_modules") {
             dir = d.parent();
             continue;
+        }
+        // Check explicit exclusions before probing literal files or ancestor packages.
+        let mut mapped = None;
+        if let Some(subpath) = &subpath {
+            let pkg_dir = package_dir(d, name);
+            let manifest = pkg_dir.join("package.json");
+            if let Ok(pkg) = std::fs::read_to_string(&manifest) {
+                match exports_subpath(&pkg, subpath) {
+                    Some(ExportTarget::Blocked) => {
+                        blocked(&manifest, subpath);
+                        return None;
+                    }
+                    Some(ExportTarget::Path(entry)) => mapped = Some(pkg_dir.join(entry)),
+                    None => {}
+                }
+            }
         }
         let target = d.join("node_modules").join(name);
         if target.is_dir() {
@@ -547,23 +586,10 @@ pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf,
             let esm = file_is_esm(&f);
             return Some((f, esm));
         }
-        // A subpath that isn't a literal file may be mapped by the package's `exports`
-        // (`hono/logger` -> `"./logger": { "import": "./dist/middleware/logger/index.js" }`).
-        // Only the common non-pattern case; pattern subpaths (`"./*"`) stay deferred.
-        if let Some(subpath) = package_subpath(name) {
-            let pkg_dir = package_dir(d, name);
-            if let Some(entry) = std::fs::read_to_string(pkg_dir.join("package.json"))
-                .ok()
-                .and_then(|t| exports_subpath(&t, &subpath))
-            {
-                let mapped = normalize(&pkg_dir.join(&entry));
-                if let Some(f) =
-                    resolve_file(&mapped).or_else(|| resolve_file(&mapped.join("index")))
-                {
-                    // Resolved through the `import`/`default` condition, which names the ES
-                    // module build regardless of the file's extension.
-                    return Some((f, true));
-                }
+        if let Some(mapped) = mapped {
+            let mapped = normalize(&mapped);
+            if let Some(f) = resolve_file(&mapped).or_else(|| resolve_file(&mapped.join("index"))) {
+                return Some((f, true));
             }
         }
         dir = d.parent();
@@ -1191,20 +1217,37 @@ fn package_subpath(name: &str) -> Option<String> {
     parts.next().map(str::to_string)
 }
 
-/// The `exports` target for one subpath key (`"./logger"`): its bare string, or the first
-/// `import`/`default` string condition of its object form. Non-pattern keys only.
-fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<String> {
-    let start = pkg_json.find("\"exports\"")?;
-    let region = &pkg_json[start..];
-    let key = format!("\"./{subpath}\"");
-    let after = region[region.find(&key)? + key.len()..].trim_start();
-    let after = after.strip_prefix(':')?.trim_start();
-    if after.starts_with('"') {
-        return parse_string(after);
+#[derive(Debug, PartialEq)]
+enum ExportTarget {
+    Path(String),
+    Blocked,
+}
+
+/// Walk active conditions in declaration order. An unmatched nested object
+/// resumes at its next sibling, but an explicit null ends the search.
+fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
+    let exports = json_field(pkg_json, "exports")?;
+    let mut pending = vec![json_field(exports, &format!("./{subpath}"))?];
+    while let Some(target) = pending.pop() {
+        if target.starts_with("null") {
+            return Some(ExportTarget::Blocked);
+        }
+        if let Some(path) = parse_string(target) {
+            return Some(ExportTarget::Path(path));
+        }
+        if target.starts_with('{') {
+            let start = pending.len();
+            pending.extend(
+                ["node", "import", "default"]
+                    .into_iter()
+                    .filter_map(|key| json_field(target, key)),
+            );
+            // json_field returns the suffix starting at each value, so the
+            // earliest condition has the longest suffix and is popped first.
+            pending[start..].sort_unstable_by_key(|value| value.len());
+        }
     }
-    ["import", "default"]
-        .into_iter()
-        .find_map(|cond| json_string_field(after, cond))
+    None
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
@@ -1386,14 +1429,16 @@ mod tests {
             }
         } }"#;
         assert_eq!(
-            exports_subpath(pkg, "logger").as_deref(),
-            Some("./dist/middleware/logger/index.js")
+            exports_subpath(pkg, "logger"),
+            Some(ExportTarget::Path(
+                "./dist/middleware/logger/index.js".into()
+            ))
         );
         assert_eq!(exports_subpath(pkg, "cors"), None);
         // Bare-string subpath form.
         assert_eq!(
-            exports_subpath(r#"{ "exports": { "./x": "./lib/x.js" } }"#, "x").as_deref(),
-            Some("./lib/x.js")
+            exports_subpath(r#"{ "exports": { "./x": "./lib/x.js" } }"#, "x"),
+            Some(ExportTarget::Path("./lib/x.js".into()))
         );
     }
 
