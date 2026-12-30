@@ -43,7 +43,7 @@ pub(crate) struct OutputErrorHandler(pub Value);
 
 // Both process streams and the native console write to these sinks. Keep
 // counters separate from ConsoleOut so embedders can replace the writers.
-pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) {
+pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) -> bool {
     let sinks = ctx
         .host_mut::<ConsoleOut>()
         .expect("console state installed");
@@ -75,6 +75,7 @@ pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) {
         }
     }
     ctx.host_mut::<OutputCounts>().unwrap().0[usize::from(to_err)] += written as u64;
+    !broken
 }
 
 /// Where `console` output goes. Default: the process's stdout/stderr.

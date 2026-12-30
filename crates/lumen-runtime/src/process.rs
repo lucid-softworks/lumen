@@ -306,8 +306,7 @@ fn write_raw(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, Value
         Some(b) => b,
         None => ctx.coerce_string(arg)?.as_bytes().to_vec(),
     };
-    write_output(ctx, &bytes, to_err);
-    Ok(Value::Undefined)
+    Ok(Value::Bool(write_output(ctx, &bytes, to_err)))
 }
 
 /// `[seconds, nanoseconds]` from a monotonic clock (Node's
