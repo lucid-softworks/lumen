@@ -121,6 +121,10 @@ impl<'a> Lexer<'a> {
     /// start of an expression). After a value-producing token (`)`, `]`, identifier, number, etc.)
     /// a `/` is division; otherwise it begins a regex.
     fn regex_allowed(&self) -> bool {
+        let after_dot = matches!(
+            self.out.iter().rev().nth(1).map(|t| &t.kind),
+            Some(Tok::Punct("." | "?."))
+        );
         match self.out.last().map(|t| &t.kind) {
             None => true,
             Some(Tok::Num(_) | Tok::BigInt(_) | Tok::Str(_) | Tok::Template(_) | Tok::Regex(_)) => {
@@ -130,10 +134,13 @@ impl<'a> Lexer<'a> {
             // generator bodies) they prefix an expression, so a following `/` starts a regex. They
             // are `Ident` tokens here since the lexer lacks that context; allow the regex form —
             // division right after a bare `await`/`yield` *identifier* is vanishingly rare.
+            // After `.` or `?.`, they are property names rather than expression prefixes.
             Some(kind @ (Tok::Ident(_) | Tok::OwnedIdent(_))) => {
-                matches!(kind.ident(), Some("await" | "yield"))
+                !after_dot && matches!(kind.ident(), Some("await" | "yield"))
             }
-            Some(Tok::Keyword(k)) => !matches!(*k, "this" | "super" | "true" | "false" | "null"),
+            Some(Tok::Keyword(k)) => {
+                !after_dot && !matches!(*k, "this" | "super" | "true" | "false" | "null")
+            }
             Some(Tok::Punct(p)) => match *p {
                 ")" => self.last_close_control,
                 "]" => false,
@@ -1351,6 +1358,41 @@ mod byte_offset_tests {
         assert!(tokens
             .iter()
             .any(|t| t.escaped && matches!(t.kind, Tok::Keyword("if"))));
+    }
+
+    #[test]
+    fn division_after_keyword_property_name() {
+        use super::Tok;
+        let source = r#"
+            obj.if / 2;
+            obj?.if / 2;
+            obj.return / 2;
+            obj.class / 2;
+            obj.await / 2;
+            obj?.yield / 2;
+            if (true) /abc/.test("abc");
+            return /def/;
+        "#;
+        let tokens = super::tokenize(source).unwrap_or_else(|e| panic!("{}", e.message));
+        let slashes: Vec<_> = tokens
+            .iter()
+            .filter(|t| matches!(t.kind, Tok::Regex(_) | Tok::Punct("/")))
+            .map(|t| &source[t.start as usize..t.end as usize])
+            .collect();
+        assert_eq!(slashes, ["/", "/", "/", "/", "/", "/", "/abc/", "/def/"]);
+
+        crate::parser::parse_script(
+            r#"const obj = { if: 8, return: 8, class: 8, await: 8, yield: 8 };
+               obj.if / 2;
+               obj?.if / 2;
+               obj.return / 2;
+               obj.class / 2;
+               obj.await / 2;
+               obj?.yield / 2;
+               if (true) /abc/.test("abc");"#,
+            false,
+        )
+        .unwrap_or_else(|e| panic!("{}", e.message));
     }
 
     #[test]
