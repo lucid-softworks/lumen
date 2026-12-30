@@ -73,9 +73,6 @@ EventEmitter.prototype = class {
     if (events.removeListener) this.emit("removeListener", type, removed.listener || removed);
     return this;
   }
-  off(type, listener) {
-    return this.removeListener(type, listener);
-  }
 
   removeAllListeners(type) {
     const events = this._events;
@@ -146,6 +143,7 @@ Object.defineProperty(EventEmitter.prototype, "emit", {
   value: __node.makeEmit(lookupEvent, unhandledError, captureResult),
   enumerable: true, writable: true, configurable: true
 });
+EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
 // Node defines EventEmitter.prototype methods as enumerable data properties so
 // Object.assign({}, EventEmitter.prototype) copies them onto plain objects.
 for (const key of Object.getOwnPropertyNames(EventEmitter.prototype)) {
