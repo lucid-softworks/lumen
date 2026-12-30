@@ -2097,7 +2097,7 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 fn b64_encode(bytes: &[u8], url: bool, pad: bool) -> String {
     let alpha = if url { B64_URL } else { B64_STD };
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -2241,8 +2241,34 @@ fn b64_decode_spec(s: &str, url: bool, handling: &str, max_len: usize) -> (usize
         }
     }
 }
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// FromHex: decode at most `max_len` bytes; `read` is the number of code units consumed.
 fn hex_decode_spec(s: &str, max_len: usize) -> (usize, Vec<u8>, bool) {
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        if !bytes.len().is_multiple_of(2) {
+            return (0, Vec::new(), true);
+        }
+        let mut out = Vec::with_capacity((bytes.len() / 2).min(max_len));
+        let mut index = 0;
+        while index < bytes.len() && out.len() < max_len {
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[index]), hex_nibble(bytes[index + 1]))
+            else {
+                return (index, out, true);
+            };
+            out.push((hi << 4) | lo);
+            index += 2;
+        }
+        return (index, out, false);
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     if !chars.len().is_multiple_of(2) {
@@ -2337,10 +2363,12 @@ pub(super) fn install_uint8_base64(it: &mut Interp) {
         _ => return,
     };
     it.def_method(&proto, "toHex", 0, |i, this, _| {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let bytes = u8_bytes(i, &this)?;
         let mut s = String::with_capacity(bytes.len() * 2);
         for b in bytes {
-            s.push_str(&format!("{b:02x}"));
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
         }
         Ok(Value::from_string(s))
     });
