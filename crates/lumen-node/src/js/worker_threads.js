@@ -451,6 +451,7 @@
 
   // Real for the same-realm MessageChannel ports (messages queue on the receiving port until it
   // starts): a queued message pops synchronously, exactly Node's contract.
+  const schedulePortClose = globalThis.setTimeout;
   function receiveMessageOnPort(port) {
     if (!port || typeof port !== "object" || !Array.isArray(port._queue)) {
       throw new TypeError("receiveMessageOnPort expects a MessagePort");
@@ -458,7 +459,7 @@
     if (port._queue.length === 0) return undefined;
     const message = port._queue.shift().data;
     // The other port is closed and this was the last message it had sent.
-    if (port._closing && port._queue.length === 0) setTimeout(() => port._otherClosed(), 0);
+    if (port._closing && port._queue.length === 0) schedulePortClose(() => port._otherClosed(), 0);
     return { message };
   }
 

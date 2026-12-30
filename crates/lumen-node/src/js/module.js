@@ -65,7 +65,7 @@ function resolveExports(target, select = value => typeof value === "string" ? va
   return undefined;
 }
 
-function loadAsDirectory(dir) {
+function loadAsDirectory(dir, useExports = true) {
   const pkgPath = path.join(dir, "package.json");
   if (__node.isFile(pkgPath)) {
     let pkg;
@@ -74,7 +74,7 @@ function loadAsDirectory(dir) {
     } catch (e) {
       throw new Error(`invalid package.json in ${dir}: ${e.message}`);
     }
-    const fromExports = pkg.exports ? resolveExports(pkg.exports) : null;
+    const fromExports = useExports && pkg.exports ? resolveExports(pkg.exports) : null;
     const entry = fromExports || pkg.main;
     if (entry) {
       const target = path.resolve(dir, entry);
@@ -239,11 +239,18 @@ function defaultResolveFilename(specifier, fromDir, conditions = workerCondition
   return resolveNonCore(specifier, fromDir, conditions, paths);
 }
 
+// Normalizing a directory request loses its trailing separator. Do not let
+// extension probing pick a sibling file, or package exports override main.
+function isDirectoryRequest(specifier) {
+  return specifier === "." || specifier === "./";
+}
+
 function resolveNonCore(specifier, fromDir, conditions, paths) {
-  if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
+  const directory = isDirectoryRequest(specifier);
+  if (directory || specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
     for (const dir of paths ?? [fromDir]) {
       const base = path.resolve(dir, specifier);
-      const found = loadAsFile(base) || loadAsDirectory(base);
+      const found = directory ? loadAsDirectory(base, false) : loadAsFile(base) || loadAsDirectory(base);
       if (found) return __node.realpath(found);
     }
     const e = new Error(`Cannot find module '${specifier}' from '${fromDir}'`);
@@ -423,7 +430,7 @@ function loadViaHooks(module, filename) {
   const source = hookSourceToString(result.source);
   if (result.format === "module") {
     // Use the hook's source, including edits, with the normal synchronous ESM cache.
-    module.exports = __requireEsm(filename, source);
+    module.exports = exportsForRequire(__requireEsm(filename, source));
     return true;
   }
   if (result.format === "json") {
@@ -592,10 +599,16 @@ function wrap(source) {
   return wrapper[0] + source + wrapper[1];
 }
 
+// An ESM module can explicitly choose what CommonJS callers receive.
+// Keep the original namespace intact for subsequent imports.
+function exportsForRequire(namespace) {
+  return Object.hasOwn(namespace, "module.exports") ? namespace["module.exports"] : namespace;
+}
+
 function loadAsEsm(module, filename) {
   const namespace = __requireEsm(filename);
   if (namespace === undefined) return false;
-  module.exports = namespace;
+  module.exports = exportsForRequire(namespace);
   return true;
 }
 

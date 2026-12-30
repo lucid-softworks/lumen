@@ -22,7 +22,7 @@ pub use lumen::bytecode::Tier;
 pub use lumen::embed::{string_from_utf16, string_utf16_units};
 pub use lumen::embed::{
     Ctx, HostHandle, NativeClosure, NativeFn, OpState, PromiseHooks, ResourceId, ResourceTable,
-    Value,
+    SharedBufferHandle, Value,
 };
 
 /// Convert native Unicode scalar text into the engine's UTF-16 string encoding.
