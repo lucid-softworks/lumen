@@ -393,20 +393,20 @@ class Buffer extends Uint8Array {
     if (typeof value === "string") return new Buffer(bytesFromString(value, encOrOffset));
     const byteLength = arrayBufferLength(value);
     if (byteLength >= 0) {
-      let offset = encOrOffset === undefined ? 0 : Number(encOrOffset);
+      let offset = encOrOffset === undefined ? 0 : +encOrOffset;
       if (Number.isNaN(offset)) offset = 0;
-      else offset = Math.trunc(offset);
-      if (offset < 0 || offset > byteLength) {
+      const available = byteLength - offset;
+      if (available < 0) {
         throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"offset" is outside of buffer bounds');
       }
-      if (length === undefined) return new Buffer(value, offset);
-      let len = Number(length);
-      if (Number.isNaN(len)) len = 0;
-      else len = Math.trunc(len);
-      if (len < 0 || len > byteLength - offset) {
-        throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"length" is outside of buffer bounds');
+      if (length !== undefined) {
+        length = +length;
+        if (!(length > 0)) length = 0;
+        else if (length > available) {
+          throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"length" is outside of buffer bounds');
+        }
       }
-      return new Buffer(value, offset, len);
+      return new Buffer(value, offset, length);
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
     if (Array.isArray(value) || (value && typeof value.length === "number")) {

@@ -22,8 +22,27 @@ fn buffer_from_array_buffer_and_ascii_transcode_match_node() {
 
         checkOutOfBounds("offset", () => Buffer.from(new ArrayBuffer(3), 9));
         checkOutOfBounds("length", () => Buffer.from(new ArrayBuffer(3), 0, 9));
-        checkOutOfBounds("negative offset", () => Buffer.from(new ArrayBuffer(3), -1));
-        checkOutOfBounds("negative length", () => Buffer.from(new ArrayBuffer(3), 0, -1));
+        checkOutOfBounds("fractional offset", () => Buffer.from(new ArrayBuffer(3), 3.5));
+        checkOutOfBounds("fractional length", () => Buffer.from(new ArrayBuffer(3), 0, 3.5));
+
+        assert(Buffer.from(new ArrayBuffer(3), 0, -1).length === 0, "negative length -> empty Buffer");
+
+        let negOffsetErr = null;
+        try {
+            Buffer.from(new ArrayBuffer(3), -1);
+        } catch (err) {
+            negOffsetErr = err;
+        }
+        assert(negOffsetErr instanceof RangeError, "negative offset: expected RangeError");
+        assert(negOffsetErr.code === undefined, `negative offset: unexpected code ${negOffsetErr.code}`);
+
+        let bigIntErr = null;
+        try {
+            Buffer.from(new ArrayBuffer(3), 0, 1n);
+        } catch (err) {
+            bigIntErr = err;
+        }
+        assert(bigIntErr instanceof TypeError, "BigInt length: expected TypeError");
 
         const nullProto = Object.setPrototypeOf(new ArrayBuffer(3), null);
         assert(Buffer.from(nullProto).length === 3, "null-proto ArrayBuffer length");
