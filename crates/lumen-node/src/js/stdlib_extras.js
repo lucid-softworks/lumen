@@ -1126,6 +1126,7 @@ __builtins.set("sys", __builtins.get("util"));
     };
   }
   proc.addListener = proc.on;
+  proc.off = proc.removeListener;
 
   // Semi-internal underscore surface Node exposes as own keys. Honest no-ops / empty collectors;
   // _rawDebug writes straight to stderr (its one real behavior).
