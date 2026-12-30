@@ -3473,9 +3473,10 @@ fn esm_resolves_node_modules_packages() {
     fs::create_dir_all(&cjs).unwrap();
     fs::write(
         cjs.join("package.json"),
-        r#"{ "name":"cjspkg", "main":"index.js" }"#,
+        r#"{ "name":"cjspkg", "main":"index.js", "module":"bundler.js" }"#,
     )
     .unwrap();
+    fs::write(cjs.join("bundler.js"), "export default 'bundler';").unwrap();
     fs::write(
         cjs.join("index.js"),
         "module.exports = { from: 'cjs-pkg' };",

@@ -1144,17 +1144,17 @@ fn is_reserved_word(name: &str) -> bool {
 }
 
 /// The ESM entry from `package.json`: the `exports` `import`/`default` condition, else the
-/// `module` field, else `main`. A zero-dep scan of a practical `exports` subset — a bare string,
+/// `main` field, else `module`. A zero-dep scan of a practical `exports` subset — a bare string,
 /// or the first `import`/`default` string condition (covers the common `"."` object shape). Real
 /// subpath-pattern `exports` are still deferred.
 fn pkg_entry(pkg_json: &str) -> Option<String> {
     if let Some(entry) = exports_entry(pkg_json) {
         return Some(entry);
     }
-    if let Some(module) = json_string_field(pkg_json, "module") {
-        return Some(module);
+    if let Some(main) = json_string_field(pkg_json, "main") {
+        return Some(main);
     }
-    json_string_field(pkg_json, "main")
+    json_string_field(pkg_json, "module")
 }
 
 /// The `exports` field's ESM target: a bare `"exports": "./x.js"` string, or the first
@@ -1343,18 +1343,22 @@ mod tests {
     }
 
     #[test]
-    fn pkg_entry_exports_string_then_module_then_main() {
+    fn pkg_entry_exports_string_then_main_then_module() {
         assert_eq!(
             pkg_entry(r#"{ "exports": "./e.js", "main": "./m.js" }"#).as_deref(),
             Some("./e.js")
         );
         assert_eq!(
             pkg_entry(r#"{ "module": "./mod.js", "main": "./m.js" }"#).as_deref(),
-            Some("./mod.js")
+            Some("./m.js")
         );
         assert_eq!(
             pkg_entry(r#"{ "main": "./m.js" }"#).as_deref(),
             Some("./m.js")
+        );
+        assert_eq!(
+            pkg_entry(r#"{ "module": "./mod.js" }"#).as_deref(),
+            Some("./mod.js")
         );
     }
 
