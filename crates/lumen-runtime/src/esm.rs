@@ -1163,7 +1163,7 @@ fn exports_entry(pkg_json: &str) -> Option<String> {
     export_target(target)
 }
 
-/// Follow nested import/default conditions without recursing on package metadata.
+/// Follow nested ESM conditions without recursing on package metadata.
 /// Keep fallback targets available if a nested object has no supported condition.
 fn export_target(target: &str) -> Option<String> {
     let mut pending = vec![target];
@@ -1171,16 +1171,20 @@ fn export_target(target: &str) -> Option<String> {
         if let Some(path) = parse_string(value) {
             return Some(path);
         }
+        // Node tries active conditions and array alternatives in manifest order.
+        // Reverse only the newly pushed entries so nested fallbacks stay local.
+        let start = pending.len();
         if value.starts_with('[') {
-            // Push in reverse so the first matching alternative wins.
-            let start = pending.len();
             pending.extend(json_members(value));
-            pending[start..].reverse();
         } else if value.starts_with('{') {
-            // The stack visits import before default, as for flat condition maps.
-            pending.extend(json_field(value, "default"));
-            pending.extend(json_field(value, "import"));
+            for member in json_members(value) {
+                let (key, rest) = parse_string_prefix(member)?;
+                if matches!(key.as_str(), "node" | "import" | "default") {
+                    pending.push(rest.trim_start().strip_prefix(':')?.trim_start());
+                }
+            }
         }
+        pending[start..].reverse();
     }
     None
 }
@@ -1410,6 +1414,23 @@ mod tests {
             } }
         }"#;
         assert_eq!(pkg_entry(pkg).as_deref(), Some("./dist/index.js"));
+    }
+
+    #[test]
+    fn esm_node_condition_respects_manifest_order() {
+        let pkg = r#"{"exports":{
+            ".":{"types":"./index.d.ts","node":"./server.js","default":"./browser.js"},
+            "./first":{"default":"./first.js","node":"./late.js"},
+            "./nested":{"node":{"require":"./wrong.cjs","import":"./nested.js"},"default":"./fallback.js"},
+            "./skip":{"node":{"require":"./wrong.cjs"},"import":"./import.js"}
+        }}"#;
+        assert_eq!(pkg_entry(pkg).as_deref(), Some("./server.js"));
+        assert_eq!(exports_subpath(pkg, "first").as_deref(), Some("./first.js"));
+        assert_eq!(
+            exports_subpath(pkg, "nested").as_deref(),
+            Some("./nested.js")
+        );
+        assert_eq!(exports_subpath(pkg, "skip").as_deref(), Some("./import.js"));
     }
 
     #[test]
