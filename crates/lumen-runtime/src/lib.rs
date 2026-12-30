@@ -400,11 +400,12 @@ impl Runtime {
             .ctx()
             .member_get(&global, "process")
             .unwrap_or_else(|_| panic!("process installed"));
-        let module_paths: esm::ModulePaths = std::rc::Rc::new(std::cell::RefCell::new(
-            std::collections::HashMap::new(),
-        ));
-        let paths_lookup = module_paths.clone();
+        let module_paths = esm::ModulePaths::default();
+        let paths_lookup = module_paths.files.clone();
         engine.set_module_path_resolver(move |key| paths_lookup.borrow().get(key).cloned());
+        engine
+            .ctx()
+            .set_module_load_error_for_host(module_paths.error.clone());
         engine.ctx().op_state().put(process::NextTicks::default());
         Ok(Runtime {
             rejections: Rejections::Report,
