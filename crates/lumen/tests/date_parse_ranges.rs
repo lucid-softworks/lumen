@@ -127,9 +127,17 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
 }
 
 #[test]
-fn slash_dates_use_month_day_year_at_local_midnight() {
+fn slash_dates_use_month_day_year_and_optional_local_time() {
     let source = r#"
         for (const [text, expected] of [
+            ['3/01/2026 00:00:00', new Date(2026, 2, 1).getTime()],
+            ['11/01/2026 00:00:00', new Date(2026, 10, 1).getTime()],
+            ['1/2/2026 3:04:05', new Date(2026, 0, 2, 3, 4, 5).getTime()],
+            [' 2/29/2024  23:59 ', new Date(2024, 1, 29, 23, 59).getTime()],
+            ['1/2/2026 24:00', new Date(2026, 0, 3).getTime()],
+            ['1/2/2026 24:01', NaN], ['1/2/2026 12:60', NaN],
+            ['1/2/2026 00:00:60', NaN], ['1/2/2026 01:02:03:04', NaN],
+            ['1/2/2026 00:00 junk', NaN], ['1/2/2026 12:', NaN],
             ['07/01/2020', new Date(2020, 6, 1).getTime()],
             [' 1/2/2026 ', new Date(2026, 0, 2).getTime()],
             ['2/29/2024', new Date(2024, 1, 29).getTime()],
