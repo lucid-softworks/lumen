@@ -173,7 +173,7 @@ function encodeSuffix(text, isQuery, isSpecial) {
     .replace(/[\x00-\x20\x7f"#<>`']|[^\x21-\x7e]/gu, (ch) => {
       if (ch === "#" && !isQuery) return ch;
       if (ch === "`" && isQuery) return ch;
-      if (ch === "'" && !isSpecial) return ch;
+      if (ch === "'") return isSpecial ? "%27" : ch;
       return encodeURIComponent(ch);
     });
 }

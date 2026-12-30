@@ -56,6 +56,8 @@ fn url_setters_apply_valid_values_and_ignore_the_rest() {
         check("http://example.net", "search", "a#b", "http://example.net/?a%23b");
         check("a:/", "search", "a#b", "a:/?a%23b");
         check("a:/", "search", " ", "a:/?%20");
+        check("a:/", "search", "'", "a:/?'");
+        check("file:///c:/x", "search", "'", "file:///c:/x?%27");
         check("http://example.net?a=1#h", "search", "", "http://example.net/#h");
         check("http://example.net?a=1", "search", "?", "http://example.net/?");
 
