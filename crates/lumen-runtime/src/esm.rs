@@ -1096,10 +1096,7 @@ fn is_reserved_word(name: &str) -> bool {
     )
 }
 
-/// The ESM entry from `package.json`: the `exports` `import`/`default` condition, else the
-/// `module` field, else `main`. A zero-dep scan of a practical `exports` subset — a bare string,
-/// or the first `import`/`default` string condition (covers the common `"."` object shape). Real
-/// subpath-pattern `exports` are still deferred.
+/// Prefer the package's ESM exports over legacy module and main fields.
 fn pkg_entry(pkg_json: &str) -> Option<String> {
     if let Some(entry) = exports_entry(pkg_json) {
         return Some(entry);
@@ -1110,23 +1107,31 @@ fn pkg_entry(pkg_json: &str) -> Option<String> {
     json_string_field(pkg_json, "main")
 }
 
-/// The `exports` field's ESM target: a bare `"exports": "./x.js"` string, or the first
-/// `import`/`default` string condition inside its object form.
 fn exports_entry(pkg_json: &str) -> Option<String> {
-    let start = pkg_json.find("\"exports\"")?;
-    let after = pkg_json[start + "\"exports\"".len()..].trim_start();
-    let after = after.strip_prefix(':')?.trim_start();
-    if after.starts_with('"') {
-        return parse_string(after);
+    let exports = json_field(pkg_json, "exports")?;
+    let target = if exports.starts_with('{') {
+        json_field(exports, ".").unwrap_or(exports)
+    } else {
+        exports
+    };
+    export_target(target)
+}
+
+/// Follow nested import/default conditions without recursing on package metadata.
+/// Keep fallback targets available if a nested object has no supported condition.
+fn export_target(target: &str) -> Option<String> {
+    let mut pending = vec![target];
+    while let Some(value) = pending.pop() {
+        if let Some(path) = parse_string(value) {
+            return Some(path);
+        }
+        if value.starts_with('{') {
+            // The stack visits import before default, as for flat condition maps.
+            pending.extend(json_field(value, "default"));
+            pending.extend(json_field(value, "import"));
+        }
     }
-    let after = json_field(after, ".").unwrap_or(after);
-    if after.starts_with('"') {
-        return parse_string(after);
-    }
-    // Object form: prefer the `import` condition, then `default`.
-    ["import", "default"]
-        .into_iter()
-        .find_map(|cond| json_string_field(after, cond))
+    None
 }
 
 /// The subpath of a bare specifier, if any: `hono/logger` -> `logger`, `@sc/pkg/a/b` -> `a/b`,
@@ -1144,20 +1149,10 @@ fn package_subpath(name: &str) -> Option<String> {
     parts.next().map(str::to_string)
 }
 
-/// The `exports` target for one subpath key (`"./logger"`): its bare string, or the first
-/// `import`/`default` string condition of its object form. Non-pattern keys only.
+/// Resolve an exact subpath key. Pattern subpaths are not supported.
 fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<String> {
-    let start = pkg_json.find("\"exports\"")?;
-    let region = &pkg_json[start..];
-    let key = format!("\"./{subpath}\"");
-    let after = region[region.find(&key)? + key.len()..].trim_start();
-    let after = after.strip_prefix(':')?.trim_start();
-    if after.starts_with('"') {
-        return parse_string(after);
-    }
-    ["import", "default"]
-        .into_iter()
-        .find_map(|cond| json_string_field(after, cond))
+    let exports = json_field(pkg_json, "exports")?;
+    export_target(json_field(exports, &format!("./{subpath}"))?)
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
@@ -1293,6 +1288,27 @@ mod tests {
             } }
         }"#;
         assert_eq!(pkg_entry(pkg).as_deref(), Some("./dist/index.js"));
+    }
+
+    #[test]
+    fn nested_export_conditions_select_only_supported_branches() {
+        let pkg = r#"{ "exports": {
+            ".": {
+                "require": { "default": "./wrong.cjs" },
+                "import": { "types": "./types.d.ts", "default": "./index.js" },
+                "default": "./fallback.js"
+            },
+            "./feature": { "default": { "import": "./feature.js" } },
+            "./other": { "import": { "types": "./other.d.ts" }, "default": "./other.js" },
+            "./missing": { "require": { "default": "./wrong.cjs" } }
+        } }"#;
+        assert_eq!(pkg_entry(pkg).as_deref(), Some("./index.js"));
+        assert_eq!(
+            exports_subpath(pkg, "feature").as_deref(),
+            Some("./feature.js")
+        );
+        assert_eq!(exports_subpath(pkg, "other").as_deref(), Some("./other.js"));
+        assert_eq!(exports_subpath(pkg, "missing"), None);
     }
 
     #[test]

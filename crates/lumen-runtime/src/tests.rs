@@ -3497,6 +3497,27 @@ fn esm_resolves_node_modules_packages() {
 }
 
 #[test]
+fn esm_imports_nested_default_from_package_exports() {
+    let dir = TempDir::new("esm-nested-exports");
+    let pkg = dir.0.join("node_modules/fixture");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{"import":{"types":"./index.d.ts","default":"./source.js"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(pkg.join("source.js"), "export const answer = 42;").unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"import {answer} from "fixture"; console.log(answer);"#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["42"]);
+}
+
+#[test]
 fn esm_prefers_exports_import_over_cjs_main() {
     // A package shaped like hono: `main` is a CJS build, but `type:module` + the exports `import`
     // condition point at an ESM build with real named exports. The bare import must resolve the
