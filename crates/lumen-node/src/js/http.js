@@ -84,6 +84,86 @@ function addUpgradeHeader(headers, name, value, joinDuplicates) {
   else if (joinDuplicates || !singleHeaders.has(name)) headers[name] += (name === "cookie" ? "; " : ", ") + value;
 }
 
+// A response given a socket through assignSocket() frames HTTP/1.1 itself and writes to that
+// socket. Server responses never do: Lumen.serve frames their collected body. Any other response
+// renders its head at writeHead(), as in Node, even while it has no socket yet.
+const NO_BYTES = new Uint8Array(0), LAST_CHUNK = Buffer.from("0\r\n\r\n"), CRLF = Buffer.from("\r\n");
+const toBytes = (chunk, encoding) => chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), encoding || "utf8");
+function emitResponseClose(res) {
+  if (res._closed) return;
+  res.destroyed = res._closed = true;
+  res.emit("close");
+}
+// The socket's 'close' listener. detachSocket() clears _httpMessage.
+function onServerResponseClose() { if (this._httpMessage) emitResponseClose(this._httpMessage); }
+
+// Build the status line and header block with Node's Date, Connection and body framing defaults.
+function renderHead(res) {
+  // Convert the status message once: the text checked is the text written.
+  const reason = `${res.statusMessage}`;
+  if (INVALID_HEADER_CHAR.test(reason)) {
+    const err = new TypeError("Invalid character in statusMessage");
+    err.code = "ERR_INVALID_CHAR";
+    throw err;
+  }
+  const { req } = res;
+  const { status, headers: pairs = [] } = res._sentHead ?? res._snapshotHead();
+  const names = new Set(pairs.map(([name]) => name.toLowerCase()));
+  const http10 = req?.httpVersionMajor < 1 || req?.httpVersionMinor < 1;
+  res._hasBody = !(req?.method === "HEAD" || status < 200 || status === 204 || status === 304);
+  let head = `HTTP/1.1 ${status} ${reason}\r\n`, hasChunked = false;
+  for (const [name, value] of pairs) {
+    head += `${name}: ${value}\r\n`;
+    if (name.toLowerCase() === "transfer-encoding" && String(value).split(",").some((t) => t.split(";")[0].trim().toLowerCase() === "chunked")) hasChunked = true;
+  }
+  if (res.sendDate && !names.has("date")) head += `Date: ${new Date().toUTCString()}\r\n`;
+  if (!names.has("connection")) head += `Connection: ${http10 || res.shouldKeepAlive === false ? "close" : "keep-alive"}\r\n`;
+  res._chunked = res._hasBody && hasChunked;
+  if (res._hasBody && !http10 && !names.has("transfer-encoding") && !names.has("content-length")) {
+    if (res._soleChunk !== undefined && !names.has("trailer")) {
+      head += `Content-Length: ${toBytes(res._soleChunk, res._soleEncoding).length}\r\n`;
+    } else {
+      head += "Transfer-Encoding: chunked\r\n";
+      res._chunked = true;
+    }
+  }
+  res._header = head + "\r\n";
+}
+function frameChunk(res, bytes) {
+  if (res._chunked && bytes.length) return Buffer.concat([Buffer.from(bytes.length.toString(16) + "\r\n"), bytes, CRLF]);
+  // The socket may be a plain Writable, which gets its chunks as they are.
+  return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+}
+// The chunk terminator with the block addTrailers() validated. Its values are latin1.
+const lastChunk = (trailer) => trailer ? Buffer.from(`0\r\n${trailer}\r\n`, "latin1") : LAST_CHUNK;
+// The last bytes of a response. _final() waits for the socket to take them.
+function queueLast(res, bytes) {
+  res.finished = true;
+  res._wire.push([bytes, () => { res._endFlushed = true; res._afterEndFlushed?.(); }]);
+}
+// Queue what the response was given before it had a socket, so the caller can end or detach
+// the socket as soon as assignSocket() returns.
+function queueCollected(res) {
+  const state = res._writableState;
+  // Writes the Writable has not passed to _write() yet.
+  const queued = [state.active, ...state.pending.slice(state.pendingIndex), ...state.corkBuffer]
+    .filter((entry) => entry?.kind === "write");
+  if (queued.length || state.ended) res._implicitHeader();
+  if (!res.headersSent) return;
+  if (!res._header) renderHead(res);
+  if (res._hasBody) {
+    for (const chunk of res._chunks) res._wire.push([frameChunk(res, chunk)]);
+    for (const entry of queued) {
+      const bytes = entry.chunk == null ? NO_BYTES : toBytes(entry.chunk, entry.encoding);
+      res._wire.push([frameChunk(res, bytes), entry.cb]);
+      entry.cb = null; // the socket write runs it
+    }
+  }
+  if (state.ended) queueLast(res, res._chunked ? lastChunk(res._endTrailer) : NO_BYTES);
+  else if (!res._wire.length && res._flushRequested) res._wire.push([NO_BYTES]);
+  res._chunks = [];
+}
+
 function checkHeadersMutable(message, action = "set") {
   if (message.headersSent) {
     const err = new Error(`Cannot ${action} headers after they are sent to the client`);
@@ -198,7 +278,7 @@ function writeInformation(res, status, fields, callback) {
   else res.once("socket", write);
 }
 
-// Node's addTrailers(). Nothing sends the rendered block yet.
+// Node's addTrailers(). Only a response with an assigned socket sends the block.
 function addTrailers(message, headers) {
   message._trailer = "";
   const isArray = Array.isArray(headers);
@@ -435,6 +515,7 @@ defineMethods(ServerResponse, class extends Writable {
     // 'header' listeners (on-headers) fire here, before we mark them sent.
     this.emit("__writeHead");
     this._directHeaders = direct;
+    if (this._wire || !this._served) renderHead(this);
     this.headersSent = true;
     this._sentHead = this._snapshotHead();
     return this;
@@ -456,7 +537,11 @@ defineMethods(ServerResponse, class extends Writable {
       headers: headers.length ? headers : undefined,
     };
   }
-  flushHeaders() { this._implicitHeader(); }
+  flushHeaders() {
+    this._implicitHeader();
+    if (!this._wire) this._flushRequested = true;
+    else if (!this._headerSent) this._send(NO_BYTES);
+  }
   writeContinue(callback) { writeInformation(this, 100, {}, callback); }
   writeProcessing(callback) { writeInformation(this, 102, {}, callback); }
   writeEarlyHints(hints, callback) {
@@ -475,15 +560,85 @@ defineMethods(ServerResponse, class extends Writable {
   addTrailers(headers) { addTrailers(this, headers); }
   setTimeout(ms, callback) { return setSocketTimeout(this, ms, callback); }
 
+  assignSocket(socket) {
+    if (socket._httpMessage) {
+      const err = new Error("ServerResponse has an already assigned socket");
+      err.code = "ERR_HTTP_SOCKET_ASSIGNED";
+      throw err;
+    }
+    socket._httpMessage = this;
+    socket.on("close", onServerResponseClose);
+    this.socket = this.connection = socket;
+    if (!this._wire) { this._wire = []; queueCollected(this); } // ahead of anything a 'socket' listener writes
+    this.emit("socket", socket);
+    this._flushWire();
+  }
+  detachSocket(socket) {
+    if (socket._httpMessage !== this) {
+      const err = new Error("The socket is not assigned to this response");
+      err.code = "ERR_INTERNAL_ASSERTION";
+      throw err;
+    }
+    socket.removeListener("close", onServerResponseClose);
+    socket._httpMessage = null;
+    this.socket = this.connection = null;
+  }
+  _send(bytes, callback) { this._wire.push([bytes, callback]); return this._flushWire(); }
+  // Without a writable socket, output waits for the next assignSocket() or write.
+  _flushWire() {
+    const socket = this.socket;
+    if (!socket?.writable || socket.destroyed) return !(socket?.destroyed || socket?.writable === false);
+    let ready = true;
+    for (let [bytes, callback] of this._wire.splice(0)) {
+      if (!this._headerSent) { bytes = Buffer.concat([Buffer.from(this._header, "latin1"), bytes]); this._headerSent = true; }
+      // A failed write never completes the response; the socket reports the error. An empty
+      // write still has to wait behind the ones the socket has not finished.
+      if (bytes.length || socket.writableLength) ready = socket.write(bytes, (error) => { if (!error) callback?.(); }) !== false;
+      else if (callback) queueMicrotask(callback);
+    }
+    return ready;
+  }
+  destroy(error) {
+    if (!this._wire) return super.destroy(error);
+    if (this.destroyed) return this;
+    this.destroyed = true;
+    this.writable = false;
+    if (this.socket) this.socket.destroy(error); // its 'close' listener emits ours
+    else queueMicrotask(() => emitResponseClose(this));
+    return this;
+  }
+
   // Validate the chunk and status while the request handler can still catch the error.
   // Writable queues _write and _final, which would throw after the handler returns.
-  write(chunk, encoding, cb) {
-    return outgoingWrite(this, super.write, chunk, encoding, cb);
+  // With a socket, write() and end() hand their bytes to it before they return, as in Node.
+  write(chunk, encoding, cb) { return outgoingWrite(this, this._writeBody, chunk, encoding, cb); }
+  _writeBody(chunk, encoding, cb) {
+    if (!this._wire || this._writableState.ended) return Writable.prototype.write.call(this, chunk, encoding, cb);
+    if (!this._hasBody) { if (cb) queueMicrotask(cb); return true; }
+    // As in Node, the socket's 'drain' is not forwarded to a hand-assigned response.
+    return this._send(frameChunk(this, toBytes(chunk, encoding)), cb);
   }
   end(chunk, encoding, cb) {
-    return outgoingEnd(this, super.end, chunk, encoding, cb);
+    const sole = !this.headersSent && !this._writableState.ended;
+    if (sole) { this._soleChunk = typeof chunk === "function" || !chunk ? "" : chunk; this._soleEncoding = this._soleChunk && typeof encoding !== "function" ? encoding : undefined; }
+    try { return outgoingEnd(this, this._endBody, chunk, encoding, cb); }
+    finally { if (sole) this._soleChunk = this._soleEncoding = undefined; }
+  }
+  _endBody(chunk, encoding, cb) {
+    if (!this._writableState.ended) {
+      if (this._wire) { this._sendEnd(chunk, encoding); chunk = encoding = null; }
+      else if (this._trailer) this._endTrailer = this._trailer; // fixed by end(), as in Node, though the socket comes later
+    }
+    return Writable.prototype.end.call(this, chunk, encoding, cb);
+  }
+  _sendEnd(chunk, encoding) {
+    let bytes = chunk == null || !this._hasBody ? NO_BYTES : frameChunk(this, toBytes(chunk, encoding));
+    if (this._chunked) bytes = Buffer.concat([bytes, lastChunk(this._trailer)]);
+    queueLast(this, bytes);
+    this._flushWire();
   }
   _write(chunk, encoding, cb) {
+    if (this._wire) return cb();
     if (chunk != null && chunk.length !== 0) {
       const borrowed = chunk instanceof Uint8Array;
       if (!this._chunks.length) this._ownsFirstChunk = !borrowed;
@@ -493,6 +648,7 @@ defineMethods(ServerResponse, class extends Writable {
   }
   _final(cb) {
     this.finished = true;
+    if (this._wire) return this._endFlushed ? cb() : void (this._afterEndFlushed = cb);
     // Snapshot caller-owned bytes before finish listeners can mutate them.
     // A single write needs no iterator, length pass or concatenation.
     const body = this._chunks.length === 1
