@@ -1172,13 +1172,57 @@ fn export_target(target: &str) -> Option<String> {
         if let Some(path) = parse_string(value) {
             return Some(path);
         }
-        if value.starts_with('{') {
+        if value.starts_with('[') {
+            // Push in reverse so the first matching alternative wins.
+            let start = pending.len();
+            pending.extend(json_members(value));
+            pending[start..].reverse();
+        } else if value.starts_with('{') {
             // The stack visits import before default, as for flat condition maps.
             pending.extend(json_field(value, "default"));
             pending.extend(json_field(value, "import"));
         }
     }
     None
+}
+
+/// Direct members of a JSON array or object. A field lookup can return the
+/// remainder of the manifest, so stop at the matching closing delimiter.
+fn json_members(json: &str) -> impl Iterator<Item = &str> {
+    let mut chars = json.char_indices();
+    let mut start = 1;
+    let mut depth = 0;
+    let mut done = !matches!(chars.next(), Some((_, '[' | '{')));
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        while let Some((i, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    while let Some((_, c)) = chars.next() {
+                        match c {
+                            '\\' => {
+                                chars.next()?;
+                            }
+                            '"' => break,
+                            _ => {}
+                        }
+                    }
+                }
+                '[' | '{' => depth += 1,
+                ']' | '}' if depth > 0 => depth -= 1,
+                ',' | ']' | '}' if depth == 0 => {
+                    done = ch != ',';
+                    let item = json[start..i].trim();
+                    start = i + 1;
+                    return (!item.is_empty()).then_some(item);
+                }
+                _ => {}
+            }
+        }
+        None
+    })
 }
 
 /// The subpath of a bare specifier, if any: `hono/logger` -> `logger`, `@sc/pkg/a/b` -> `a/b`,
@@ -1335,6 +1379,22 @@ mod tests {
             } }
         }"#;
         assert_eq!(pkg_entry(pkg).as_deref(), Some("./dist/index.js"));
+    }
+
+    #[test]
+    fn export_arrays_follow_the_first_matching_alternative() {
+        let pkg = r#"{"exports":{
+            ".":[{"import":"./entry.mjs","require":"./entry.cjs"},"./fallback.cjs"],
+            "./sub":[{"types":"./unused.d.ts"},[{"default":"./a,b].js"}],"./later.js"],
+            "./empty":[], "./next":"./next.js"
+        }}"#;
+        assert_eq!(pkg_entry(pkg).as_deref(), Some("./entry.mjs"));
+        assert_eq!(exports_subpath(pkg, "sub").as_deref(), Some("./a,b].js"));
+        assert_eq!(exports_subpath(pkg, "empty"), None);
+        assert_eq!(
+            exports_entry(r#"{"exports":[null,"./fallback.js"]}"#).as_deref(),
+            Some("./fallback.js")
+        );
     }
 
     #[test]
