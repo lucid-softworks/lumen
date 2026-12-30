@@ -16,7 +16,7 @@
 //!   `import`/`default` target).
 //!
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
-//! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
+//! uses source static-analysis we don't), import maps.
 
 use crate::jsx;
 use std::cell::RefCell;
@@ -549,7 +549,6 @@ pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf,
         }
         // A subpath that isn't a literal file may be mapped by the package's `exports`
         // (`hono/logger` -> `"./logger": { "import": "./dist/middleware/logger/index.js" }`).
-        // Only the common non-pattern case; pattern subpaths (`"./*"`) stay deferred.
         if let Some(subpath) = package_subpath(name) {
             let pkg_dir = package_dir(d, name);
             if let Some(entry) = std::fs::read_to_string(pkg_dir.join("package.json"))
@@ -1240,10 +1239,42 @@ fn package_subpath(name: &str) -> Option<String> {
     parts.next().map(str::to_string)
 }
 
-/// Resolve an exact subpath key. Pattern subpaths are not supported.
+/// Exact keys win. For patterns, prefer the longest prefix, then longest suffix.
 fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<String> {
     let exports = json_field(pkg_json, "exports")?;
-    export_target(json_field(exports, &format!("./{subpath}"))?)
+    let request = format!("./{subpath}");
+    if let Some(target) = json_field(exports, &request) {
+        return export_target(target);
+    }
+    if !exports.starts_with('{') || !exports.contains('*') {
+        return None;
+    }
+    let (_, capture, target) = json_members(exports)
+        .filter_map(|member| {
+            let (key, value) = parse_string_prefix(member)?;
+            let (prefix, suffix) = key.split_once('*')?;
+            if !prefix.starts_with("./") || suffix.contains('*') {
+                return None;
+            }
+            let capture = request.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            if capture.is_empty() {
+                return None;
+            }
+            let target = value.trim_start().strip_prefix(':')?.trim_start();
+            Some(((prefix.len(), suffix.len()), capture, target))
+        })
+        .max_by_key(|entry| entry.0)?;
+    let target = export_target(target)?.replace('*', capture);
+    // A wildcard must not allow a request to escape the package directory.
+    let path = target.strip_prefix("./")?;
+    if path.contains('\\')
+        || path
+            .split('/')
+            .any(|part| matches!(part, "." | "..") || part.eq_ignore_ascii_case("node_modules"))
+    {
+        return None;
+    }
+    Some(target)
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
@@ -1444,6 +1475,29 @@ mod tests {
         );
         assert_eq!(package_subpath("@scope/pkg"), None);
         assert_eq!(package_subpath("@scope/pkg/sub").as_deref(), Some("sub"));
+    }
+
+    #[test]
+    fn export_patterns_rank_specificity_and_substitute_each_star() {
+        let pkg = r#"{"exports":{
+            "./*":"./all/*.js",
+            "./plugins/*":{"import":{"types":"./types/*.d.ts","default":"./dist/*.mjs"}},
+            "./plugins/*.js":"./js/*/copy-*.js",
+            "./plugins/exact.js":"./special.js",
+            "./plugins/blocked/*":null
+        }}"#;
+        for (request, expected) in [
+            ("plugins/hwb", "./dist/hwb.mjs"),
+            ("plugins/nested/hwb", "./dist/nested/hwb.mjs"),
+            ("plugins/a.js", "./js/a/copy-a.js"),
+            ("plugins/exact.js", "./special.js"),
+            ("other", "./all/other.js"),
+        ] {
+            assert_eq!(exports_subpath(pkg, request).as_deref(), Some(expected));
+        }
+        assert_eq!(exports_subpath(pkg, "plugins/blocked/x"), None);
+        assert_eq!(exports_subpath(pkg, "plugins/../escape"), None);
+        assert_eq!(exports_subpath(pkg, "plugins/node_modules/foo"), None);
     }
 
     #[test]
