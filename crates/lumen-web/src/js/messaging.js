@@ -81,6 +81,8 @@ function defineEventHandler(proto, name, afterSet) {
   });
 }
 
+// Port tasks must keep running when user code replaces the global timers.
+const schedulePortTask = globalThis.setTimeout;
 const kPortCreate = Symbol("MessagePort-create");
 
 class MessagePort extends EventTarget {
@@ -121,7 +123,7 @@ class MessagePort extends EventTarget {
   _schedule(entry) {
     if (entry.scheduled) return;
     entry.scheduled = true;
-    setTimeout(() => {
+    schedulePortTask(() => {
       entry.scheduled = false;
       if (this._closed || !this._started || this._queue[0] !== entry) return;
       this._queue.shift();
@@ -134,11 +136,11 @@ class MessagePort extends EventTarget {
     this._closed = true;
     const other = this._other;
     this._other = null;
-    setTimeout(() => this.dispatchEvent(new Event("close")), 0);
+    schedulePortTask(() => this.dispatchEvent(new Event("close")), 0);
     if (other) {
       other._other = null;
       // Runs after the timers that deliver messages posted before the close.
-      setTimeout(() => other._otherClosed(), 0);
+      schedulePortTask(() => other._otherClosed(), 0);
     }
   }
   _otherClosed() {
