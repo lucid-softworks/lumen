@@ -111,14 +111,14 @@ function renderHead(res) {
   const names = new Set(pairs.map(([name]) => name.toLowerCase()));
   const http10 = req?.httpVersionMajor < 1 || req?.httpVersionMinor < 1;
   res._hasBody = !(req?.method === "HEAD" || status < 200 || status === 204 || status === 304);
-  let head = `HTTP/1.1 ${status} ${reason}\r\n`, transferEncoding;
+  let head = `HTTP/1.1 ${status} ${reason}\r\n`, hasChunked = false;
   for (const [name, value] of pairs) {
     head += `${name}: ${value}\r\n`;
-    if (name.toLowerCase() === "transfer-encoding") transferEncoding = value;
+    if (name.toLowerCase() === "transfer-encoding" && String(value).split(",").some((t) => t.trim().toLowerCase() === "chunked")) hasChunked = true;
   }
   if (res.sendDate && !names.has("date")) head += `Date: ${new Date().toUTCString()}\r\n`;
   if (!names.has("connection")) head += `Connection: ${http10 || res.shouldKeepAlive === false ? "close" : "keep-alive"}\r\n`;
-  res._chunked = res._hasBody && transferEncoding !== undefined && /chunked/i.test(String(transferEncoding));
+  res._chunked = res._hasBody && hasChunked;
   if (res._hasBody && !http10 && !names.has("transfer-encoding") && !names.has("content-length")) {
     if (res._soleChunk !== undefined && !names.has("trailer")) {
       head += `Content-Length: ${toBytes(res._soleChunk, res._soleEncoding).length}\r\n`;

@@ -26,6 +26,8 @@ for (const [fn, expected, req, evs, raw] of [
   [(r) => { r.write(""); r.end(); }, STREAMED + "0\r\n\r\n"],
   [(r) => { r.setHeader("Content-Length", 4); r.write("ab"); r.end("cd"); }, head("200 OK", "Content-Length: 4", DATE, KEEP) + "abcd"],
   [(r) => { r.setHeader("Transfer-Encoding", "chunked"); r.end("cd"); }, head("200 OK", CHUNKED, DATE, KEEP) + chunks("cd")],
+  [(r) => { r.setHeader("Transfer-Encoding", "notchunked"); r.end("hi"); }, head("200 OK", "Transfer-Encoding: notchunked", DATE, KEEP) + "hi"],
+  [(r) => { r.setHeader("Transfer-Encoding", "gzip, chunked"); r.end("hi"); }, head("200 OK", "Transfer-Encoding: gzip, chunked", DATE, KEEP) + chunks("hi")],
   [(r) => { r.setHeader("Connection", "close"); r.end("cd"); }, head("200 OK", "Connection: close", DATE, "Content-Length: 2") + "cd"],
   [(r) => { r.sendDate = false; r.end(); }, head("200 OK", KEEP, "Content-Length: 0"), , , true],
   [(r) => { r.setHeader("Content-Length", 4); r.write(new Uint8Array([97, 98])); r.end(new Uint8Array([99, 100])); }, head("200 OK", "Content-Length: 4", DATE, KEEP) + "abcd"],
