@@ -6211,6 +6211,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     // `arr[Symbol.iterator]` is `Array.prototype.values`.
     if let Some(sym) = it.iterator_sym.clone() {
         let values_fn = ap.borrow().props.get("values").map(|p| p.value()).unwrap();
+        if let Value::Obj(ref values_obj) = values_fn {
+            it.extra_protos.insert("%ArrayValues%", values_obj.clone());
+        }
         crate::bytecode::array_destructure::remember_values(it, &values_fn);
         ap.borrow_mut()
             .props

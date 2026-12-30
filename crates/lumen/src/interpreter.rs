@@ -7013,11 +7013,17 @@ impl Interp {
 
     pub(crate) fn arguments_iterator(&self) -> Option<Value> {
         self.iterator_sym.as_ref()?;
-        self.array_proto
-            .borrow()
-            .props
-            .get("values")
-            .map(|p| p.value())
+        self.extra_protos
+            .get("%ArrayValues%")
+            .cloned()
+            .map(Value::Obj)
+            .or_else(|| {
+                self.array_proto
+                    .borrow()
+                    .props
+                    .get("values")
+                    .map(|p| p.value())
+            })
     }
 
     fn make_arguments_with_iterator(

@@ -397,6 +397,56 @@ fn arguments_reflect_the_running_activation_across_tiers() {
         same(observedRunArgs[2], 3, 'block guard-miss arguments[2]');
         same(observedRunArgs[3], 'surplus', 'block guard-miss surplus arg');
         same(Block.prototype.run.arguments, null, 'block run inactive');
+
+        // Reflected snapshots use the realm's original %Array.prototype.values% intrinsic
+        // even if `Array.prototype.values` is replaced mid-call or before entry, while still
+        // returning a fresh object on repeated reads.
+        const origArrayValues = Array.prototype.values;
+        function iterMutatedMidCall(x) {
+            const a = arguments;
+            try {
+                Array.prototype.values = null;
+                const b = iterMutatedMidCall.arguments;
+                const c = iterMutatedMidCall.arguments;
+                return [
+                    a[Symbol.iterator] === origArrayValues,
+                    b[Symbol.iterator] === origArrayValues,
+                    c[Symbol.iterator] === origArrayValues,
+                    b !== c,
+                    [...b][0],
+                ];
+            } finally {
+                Array.prototype.values = origArrayValues;
+            }
+        }
+        function iterMutatedBeforeCall(x) {
+            const b = iterMutatedBeforeCall.arguments;
+            const c = iterMutatedBeforeCall.arguments;
+            return [
+                b[Symbol.iterator] === origArrayValues,
+                b !== c,
+                [...b][0],
+            ];
+        }
+        for (let i = 0; i < 200; i++) {
+            const r = iterMutatedMidCall(42 + i);
+            same(r[0], true, 'mid-call arguments iterator');
+            same(r[1], true, 'mid-call reflected iterator');
+            same(r[2], true, 'mid-call second reflected iterator');
+            same(r[3], true, 'mid-call fresh snapshot');
+            same(r[4], 42 + i, 'mid-call spread value');
+        }
+        try {
+            Array.prototype.values = null;
+            for (let i = 0; i < 50; i++) {
+                const r = iterMutatedBeforeCall(100 + i);
+                same(r[0], true, 'pre-call reflected iterator');
+                same(r[1], true, 'pre-call fresh snapshot');
+                same(r[2], 100 + i, 'pre-call spread value');
+            }
+        } finally {
+            Array.prototype.values = origArrayValues;
+        }
         "#,
     );
 }
