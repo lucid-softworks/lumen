@@ -742,6 +742,59 @@ fn context_backed_parameters_keep_original_arguments_like_node() {
             pair(blockClassDeclHeritageNamed(1), [true, 8], 'blockClassDeclHeritageNamed');
             pair(nestedClassDeclHeritageNamed(1), [true, 8], 'nestedClassDeclHeritageNamed');
         }
+
+        // Catch parameter initializers run outside the catch body's lexical scope:
+        // a closure in a catch pattern default captures the outer `x` even when the catch
+        // body declares `let x = 3`, whereas a closure in the catch body or shadowed by a
+        // catch parameter reads the local binding instead.
+        function catchDefaultOuter(x) {
+            let read;
+            try { throw {}; }
+            catch ({ a = (read = () => x) }) { let x = 3; }
+            x = 8;
+            return [read(), catchDefaultOuter.arguments[0]];
+        }
+        function catchBodyLocal(x) {
+            let read;
+            try { throw {}; }
+            catch ({ a }) { let x = 3; read = () => x; }
+            x = 8;
+            return [read(), catchBodyLocal.arguments[0]];
+        }
+        function catchDefaultShadowedByParam(x) {
+            let read;
+            try { throw { x: 4 }; }
+            catch ({ x, a = (read = () => x) }) { void x; }
+            x = 8;
+            return [read(), catchDefaultShadowedByParam.arguments[0]];
+        }
+        function nestedCatchDefaultOuter(x) {
+            function inner() {
+                let read;
+                try { throw {}; }
+                catch ({ a = (read = () => x) }) { let x = 3; }
+                return read();
+            }
+            x = 8;
+            return [inner(), nestedCatchDefaultOuter.arguments[0]];
+        }
+        function nestedCatchBodyLocal(x) {
+            function inner() {
+                let read;
+                try { throw {}; }
+                catch ({ a }) { let x = 3; read = () => x; }
+                return read();
+            }
+            x = 8;
+            return [inner(), nestedCatchBodyLocal.arguments[0]];
+        }
+        for (let i = 0; i < 50; i++) {
+            pair(catchDefaultOuter(1), [8, 1], 'catchDefaultOuter');
+            pair(catchBodyLocal(1), [3, 8], 'catchBodyLocal');
+            pair(catchDefaultShadowedByParam(1), [4, 8], 'catchDefaultShadowedByParam');
+            pair(nestedCatchDefaultOuter(1), [8, 1], 'nestedCatchDefaultOuter');
+            pair(nestedCatchBodyLocal(1), [3, 8], 'nestedCatchBodyLocal');
+        }
         "#,
     );
 }

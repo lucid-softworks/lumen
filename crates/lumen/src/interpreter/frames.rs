@@ -710,21 +710,18 @@ impl<'a> ParamContextScan<'a> {
             } => {
                 self.visit_block_stmts(&block.statements);
                 if let Some(handler) = handler.as_deref() {
-                    let mut catch_scope = std::collections::HashSet::new();
+                    let mut param_scope = std::collections::HashSet::new();
                     if let Some(pat) = &handler.0 {
-                        collect_pattern_idents(pat, &mut catch_scope);
+                        collect_pattern_idents(pat, &mut param_scope);
                     }
-                    collect_block_lexicals(&handler.1.statements, &mut catch_scope);
-                    let pushed = !catch_scope.is_empty();
+                    let pushed = !param_scope.is_empty();
                     if pushed {
-                        self.scopes.push(catch_scope);
+                        self.scopes.push(param_scope);
                     }
                     if let Some(pat) = &handler.0 {
                         self.visit_pattern_exprs(pat);
                     }
-                    for s in &handler.1.statements {
-                        self.visit_stmt(s);
-                    }
+                    self.visit_block_stmts(&handler.1.statements);
                     if pushed {
                         self.scopes.pop();
                     }

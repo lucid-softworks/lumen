@@ -1871,20 +1871,26 @@ impl CaptureScan {
             } => {
                 self.block(block)?;
                 if let Some((param, body)) = handler.as_deref() {
-                    let mut names = FastSet::default();
+                    let mut param_names = FastSet::default();
                     if let Some(p) = param {
-                        pat_idents(p, &mut names);
+                        pat_idents(p, &mut param_names);
                     }
-                    self.declare_lexicals(body, &mut names);
-                    self.push_scope(names);
+                    self.push_scope(param_names);
                     let r = (|| {
                         if let Some(p) = param {
                             self.pat_decl_exprs(p)?;
                         }
-                        for s in body {
-                            self.stmt(s)?;
-                        }
-                        Some(())
+                        let mut body_names = FastSet::default();
+                        self.declare_lexicals(body, &mut body_names);
+                        self.push_scope(body_names);
+                        let br = (|| {
+                            for s in body {
+                                self.stmt(s)?;
+                            }
+                            Some(())
+                        })();
+                        self.scopes.pop();
+                        br
                     })();
                     self.scopes.pop();
                     r?;
