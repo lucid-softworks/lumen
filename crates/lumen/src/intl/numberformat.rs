@@ -1317,7 +1317,9 @@ fn assemble_with_affixes(
                 value.is_finite() && value.fract() != 0.0,
                 0,
             );
-            if scaled && cat == "one" {
+            // Danish selects singular `one` for fractional magnitudes below 1 (e.g. 1E-1 time).
+            let keep_locale_singular = lang == "da" && exponent.is_some_and(|e| e < 0);
+            if scaled && cat == "one" && !keep_locale_singular {
                 "other"
             } else {
                 cat
