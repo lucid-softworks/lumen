@@ -71,7 +71,8 @@ The existing byte-slice and embedded snapshot APIs remain available.
   table for row aliases. Writable outputs stay private until commit.
   On x86-64 System V, guarded unit-stride dot products use SSE2 pairs
   and a scalar tail. Each product is added in source order.
-* The disk writer skips feedback allocation and avoids capture analysis
+* The disk writer skips feedback allocation and combines var collection
+  with the eligibility check to avoid separate capture and hoisting passes
   for simple scopes without nested functions or activation use. It retains
   a compact image for an eager loop until first compilation or body mutation.
   A never-called loop can retain the image for the lifetime of the function.
@@ -101,20 +102,21 @@ The existing byte-slice and embedded snapshot APIs remain available.
 
 ## Script timings
 
-Each run uses a fresh process pinned to CPU 4. The builds rotate
-order. A ratio above 1 means the current build was faster. Tables report medians. The targeted script
+Each run uses a fresh process. The targeted scripts ran on CPU 4 and the
+broader sweep on CPU 13. The builds rotate order. A ratio above 1 means
+the current build was faster. Tables report medians. The targeted script
 timings use the sum of each run's printed milliseconds, excluding startup.
 The output values and checksums were compared across builds. The total is
 the median of sums, which can differ from a sum of row medians.
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| numeric-locals | 617 | 109 | 109 | 1.00× | 5.66× |
-| motion | 810 | 120 | 120 | 1.00× | 6.75× |
-| typed-arrays | 92 | 18 | 18 | 1.00× | 5.11× |
-| dense-loops | 16 | 9 | 4 | 2.25× | 4.00× |
-| dense-long | 331 | 184 | 85 | 2.16× | 3.89× |
-| typed-long | 8604 | 830 | 822 | 1.01× | 10.47× |
+| numeric-locals | 617 | 110 | 109 | 1.01× | 5.66× |
+| motion | 812 | 120 | 120 | 1.00× | 6.77× |
+| typed-arrays | 93 | 18 | 18 | 1.00× | 5.17× |
+| dense-loops | 16 | 9 | 5 | 1.80× | 3.20× |
+| dense-long | 334 | 178 | 82 | 2.17× | 4.07× |
+| typed-long | 8317 | 800 | 806 | 0.99× | 10.32× |
 
 Numeric locals uses 13 runs with 15 warmups and 20 million timed
 iterations per case. Motion, typed arrays and dense loops use seven runs.
@@ -126,26 +128,26 @@ by 100. This reduces the effect of the 1 ms clock resolution.
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Diffusion | 3531 | 41 | 41 | 1.00× | 86.12× |
-| Scatter | 3410 | 187 | 187 | 1.00× | 18.24× |
-| Limited | 872 | 266 | 259 | 1.03× | 3.37× |
-| Transport | 373 | 262 | 265 | 0.99× | 1.41× |
-| Audio | 415 | 67 | 68 | 0.99× | 6.10× |
-| Total | 8604 | 830 | 822 | 1.01× | 10.47× |
+| Diffusion | 3422 | 40 | 40 | 1.00× | 85.55× |
+| Scatter | 3233 | 184 | 184 | 1.00× | 17.57× |
+| Limited | 841 | 254 | 256 | 0.99× | 3.29× |
+| Transport | 362 | 258 | 259 | 1.00× | 1.40× |
+| Audio | 414 | 64 | 66 | 0.97× | 6.27× |
+| Total | 8317 | 800 | 806 | 0.99× | 10.32× |
 
 ### Standard scripts by stage
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Oscillator | 230 | 46 | 45 | 1.02× | 5.11× |
-| Filter | 171 | 34 | 34 | 1.00× | 5.03× |
+| Oscillator | 231 | 46 | 46 | 1.00× | 5.02× |
+| Filter | 170 | 35 | 34 | 1.03× | 5.00× |
 | Mix | 202 | 14 | 14 | 1.00× | 14.43× |
 | Sum | 15 | 15 | 15 | 1.00× | 1.00× |
-| Motion | 230 | 37 | 37 | 1.00× | 6.22× |
-| Game | 325 | 48 | 48 | 1.00× | 6.77× |
-| Transform | 254 | 35 | 35 | 1.00× | 7.26× |
+| Motion | 231 | 38 | 37 | 1.03× | 6.24× |
+| Game | 326 | 48 | 48 | 1.00× | 6.79× |
+| Transform | 253 | 35 | 35 | 1.00× | 7.23× |
 | Diffusion | 35 | 1 | 1 | 1.00× | 35.00× |
-| Scatter | 36 | 6 | 6 | 1.00× | 6.00× |
+| Scatter | 36 | 6 | 5 | 1.20× | 7.20× |
 | Limited | 11 | 5 | 5 | 1.00× | 2.20× |
 | Transport | 6 | 5 | 5 | 1.00× | 1.20× |
 | Audio | 5 | 1 | 1 | 1.00× | 5.00× |
@@ -154,10 +156,10 @@ by 100. This reduces the effect of the 1 ms clock resolution.
 
 | Stage | Original ms | Earlier ms | Previous ms | Current ms |
 | --- | ---: | ---: | ---: | ---: |
-| movingAverage | 49 | 48 | 48 | 47 |
-| project | 150 | 70 | 77 | 22 |
-| energy | 131 | 53 | 58 | 16 |
-| total | 331 | 173 | 184 | 85 |
+| movingAverage | 48 | 46 | 46 | 46 |
+| project | 152 | 69 | 75 | 21 |
+| energy | 135 | 51 | 56 | 15 |
+| total | 334 | 165 | 178 | 82 |
 
 The longer run separates the projection and energy improvements from
 millisecond timer rounding. Moving average changed little.
@@ -205,20 +207,51 @@ builds and with cold and warm caches.
 
 </details>
 
+### Cold write of 2,000 functions
+
+Each build received the same CPU set for each row. Values are medians of
+seven fresh optimized test processes, in milliseconds. This includes the
+initial lookup, parsing, producing and publishing the file, and dropping
+the returned statements. The file still contains all 2,000 VM images.
+The original stored syntax trees only.
+
+| Filesystem | CPUs | Original | `4ff182c` | `9d8ecdd` | Current | vs original |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cloning filesystem | 1 | 10.064 | 12.969 | 13.004 | 8.867 | 1.13× |
+| Cloning filesystem | 4 | 10.604 | 14.172 | 13.654 | 5.409 | 1.96× |
+| tmpfs | 1 | 9.980 | 12.941 | 13.190 | 8.988 | 1.11× |
+| tmpfs | 4 | 10.878 | 14.113 | 14.275 | 5.348 | 2.03× |
+
+The writer batches eligible scripts of 96 KiB through 2 MiB that start
+with function declarations. On one CPU, small batches recycle memory
+for tokens and AST nodes. With more CPUs, up to three scoped workers
+can parse and encode independent groups alongside the caller. Workers
+return bytes and source offsets. The writer joins them in source order
+and reuses its own body boundaries on the cold path. Files read from
+disk still go through normal validation.
+
+The split is speculative. Modules, directives, lexical conflicts, escapes,
+possible shadowing of `undefined` and unsafe boundaries use the ordinary
+whole-script path. A rejected split can cost extra work. Small files and
+scripts with other structures may still pay for generating bytecode.
+
 ### Restore and write costs
+
+These measurements used one CPU. The cold rows repeat the corresponding
+single-CPU measurements above in microseconds.
 
 | Operation | Original µs | Previous µs | Current µs | vs previous |
 | --- | ---: | ---: | ---: | ---: |
-| Mapped, handlers first read | 3047 | 4239 | 4373 | 0.97× |
-| Mapped, handlers repeat | 2996 | 1047 | 1054 | 0.99× |
-| Mapped, functions cold write | 9756 | 12824 | 13144 | 0.98× |
-| Mapped, functions first restore | 10183 | 4230 | 3859 | 1.10× |
-| Mapped, functions repeat restore | 6930 | 2003 | 1631 | 1.23× |
-| Fallback, handlers first read | 3239 | 2913 | 2953 | 0.99× |
-| Fallback, handlers repeat | 3047 | 2849 | 2864 | 0.99× |
-| Fallback, functions cold write | 10007 | 12979 | 13271 | 0.98× |
-| Fallback, functions first restore | 10164 | 3793 | 3444 | 1.10× |
-| Fallback, functions repeat restore | 6901 | 2572 | 2444 | 1.05× |
+| Mapped, handlers first read | 3084 | 4160 | 4200 | 0.99× |
+| Mapped, handlers repeat | 3007 | 1049 | 1063 | 0.99× |
+| Mapped, functions cold write | 10064 | 12969 | 8867 | 1.46× |
+| Mapped, functions first restore | 10102 | 4201 | 6077 | 0.69× |
+| Mapped, functions repeat restore | 6911 | 2012 | 1635 | 1.23× |
+| Fallback, handlers first read | 3180 | 2941 | 2881 | 1.02× |
+| Fallback, handlers repeat | 3045 | 2813 | 2852 | 0.99× |
+| Fallback, functions cold write | 9980 | 12941 | 8988 | 1.44× |
+| Fallback, functions first restore | 10068 | 3875 | 5600 | 0.69× |
+| Fallback, functions repeat restore | 7006 | 2588 | 2439 | 1.06× |
 
 The handler fixture contains 4,000 declarations and 703,560 source bytes.
 Its entry was 2,384,553 bytes originally, 1,791,880 for both the
@@ -233,11 +266,26 @@ the first access after writing, with warm filesystem caches. Repeat figures
 use the median of 31 or 15 reads per process. The fallback runs use tmpfs.
 
 For the 2,000-function mapped fixture, the earlier development build
-took 1,884 µs per repeated restore. The previous head took
-2,003 µs and the current build took 1,631 µs.
+took 1,891 µs per repeated restore. The previous head took
+2,012 µs and the current build took 1,635 µs.
 
-The private clone adds first-read work and the first write pays for
-bytecode generation. For single-use files these costs can outweigh reuse.
+The first restore in the writing process regressed from 3.968 ms on
+`9d8ecdd` to 6.077 ms. The median of each run's combined write and first
+restore improved from 17.040 ms to 14.973 ms (20.167 ms originally).
+
+To isolate the next launch, a separate run of the same optimized fixture
+used a shared temporary directory per build, primed by a separate writer.
+Eleven fresh reader processes per build alternated order on CPU 4. Each
+timed the same read and 2,000 chunk constructions, starting with a populated
+cache and excluding process startup. Fresh reader results were very similar.
+
+| Filesystem | `9d8ecdd` ms | Current ms |
+| --- | ---: | ---: |
+| Cloning filesystem | 7.199 | 7.158 |
+| tmpfs | 6.829 | 6.787 |
+
+The private clone adds first-read work. For single-use files the cost of
+creating a cache entry can outweigh reuse.
 Keeping the cache opt-in lets the caller choose.
 
 ### Standalone .snap files
@@ -248,8 +296,8 @@ per process. The benchmark excludes function execution.
 
 | Filesystem | Eager read µs | Owned lazy µs | File API µs |
 | --- | ---: | ---: | ---: |
-| reflink | 4131 | 2027 | 2381 |
-| tmpfs | 4145 | 2042 | 2059 |
+| reflink | 4200 | 2030 | 2426 |
+| tmpfs | 4207 | 2050 | 2080 |
 
 ### End-to-end file runs
 
@@ -259,10 +307,10 @@ shares a new cache directory. The warm process still builds native code.
 
 | Fixture | Original | Previous | Current | Previous cold | Current cold | Previous warm | Current warm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Loops, bytecode | 21.84 | 21.18 | 21.29 | 22.74 | 22.24 | 13.41 | 13.23 |
-| Loops, jit | 59.25 | 57.30 | 57.69 | 57.83 | 56.64 | 49.52 | 48.38 |
-| Calls, bytecode | 14.80 | 14.28 | 14.14 | 16.52 | 16.29 | 9.47 | 9.56 |
-| Calls, jit | 32.20 | 31.29 | 31.71 | 33.44 | 33.83 | 26.21 | 26.53 |
+| Loops, bytecode | 24.31 | 24.17 | 21.87 | 25.48 | 20.67 | 15.17 | 14.70 |
+| Loops, jit | 67.71 | 64.35 | 64.11 | 60.55 | 59.25 | 57.98 | 53.91 |
+| Calls, bytecode | 17.89 | 15.69 | 16.36 | 18.06 | 13.85 | 11.07 | 11.55 |
+| Calls, jit | 33.50 | 31.82 | 31.96 | 33.91 | 30.24 | 27.15 | 27.37 |
 
 Loops declares the 2,000 functions from the restore fixture and calls
 each once with a three-element Float64Array and shared record. The checksum
@@ -281,31 +329,31 @@ third-party library cases were omitted.
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| dependencies | 10.58 | 9.62 | 8.91 | 1.08× | 1.19× |
-| dispatch | 31.07 | 30.21 | 30.11 | 1.00× | 1.03× |
-| fields | 20.91 | 22.76 | 19.98 | 1.14× | 1.05× |
-| fresh-text | 73.62 | 76.46 | 69.17 | 1.11× | 1.06× |
-| graphs | 1001.22 | 568.60 | 578.58 | 0.98× | 1.73× |
-| indexed | 77.62 | 75.94 | 75.92 | 1.00× | 1.02× |
-| indexed-mutation | 106.44 | 105.09 | 105.36 | 1.00× | 1.01× |
-| payloads | 171.76 | 176.29 | 173.62 | 1.02× | 0.99× |
-| pipelines | 90.80 | 88.86 | 89.00 | 1.00× | 1.02× |
-| private-graphs | 43.13 | 43.16 | 43.13 | 1.00× | 1.00× |
-| queues | 71.20 | 72.15 | 71.21 | 1.01× | 1.00× |
-| recalculation | 7.67 | 6.45 | 6.47 | 1.00× | 1.19× |
-| records | 904.18 | 905.95 | 892.59 | 1.01× | 1.01× |
-| regexp | 56.09 | 49.95 | 49.01 | 1.02× | 1.14× |
-| region | 369.35 | 363.65 | 363.86 | 1.00× | 1.02× |
-| simulation | 243.27 | 240.94 | 245.17 | 0.98× | 0.99× |
-| stages | 98.07 | 97.21 | 96.94 | 1.00× | 1.01× |
-| text-registers | 2008.75 | 2001.55 | 1938.89 | 1.03× | 1.04× |
-| trees | 639.36 | 618.51 | 620.39 | 1.00× | 1.03× |
-| typed-dispatch | 422.27 | 412.94 | 415.31 | 0.99× | 1.02× |
-| typed-streams | 52.06 | 51.35 | 52.15 | 0.98× | 1.00× |
+| dependencies | 4.84 | 4.72 | 4.83 | 0.98× | 1.00× |
+| dispatch | 28.02 | 27.58 | 28.02 | 0.98× | 1.00× |
+| fields | 17.55 | 17.48 | 17.83 | 0.98× | 0.98× |
+| fresh-text | 62.42 | 61.42 | 61.96 | 0.99× | 1.01× |
+| graphs | 932.70 | 523.46 | 520.67 | 1.01× | 1.79× |
+| indexed | 77.13 | 77.33 | 77.87 | 0.99× | 0.99× |
+| indexed-mutation | 107.49 | 106.77 | 105.03 | 1.02× | 1.02× |
+| payloads | 171.94 | 176.50 | 176.43 | 1.00× | 0.97× |
+| pipelines | 91.41 | 89.90 | 88.61 | 1.01× | 1.03× |
+| private-graphs | 43.39 | 43.38 | 43.58 | 1.00× | 1.00× |
+| queues | 72.17 | 73.36 | 74.47 | 0.99× | 0.97× |
+| recalculation | 7.57 | 6.89 | 6.89 | 1.00× | 1.10× |
+| records | 893.53 | 893.00 | 894.93 | 1.00× | 1.00× |
+| regexp | 56.59 | 48.87 | 47.21 | 1.04× | 1.20× |
+| region | 365.88 | 363.80 | 364.83 | 1.00× | 1.00× |
+| simulation | 241.27 | 241.98 | 242.60 | 1.00× | 0.99× |
+| stages | 96.08 | 96.54 | 94.78 | 1.02× | 1.01× |
+| text-registers | 1984.03 | 2071.27 | 1960.90 | 1.06× | 1.01× |
+| trees | 619.30 | 617.70 | 614.90 | 1.00× | 1.01× |
+| typed-dispatch | 406.18 | 407.26 | 406.08 | 1.00× | 1.00× |
+| typed-streams | 50.36 | 50.54 | 50.37 | 1.00× | 1.00× |
 
 ## Verification and reproduction
 
-* The engine suite with the embed feature passed 1,822 tests, with five
+* The engine suite with the embed feature passed 1,825 tests, with five
   ignored by default. The three cache benchmarks and coverage check were run separately.
 * Clippy passed with warnings denied for the engine library and shell.
 * The built-in differential driver agreed on 935 seeds and skipped 65
@@ -340,4 +388,9 @@ TMPDIR="$PWD/work/tmp" LUMEN_REQUIRE_MMAP=1 cargo test -p lumen --lib cache_veri
 TMPDIR=/tmp cargo test -p lumen --lib cache_verified_coverage -- --ignored --nocapture
 TMPDIR="$PWD/work/tmp" CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG=0 \
   cargo test -p lumen --lib compile_cache -- --ignored --nocapture --test-threads=1
+# On Linux select available CPUs and run once for each CPU set.
+for cpus in 4 4-7; do
+  TMPDIR="$PWD/work/tmp" CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG=0 \
+    taskset -c "$cpus" cargo test -p lumen --lib cache_restore_benchmark -- --ignored --nocapture
+done
 ```
