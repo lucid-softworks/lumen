@@ -100,6 +100,27 @@ pub fn currency_symbol_after(lang: &str, region: &str) -> bool {
     }
 }
 
+/// The text between the endpoints of a number range (the CLDR `range` pattern, `{0}–{1}` in root).
+pub fn number_range_separator(lang: &str, region: &str) -> &'static str {
+    match (lang, region) {
+        ("da" | "es" | "eu" | "it" | "nl" | "th" | "zh", _) => "-",
+        ("pt", "AO" | "CH" | "CV" | "GQ" | "GW" | "LU" | "MO" | "MZ" | "PT" | "ST" | "TL") => " - ",
+        ("ja", _) => "～",
+        ("ko", _) => "~",
+        _ => "\u{2013}",
+    }
+}
+
+/// The CLDR `approximatelySign` of the Latin digits.
+pub fn approximately_sign(lang: &str, region: &str) -> &'static str {
+    match (lang, region) {
+        ("de" | "ru", _) | ("fr", "CA") => "≈",
+        ("fr", _) => "≃",
+        ("ja", _) => "約",
+        _ => "~",
+    }
+}
+
 /// The localized "NaN" symbol (most locales use "NaN"; Traditional Chinese differs).
 pub fn nan_symbol(lang: &str, region: &str) -> &'static str {
     match (lang, region) {
