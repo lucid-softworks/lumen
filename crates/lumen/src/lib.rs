@@ -450,6 +450,8 @@ impl Engine {
 
 #[cfg(feature = "embed")]
 mod host_plan;
+#[cfg(feature = "embed")]
+mod prepared;
 
 /// The curated embedder surface (`feature = "embed"`), for runtime layers (event loop, host
 /// APIs) built on top of the engine. Gated because everything here is a semver commitment on a
@@ -463,6 +465,7 @@ pub mod embed {
     pub use crate::interpreter::{Interp as Ctx, PromiseHooks, SharedBufferHandle};
     /// Decode the engine's internal string representation into JavaScript UTF-16 units.
     pub use crate::jstr::{from_units as string_from_utf16, units as string_utf16_units};
+    pub use crate::prepared::PreparedScript;
     /// JS values. Matching/constructing the primitive variants is supported API; object
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with

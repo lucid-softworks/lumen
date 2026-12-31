@@ -46,6 +46,7 @@ pub fn parse_script_eval(
         None,
         undefined_is_name,
     )
+    .map(|(body, _)| body)
 }
 
 pub(crate) fn parse_script_with_locations(
@@ -65,6 +66,12 @@ pub(crate) fn parse_script_with_locations(
         locations,
         false,
     )
+    .map(|(body, _)| body)
+}
+
+#[cfg(feature = "embed")]
+pub(crate) fn parse_classic_script(src: &str) -> Result<(Vec<Stmt>, bool), ParseError> {
+    parse_script_source(src, false, false, false, &[], None, false)
 }
 
 fn parse_script_source(
@@ -75,7 +82,7 @@ fn parse_script_source(
     private_names: &[String],
     mut locations: Option<&mut Locations>,
     undefined_is_name: bool,
-) -> Result<Vec<Stmt>, ParseError> {
+) -> Result<(Vec<Stmt>, bool), ParseError> {
     #[cfg(target_pointer_width = "64")]
     let _allocation_scope = AllocationScope::for_source(src.len());
     let (tokens, has_private_names) = tokenize_for_parser(src, true).map_err(|e| ParseError {
@@ -163,7 +170,7 @@ fn parse_script_source(
             return Err(p.error_at(p.name_token(0, "super"), message.into()));
         }
     }
-    Ok(body)
+    Ok((body, strict || strict_prologue))
 }
 
 /// Parse a module (always strict; `import`/`export` are allowed only here). Modules permit top-level
