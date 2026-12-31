@@ -79,6 +79,56 @@ fn run_script(source: &str) -> Vec<String> {
 }
 
 #[test]
+fn worker_data_shares_memory_and_preserves_view_identity() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const buffer = new SharedArrayBuffer(16);
+        const view = new Int32Array(buffer, 4, 2);
+        Atomics.store(view, 1, 41);
+        const worker = new Worker(`
+            const { workerData, parentPort } = require("node:worker_threads");
+            const { view, buffer, alias } = workerData;
+            if (view !== alias || view.buffer !== buffer || !(buffer instanceof SharedArrayBuffer))
+                throw Error("lost identity");
+            if (view.byteOffset !== 4 || view.length !== 2) throw Error("wrong view");
+            parentPort.postMessage(Atomics.add(view, 1, 1));
+        `, { eval: true, workerData: { view, buffer, alias: view } });
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", old => console.log(old, Atomics.load(view, 1)));
+        "#,
+    );
+    assert_eq!(lines, ["41 42"]);
+}
+
+#[test]
+fn shared_memory_round_trips_while_array_buffers_are_copied() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const worker = new Worker(`
+            const { parentPort } = require("node:worker_threads");
+            parentPort.once("message", ({ shared, copy }) => {
+                shared[0] = 11;
+                copy[0] = 12;
+                parentPort.postMessage({ shared, copy });
+            });
+        `, { eval: true });
+        const shared = new Uint8Array(new SharedArrayBuffer(8));
+        const copy = new Uint8Array(8);
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", reply => {
+            console.log(shared[0], copy[0], reply.copy[0]);
+            reply.shared[1] = 13;
+            console.log(shared[1], reply.shared.buffer === shared.buffer);
+        });
+        worker.postMessage({ shared, copy });
+        "#,
+    );
+    assert_eq!(lines, ["11 0 12", "13 false"]);
+}
+
+#[test]
 fn worker_terminate_stops_busy_js_loop() {
     let lines = run_script(
         r#"
@@ -450,4 +500,40 @@ fn web_worker_close_finishes_current_turn_and_cancels_timers() {
     let lines = run_script(&source);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(lines, ["msg finished"]);
+}
+
+#[test]
+fn worker_views_track_shared_buffer_growth_after_startup() {
+    let lines = run_script(
+        r#"
+        const { Worker } = require("node:worker_threads");
+        const buffer = new SharedArrayBuffer(4, { maxByteLength: 8 });
+        const worker = new Worker(`
+            const { workerData: buffer, parentPort } = require("node:worker_threads");
+            const view = new Uint8Array(buffer);
+            const fixed = new Uint8Array(buffer, 0, 4);
+            const data = new DataView(buffer);
+            parentPort.once("message", () => {
+                parentPort.postMessage([buffer.byteLength, view.length, view[4]].join(","));
+                let rejected = false;
+                try { buffer.grow(6); } catch (e) { rejected = e instanceof RangeError; }
+                view[5] = 42;
+                parentPort.postMessage([fixed.length, data.byteLength, data.getUint8(5),
+                    new Uint8Array(buffer, 4).length, Atomics.load(view, 5), rejected].join(","));
+            });
+            parentPort.postMessage("ready");
+        `, { eval: true, workerData: buffer });
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", message => {
+            if (message === "ready") {
+                buffer.grow(8);
+                new Uint8Array(buffer)[4] = 99;
+                worker.postMessage("grown");
+            } else {
+                console.log(message);
+            }
+        });
+        "#,
+    );
+    assert_eq!(lines, ["8,8,99", "4,8,42,4,42,true"]);
 }

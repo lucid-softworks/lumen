@@ -40,6 +40,7 @@ mod shadowrealm;
 mod string_code_point;
 mod string_substring;
 pub(crate) use string_code_point::nf_code_point_at;
+pub(crate) use string_substring::{ascii_substring, nf_string_substring};
 mod typedarray;
 mod weakrefs;
 
@@ -1777,7 +1778,8 @@ pub(crate) fn new_from_ctor(i: &mut Interp, default_proto: &str) -> Result<Gc, V
 /// Encode (sec-encodeuri-encode): per character; a lone (smuggled) surrogate is a URIError
 /// (`None`).
 fn uri_encode(s: &str, keep: &str) -> Option<String> {
-    let mut out = String::new();
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(mut c) = chars.next() {
         if crate::jstr::smuggled(c).is_some() {
@@ -1793,7 +1795,9 @@ fn uri_encode(s: &str, keep: &str) -> Option<String> {
         } else {
             let mut buf = [0u8; 4];
             for b in c.encode_utf8(&mut buf).bytes() {
-                out.push_str(&format!("%{b:02X}"));
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
             }
         }
     }
@@ -3078,6 +3082,50 @@ fn ordered_enum_keys(o: &Gc) -> Vec<crate::lstr::LStr> {
         .collect()
 }
 
+impl Interp {
+    /// Return Object.keys in enumeration order without building a JS array.
+    /// Proxy traps and module namespace errors are observable as in Object.keys.
+    pub fn enumerable_own_keys(&mut self, value: &Value) -> Result<Vec<Value>, Value> {
+        let i = self;
+        let o = to_object_arg(i, value.clone(), "Object.keys")?;
+        ab(i.defer_trigger(&o, None))?;
+        if proxy_pair(i, &Value::Obj(o.clone())).is_some() {
+            return proxy_enum_string_keys(i, &Value::Obj(o.clone()));
+        }
+        // A TypedArray's enumerable own keys are its integer indices plus string expandos.
+        if let Some(info) = ta_info(i, &o) {
+            let n = i.ta_len(&info).unwrap_or(0);
+            let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
+            for k in ordered_enum_keys(&o) {
+                if k.parse::<usize>().is_err() {
+                    keys.push(Value::Str(k));
+                }
+            }
+            return Ok(keys);
+        }
+        let names = ordered_enum_keys(&o);
+        // A module namespace's Object.keys reads each binding's [[GetOwnProperty]], throwing for an
+        // uninitialized export.
+        let ptr = Rc::as_ptr(&o) as usize;
+        if i.is_namespace(ptr) {
+            for k in &names {
+                if let Some(res) = i.namespace_own_property(ptr, k) {
+                    ab(res)?;
+                }
+            }
+        }
+        Ok(names.into_iter().map(Value::Str).collect())
+    }
+
+    /// Snapshot a Map's internal entries in insertion order without invoking
+    /// user-defined iterators. Reject non-Maps, including weak collections.
+    #[cfg(feature = "embed")]
+    pub fn map_entries(&self, value: &Value) -> Result<Vec<(Value, Value)>, Value> {
+        let ptr = collections::brand::coll_ptr_kind(self, value, Some("Map"))?;
+        Ok(self.map_data[&ptr].iter().cloned().collect())
+    }
+}
+
 /// The property key for `@@toStringTag` (`Symbol.toStringTag`), if Symbol is installed.
 pub(crate) fn to_string_tag_key(i: &Interp) -> Option<String> {
     let sym = i.global.borrow().props.get("Symbol").map(|p| p.value())?;
@@ -3917,35 +3965,7 @@ fn install_object(it: &mut Interp) {
         Ok(Value::Obj(result))
     });
     it.def_method(&ctor, "keys", 1, |i, _this, args| {
-        let o = to_object_arg(i, arg(args, 0), "Object.keys")?;
-        ab(i.defer_trigger(&o, None))?;
-        if proxy_pair(i, &Value::Obj(o.clone())).is_some() {
-            let keys = proxy_enum_string_keys(i, &Value::Obj(o.clone()))?;
-            return Ok(i.make_array(keys));
-        }
-        // A TypedArray's enumerable own keys are its integer indices plus string expandos.
-        if let Some(info) = ta_info(i, &o) {
-            let n = i.ta_len(&info).unwrap_or(0);
-            let mut keys: Vec<Value> = (0..n).map(|k| Value::from_string(k.to_string())).collect();
-            for k in ordered_enum_keys(&o) {
-                if k.parse::<usize>().is_err() {
-                    keys.push(Value::Str(k));
-                }
-            }
-            return Ok(i.make_array(keys));
-        }
-        let names = ordered_enum_keys(&o);
-        // A module namespace's Object.keys reads each binding's [[GetOwnProperty]], throwing for an
-        // uninitialized export.
-        let ptr = Rc::as_ptr(&o) as usize;
-        if i.is_namespace(ptr) {
-            for k in &names {
-                if let Some(res) = i.namespace_own_property(ptr, k) {
-                    ab(res)?;
-                }
-            }
-        }
-        let keys: Vec<Value> = names.into_iter().map(Value::Str).collect();
+        let keys = i.enumerable_own_keys(&arg(args, 0))?;
         Ok(i.make_array(keys))
     });
     it.def_method(&ctor, "getOwnPropertyNames", 1, |i, _this, args| {
@@ -6195,6 +6215,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     // `arr[Symbol.iterator]` is `Array.prototype.values`.
     if let Some(sym) = it.iterator_sym.clone() {
         let values_fn = ap.borrow().props.get("values").map(|p| p.value()).unwrap();
+        if let Value::Obj(ref values_obj) = values_fn {
+            it.extra_protos.insert("%ArrayValues%", values_obj.clone());
+        }
         crate::bytecode::array_destructure::remember_values(it, &values_fn);
         ap.borrow_mut()
             .props
@@ -7316,8 +7339,7 @@ fn array_from_async(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, V
             Err(e) => crate::coroutine::Suspend::Throw(e),
         },
     );
-    let ptr = i as *mut Interp;
-    let coro = match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(body)) {
+    let coro = match crate::coroutine::spawn_coroutine(i, crate::coroutine::SendBody(body)) {
         Ok(c) => c,
         Err(_) => {
             // No threads (wasm32): reject the returned promise rather than trapping.
@@ -9404,9 +9426,10 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
         Some(sep) => {
             // Splitting on "" yields one piece per UTF-16 code unit (a surrogate pair
             // becomes its two lone halves).
-            let mut parts: Vec<Value> = if sep.is_empty() {
+            let parts: Vec<Value> = if sep.is_empty() {
                 crate::jstr::units(&s)
                     .into_iter()
+                    .take(limit)
                     .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
                     .collect()
             } else if crate::jstr::search_can_split_pair(&s, &sep) {
@@ -9418,15 +9441,14 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
                     parts.push(piece(&text[last..at]));
                     last = at + needle.len();
                     if parts.len() >= limit {
-                        break;
+                        return Ok(i.make_array(parts));
                     }
                 }
                 parts.push(piece(&text[last..]));
                 parts
             } else {
-                s.split(sep.as_ref()).map(Value::str).collect()
+                s.split(sep.as_ref()).take(limit).map(Value::str).collect()
             };
-            parts.truncate(limit);
             Ok(i.make_array(parts))
         }
     }

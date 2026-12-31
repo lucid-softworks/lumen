@@ -17,7 +17,12 @@ base=$(git write-tree)
 
 echo '[dependencies]
 existing = "2"
-local = { path = "local" }' > Cargo.toml
+local = { path = "local" }
+lucid-url = { git = "https://github.com/lucid-softworks/url", rev = "abc" }
+other = { git = "https://github.com/lucid-softworks/other.git" }' > Cargo.toml
+echo '[[package]]
+name = "lucid-url"
+source = "git+https://github.com/lucid-softworks/url?rev=abc#abc"' > Cargo.lock
 echo '{"dependencies":{"existing":"2"}}' > package.json
 git add .
 python3 -I "$checker" "$base" "$(git write-tree)"
@@ -31,10 +36,16 @@ aube = { version = "2", optional = true }
 builder = { git = "https://example.org/builder" }
 [dev-dependencies]
 helper = "1"
+lucid-fake = "1"
+lookalike = { git = "https://github.com/lucid-softworks-fork/url" }
+traversal = { git = "https://github.com/lucid-softworks/../other/url" }
 TOML
 echo '[[package]]
+name = "outside"
+source = "git+https://github.com/other/url#abc"
+[[package]]
 name = "transitive"
-source = "registry+https://example.org"' > Cargo.lock
+source = "registry+https://example.org"' >> Cargo.lock
 mkdir example
 echo '{"devDependencies":{"alias":"npm:@scope/tool@1"}}' > example/package.json
 echo '{"packages":{"node_modules/a/node_modules/child":{}}}' > example/package-lock.json
@@ -43,6 +54,6 @@ if output=$(python3 -I "$checker" "$base" "$(git write-tree)" 2>&1); then
     echo "Expected new dependencies to fail the check" >&2
     exit 1
 fi
-for package in new-crate aube builder helper transitive @scope/tool child; do
+for package in new-crate aube builder helper lucid-fake lookalike traversal outside transitive @scope/tool child; do
     grep -Fq "  - $package" <<< "$output" || { echo "$output" >&2; exit 1; }
 done

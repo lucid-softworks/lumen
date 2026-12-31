@@ -124,7 +124,7 @@ impl FunctionEntries {
 
     /// The initial entries, always ending with `prototype`.
     fn template(&self) -> &[Entry] {
-        &self.function.fn_maps.get().unwrap().0.entries
+        &self.function.fn_maps.get().unwrap().entries
     }
 
     fn fields(&self, capacity: usize) -> Vec<Entry> {
@@ -143,12 +143,8 @@ impl FunctionEntries {
 
     fn materialize(&self) -> &[Entry] {
         self.ready.get_or_init(|| {
-            let (_, proto) = self.function.fn_maps.get().unwrap();
             let mut entries = self.fields(self.len());
-            let mut props = proto.as_ref().unwrap().clone();
-            props.entries[0]
-                .1
-                .set_value(Value::Obj(self.owner.upgrade().unwrap()));
+            let props = Props::constructor_prototype(self.owner.upgrade().unwrap());
             let prototype =
                 Object::new_with_parts(Some(self.object_proto.clone()), props, Exotic::None);
             entries[self.template().len() - 1]
@@ -261,7 +257,7 @@ impl Props {
     ) {
         let mut object = owner.borrow_mut();
         let props = &mut object.props;
-        props.shape = function.fn_maps.get().unwrap().0.shape;
+        props.shape = function.fn_maps.get().unwrap().shape;
         props.entries.storage = Storage::Function(FunctionEntries {
             owner: Rc::downgrade(owner),
             function,

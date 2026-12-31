@@ -16,6 +16,7 @@ fn http_dispatch() {
                     res.on("finish", () => bytes.fill(0));
                     return res.end(bytes);
                 }
+                if (req.url === "/encoded") return res.end("6869", "hex");
                 if (req.url === "/many") {
                     res.write("one");
                     return res.end("two");
@@ -36,6 +37,7 @@ fn http_dispatch() {
                     if (await (await fetch(url + target)).text() !== target)
                         throw Error("lost request target " + target);
                 }
+                if (await (await fetch(url + "/encoded")).text() !== "hi") throw Error("encoding");
                 const bytes = await fetch(url + "/bytes", {headers: {"X-Test": "yes"}});
                 if (await bytes.text() !== "ab") throw Error("response snapshot");
                 if (await (await fetch(url + "/many")).text() !== "onetwo") throw Error("chunks");

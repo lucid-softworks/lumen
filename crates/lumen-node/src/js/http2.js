@@ -88,13 +88,14 @@ function notSupported() {
 }
 
 class ClientHttp2Stream extends Duplex {
+  closed = false;
+
   constructor(session, id, headers, options = {}) {
     super({});
     this.session = session;
     this.id = id;
     this.sentHeaders = headers;
     this.rstCode = 0;
-    this.closed = false;
     this.destroyed = false;
     this._queuedData = [];
     this._headersEnded = !!options.endStream;
@@ -470,10 +471,14 @@ function invalidHttp2Stream() {
   return Object.assign(new Error("The stream has been destroyed"), {code: "ERR_HTTP2_INVALID_STREAM"});
 }
 
+function http2WriteAfterEnd() {
+  return Object.assign(new Error("write after end"), {code: "ERR_STREAM_WRITE_AFTER_END"});
+}
+
 function rejectedHttp2Write(stream, callback) {
   if (callback) {
     const error = stream._writableState.ended
-      ? Object.assign(new Error("write after end"), {code: "ERR_STREAM_WRITE_AFTER_END"})
+      ? http2WriteAfterEnd()
       : Object.assign(new Error("Cannot call write after a stream was destroyed"), {code: "ERR_STREAM_DESTROYED"});
     queueMicrotask(() => callback(error));
   }
@@ -489,6 +494,8 @@ const deliveredServerCloses = new WeakSet();
 const headerEndedServerStreams = new WeakSet();
 
 class ServerHttp2Stream extends Duplex {
+  closed = false;
+
   constructor(session, id, headers) {
     super({});
     this.session = session;
@@ -497,7 +504,6 @@ class ServerHttp2Stream extends Duplex {
     this._localWindowSize = session.localSettings.initialWindowSize;
     this.sentHeaders = undefined;
     this.headersSent = false;
-    this.closed = false;
     this.destroyed = false;
     this.rstCode = 0;
     transportAbortHandlers.set(this, reason => this.destroy(new Http2AbortError(reason)));
@@ -992,19 +998,24 @@ class Http2ServerResponse extends Writable {
       this.stream.respond({ ":status": this.statusCode, ...this._headers });
   }
   write(chunk, encoding, callback) {
-    if (!this._writableState.ended) {
-      this._sendHeaders();
-      // Like Node, commit the compatibility head before rejecting a null
-      // chunk. Do not enqueue it or invoke its callback.
-      if (chunk === null) {
-        const error = new TypeError("May not write null values to stream");
-        error.code = "ERR_STREAM_NULL_VALUES";
-        throw error;
-      }
+    const done = typeof encoding === "function" ? encoding : callback;
+    // Unlike other writables, Node reports a write after end() here before it
+    // looks at the chunk, and resets the stream instead of emitting an error.
+    if (this._writableState.ended) {
+      const error = http2WriteAfterEnd();
+      if (done) queueMicrotask(() => done(error));
+      this.stream.destroy(error);
+      return false;
     }
-    if (this.stream.destroyed)
-      return rejectedHttp2Write(this._writableState.ended ? this : this.stream,
-        typeof encoding === "function" ? encoding : callback);
+    this._sendHeaders();
+    // Like Node, commit the compatibility head before rejecting a null
+    // chunk. Do not enqueue it or invoke its callback.
+    if (chunk === null) {
+      const error = new TypeError("May not write null values to stream");
+      error.code = "ERR_STREAM_NULL_VALUES";
+      throw error;
+    }
+    if (this.stream.destroyed) return rejectedHttp2Write(this.stream, done);
     return super.write(chunk, encoding, callback);
   }
   end(chunk, encoding, callback) {
@@ -1051,6 +1062,14 @@ class Http2ServerResponse extends Writable {
     if (this.stream.destroyed) return;
     this._sendHeaders();
     this.stream._write(chunk, encoding, callback);
+  }
+  _writev(entries, callback) {
+    if (this.stream.destroyed) return;
+    this._sendHeaders();
+    // Writable has decoded the chunks. Admit the uncorked batch as one
+    // write so a reset cannot split it between deferred callbacks.
+    const bytes = Buffer.concat(entries.map(entry => entry.chunk));
+    this.stream.session._sendData(this.stream.id, bytes, false, callback);
   }
   _final(callback) {
     if (this.stream.destroyed) return;

@@ -28,8 +28,9 @@ use lumen_host::{
 };
 
 #[cfg(test)]
-use lumen_host::install;
+use lumen_host::install_indexed;
 
+mod bootstrap;
 mod bundle;
 pub use bundle::bundle;
 mod console;
@@ -233,11 +234,6 @@ impl Runtime {
             node.js_init = None;
             node.js_init_snapshot = None;
         }
-        let indexes: &[(&[u8], lumen_host::EmbeddedIndex)] = if node_glue {
-            &[lumen_web::GLUE_INDEX, lumen_node::GLUE_INDEX]
-        } else {
-            &[lumen_web::GLUE_INDEX]
-        };
         lumen_host::install_indexed(
             &mut engine,
             &[
@@ -251,7 +247,7 @@ impl Runtime {
                 node,
                 worker::extension(),
             ],
-            indexes,
+            bootstrap::EXTENSIONS,
         );
         engine.define_global("__compileCommonJS", 2, |ctx, _, args| {
             let [lumen_host::Value::Str(filename), lumen_host::Value::Str(source), ..] = args
@@ -327,102 +323,11 @@ impl Runtime {
         // `unhandledrejection`'s `event.preventDefault()`); the loop's uncaught/rejection
         // reporting consults them through handles grabbed (and then unglobaled) below. A throw
         // inside a handler never re-enters it — the original error still default-reports.
-        engine
-            .eval(
-                r#"
-                {
-                    const routeAsyncError = globalThis.__lumenRouteAsyncError;
-                    const routeAsyncRejection = globalThis.__lumenRouteAsyncRejection;
-                    delete globalThis.__lumenRouteAsyncError;
-                    delete globalThis.__lumenRouteAsyncRejection;
-                    globalThis.onerror = null;
-                    globalThis.onunhandledrejection = null;
-                    globalThis.__lumen_fire_error = function (error) {
-                        if (routeAsyncError(error)) return true;
-                        const h = globalThis.onerror;
-                        if (typeof h !== 'function') return false;
-                        let message = '';
-                        try {
-                            message =
-                                error instanceof Error
-                                    ? `Uncaught ${error.name}: ${error.message}`
-                                    : `Uncaught ${String(error)}`;
-                        } catch {}
-                        try {
-                            return h.call(globalThis, message, '', 0, 0, error) === true;
-                        } catch {
-                            return false;
-                        }
-                    };
-                    {
-                        const ErrorClass = Error;
-                        const stringify = String;
-                        const isError = ErrorClass.isError;
-                        const hasOwn = Object.hasOwn;
-                        function suppressedWebRejection(promise, reason) {
-                            const h = globalThis.onunhandledrejection;
-                            if (typeof h !== 'function') return false;
-                            let prevented = false;
-                            const event = {
-                                type: 'unhandledrejection',
-                                promise,
-                                reason,
-                                cancelable: true,
-                                preventDefault() { prevented = true; },
-                                get defaultPrevented() { return prevented; },
-                            };
-                            try {
-                                h.call(globalThis, event);
-                            } catch {}
-                            return prevented;
-                        }
-                        function emitNodeException(proc, error, origin) {
-                            proc.emit('uncaughtExceptionMonitor', error, origin);
-                            return proc.emit('uncaughtException', error, origin);
-                        }
-                        const fireWebError = globalThis.__lumen_fire_error;
-                        globalThis.__lumen_fire_error = function (error, proc) {
-                            if (fireWebError(error)) return true;
-                            return proc ? emitNodeException(proc, error, "uncaughtException") : false;
-                        };
-                        globalThis.__lumen_fire_rejection = function (promise, reason, proc) {
-                            if (routeAsyncRejection(promise, reason)) return true;
-                            if (suppressedWebRejection(promise, reason)) return true;
-                            if (!proc) return false;
-                            try {
-                                if (proc.emit('unhandledRejection', reason, promise)) return true;
-                            } catch (listenerError) {
-                                if (emitNodeException(proc, listenerError, 'uncaughtException')) return true;
-                                // Rethrow so a thrown true cannot look like the handled result.
-                                throw listenerError;
-                            }
-                            let err = reason;
-                            if (!isError(reason) &&
-                                !(reason !== null && typeof reason === 'object' && hasOwn(reason, 'stack'))) {
-                                const detail = reason !== null && (typeof reason === 'object' || typeof reason === 'function')
-                                    ? typeof reason : stringify(reason);
-                                err = new ErrorClass('Unhandled promise rejection: ' + detail);
-                                err.name = 'UnhandledPromiseRejection';
-                                err.code = 'ERR_UNHANDLED_REJECTION';
-                            }
-                            return emitNodeException(proc, err, 'unhandledRejection') ? true : err;
-                        };
-                    }
-                    {
-                        const fire = globalThis.__lumen_fire_error;
-                        const report = console.__reportUncaught;
-                        delete console.__reportUncaught;
-                        globalThis.reportError = function reportError(e) {
-                            if (arguments.length === 0)
-                                throw new TypeError('reportError requires at least 1 argument');
-                            if (!fire(e)) report(e);
-                        };
-                    }
-                }
-                "#,
-                false,
-            )
-            .expect("error-reporting shim parses");
+        bootstrap::run(
+            &mut engine,
+            bootstrap::ERROR_REPORTING,
+            include_str!("error_reporting.js"),
+        );
         let global = engine.global_this();
         // Capture the same stripper used by CommonJS before application code can replace it.
         if node_glue {
@@ -495,12 +400,15 @@ impl Runtime {
             .ctx()
             .member_get(&global, "process")
             .unwrap_or_else(|_| panic!("process installed"));
-        let module_paths: esm::ModulePaths = std::rc::Rc::new(std::cell::RefCell::new(
-            std::collections::HashMap::new(),
-        ));
-        let paths_lookup = module_paths.clone();
+        let module_paths = esm::ModulePaths::default();
+        let paths_lookup = module_paths.files.clone();
         engine.set_module_path_resolver(move |key| paths_lookup.borrow().get(key).cloned());
+        engine
+            .ctx()
+            .set_module_load_error_for_host(module_paths.error.clone());
         engine.ctx().op_state().put(process::NextTicks::default());
+        #[cfg(target_os = "linux")]
+        lumen_web::prepare_server_guards(engine.ctx());
         Ok(Runtime {
             rejections: Rejections::Report,
             process,
@@ -784,8 +692,14 @@ impl Runtime {
     /// Evaluate in-memory ESM and drain the event loop before reading exports.
     /// The key is the module cache identity and the base for relative imports.
     pub fn eval_module(&mut self, source: &str, key: &str) -> Result<Module<'_>, String> {
-        let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
-        let result = self.engine.eval_module_attrs(source, key, loader);
+        let builtins = self.builtin_modules();
+        let result = esm::eval_entry(
+            &mut self.engine,
+            source,
+            key,
+            builtins,
+            self.module_paths.clone(),
+        );
         if matches!(&result, Ok(Completion::Value(_))) || self.rejections == Rejections::Report {
             self.run_to_completion();
         }
@@ -871,38 +785,13 @@ impl Runtime {
             .unwrap_or_default()
     }
 
-    /// Build synthetic ESM source from the export names captured during builtin installation.
     fn builtin_modules(&mut self) -> esm::BuiltinModules {
-        let names = self.builtin_names("__esmBuiltinNames");
-        let global = self.engine.global_this();
-        let ctx = self.engine.ctx();
-        let mut map = std::collections::HashMap::new();
-        let exports = ctx.get_member(&global, "__esmBuiltinExports").ok();
-        if let Some(exports) = exports {
-            for key in names.split(',').filter(|s| !s.is_empty()) {
-                let name = key.strip_prefix("node:").unwrap_or(key);
-                if let Ok(keys) = ctx.get_member(&exports, key) {
-                    if matches!(keys, Value::Null) {
-                        map.insert(key.to_owned(), None);
-                        continue;
-                    }
-                    let len = ctx
-                        .get_member(&keys, "length")
-                        .ok()
-                        .and_then(|v| v.as_num_opt())
-                        .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1_000_000.0)
-                        .unwrap_or(0.0) as usize;
-                    let mut names = Vec::with_capacity(len);
-                    for n in 0..len {
-                        if let Ok(Value::Str(name)) = ctx.get_member(&keys, &n.to_string()) {
-                            names.push(name.to_string());
-                        }
-                    }
-                    map.insert(key.to_owned(), Some(esm::builtin_source(name, names)));
-                }
-            }
-        }
-        esm::BuiltinModules(map)
+        self.engine
+            .ctx()
+            .op_state()
+            .get::<esm::BuiltinModules>()
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Evaluate a script, then run the event loop until quiescent — timers fired, spawned
@@ -1025,6 +914,8 @@ impl Runtime {
                 let poll = Duration::from_millis(50);
                 wait = Some(wait.map_or(poll, |delay| delay.min(poll)));
             }
+            #[cfg(target_os = "linux")]
+            let permit = lumen_web::enable_idle_servers(self.engine.ctx());
             let done = match wait {
                 Some(delay) if delay.is_zero() => continue,
                 Some(delay) => match self.completions.recv_timeout(delay) {
@@ -1037,6 +928,8 @@ impl Runtime {
                     Err(_) => return,
                 },
             };
+            #[cfg(target_os = "linux")]
+            drop(permit);
             if self.stopped(stop) {
                 return;
             }

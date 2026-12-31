@@ -88,18 +88,39 @@ function makeWritable(childId, ipc = false) {
   // Child stdin is a socket with the readable side disabled. Keep the
   // readable encoding independent from the encoding used by write().
   const { Duplex, Writable } = __builtins.get("stream");
+  let writing = false;
+  let closed = false;
+  const closeStdin = () => {
+    if (closed) return;
+    __child.closeStdin(childId, ipc);
+    closed = true;
+  };
+  const finishWriting = () => {
+    writing = false;
+    if (stream.destroyed) closeStdin();
+  };
   const stream = new Duplex({
     write(chunk, enc, cb) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, typeof enc === "string" ? enc : "utf8");
-      __child.write(childId, bytes, () => cb(), (e) => cb(e), ipc);
+      const done = (error) => {
+        finishWriting();
+        cb(error);
+      };
+      writing = true;
+      try { __child.write(childId, bytes, () => done(), done, ipc); }
+      catch (error) { finishWriting(); throw error; }
     },
     final(cb) {
-      __child.closeStdin(childId, ipc);
+      closeStdin();
       cb();
     },
   });
   stream.readable = false;
   stream._readableState.ended = true;
+  // The native write holds the writer lock until its completion callback.
+  stream._writableState.destroyResource = () => {
+    if (!writing) closeStdin();
+  };
   stream.destroy = Writable.prototype.destroy;
   return pipeHandle(stream, childId, ipc ? 4 : 0);
 }
@@ -429,12 +450,21 @@ function fork(modulePath, args, options) {
     throw new TypeError("serialization must be 'json' or 'advanced'");
   }
   const env = { ...process.env, ...(options.env || {}), LUMEN_FORK_IPC: mode === "advanced" ? "advanced" : "1" };
-  return spawn(process.execPath, [String(modulePath), ...(args || []).map(String)], {
+  const [, stdout, stderr] = normalizeStdio(options.stdio ?? (options.silent ? "pipe" : "inherit"));
+  const child = spawn(process.execPath, [String(modulePath), ...(args || []).map(String)], {
     ...options,
     env,
-    stdio: ["pipe", "pipe", options.silent ? "pipe" : "inherit"],
+    stdio: ["pipe", "pipe", stderr],
     _ipc: true,
   });
+  // The transport needs a pipe for IPC even when the caller inherits stdout.
+  // Only ordinary output reaches this stream after the frame decoder.
+  if (stdout !== "pipe") {
+    if (stdout === "inherit") child.stdout.on("data", chunk => process.stdout.write(chunk));
+    else child.stdout.resume();
+    child.stdout = child.stdio[1] = null;
+  }
+  return child;
 }
 
 // The child-side channel is installed by the process bootstrap in stdlib_extras.js.

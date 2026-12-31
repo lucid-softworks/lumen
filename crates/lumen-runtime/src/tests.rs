@@ -2916,7 +2916,7 @@ fn perf_boot_breakdown() {
     println!("Engine::new (realm intrinsics)   {engine_us:8.1} us");
 
     // Per-extension install (state + ops + js_init parse+eval), in the real order.
-    let names = ["timers", "console", "process", "fs", "web", "node"];
+    let names = ["timers", "console", "process", "fs", "web", "node", "worker"];
     let mut totals = vec![Vec::new(); names.len()];
     for _ in 0..30 {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2931,10 +2931,15 @@ fn perf_boot_breakdown() {
             lumen_fs::extension(),
             lumen_web::extension(),
             lumen_node::extension(),
+            worker::extension(),
         ];
         for (i, ext) in exts.into_iter().enumerate() {
             let t = Instant::now();
-            install(&mut engine, std::slice::from_ref(&ext));
+            install_indexed(
+                &mut engine,
+                std::slice::from_ref(&ext),
+                bootstrap::EXTENSIONS,
+            );
             totals[i].push(t.elapsed().as_secs_f64() * 1e6);
         }
     }
@@ -3468,9 +3473,10 @@ fn esm_resolves_node_modules_packages() {
     fs::create_dir_all(&cjs).unwrap();
     fs::write(
         cjs.join("package.json"),
-        r#"{ "name":"cjspkg", "main":"index.js" }"#,
+        r#"{ "name":"cjspkg", "main":"index.js", "module":"bundler.js" }"#,
     )
     .unwrap();
+    fs::write(cjs.join("bundler.js"), "export default 'bundler';").unwrap();
     fs::write(
         cjs.join("index.js"),
         "module.exports = { from: 'cjs-pkg' };",
@@ -3489,6 +3495,70 @@ fn esm_resolves_node_modules_packages() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("runs");
     assert_eq!(out.lines(), ["esm-pkg cjs-pkg"]);
+}
+
+#[test]
+fn esm_default_import_leaves_this_based_cjs_getters_lazy() {
+    let dir = TempDir::new("cjs-this-getters");
+    std::fs::write(
+        dir.0.join("lib.cjs"),
+        r#"
+        Object.defineProperty(exports, "sideEffect", {
+            get() { console.log("getter ran"); return 42; }
+        });
+        Object.defineProperty(exports, "unsafe", { get() { return this.sideEffect; } });
+        Object.defineProperty(exports, "bracket", { get() { return this["sideEffect"]; } });
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import lib from "./lib.cjs";
+        console.log("loaded");
+        console.log(lib.unsafe, lib.bracket);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["loaded", "getter ran", "getter ran", "42 42"]);
+}
+
+#[test]
+fn esm_import_skips_effectful_cjs_accessors_but_keeps_forwarding_getters() {
+    let dir = TempDir::new("cjs-getters");
+    std::fs::write(
+        dir.0.join("lib.cjs"),
+        r#"
+        const dep = { answer: 42 };
+        Object.defineProperty(exports, "unused", {
+            get() { console.log("read unused"); return 1; }
+        });
+        Object.defineProperty(module.exports, "throws", {
+            enumerable: true, get: function () { throw Error("unexpected read"); }
+        });
+        Object.defineProperty(exports, "value", { value: 2 });
+        Object.defineProperty(exports, "forward", {
+            enumerable: true, get: function () { return dep.answer; }
+        });
+        Object.defineProperty(exports, "alias", { get() { return dep["answer"]; } });
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import lib, { value, forward, alias } from "./lib.cjs";
+        import * as ns from "./lib.cjs";
+        console.log(value, forward, alias, "unused" in ns, "throws" in ns);
+        console.log(lib.unused);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["2 42 42 false false", "read unused", "1"]);
 }
 
 #[test]
@@ -3546,6 +3616,49 @@ fn esm_prefers_exports_import_over_cjs_main() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("runs");
     assert_eq!(out.lines(), ["esm named subpath-esm"]);
+}
+
+#[test]
+fn esm_null_export_blocks_fallback_but_unmatched_conditions_continue() {
+    use std::fs;
+    let dir = TempDir::new("esm-null-export");
+    let pkg = dir.0.join("node_modules/limited");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"node":{"require":"./unused.cjs"},"import":"./fallback.js"},
+            "./first":{"import":"./fallback.js","node":null}
+        }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("fallback.js"), "export default 'fallback'").unwrap();
+    let entry = dir.0.join("app.mjs");
+    fs::write(
+        &entry,
+        r#"
+        import inactive from "limited/inactive";
+        import first from "limited/first";
+        console.log(inactive, first);
+        for (const name of ["blocked", "nested"]) {
+            try { await import("limited/" + name); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&entry.to_string_lossy()).expect("runs");
+    assert_eq!(
+        out.lines(),
+        [
+            "fallback fallback",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        ]
+    );
 }
 
 #[test]
@@ -4409,4 +4522,55 @@ fn nested_ticks_share_cli_priority() {
         );
         assert!(err.lines().is_empty());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn esm_symlink_and_target_share_identity_and_relative_imports() {
+    let root = TempDir::new("esm-symlink");
+    let dir = root.0.join("real");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("value.mjs"), "export default {};").unwrap();
+    std::fs::write(
+        dir.join("dep.mjs"),
+        "import v from './value.mjs'; export default {v};",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real/dep.mjs", root.0.join("alias.mjs")).unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import a from './alias.mjs';
+            import b from './real/dep.mjs';
+            import c from './alias.mjs?new';
+            if (a !== b || a === c || a.v !== c.v) throw Error('module identity');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
+}
+
+#[test]
+fn static_import_cache_expires_before_module_evaluation() {
+    let root = TempDir::new("static-import-cache");
+    std::fs::write(root.path("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(root.path("dep.js"), "export default 'first';").unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import { writeFileSync } from 'node:fs';
+            import first from './dep.js';
+            import again from './dep.js?again';
+            if (first !== 'first' || again !== first) throw Error('static imports');
+            writeFileSync(import.meta.dirname + '/dep.js', "export default 'second';");
+            if ((await import('./dep.js?fresh')).default !== 'second') throw Error('stale source');
+            writeFileSync(import.meta.dirname + '/package.json', '{"type":"commonjs"}');
+            writeFileSync(import.meta.dirname + '/other.js', "module.exports = 'third';");
+            if ((await import('./other.js')).default !== 'third') throw Error('stale package type');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
 }

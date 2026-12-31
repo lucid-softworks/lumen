@@ -12,7 +12,7 @@
 //! armed per listener. Its completion re-arms the listener before dispatching to JS.
 //!
 //! ## Limitations
-//! - **Keep-alive**: requires explicit negotiation and unambiguous body framing.
+//! - **Keep-alive**: enabled for HTTP/1.1 with unambiguous framing unless either side opts out.
 //! - **Streaming**: request and response bodies are fully buffered (no chunked *response*
 //!   output, no backpressure) — same limitation the fetch client / body streams have today.
 //! - **No HTTP/2, no `Expect: 100-continue`, no trailers on responses, no `Date` header**
@@ -23,13 +23,21 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use lumen_host::{CompletionSender, Ctx, TaskId, TaskRegistry, ThreadPool, Value};
 
 use crate::http::read_chunked;
 use crate::read_header_pairs;
+#[cfg(target_os = "linux")]
+mod guards;
+#[cfg(target_os = "linux")]
+mod plan;
+#[cfg(target_os = "linux")]
+mod reactor;
+#[cfg(target_os = "linux")]
+pub use plan::{enable_idle_servers, prepare_server_guards};
 
 /// A slow or idle client must not pin a reader thread forever: bound the header/body read.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -68,7 +76,7 @@ struct WatchedSocket {
     server: u64,
     task: TaskId,
     probe_allowed: bool,
-    fin_seen: bool,
+    next_probe: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -88,6 +96,7 @@ struct TrackedSocket {
     server: u64,
     id: u64,
     pending: Option<Vec<u8>>,
+    reader: Option<mpsc::Sender<(TaskId, TcpStream, TrackedSocket)>>,
     probe_allowed: bool,
 }
 
@@ -107,6 +116,7 @@ impl TrackedSocket {
             server,
             id,
             pending: None,
+            reader: None,
             probe_allowed: false,
         })
     }
@@ -139,6 +149,8 @@ impl Drop for TrackedSocket {
 }
 
 struct ServerEntry {
+    #[cfg(target_os = "linux")]
+    candidate: Option<plan::Candidate>,
     listener: Arc<TcpListener>,
     local_addr: SocketAddr,
     /// Flipped by `close()`; the accept loop checks it and stops re-arming.
@@ -243,6 +255,8 @@ pub(crate) fn op_server_listen(
         reg.servers.insert(
             id,
             ServerEntry {
+                #[cfg(target_os = "linux")]
+                candidate: None,
                 listener: Arc::clone(&listener),
                 local_addr,
                 closed: Arc::clone(&closed),
@@ -254,6 +268,17 @@ pub(crate) fn op_server_listen(
         id
     };
 
+    #[cfg(target_os = "linux")]
+    let compiled = args
+        .get(3)
+        .and_then(|handler| plan::install(ctx, id, handler));
+    #[cfg(target_os = "linux")]
+    if let Some(handler) = compiled {
+        reactor::arm(ctx, id, listener, closed, local_addr, dispatch, handler)?;
+    } else {
+        arm_accept(ctx, id, listener, closed, local_addr, dispatch)?;
+    }
+    #[cfg(not(target_os = "linux"))]
     arm_accept(ctx, id, listener, closed, local_addr, dispatch)?;
 
     Ok(ctx.make_array(vec![
@@ -507,7 +532,7 @@ pub(crate) fn op_server_watch(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Re
             server,
             task,
             probe_allowed,
-            fin_seen: false,
+            next_probe: None,
         },
     );
     if !live.watching {
@@ -528,13 +553,13 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
     loop {
         std::thread::sleep(DISCONNECT_POLL);
         let mut live = sockets.lock().expect("socket registry poisoned");
-        let watched: Vec<(u64, u64, bool, bool)> = live
+        let watched: Vec<_> = live
             .watched
             .iter()
-            .map(|(&id, entry)| (id, entry.server, entry.probe_allowed, entry.fin_seen))
+            .map(|(&id, entry)| (id, entry.server, entry.probe_allowed, entry.next_probe))
             .collect();
         let mut gone = Vec::new();
-        for (id, server, probe_allowed, fin_seen) in watched {
+        for (id, server, probe_allowed, next_probe) in watched {
             let Some(stream) = live
                 .by_server
                 .get(&server)
@@ -544,13 +569,14 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
                 continue;
             };
             let sent = live.prefix_sent.get(&id).copied().unwrap_or(0);
-            let watch_fin = probe_allowed && !fin_seen;
+            let watch_fin = probe_allowed && next_probe.is_none();
             let (disconnected, write_closed) = peer_state(stream, watch_fin);
             if disconnected {
                 gone.push(id);
                 continue;
             }
-            if (fin_seen || write_closed) && probe_allowed && sent < PROBE_STEPS {
+            let due = next_probe.map_or(write_closed, |at| Instant::now() >= at);
+            if due && probe_allowed && sent < RESPONSE_PROBE_PREFIX.len() {
                 // FIN alone is ambiguous: shutdown(SHUT_WR) and close() look the same until we
                 // write. Sending the next byte of the real HTTP/1.1 status line lets a fully
                 // closed peer's TCP stack send a reset, while a half-closed peer simply buffers
@@ -564,7 +590,15 @@ fn watch_disconnects(sockets: &Mutex<LiveSockets>, done: &CompletionSender) {
                 } else {
                     live.prefix_sent.insert(id, sent + 1);
                     if let Some(entry) = live.watched.get_mut(&id) {
-                        entry.fin_seen = true;
+                        // A reader can drain a probe and close later without another FIN.
+                        // Space out subsequent rounds to conserve the finite status prefix.
+                        let count = sent + 1;
+                        let delay = if count.is_multiple_of(PROBE_STEPS) {
+                            Duration::from_millis(250 << (count / PROBE_STEPS - 1))
+                        } else {
+                            Duration::ZERO
+                        };
+                        entry.next_probe = Some(Instant::now() + delay);
                     }
                 }
             }
@@ -720,7 +754,7 @@ fn dispatch_request(
         .dispatched
         .insert(conn_id, accepted.tracked);
 
-    let headers_val = header_pairs_to_js(ctx, &header_pairs);
+    let headers_val = header_pairs_to_js(ctx, header_pairs);
     let body_val = if body.is_empty() {
         Value::Undefined
     } else {
@@ -783,7 +817,41 @@ fn arm_next_request(
         return Ok(());
     }
     let dispatch = server.dispatch.clone();
-    let host = server.local_addr.to_string();
+    // The socket owns the only sender between reads. Dropping it (close,
+    // upgrade, failed write) retires the worker without joining on the JS thread.
+    if tracked.reader.is_none() {
+        let host = server.local_addr.to_string();
+        let done = ctx
+            .op_state()
+            .get::<CompletionSender>()
+            .expect("completion sender")
+            .clone();
+        let (tx, rx) = mpsc::channel::<(TaskId, TcpStream, TrackedSocket)>();
+        tracked.reader = Some(tx);
+        std::thread::spawn(move || {
+            while let Ok((id, stream, mut tracked)) = rx.recv() {
+                let accepted = (|| {
+                    let peer = stream.peer_addr().ok()?;
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+                    let (method, url, headers, body, head) =
+                        read_request(&stream, &host, &mut tracked).ok()?;
+                    Some(Accepted {
+                        stream,
+                        tracked,
+                        peer,
+                        method,
+                        url,
+                        headers,
+                        body,
+                        head,
+                    })
+                })();
+                if !done.complete(id, Box::new((server_id, accepted))) {
+                    break;
+                }
+            }
+        });
+    }
     let id = TaskRegistry::register(
         ctx,
         dispatch,
@@ -792,30 +860,10 @@ fn arm_next_request(
         "HTTPINCOMINGMESSAGE",
     )?;
     ctx.host_mut::<TaskRegistry>().unwrap().set_unref(id);
-    let spawn = ctx
-        .op_state()
-        .get::<CompletionSender>()
-        .expect("completion sender")
-        .clone();
-    spawn.run_blocking(id, move || {
-        let accepted = (|| {
-            let peer = stream.peer_addr().ok()?;
-            stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-            let (method, url, headers, body, head) =
-                read_request(&stream, &host, &mut tracked).ok()?;
-            Some(Accepted {
-                stream,
-                tracked,
-                peer,
-                method,
-                url,
-                headers,
-                body,
-                head,
-            })
-        })();
-        Box::new((server_id, accepted))
-    });
+    let reader = tracked.reader.as_ref().unwrap().clone();
+    if reader.send((id, stream, tracked)).is_err() {
+        ctx.host_mut::<TaskRegistry>().unwrap().take(id);
+    }
     Ok(())
 }
 
@@ -987,11 +1035,7 @@ fn read_request(
         let Some((name, value)) = line.split_once(':') else {
             return Err(INVALID_HEADER_TOKEN.into());
         };
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        {
+        if !crate::valid_header_name(name) {
             return Err(INVALID_HEADER_TOKEN.into());
         }
         // `Headers` rejects these too, but by then the request has reached the handler.
@@ -1028,7 +1072,9 @@ fn read_request(
     let body = read_request_body(&mut reader, &headers, &method)?;
     // Bound concurrent readers per server. A response beyond the limit closes normally.
     if version == "HTTP/1.1"
-        && method != "CONNECT"
+        && !method.eq_ignore_ascii_case("CONNECT")
+        // A handler can supply body bytes for HEAD that the client will never consume.
+        && !method.eq_ignore_ascii_case("HEAD")
         && allows_reuse(&headers, body.len())
         && tracked
             .sockets
@@ -1074,14 +1120,12 @@ fn read_request_body(
 
 // Reusing a socket with unconsumed body bytes would parse them as another request.
 fn allows_reuse(headers: &[(String, String)], len: usize) -> bool {
-    let mut keep_alive = false;
     let mut length = None;
     for (key, value) in headers {
         if key.eq_ignore_ascii_case("connection") {
             if !value.eq_ignore_ascii_case("keep-alive") {
                 return false;
             }
-            keep_alive = true;
         } else if key.eq_ignore_ascii_case("transfer-encoding")
             || key.eq_ignore_ascii_case("upgrade")
         {
@@ -1093,7 +1137,7 @@ fn allows_reuse(headers: &[(String, String)], len: usize) -> bool {
             length = Some(len);
         }
     }
-    keep_alive
+    true
 }
 
 /// Serialize a response. We own `Connection`/`Transfer-Encoding` and add `Content-Length` and a
@@ -1112,7 +1156,7 @@ fn build_response(
         status_text
     };
     let mut out = Vec::with_capacity(body.len() + 256);
-    out.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    write!(out, "HTTP/1.1 {status} {reason}\r\n").unwrap();
 
     let (mut has_content_length, mut has_server) = (false, false);
     for (k, v) in headers {
@@ -1121,10 +1165,13 @@ fn build_response(
         }
         has_content_length |= k.eq_ignore_ascii_case("content-length");
         has_server |= k.eq_ignore_ascii_case("server");
-        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
     if !has_content_length {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        write!(out, "Content-Length: {}\r\n", body.len()).unwrap();
     }
     if !has_server {
         out.extend_from_slice(
@@ -1141,14 +1188,19 @@ fn build_response(
 }
 
 /// A bare status-only response used for the inline 400 path.
-fn write_simple(stream: &TcpStream, status: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
-    let mut s = stream;
-    let head = format!(
+fn simple_response(status: u16, reason: &str, body: &[u8]) -> Vec<u8> {
+    let mut bytes = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    );
-    s.write_all(head.as_bytes())?;
-    s.write_all(body)?;
+    )
+    .into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn write_simple(stream: &TcpStream, status: u16, reason: &str, body: &[u8]) -> std::io::Result<()> {
+    let mut s = stream;
+    s.write_all(&simple_response(status, reason, body))?;
     s.flush()?;
     let _ = stream.shutdown(Shutdown::Both);
     Ok(())
@@ -1171,15 +1223,10 @@ fn header(headers: &[(String, String)], name: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
-fn header_pairs_to_js(ctx: &Ctx, headers: &[(String, String)]) -> Value {
+fn header_pairs_to_js(ctx: &Ctx, headers: Vec<(String, String)>) -> Value {
     let pairs = headers
-        .iter()
-        .map(|(k, v)| {
-            ctx.make_array(vec![
-                Value::from_string(k.clone()),
-                Value::from_string(v.clone()),
-            ])
-        })
+        .into_iter()
+        .map(|(k, v)| ctx.make_array(vec![Value::from_string(k), Value::from_string(v)]))
         .collect();
     ctx.make_array(pairs)
 }
@@ -1239,6 +1286,24 @@ mod tests {
                 "timed out waiting for peer_state, last={state:?}"
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn reuse_requires_unambiguous_framing() {
+        assert!(allows_reuse(&[], 0));
+        let length = ("Content-Length".to_string(), "3".to_string());
+        assert!(allows_reuse(std::slice::from_ref(&length), 3));
+        assert!(!allows_reuse(std::slice::from_ref(&length), 0));
+        assert!(!allows_reuse(&[length.clone(), length], 3));
+        for (key, value) in [
+            ("Connection", "close"),
+            ("connection", "keep-alive, close"),
+            ("Upgrade", "websocket"),
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Length", "invalid"),
+        ] {
+            assert!(!allows_reuse(&[(key.into(), value.into())], 0));
         }
     }
 

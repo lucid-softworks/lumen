@@ -1,10 +1,14 @@
 //! `stream.Writable` end-state properties, write-after-end errors and `end()`
 //! callback order. Each fixture also passes under Node.
 
+use lumen_host::Tier;
 use lumen_runtime::{Completion, Runtime};
 
 fn run(name: &str, source: &str) {
-    let mut runtime = Runtime::new();
+    run_with_runtime(Runtime::new(), name, source);
+}
+
+fn run_with_runtime(mut runtime: Runtime, name: &str, source: &str) {
     runtime
         .eval_module(source, name)
         .unwrap_or_else(|error| panic!("{name}: {error:?}"));
@@ -15,6 +19,20 @@ fn run(name: &str, source: &str) {
     } = runtime.eval(check).unwrap()
     {
         panic!("{name}: {kind}: {message}");
+    }
+}
+
+#[test]
+fn destroy_before_finish_cancels_only_work_that_has_not_started() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::new();
+        runtime.engine().set_tier(tier);
+        runtime.engine().set_tier_threshold(0);
+        run_with_runtime(
+            runtime,
+            "destroy_before_finish.mjs",
+            include_str!("fixtures/writable_end_state/destroy_before_finish.mjs"),
+        );
     }
 }
 

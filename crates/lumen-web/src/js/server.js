@@ -3,8 +3,8 @@
 // WinterCG note: the Minimum Common API standardizes fetch/Request/Response/URL/AbortSignal but
 // NOT a server. This follows the cross-runtime `serve(handler)` convention shared by Deno.serve,
 // Bun.serve, and Cloudflare Workers: the handler is `(request, info) => Response | Promise<Response>`,
-// taking a standard `Request` and returning a standard `Response`. Compared with those runtimes,
-// keep-alive requires explicit negotiation. There is no request/response body
+// taking a standard `Request` and returning a standard `Response`. HTTP/1.1 connections can be reused
+// unless either side opts out. There is no request/response body
 // streaming (bodies are buffered), HTTP/2, or TLS/https. See server.rs for the wire + concurrency
 // limits.
 //
@@ -19,6 +19,9 @@
 // NOT read from it, so a framework method (e.g. Hono's app.onError) can't be mistaken for a serve
 // option. To set onError with an app, pass it explicitly: Lumen.serve(app.fetch, { onError }).
 
+const headersWirePairs = Headers.prototype._wirePairs;
+const responseBytes = Response.prototype.bytes;
+const responseConsume = Response.prototype._consume;
 const __servers = new Map(); // serverId -> { handler, onError, resolveFinished }
 
 // Response.error() has status 0 and cannot be written to an HTTP connection.
@@ -56,81 +59,105 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
 
   const conn = { connId, remoteAddress: remoteHost, remotePort, upgraded: false, request: null };
   entry.active.add(conn);
+  let writing = false;
   try {
-    await __handleRequest(entry, conn, method, url, headerPairs, bodyBytes, head);
+    if (method === "") {
+      if (entry.onInvalidHeader?.(() => { __http_server.detach(connId); return connId; })) return;
+      await new Promise((resolve, reject) => {
+        __http_server.respond(connId, 400, "Bad Request", [], new Uint8Array(0), resolve, reject);
+      }).catch(() => {});
+      return;
+    }
+    let response;
+    try {
+      const request = makeServerRequest(url, method, headerPairs, bodyBytes);
+      const fields = headerFields.get(request.headers);
+      conn.request = request;
+      conn.url = request.url;
+      conn.method = request.method;
+      conn.key = fields.get("sec-websocket-key")?.value ?? null;
+      serverConnections.set(request, conn);
+      const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
+      if (fields.has("upgrade")) {
+        info.takeUpgrade = () => {
+          if (conn.upgraded) throw new Error("Connection already upgraded");
+          conn.upgraded = true;
+          __http_server.detach(connId);
+          return { connId, head };
+        };
+      }
+      response = await entry.handler(request, info);
+      // An upgraded connection's socket now belongs to the WebSocket machinery; there is nothing
+      // to respond with (the 101 already went out in the upgrade op).
+      if (conn.upgraded) return;
+      if (!__isHttpResponse(response)) {
+        throw new TypeError("serve handler did not return a Response");
+      }
+    } catch (err) {
+      if (conn.upgraded) return; // handler threw after handing the socket over
+      response = undefined;
+      if (entry.onError) {
+        try {
+          const recovered = await entry.onError(err);
+          if (__isHttpResponse(recovered)) response = recovered;
+        } catch {
+          // User error handling failed; send the generic response below.
+        }
+      } else {
+        console.error(err);
+      }
+      if (response === undefined) {
+        response = new Response("Internal Server Error", { status: 500 });
+      }
+    }
+
+    let bodyOut;
+    try {
+      const bytes = response.bytes;
+      if (bytes !== responseBytes) {
+        bodyOut = await Reflect.apply(bytes, response, []);
+      } else {
+        const consume = response._consume;
+        if (consume === responseConsume && !response[kConsumed] &&
+            response[kNetwork] === undefined && response[kSourceStream] === undefined) {
+          bodyOut = consumeBufferedBody(response);
+        } else {
+          bodyOut = await Reflect.apply(consume, response, []);
+        }
+      }
+    } catch {
+      bodyOut = new Uint8Array(0);
+    }
+
+    // Native completion owns cleanup once the write has been submitted. Keep
+    // the connection active until then so shutdown drains outstanding writes.
+    // respond copies the fields synchronously. Only public callers need a
+    // defensive snapshot of the pairs. Respect custom header serializers.
+    const fieldsOut = response.headers;
+    const wirePairs = fieldsOut._wirePairs;
+    const headers = wirePairs === headersWirePairs
+      ? rawHeaderFields.get(fieldsOut)
+      : Reflect.apply(wirePairs, fieldsOut, []);
+    try {
+      __http_server.respond(connId, response.status, response.statusText, headers, bodyOut,
+        () => __finishRequest(entry, conn),
+        () => {
+          try { __abortRequest(conn); }
+          finally { __finishRequest(entry, conn); }
+        });
+      writing = true;
+    } catch {
+      __abortRequest(conn);
+    }
   } finally {
-    conn.request = null;
-    entry.active.delete(conn);
-    if (entry.active.size === 0 && entry.stopped) entry.resolveFinished();
+    if (!writing) __finishRequest(entry, conn);
   }
 }
 
-async function __handleRequest(entry, conn, method, url, headerPairs, bodyBytes, head) {
-  const { connId, remoteAddress: remoteHost, remotePort } = conn;
-  if (method === "") {
-    if (entry.onInvalidHeader?.(() => { __http_server.detach(connId); return connId; })) return;
-    await new Promise((resolve, reject) => {
-      __http_server.respond(connId, 400, "Bad Request", [], new Uint8Array(0), resolve, reject);
-    }).catch(() => {});
-    return;
-  }
-  let response;
-  try {
-    const init = { method, headers: headerPairs };
-    // The Request constructor rejects a body on GET/HEAD; only attach one otherwise.
-    if (method !== "GET" && method !== "HEAD" && bodyBytes !== undefined) init.body = bodyBytes;
-    const request = new Request(url, init);
-    conn.request = request;
-    conn.url = request.url;
-    conn.method = request.method;
-    conn.key = request.headers.get("sec-websocket-key");
-    serverConnections.set(request, conn);
-    const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
-    if (request.headers.has("upgrade")) {
-      info.takeUpgrade = () => {
-        if (conn.upgraded) throw new Error("Connection already upgraded");
-        conn.upgraded = true;
-        __http_server.detach(connId);
-        return { connId, head };
-      };
-    }
-    response = await entry.handler(request, info);
-    // An upgraded connection's socket now belongs to the WebSocket machinery; there is nothing
-    // to respond with (the 101 already went out in the upgrade op).
-    if (conn.upgraded) return;
-    if (!__isHttpResponse(response)) {
-      throw new TypeError("serve handler did not return a Response");
-    }
-  } catch (err) {
-    if (conn.upgraded) return; // handler threw after handing the socket over
-    response = undefined;
-    if (entry.onError) {
-      try {
-        const recovered = await entry.onError(err);
-        if (__isHttpResponse(recovered)) response = recovered;
-      } catch {
-        // User error handling failed; send the generic response below.
-      }
-    } else {
-      console.error(err);
-    }
-    if (response === undefined) {
-      response = new Response("Internal Server Error", { status: 500 });
-    }
-  }
-
-  let bodyOut;
-  try {
-    bodyOut = await response.bytes();
-  } catch {
-    bodyOut = new Uint8Array(0); // body already consumed, etc.
-  }
-  const headerPairsOut = response.headers._wirePairs();
-  // Resolve/reject settle when the socket write finishes; a write failure means the client hung
-  // up before it got the whole response.
-  await new Promise((resolve, reject) => {
-    __http_server.respond(connId, response.status, response.statusText, headerPairsOut, bodyOut, resolve, reject);
-  }).catch(() => __abortRequest(conn));
+function __finishRequest(entry, conn) {
+  conn.request = null;
+  entry.active.delete(conn);
+  if (entry.active.size === 0 && entry.stopped) entry.resolveFinished();
 }
 
 // Lumen.upgradeWebSocket(request[, { protocol, headers }]) — hand a Lumen.serve connection over
@@ -219,7 +246,7 @@ function serve(a, b) {
   // See the header comment: skip onError when the handler was pulled off the object itself.
   const onError = !handlerFromObject && typeof options.onError === "function" ? options.onError : null;
 
-  const [serverId, boundPort] = __http_server.listen(hostname, port, __dispatch);
+  const [serverId, boundPort] = __http_server.listen(hostname, port, __dispatch, handler);
 
   let resolveFinished;
   const finished = new Promise((resolve) => {

@@ -69,25 +69,12 @@ class Memory {
 }
 
 class Table {
-  constructor(descriptor) {
-    this._addr =
-      descriptor && descriptor.__addr !== undefined
-        ? descriptor.__addr
-        : __wasm.allocTable((descriptor && descriptor.initial) || 0, descriptor && descriptor.maximum);
+  constructor(descriptor, value) {
+    this._addr = __wasm.allocTable(descriptor, value);
   }
   get length() { return __wasm.tableSize(this._addr); }
-  get(i) {
-    const faddr = __wasm.tableGet(this._addr, i);
-    return faddr < 0 ? null : funcFromAddr(faddr);
-  }
-  set(i, value) {
-    if (value == null) return __wasm.tableSet(this._addr, i, -1);
-    if (typeof value !== "function" || value._funcAddr === undefined) {
-      throw new TypeError("Table.set expects an exported wasm function or null");
-    }
-    __wasm.tableSet(this._addr, i, value._funcAddr);
-  }
 }
+__wasm.bindTable(Table.prototype, funcFromAddr);
 
 class Global {
   constructor(descriptor, value) {

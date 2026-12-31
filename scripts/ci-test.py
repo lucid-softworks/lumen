@@ -1,5 +1,6 @@
 """Batch auto-discovered integration tests in a disposable CI checkout."""
 
+import platform
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -59,6 +60,12 @@ def batch(crate, cleanup):
 if __name__ == "__main__":
     with ExitStack() as cleanup:
         if sys.argv[1:] == ["jit"]:
+            # Linux x86-64 already runs the sandbox in the workspace job. Keep its
+            # embed feature out of the standalone engine's JIT test build.
+            if sys.platform in ("darwin", "win32") or platform.machine() == "aarch64":
+                status = subprocess.call(["cargo", "test", "--locked", "--no-fail-fast", "-p", "lumen-sandbox"])
+                if status:
+                    sys.exit(status)
             batch("lumen", cleanup)
             args = ["-p", "lumen"]
         elif sys.argv[1:] == ["workspace"]:

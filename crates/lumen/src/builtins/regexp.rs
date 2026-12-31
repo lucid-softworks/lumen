@@ -700,14 +700,14 @@ fn literal_replace_target(
 /// must not run JS: lastIndex writes are coalesced until the scan ends.
 /// One element advances an empty match by a code point in Unicode mode
 /// and by a UTF-16 unit otherwise.
-fn visit_replace_matches(
+fn visit_replace_matches<const CAPTURES: bool>(
     i: &mut Interp,
     obj: &Gc,
     re: &Rc<crate::regex::Regex>,
     first_unit: usize,
     input: &crate::lstr::LStr,
     text: &Rc<crate::regex::ReText>,
-    mut visit: impl FnMut(usize, usize),
+    mut visit: impl FnMut(usize, usize, &[Option<(usize, usize)>]),
 ) -> Result<(), Value> {
     let size = text.unit_index(text.len());
     let mut pos = if first_unit > size {
@@ -737,8 +737,16 @@ fn visit_replace_matches(
             }
             return Err(error);
         }
+        let mut captures = None;
         let Some((start, end)) = (pos <= text.len())
-            .then(|| re.find_text_shared(text, pos))
+            .then(|| {
+                if CAPTURES && re.ngroups != 0 {
+                    captures = re.exec_text_shared(text, pos)?;
+                    Ok(captures.as_ref().and_then(|groups| groups[0]))
+                } else {
+                    re.find_text_shared(text, pos)
+                }
+            })
             .transpose()
             .map_err(|_| {
                 if re.global && matched {
@@ -754,7 +762,11 @@ fn visit_replace_matches(
             break;
         };
         update_regexp_legacy_statics_lazy(i, re, (start, end), pos, text, input);
-        visit(start, end);
+        visit(
+            start,
+            end,
+            captures.as_ref().map_or(&[], |groups| &groups[1..]),
+        );
         matched = true;
         if !re.global {
             if re.sticky {
@@ -768,7 +780,7 @@ fn visit_replace_matches(
 }
 
 /// Collect first: a replacer may change exec, recompile the expression or
-/// run another match. With no captures only the match ranges are needed.
+/// run another match. Keep capture offsets until each callback needs its strings.
 fn replace_callback(
     i: &mut Interp,
     obj: &Gc,
@@ -779,20 +791,27 @@ fn replace_callback(
 ) -> Result<Value, Value> {
     let text = i.re_text(re.unicode, input);
     let mut ranges = Vec::new();
-    visit_replace_matches(i, obj, re, first_unit, input, &text, |start, end| {
+    let mut groups = Vec::new();
+    visit_replace_matches::<true>(i, obj, re, first_unit, input, &text, |start, end, spans| {
         ranges.push((start, end));
+        groups.extend_from_slice(spans);
     })?;
     if ranges.is_empty() {
         return Ok(Value::Str(input.clone()));
     }
     let mut output = String::with_capacity(input.len().min(256));
     let mut next = 0;
+    let mut args = Vec::with_capacity(re.ngroups + 3);
+    let mut groups = groups.into_iter();
     for (start, end) in ranges {
-        let args = [
-            Value::Str(text.capture_string(start, end)),
-            Value::Num(text.unit_index(start) as f64),
-            Value::Str(input.clone()),
-        ];
+        args.clear();
+        args.push(Value::Str(text.capture_string(start, end)));
+        args.extend(groups.by_ref().take(re.ngroups).map(|span| match span {
+            Some((a, b)) => Value::Str(text.capture_string(a, b)),
+            None => Value::Undefined,
+        }));
+        args.push(Value::Num(text.unit_index(start) as f64));
+        args.push(Value::Str(input.clone()));
         let result = ab(i.call(callback.clone(), Value::Undefined, &args))?;
         let replacement = ab(i.to_string(&result))?;
         text.append_slice(&mut output, next, start);
@@ -823,7 +842,7 @@ pub(super) fn replace_literal(
     let mut output = String::new();
     let mut next = 0;
     let mut matched = false;
-    visit_replace_matches(i, obj, re, first_unit, input, &text, |start, end| {
+    visit_replace_matches::<false>(i, obj, re, first_unit, input, &text, |start, end, _| {
         // Finish matching even on overflow. The observable state on a
         // RangeError must reflect the entire match-collection phase.
         if reuse && !matched {
@@ -875,7 +894,7 @@ pub(super) fn re_sym_replace(i: &mut Interp, this: Value, a: &[Value]) -> Result
     {
         if let Value::Obj(obj) = &this {
             if let Some((re, first)) = direct_replace_target(i, obj).filter(|(re, _)| {
-                (!functional || re.ngroups == 0) && literal_match_dependencies_canonical(i)
+                (!functional || re.names.is_empty()) && literal_match_dependencies_canonical(i)
             }) {
                 if re.global {
                     set_throw(i, &this, "lastIndex", Value::Num(0.0))?;

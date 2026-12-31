@@ -1,7 +1,8 @@
-#![cfg(unix)]
+#[cfg(unix)]
+use std::fs;
+use std::process::Command;
 
-use std::{fs, process::Command};
-
+#[cfg(unix)]
 #[test]
 fn child_stdin_close() {
     let root = std::env::temp_dir().join(format!("lumen-child_stdin_close-{}", std::process::id()));
@@ -32,4 +33,19 @@ child.on("close", () => console.log("child"));
             .collect::<Vec<_>>(),
         ["exit", "stdin", "child"]
     );
+}
+
+#[test]
+fn destroying_ending_child_stdin_delivers_eof_without_finish() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/child_stdin_destroy.cjs"
+    );
+    for tier in ["interp", "bytecode", "jit"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+            .args([&format!("--tier={tier}"), "--tier-threshold=0", fixture])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{tier}: {output:?}");
+    }
 }
