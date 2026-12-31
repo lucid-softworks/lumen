@@ -875,7 +875,8 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
 }
 
 const STORE_PROBES: usize = 8;
-const FIELD_PROBES: usize = STORE_PROBES + 3;
+const BORROW_FIELD: usize = STORE_PROBES + 3;
+const FIELD_PROBES: usize = BORROW_FIELD + 1;
 type ProbeAddresses = [usize; FIELD_PROBES + call_sites::COUNT];
 
 // Each compiled chunk pins the executable probe allocation it calls. The thread-local
@@ -941,6 +942,10 @@ impl PropProbes {
             let mut entries = [0; FIELD_PROBES + call_sites::COUNT];
             for (key, entry) in entries[..FIELD_PROBES].iter_mut().enumerate() {
                 *entry = a.code.len();
+                if key == BORROW_FIELD {
+                    predicates::borrow_field(&mut a, layout);
+                    continue;
+                }
                 if key >= STORE_PROBES {
                     fast_paths::emit_store(&mut a, layout, key - STORE_PROBES);
                     continue;
@@ -1989,6 +1994,16 @@ fn emit_code(
                     a.jcc(0x85, pcs[end]);
                     a.bind(miss);
                 }
+            }
+        }
+        if !ilayout.interruptible
+            && matches!(
+                op,
+                Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::LoadLocal(_)
+            )
+        {
+            if let Some(probes) = prop_probes.as_ref() {
+                predicates::identity(&mut a, chunk, &pcs, pc, probes);
             }
         }
         if pc >= classifier_end && !ilayout.interruptible && matches!(op, Op::LoadNameForCall(..)) {
