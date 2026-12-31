@@ -16,6 +16,7 @@ pub(super) struct ActivationLayout {
 fn init_name(init: &CapInit) -> &Rc<str> {
     match init {
         CapInit::Param(_, name)
+        | CapInit::PatternParam(name)
         | CapInit::Var(name)
         | CapInit::Fn(_, name)
         | CapInit::Lexical(name, _) => name,
@@ -120,8 +121,9 @@ impl ActivationLayout {
                     // Layout slots start as initialized mutable undefined bindings. A same-name
                     // var must not overwrite an earlier parameter, matching declaration hoisting.
                     CapInit::Var(_) | CapInit::Fn(..) => continue,
+                    CapInit::PatternParam(_) => Binding::data(Value::Undefined, true, false),
                     CapInit::Lexical(_, is_const) => {
-                        Binding::data(Value::Undefined, !is_const, false)
+                        Binding::lexical(Value::Undefined, !is_const, false)
                     }
                 };
                 *scope.vars.layout_binding_mut(&self.bindings, slot).unwrap() = binding;

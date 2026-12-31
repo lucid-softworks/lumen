@@ -41,6 +41,7 @@ unsafe extern "C" fn invoke<const METHOD: bool>(
         || (ic.direct & 4 == 0 && !(*ic.chunk_raw).inline_attempted.get())
         || (ic.direct & 2 != 0 && ctx.global_body.is_null())
         || (ic.uses_this && !ic.strict && (!method || !matches!(*callee.sub(1), Value::Obj(_))))
+        || (argc > ic.n_params as usize && (*ic.chunk_raw).has_activation_properties())
         || ctx.opstat_enabled
         || ctx.callstat_enabled
         || ctx.error.is_some()
@@ -138,6 +139,7 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
     };
     i.depth += 1;
     i.gc_tick = tick;
+    let frame_index = i.fn_frames.len();
     i.fn_frames.push(FnFrame {
         fn_ptr: ic.callee,
         coro: i.cur_coro,
@@ -174,8 +176,25 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
         count: replace(&mut ctx.n_slots, count),
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
     };
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index,
+        chunk: ic.chunk_raw,
+        slots,
+        slots_packed: std::cell::Cell::new(ptr::null()),
+        n_slots: count,
+        raw_args: None,
+        argc,
+        surplus: (ptr::null(), 0),
+        prev: ptr::null(),
+    };
+    let _cf_guard = if (*ic.chunk_raw).needs_compiled_frame() {
+        crate::interpreter::CompiledFrameGuard::push(i as *mut _, &mut cf_node)
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let entry: crate::jit::Entry = std::mem::transmute(ic.code_mem);
     let ok = entry(raw);
+    drop(_cf_guard);
     (*raw).this_raw = s.this;
     // Release the receiver before a pending tail call can re-enter JS.
     if method && !matches!(*receiver, Value::Undefined) {

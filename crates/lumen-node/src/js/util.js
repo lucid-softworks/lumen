@@ -4,9 +4,9 @@
 // and error messages need.
 
 function inherits(ctor, superCtor) {
-  if (ctor === undefined || ctor === null) throw new TypeError('The "ctor" argument must be a function');
-  if (superCtor === undefined || superCtor === null) throw new TypeError('The "superCtor" argument must be a function');
-  if (superCtor.prototype === undefined) throw new TypeError('The "superCtor.prototype" property must not be undefined');
+  if (ctor === undefined || ctor === null) throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "ctor" argument must be a function');
+  if (superCtor === undefined || superCtor === null) throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "superCtor" argument must be a function');
+  if (superCtor.prototype === undefined) throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "superCtor.prototype" property must not be undefined');
   Object.defineProperty(ctor, "super_", { value: superCtor, writable: true, configurable: true });
   Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
 }
@@ -36,8 +36,9 @@ function formatContainer(open, items, close, options, depth) {
 }
 
 function propertyLabel(object, key, options) {
-  if (typeof key === "symbol") return `[${key.toString()}]`;
-  if (options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key)) return `[${key}]`;
+  const hidden = options.showHidden && !Object.prototype.propertyIsEnumerable.call(object, key);
+  if (typeof key === "symbol") return hidden ? `[${key.toString()}]` : key.toString();
+  if (hidden) return `[${key}]`;
   return /^[A-Za-z_$][\w$]*$/.test(key) ? key : quoteString(key);
 }
 
@@ -174,6 +175,24 @@ function formatNumeric(value, numericSeparator) {
   return integer + fraction + suffix;
 }
 
+const boxedPrototypes = [Number, String, Boolean, Symbol, BigInt].map((type) => type.prototype);
+
+// The built-in class that boxes `primitive`. Asking a box for its tag could run a getter.
+function boxedType(primitive) {
+  const type = typeof primitive;
+  return type === "bigint" ? "BigInt" : type[0].toUpperCase() + type.slice(1);
+}
+
+// `[Number: 1]` for a boxed primitive, with the class name when it isn't the built-in one. Undefined for
+// anything else, and for a built-in prototype: Number.prototype is a box too, but prints as an object.
+function formatBoxed(value, options) {
+  const primitive = boxedValue(value);
+  if (primitive === undefined || boxedPrototypes.includes(value)) return;
+  const type = boxedType(primitive);
+  const name = Object.getPrototypeOf(value) === null ? "null prototype" : constructorName(value);
+  return `[${type}${name && name !== type ? ` (${name})` : ""}: ${formatValue(primitive, options)}]`;
+}
+
 function formatValue(value, options, seen, depth) {
   switch (typeof value) {
     case "string":
@@ -215,11 +234,18 @@ function formatValue(value, options, seen, depth) {
   }
 
   if (seen.has(value)) return "[Circular *1]";
-  if (options.depth !== null && depth > options.depth) return Array.isArray(value) ? "[Array]" : "[Object]";
+  const truncated = options.depth !== null && depth > options.depth;
+  const nullProto = Object.getPrototypeOf(value) === null;
+  const boxed = formatBoxed(value, options);
+  if (truncated && !nullProto && boxed === undefined) {
+    if (Array.isArray(value)) return "[Array]";
+    return `[${constructorName(value) || "Object"}]`;
+  }
   seen.add(value);
   try {
     const typedArray = ArrayBuffer.isView(value) && !(value instanceof DataView);
     if (typedArray || Array.isArray(value)) {
+      if (truncated) return Array.isArray(value) ? "[Array]" : "[Object]";
       const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
       const items = formatEntries(value, limit, options, seen, depth + 1);
       for (const key of options.showHidden ? Reflect.ownKeys(value) : Object.keys(value)) {
@@ -232,25 +258,25 @@ function formatValue(value, options, seen, depth) {
     let mapSize;
     try { mapSize = mapSizeGetter.call(value); } catch {}
     if (mapSize !== undefined) {
+      if (truncated) return "[Object]";
       const items = [...mapEntries.call(value)].map(
         ([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`,
       );
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? `[Map(${mapSize}): null prototype]` : `Map(${mapSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
     let setSize;
     try { setSize = setSizeGetter.call(value); } catch {}
     if (setSize !== undefined) {
+      if (truncated) return "[Object]";
       const items = [...setValues.call(value)].map((v) => formatValue(v, options, seen, depth + 1));
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? `[Set(${setSize}): null prototype]` : `Set(${setSize})`;
       return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
     }
     if (__node.isArrayBuffer(value)) {
+      if (truncated) return "[Object]";
       const byteLength = abByteLengthGetter.call(value);
       const detached = abDetachedGetter.call(value);
-      const nullProto = Object.getPrototypeOf(value) === null;
       const header = nullProto ? "[ArrayBuffer: null prototype]" : "ArrayBuffer";
       if (detached) return `${header} { (detached), [byteLength]: 0 }`;
       const bytes = new Uint8Array(value);
@@ -263,9 +289,22 @@ function formatValue(value, options, seen, depth) {
     if (symbols.length > 0) {
       keys = keys.concat(symbols.filter((key) => Object.prototype.propertyIsEnumerable.call(value, key)));
     }
-    const ctor = constructorName(value);
-    const prefix = ctor && ctor !== "Object" ? `${ctor} ` : "";
-    if (keys.length === 0) return prefix ? `${prefix}{}` : "{}";
+    if (boxed !== undefined) {
+      const primitive = boxedValue(value);
+      // The characters of a String object are already in its label.
+      if (typeof primitive === "string") {
+        keys = keys.filter((key) => !(typeof key === "string" && isArrayIndex(key) && Number(key) < primitive.length));
+      }
+      if (keys.length === 0) return boxed;
+      if (truncated) return nullProto ? `[${boxedType(primitive)}: null prototype]` : `[${constructorName(value) || "Object"}]`;
+    }
+    // Keep the null-prototype marker even when the recursion depth is exhausted. Empty
+    // objects still print their braces; objects with visible properties print just the marker.
+    const marker = "[Object: null prototype]";
+    const ctor = nullProto ? undefined : constructorName(value);
+    const prefix = boxed !== undefined ? boxed + " " : nullProto ? marker + " " : ctor && ctor !== "Object" ? `${ctor} ` : "";
+    if (keys.length === 0) return prefix + "{}";
+    if (truncated) return marker;
     const items = keys.map((k) => {
       const label = propertyLabel(value, k, options);
       return `${label}: ${formatProperty(value, k, options, seen, depth + 1)}`;
@@ -367,7 +406,7 @@ function markPromisified(fn) {
 }
 
 function promisify(original) {
-  if (typeof original !== "function") throw new TypeError('The "original" argument must be of type function');
+  if (typeof original !== "function") throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "original" argument must be of type function');
   const custom = original[kCustomPromisify];
   if (custom) {
     if (typeof custom !== "function")
@@ -388,9 +427,11 @@ function promisify(original) {
 promisify.custom = kCustomPromisify;
 
 function callbackify(original) {
-  if (typeof original !== "function") throw new TypeError('The "original" argument must be of type function');
+  if (typeof original !== "function") throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "original" argument must be of type function');
   return function (...args) {
     const cb = args.pop();
+    if (typeof cb !== "function")
+      throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "The last argument must be of type function");
     original.apply(this, args).then(
       (value) => queueMicrotask(() => cb(null, value)),
       (err) => queueMicrotask(() => cb(err || new Error("Promise was rejected with a falsy value"))),
@@ -644,13 +685,27 @@ function stripVTControlCharacters(str) {
   return str.replace(ANSI_PATTERN, "");
 }
 
+function shouldColorize(stream) {
+  const { FORCE_COLOR, NO_COLOR, NODE_DISABLE_COLORS, TERM } = process.env;
+  if (FORCE_COLOR !== undefined) {
+    return ["", "true", "1", "2", "3"].includes(FORCE_COLOR);
+  }
+  if (!stream?.isTTY) return false;
+  if (typeof stream.getColorDepth === "function") return stream.getColorDepth() > 2;
+  // Lumen's standard streams may lack the TTY color-depth method.
+  if (stream === process.stdout || stream === process.stderr) {
+    return !NO_COLOR && !NODE_DISABLE_COLORS && TERM !== "dumb";
+  }
+  return true;
+}
+
 function styleText(fmt, text, options) {
   if (typeof text !== "string") throw new TypeError('The "text" argument must be of type string.');
   const opts = options || {};
   if (opts.validateStream !== undefined && typeof opts.validateStream !== "boolean") {
     throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options.validateStream must be a boolean");
   }
-  if (opts.validateStream !== false && opts.stream?.isTTY === false) return text;
+  const colorize = opts.validateStream === false || shouldColorize(opts.stream ?? process.stdout);
   const formats = Array.isArray(fmt) ? fmt : [fmt];
   let open = "";
   let close = "";
@@ -660,6 +715,7 @@ function styleText(fmt, text, options) {
     if (code === undefined) {
       throw codedError(TypeError, "ERR_INVALID_ARG_VALUE", `The argument 'format' must be a valid color/style. Received ${JSON.stringify(name)}`);
     }
+    if (!colorize) continue;
     const start = "\x1b[" + code[0] + "m";
     const end = "\x1b[" + code[1] + "m";
     open += start;
@@ -667,6 +723,7 @@ function styleText(fmt, text, options) {
     // Colors share a reset code. The last selected color is the active one.
     restore.set(end, start);
   }
+  if (!colorize) return text;
   if (text.includes("\x1b[")) {
     text = text.replace(/\x1b\[\d+m/g, sequence => {
       if (sequence === "\x1b[0m") return sequence + open;
@@ -695,12 +752,6 @@ function ownEnumerableKeys(obj) {
   return keys;
 }
 
-function bytesEqual(a, b) {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
-}
-
 function deepStrictEqual(a, b, seen, skipPrototype) {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
@@ -712,29 +763,37 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
   const prior = seen.get(a);
   if (prior !== undefined) return prior === b;
   seen.set(a, b);
+  const equal = sameContents(a, b, tag, seen, skipPrototype);
+  // Only cycles need the pair. An object shared within `a` may match separate copies in `b`.
+  seen.delete(a);
+  return equal;
+}
 
+function sameContents(a, b, tag, seen, skipPrototype) {
+  if (isNativeError(a) || isNativeError(b)) {
+    if (!sameErrorFields(a, b, (x, y) => deepStrictEqual(x, y, seen, skipPrototype))) return false;
+  }
   if (tag === "Date") {
-    const ta = a.getTime();
-    const tb = b.getTime();
-    return ta === tb || (Number.isNaN(ta) && Number.isNaN(tb));
+    const ta = dateGetTime.call(a);
+    const tb = dateGetTime.call(b);
+    if (!Object.is(ta, tb)) return false;
   }
   if (tag === "RegExp") {
-    if (a.source !== b.source || a.flags !== b.flags) return false;
+    if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
   }
-  if (BOXED_TAGS.has(tag)) {
-    if (!Object.is(a.valueOf(), b.valueOf())) return false;
-  }
+  // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+  if (tag !== "Object" && !Object.is(boxedValue(a), boxedValue(b))) return false;
   if (tag === "ArrayBuffer" || tag === "SharedArrayBuffer") {
+    if (a.byteLength !== b.byteLength) return false;
     if (!bytesEqual(new Uint8Array(a), new Uint8Array(b))) return false;
   }
-  if (ArrayBuffer.isView(a) && tag !== "DataView") {
+  const left = dataViewBytes(a), right = dataViewBytes(b);
+  if (left || right) {
+    if (!left || !right || a.byteLength !== b.byteLength || !bytesEqual(left, right)) return false;
+  } else if (ArrayBuffer.isView(a)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
       if (!deepStrictEqual(a[i], b[i], seen, skipPrototype)) return false;
-    }
-  } else if (tag === "DataView") {
-    if (!bytesEqual(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), new Uint8Array(b.buffer, b.byteOffset, b.byteLength))) {
-      return false;
     }
   }
   if (tag === "Map") {

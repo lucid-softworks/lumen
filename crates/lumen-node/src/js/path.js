@@ -80,7 +80,11 @@ function makePath(sep, isWin) {
     delimiter: isWin ? ";" : ":",
     isAbsolute: isAbs,
     basename(p, ext) {
-      p = String(p);
+      if (ext !== undefined && typeof ext !== "string")
+        throw Object.assign(new TypeError('The "suffix" argument must be of type string'), { code: "ERR_INVALID_ARG_TYPE" });
+      if (typeof p !== "string")
+        throw Object.assign(new TypeError('The "path" argument must be of type string'), { code: "ERR_INVALID_ARG_TYPE" });
+      if (p === ext) return "";
       let base;
       if (isWin) {
         // The drive designator is not part of the final component, even without a separator.

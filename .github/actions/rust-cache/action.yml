@@ -4,6 +4,12 @@ inputs:
   variant:
     description: Build target, profile and feature selection
     required: true
+outputs:
+  save-key:
+    description: Snapshot key for a successful main build without an exact hit
+    value: >-
+      ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key || '' }}
 runs:
   using: composite
   steps:
@@ -43,19 +49,12 @@ runs:
         pr-comment: false
     # Fork and same-repository PRs consume main's snapshots. Avoid uploading
     # gigabytes per merge ref that other PRs will never be able to restore.
-    - if: env.KACHE_CACHE_DIR != '' && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+    - id: restore
+      if: env.KACHE_CACHE_DIR != ''
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ env.KACHE_CACHE_DIR }}
-        key: ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
-        restore-keys: |
-          ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-
-          ${{ steps.identity.outputs.prefix }}
-    - if: env.KACHE_CACHE_DIR != '' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-      with:
-        path: ${{ env.KACHE_CACHE_DIR }}
-        key: ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+        key: ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-${{ github.sha }}-${{ github.run_attempt }}
         restore-keys: |
           ${{ steps.identity.outputs.prefix }}${{ hashFiles('Cargo.lock') }}-
           ${{ steps.identity.outputs.prefix }}

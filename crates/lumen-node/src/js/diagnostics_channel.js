@@ -14,12 +14,14 @@ class Channel {
   }
 
   get hasSubscribers() {
-    return this._subscribers.length > 0;
+    return this._subscribers.length > 0 || this._stores.size > 0;
   }
 
   subscribe(onMessage) {
     if (typeof onMessage !== "function") {
-      throw new TypeError('The "onMessage" argument must be of type function');
+      throw Object.assign(new TypeError('The "subscription" argument must be of type function'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
     }
     this._subscribers.push(onMessage);
   }
@@ -54,19 +56,29 @@ class Channel {
   }
 
   runStores(context, fn, thisArg, ...args) {
-    // Apply each bound store's context for the duration of fn. lumen's AsyncLocalStorage is a
-    // simple enterWith, which is all this needs.
-    let run = () => Reflect.apply(fn, thisArg, args);
+    // Apply each bound store's context for the duration of fn.
+    let run = () => {
+      this.publish(context);
+      return Reflect.apply(fn, thisArg, args);
+    };
     for (const [store, transform] of this._stores) {
-      const value = transform ? transform(context) : context;
       const inner = run;
-      run = () => store.run(value, inner);
+      run = () => store.run(transform ? transform(context) : context, inner);
     }
     return run();
   }
 }
 
+function validateChannelName(name) {
+  if (typeof name !== "string" && typeof name !== "symbol") {
+    throw Object.assign(new TypeError('The "channel" argument must be one of type string or symbol'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+}
+
 function channel(name) {
+  validateChannelName(name);
   let ch = channels.get(name);
   if (ch === undefined) {
     ch = new Channel(name);
@@ -85,6 +97,7 @@ function subscribe(name, onMessage) {
 }
 
 function unsubscribe(name, onMessage) {
+  validateChannelName(name);
   const ch = channels.get(name);
   if (ch === undefined) return false;
   return ch.unsubscribe(onMessage);
@@ -125,6 +138,7 @@ class TracingChannel {
   }
 
   traceSync(fn, context = {}, thisArg, ...args) {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
     this.start.publish(context);
     try {
       const result = Reflect.apply(fn, thisArg, args);
@@ -140,6 +154,7 @@ class TracingChannel {
   }
 
   tracePromise(fn, context = {}, thisArg, ...args) {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
     this.start.publish(context);
     let promise;
     try {
@@ -168,26 +183,32 @@ class TracingChannel {
     );
   }
 
-  traceCallback(fn, position, context = {}, thisArg, ...args) {
+  traceCallback(fn, position = -1, context = {}, thisArg, ...args) {
+    if (!this.hasSubscribers) return Reflect.apply(fn, thisArg, args);
+    const index = Math.trunc(position) || 0;
+    const slot = index < 0 ? args.length + index : index;
+    const callback = args[slot];
+    if (typeof callback !== "function") {
+      throw Object.assign(new TypeError('The "callback" argument must be of type function'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
     this.start.publish(context);
     const self = this;
-    const callback = args[position];
-    if (typeof callback === "function") {
-      args[position] = function wrapped(err, ...rest) {
-        if (err) {
-          context.error = err;
-          self.error.publish(context);
-        } else {
-          context.result = rest[0];
-        }
-        self.asyncStart.publish(context);
-        try {
-          return Reflect.apply(callback, this, arguments);
-        } finally {
-          self.asyncEnd.publish(context);
-        }
-      };
-    }
+    args[slot] = function wrapped(err, ...rest) {
+      if (err) {
+        context.error = err;
+        self.error.publish(context);
+      } else {
+        context.result = rest[0];
+      }
+      self.asyncStart.publish(context);
+      try {
+        Reflect.apply(callback, this, arguments);
+      } finally {
+        self.asyncEnd.publish(context);
+      }
+    };
     try {
       return Reflect.apply(fn, thisArg, args);
     } catch (err) {

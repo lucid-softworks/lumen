@@ -1,5 +1,6 @@
 //! `Intl.DisplayNames` (English data subset).
 
+use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_supported_locales, read_locale_matcher, resolve_locale,
 };
@@ -8,7 +9,7 @@ use super::{
 };
 use crate::interpreter::Interp;
 use crate::intl::tags;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "DisplayNames", 2, construct);
@@ -66,12 +67,12 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     .unwrap();
     let resolved = resolve_locale(i, &requested, &[]);
 
-    set_builtin(&obj, "__dn", Value::Bool(true));
-    set_builtin(&obj, "__dn_locale", Value::from_string(resolved.locale));
-    set_builtin(&obj, "__dn_style", Value::from_string(style));
-    set_builtin(&obj, "__dn_type", Value::from_string(kind));
-    set_builtin(&obj, "__dn_fallback", Value::from_string(fallback));
-    set_builtin(
+    set_slot(&obj, "__dn", Value::Bool(true));
+    set_slot(&obj, "__dn_locale", Value::from_string(resolved.locale));
+    set_slot(&obj, "__dn_style", Value::from_string(style));
+    set_slot(&obj, "__dn_type", Value::from_string(kind));
+    set_slot(&obj, "__dn_fallback", Value::from_string(fallback));
+    set_slot(
         &obj,
         "__dn_langdisplay",
         Value::from_string(language_display),
@@ -81,11 +82,11 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
 
 fn of(i: &mut Interp, this: &Value, code: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__dn")?;
-    let kind = match o.borrow().props.get("__dn_type").map(|p| p.value()) {
+    let kind = match o.borrow().builtin_slot("__dn_type") {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     };
-    let fallback = match o.borrow().props.get("__dn_fallback").map(|p| p.value()) {
+    let fallback = match o.borrow().builtin_slot("__dn_fallback") {
         Some(Value::Str(s)) => s.to_string(),
         _ => "code".to_string(),
     };
@@ -257,13 +258,7 @@ fn display_name(kind: &str, code: &str) -> Option<&'static str> {
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = brand_slot(i, &this, "__dn")?;
-    let get = |k: &str| {
-        o.borrow()
-            .props
-            .get(k)
-            .map(|p| p.value())
-            .unwrap_or(Value::Undefined)
-    };
+    let get = |k: &str| o.borrow().builtin_slot(k).unwrap_or(Value::Undefined);
     let res = i.new_object();
     set_data(&res, "locale", get("__dn_locale"));
     set_data(&res, "style", get("__dn_style"));

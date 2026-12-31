@@ -5,25 +5,25 @@ use super::*;
 pub(super) fn install_reflect(it: &mut Interp) {
     let r = it.new_object();
     it.def_method(&r, "get", 2, |i, _t, a| {
-        let target = arg(a, 0);
-        if !matches!(target, Value::Obj(_)) {
+        let Some(target @ Value::Obj(object)) = a.first() else {
             return Err(i.make_error("TypeError", "Reflect.get called on non-object"));
-        }
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
-        // Reflect.get(target, key, receiver) — the receiver is the third argument.
-        let receiver = if a.len() > 2 {
-            arg(a, 2)
-        } else {
-            target.clone()
         };
-        reflect_ordinary_get(i, &target, &key, &receiver)
+        let key = property_key_arg(i, a, 1)?;
+        // Data reads do not observe the receiver. Keep legacy activation
+        // properties and all getters, proxies and exotic reads on the full path.
+        if !matches!(key.as_ref(), "caller" | "arguments") {
+            if let Some(value) = Interp::plain_data_read(object, &key, 3) {
+                return Ok(value);
+            }
+        }
+        reflect_ordinary_get(i, target, &key, a.get(2).unwrap_or(target))
     });
     it.def_method(&r, "set", 3, |i, _t, a| {
         let target = arg(a, 0);
         if !matches!(target, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Reflect.set called on non-object"));
         }
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
+        let key = property_key_arg(i, a, 1)?;
         let value = arg(a, 2);
         // A proxy's [[Set]] returns the ToBoolean of its trap result; surface that as Reflect.set's
         // own boolean rather than always reporting success.
@@ -43,7 +43,7 @@ pub(super) fn install_reflect(it: &mut Interp) {
                     handler,
                     &[
                         ptarget.clone(),
-                        Value::from_string(key.clone()),
+                        Value::from_string(key.to_string()),
                         value.clone(),
                         receiver,
                     ],
@@ -82,7 +82,7 @@ pub(super) fn install_reflect(it: &mut Interp) {
         if !matches!(target, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Reflect.has called on non-object"));
         }
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
+        let key = property_key_arg(i, a, 1)?;
         // Trap-aware [[HasProperty]] so a proxy's `has` trap (and its throws) are honored.
         Ok(Value::Bool(ab(i.js_has_property(&target, &key))?))
     });
@@ -93,7 +93,7 @@ pub(super) fn install_reflect(it: &mut Interp) {
                 "Reflect.getOwnPropertyDescriptor on non-object",
             ));
         };
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
+        let key = property_key_arg(i, a, 1)?;
         ab(i.defer_trigger(&o, Some(&key)))?;
         if Interp::is_private_key(&key) {
             return Ok(Value::Undefined); // private-name slot is not an own property
@@ -101,7 +101,7 @@ pub(super) fn install_reflect(it: &mut Interp) {
         own_property_descriptor(i, &o, &key)
     });
     it.def_method(&r, "deleteProperty", 2, |i, _t, a| {
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
+        let key = property_key_arg(i, a, 1)?;
         if let Value::Obj(o) = arg(a, 0) {
             ab(i.defer_trigger(&o, Some(&key)))?;
             if let Some((target, handler)) = proxy_pair(i, &Value::Obj(o.clone())) {
@@ -190,7 +190,7 @@ pub(super) fn install_reflect(it: &mut Interp) {
         if !matches!(holder, Value::Obj(_)) {
             return Err(i.make_error("TypeError", "Reflect.defineProperty on non-object"));
         }
-        let key = ab(i.to_property_key(&arg(a, 1)))?;
+        let key = property_key_arg(i, a, 1)?;
         let ok = ab(define_property_from_object(i, &holder, &key, &arg(a, 2)))?;
         Ok(Value::Bool(ok))
     });

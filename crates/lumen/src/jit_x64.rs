@@ -1797,6 +1797,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut string_element_stub = None;
     let mut borrowed_element_stub = None;
     let integer_entry = prop_probe_offsets(layout).map(|_| (a.label(), rc_strong));
     let mut primitive_edges = Vec::new();
@@ -2579,17 +2580,15 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
-                // Fused loops repeat inside the region without visiting the header poll.
-                if ilayout.interruptible {
-                    a.jmp(pcs[*target as usize]);
-                    continue;
-                }
-                if (*target as usize) <= pc {
+                if !ilayout.interruptible && (*target as usize) <= pc {
                     // mov rax, [r12 + JIT_CTX_INTERRUPT_OFF]; cmp byte ptr [rax], 0; jne interrupt
                     a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
                     a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
                     a.bytes(&[0x80, 0x38, 0x00]);
                     a.jcc(0x85, interrupt);
+                    if super::loop_creates_objects(ops, *target as usize, pc) {
+                        a.helper_spflag(super::H_POLL, pc as u32, unwind);
+                    }
                 }
                 if !numeric_loop::emit(
                     &mut a,
@@ -2598,11 +2597,18 @@ fn emit_code(
                     &pcs,
                     *target as usize,
                     pc,
+                    ilayout.interruptible,
                     prop_probes.map(|p| p[5]),
                     prop_probes.map(|p| p[6]),
                     &mut scalar_read_stub,
                     &mut typed_store_stub,
                 ) {
+                    // Only the bounded numeric lowering can return to a controlled
+                    // header poll. Other regions may loop internally without a poll.
+                    if ilayout.interruptible {
+                        a.jmp(pcs[*target as usize]);
+                        continue;
+                    }
                     if *target as usize >= region_end
                         && prop_probes.is_some_and(|p| {
                             scalar::region::emit(
@@ -2753,7 +2759,10 @@ fn emit_code(
                 a.rel32(stub);
                 a.jcc(0x82, unwind);
             }
-            Op::New(argc, _) => {
+            // H_NEW packs the argument count into the upper 16 bits. Larger
+            // instruction indices use H_EXEC below, which reads both operands
+            // from the opcode at the full-width index.
+            Op::New(argc, _) if pc <= u16::MAX as usize => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
             }
             Op::GetElem | Op::GetElemLocal(_) | Op::GetMethodElem => {
@@ -2786,6 +2795,12 @@ fn emit_code(
                 }
                 a.bind(slow);
                 let helper = if method { H_EXEC } else { super::H_GET_ELEM };
+                if !method && ilayout.valid && i32::try_from(ilayout.latin1_units).is_ok() {
+                    let stub = *string_element_stub.get_or_insert_with(|| a.label());
+                    let miss = a.label();
+                    elements::read_string(&mut a, stub, slot, miss, done);
+                    a.bind(miss);
+                }
                 a.helper_spflag(helper, pc as u32, unwind);
                 a.bind(done);
             }
@@ -3090,6 +3105,9 @@ fn emit_code(
     }
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout, Some(integer_entry.unwrap().0));
+    }
+    if let Some(stub) = string_element_stub {
+        elements::string_stub(&mut a, stub, ilayout.latin1_units as i32);
     }
     if let Some(stub) = borrowed_element_stub {
         elements::emit(&mut a, stub, layout, None);

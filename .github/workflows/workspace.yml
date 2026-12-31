@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - 'crates/**'
+      - '!crates/*/CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'rust-toolchain*'
       - '.github/workflows/workspace.yml'
+      - 'scripts/ci-test.py'
   workflow_dispatch:
 
 permissions:
@@ -29,9 +31,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # Standalone CLI tests build temporary apps in a nested Cargo workspace.
+      # Exercise linking and execution without optimizing those throwaway apps.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
     steps:
-      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
       - name: Check prerequisites for HTTP and TLS tests
@@ -39,4 +45,4 @@ jobs:
           node --version
           openssl version
       # JIT targets runs the engine's own tests with the V8 fixtures.
-      - run: cargo test --locked --workspace --exclude lumen --no-fail-fast
+      - run: python3 scripts/ci-test.py workspace

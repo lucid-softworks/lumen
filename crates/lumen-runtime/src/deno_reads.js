@@ -35,13 +35,17 @@
       try { return env(key); } catch (error) { throw failure(error, "env", key); }
     },
   };
-  Deno.readTextFileSync = path => {
+  function readSync(path, binary) {
     path = pathOf(path);
-    try { return read(path); } catch (error) { throw failure(error, "read", path); }
-  };
-  Deno.readTextFile = async path => {
+    try { return read(path, binary); } catch (error) { throw failure(error, "read", path); }
+  }
+  async function readAsync(path, binary) {
     path = pathOf(path);
-    try { return await new Promise((resolve, reject) => read(path, resolve, reject)); }
+    try { return await new Promise((resolve, reject) => read(path, binary, resolve, reject)); }
     catch (error) { throw failure(error, "read", path); }
-  };
+  }
+  Deno.readFileSync = path => readSync(path, true);
+  Deno.readFile = path => readAsync(path, true);
+  Deno.readTextFileSync = path => readSync(path, false);
+  Deno.readTextFile = path => readAsync(path, false);
 })();

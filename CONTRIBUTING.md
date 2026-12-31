@@ -21,7 +21,7 @@ If you or an LLM agent file an issue without using the web form, follow the head
 
 ## Claiming an issue
 
-New issues start with the `unclaimed` label. Post `/claim` as the entire comment on an open, unassigned issue. The label changes to `claimed` while someone holds the issue. Use `/unclaim` to release it. You can hold up to five open issues in this repository, including issues assigned by maintainers. Closing an issue frees a slot.
+New issues start with the `unclaimed` label. Post `/claim` as the entire comment on an open, unassigned issue. The label changes to `claimed` while someone holds the issue. Use `/unclaim` to release it. You can hold up to five open issues in this repository, including issues assigned by maintainers. Closing an issue frees a slot. The claim workflow exempts @ImLunaHey from this limit.
 
 If you open a PR against the default branch with a closing link such as `Fixes #123`, the workflow tries to claim that issue for you. It leaves existing claims alone. If GitHub can't assign you yet, the bot reserves the issue and names you in a comment. Comment `/claim` on the issue to retry assignment or `/unclaim` to release it.
 
@@ -58,7 +58,7 @@ Only completed runs for the current commit on the PR where you comment qualify. 
 
 ## Development
 
-Follow the [development guide](docs/development.md) to build and test Lumen. Implement features without adding external dependencies. CI checks Cargo and npm manifests and lockfiles for new packages, including transitive dependencies.
+Follow the [development guide](docs/development.md) to build and test Lumen. Implement features without adding external dependencies. Cargo Git dependencies from `https://github.com/lucid-softworks/<repo>` count as first-party. CI checks Cargo and npm manifests and lockfiles for new packages, including transitive dependencies.
 
 ## Maintainer setup
 

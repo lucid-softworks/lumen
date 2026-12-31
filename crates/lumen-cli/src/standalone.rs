@@ -7,7 +7,10 @@ use std::path::PathBuf;
 const MAGIC: &[u8; 16] = b"LUMEN-AOT-v0002!";
 const FOOTER: usize = 32;
 pub const USAGE: &str =
-    "lumen-cli build --compile <entry> [--native] [--target <triple>] [--outfile <path>]";
+    "lumen-cli build <entry>... [-o|--outfile <path>]  Bundle JavaScript and TypeScript into one file
+       lumen-cli compile <entry> [--target <triple>] [-o|--outfile <path>]
+           Shorthand for build --compile --native (experimental, requires Cargo)
+       lumen-cli build --compile <entry> [--native] [--target <triple>] [--outfile <path>]";
 
 fn launcher() -> io::Result<File> {
     #[cfg(target_os = "linux")]
@@ -52,10 +55,10 @@ fn option_value(flag: &str, value: Option<String>, attached: bool) -> Result<Str
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+pub fn build(mut args: impl Iterator<Item = String>, native_shorthand: bool) -> Result<(), String> {
     let mut output = None;
-    let mut entry = None;
-    let mut compile = false;
+    let mut entries = Vec::new();
+    let mut compile = native_shorthand;
     let mut native = false;
     let mut target = None;
     while let Some(arg) = args.next() {
@@ -78,16 +81,38 @@ pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             _ if arg.starts_with("--outfile=") && output.is_none() => {
                 output = Some(option_value("--outfile", Some(arg[10..].into()), true)?);
             }
-            _ if !arg.starts_with('-') && entry.is_none() => entry = Some(arg),
+            _ if !arg.starts_with('-') => entries.push(arg),
             _ => return Err(USAGE.into()),
         }
     }
-    let entry = entry.filter(|_| compile).ok_or(USAGE)?;
+    if entries.is_empty() || (!compile && (native || target.is_some())) {
+        return Err(USAGE.into());
+    }
+    if !compile {
+        let js = lumen_runtime::bundle(&entries)?;
+        return match output.as_deref() {
+            None | Some("-") => io::stdout()
+                .lock()
+                .write_all(js.as_bytes())
+                .map_err(|e| e.to_string()),
+            Some(path) => {
+                let mut file = File::create_new(path).map_err(|e| format!("{path}: {e}"))?;
+                file.write_all(js.as_bytes()).map_err(|e| {
+                    drop(file);
+                    let _ = fs::remove_file(path);
+                    format!("{path}: {e}")
+                })
+            }
+        };
+    }
+    let [entry] = entries.as_slice() else {
+        return Err(USAGE.into());
+    };
     let target = target.as_deref();
     if let Some(triple) = target {
         link::validate(triple)?;
     }
-    let path = fs::canonicalize(&entry).map_err(|e| format!("{entry}: {e}"))?;
+    let path = fs::canonicalize(entry).map_err(|e| format!("{entry}: {e}"))?;
     let output = match output {
         Some(name) => PathBuf::from(name),
         None => {
@@ -102,7 +127,7 @@ pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     let esm = super::is_esm_entry(path);
     let mut runtime = super::start_runtime(None);
-    if native {
+    if native || native_shorthand {
         let (rust, image) = runtime
             .compile_native(path, esm)
             .map_err(|e| format!("cannot compile whole program: {e}"))?;
@@ -115,6 +140,13 @@ pub fn build(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     write_executable(&output, &image).map_err(|e| format!("{}: {e}", output.display()))
 }
 
+fn append_image(file: &mut File, image: &[u8]) -> io::Result<()> {
+    file.write_all(image)?;
+    file.write_all(&(image.len() as u64).to_le_bytes())?;
+    file.write_all(&checksum(image).to_le_bytes())?;
+    file.write_all(MAGIC)
+}
+
 fn write_executable(path: &std::path::Path, image: &[u8]) -> io::Result<()> {
     publish(path, launcher()?, Some(image))
 }
@@ -124,10 +156,7 @@ fn publish(path: &std::path::Path, mut source: File, image: Option<&[u8]>) -> io
     let result = (|| {
         io::copy(&mut source, &mut file)?;
         if let Some(image) = image {
-            file.write_all(image)?;
-            file.write_all(&(image.len() as u64).to_le_bytes())?;
-            file.write_all(&checksum(image).to_le_bytes())?;
-            file.write_all(MAGIC)?;
+            append_image(&mut file, image)?;
         }
         file.sync_all()?;
         #[cfg(unix)]

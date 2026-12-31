@@ -358,3 +358,30 @@ fn cached_batch_rechecks_fixed_and_indexed_inputs_in_execution_order() {
         "#,
     );
 }
+
+#[test]
+fn replacement_callbacks_use_the_original_capture_spans() {
+    check(
+        r#"
+        const re = /([a-z]+)(?:=(\d+))?/gu;
+        const input = "🌍cat=42 dog";
+        const seen = [];
+        const result = input.replace(re, function (match, key, value, offset, text) {
+            assert(arguments.length === 5 && text === input);
+            if (!seen.length) {
+                assert(re.lastIndex === 0 && RegExp.$1 === "dog");
+                re.exec = () => { throw Error("unexpected exec"); };
+                /(other)/.exec("other");
+            }
+            seen.push([match, key, value, offset]);
+            return key.toUpperCase();
+        });
+        assert(result === "🌍CAT DOG");
+        assert(seen.length === 2 && seen[0].join() === "cat=42,cat,42,2");
+        assert(seen[1][2] === undefined && seen[1][3] === 9);
+        assert(RegExp.$1 === "other");
+        assert("ab".replace(/(?=(.))/g, (_, c) => c) === "aabb");
+        assert("abcde".replace(/(a)(b)(c)(d)(e)/, (_, a,b,c,d,e) => e+d+c+b+a) === "edcba");
+        "#,
+    );
+}

@@ -7,7 +7,7 @@ use std::rc::Rc;
 pub(super) struct Builder {
     // Indexed by inline target, including nested expansions.
     pub(super) slots: Vec<(usize, usize)>,
-    sites: Vec<(u32, u32, bool)>,
+    sites: Vec<(u32, u32, bool, Vec<u16>)>,
     locations: Vec<u32>,
     current: u32,
     closures: Vec<(u32, super::inline_closure::Guard)>,
@@ -19,10 +19,10 @@ impl Builder {
             self.locations.push(self.current);
         }
     }
-    pub fn enter(&mut self, target: u32, strict: bool, pc: usize) -> u32 {
+    pub fn enter(&mut self, target: u32, strict: bool, arg_slots: Vec<u16>, pc: usize) -> u32 {
         let previous = self.current;
         self.locations.resize(pc, 0);
-        self.sites.push((target, previous, strict));
+        self.sites.push((target, previous, strict, arg_slots));
         self.current = self.sites.len() as u32;
         previous
     }
@@ -46,7 +46,11 @@ impl Builder {
             return None;
         }
         let mut states: Vec<Rc<InlineFrame>> = Vec::new();
-        for (target, parent, strict) in self.sites {
+        let mut has_sloppy = false;
+        for (target, parent, strict, arg_slots) in self.sites {
+            if !strict {
+                has_sloppy = true;
+            }
             let callee_slot = self
                 .closures
                 .iter()
@@ -60,6 +64,7 @@ impl Builder {
                 strict,
                 callee_slot,
                 dynamic,
+                arg_slots: arg_slots.into_boxed_slice(),
             }));
         }
         Some(Locations {
@@ -67,6 +72,7 @@ impl Builder {
             states,
             locations: self.locations,
             closures: self.closures,
+            has_sloppy,
         })
     }
 }
@@ -76,6 +82,7 @@ pub(super) struct Locations {
     states: Vec<Rc<InlineFrame>>,
     locations: Vec<u32>,
     closures: Vec<(u32, super::inline_closure::Guard)>,
+    pub(super) has_sloppy: bool,
 }
 
 impl Chunk {
@@ -103,6 +110,27 @@ impl Chunk {
         self.inline_frames
             .as_ref()
             .is_some_and(|frames| !frames.closures.is_empty())
+    }
+    /// Bitmask of local slots (`0..128`) holding arguments for this sloppy ordinary function or
+    /// any inlined sloppy ordinary callee. `LastUses` must not clear these slots to `Undefined`.
+    #[cfg(lumen_jit)]
+    pub(crate) fn sloppy_arg_slots_mask(&self) -> u128 {
+        let mut mask = 0u128;
+        if self.has_activation_properties {
+            for k in 0..self.n_params.min(128) {
+                mask |= 1u128 << k;
+            }
+        }
+        if let Some(locations) = &self.inline_frames {
+            for state in &locations.states {
+                for &slot in &state.arg_slots {
+                    if (slot as usize) < 128 {
+                        mask |= 1u128 << slot;
+                    }
+                }
+            }
+        }
+        mask
     }
     pub(crate) fn dynamic_inline_location(&self, pc: usize) -> bool {
         // The returned immutable chain is owned by this live chunk.
@@ -319,6 +347,47 @@ mod tests {
             chunk.jit.get().is_some_and(Option::is_some),
             "optimized native code"
         );
+    }
+
+    #[cfg(lumen_x64)]
+    #[test]
+    fn mixed_call_site_inlines_arrow_and_rechecks_its_identity() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        let control = crate::execution::ExecutionControl::default();
+        let _budget = control.enter(std::time::Duration::from_secs(20));
+        engine.interp.set_execution_control(control);
+        let source = r#"
+            function increment(x) { return x + 1; }
+            let factor = 2;
+            const ops = [increment, x => x * factor];
+            function invoke(i, x) { return ops[i](x); }
+            function lexical(bias) { return x => x + this.y + arguments[0]; }
+            function drive() {
+                for (let i = 0; i < 1000; ++i) {
+                    if (invoke(i % 2, i) !== (i % 2 ? i * 2 : i + 1)) throw 'warm';
+                }
+                factor = 3;
+                if (invoke(1, 4) !== 12) throw 'stale binding';
+                ops[1] = lexical.call({y: 7}, 9);
+                if (invoke(1, 4) !== 20) throw 'lexical receiver or arguments';
+                if (invoke(0, 4) !== 5) throw 'ordinary target';
+            }
+            drive(); 'passed'
+        "#;
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => assert_eq!(v, "passed"),
+            Completion::Throw { name, message } => panic!("{name}: {message}"),
+        }
+        let global = engine.interp.global.borrow();
+        let invoke = global.props.get("invoke").unwrap().value();
+        let object = invoke.as_obj().unwrap().borrow();
+        let Callable::User(user) = &object.call else {
+            panic!("expected user function")
+        };
+        let chunk = user.func.code2.get().and_then(Option::as_ref).unwrap();
+        assert_eq!(chunk.inline_targets.len(), 2);
     }
 
     #[cfg(lumen_jit)]

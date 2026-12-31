@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-const MAX_REPEAT: usize = 1000;
+const MAX_UNROLLED_REPEAT: usize = 1000;
 const STEP_LIMIT: u64 = 20_000_000;
 
 /// Execution stopped before the matcher could prove either answer.
@@ -166,6 +166,16 @@ enum Inst {
     /// quantifier iteration; `CheckProgress` FAILS (forcing backtracking into the body or out of
     /// the loop) when the iteration consumed nothing.
     SetMark(usize),
+    /// Large compound repeats share one body. Two mark slots hold the iteration
+    /// count and the input position for optional-iteration progress checks.
+    ResetCount(usize),
+    Counted {
+        slot: usize,
+        min: usize,
+        max: Option<usize>,
+        greedy: bool,
+        end: usize,
+    },
     CheckProgress(usize),
 }
 
@@ -2593,10 +2603,6 @@ fn compile_repeat(
         });
         return Ok(());
     }
-    // The general path unrolls `min` copies, so bound it to keep compiled programs small.
-    if min > MAX_REPEAT || max.map(|m| m > MAX_REPEAT).unwrap_or(false) {
-        return Err("repetition count too large".into());
-    }
     // RepeatMatcher clears the captures inside the atom at the start of every iteration.
     let span = cap_span(inner);
     let body_with_clear = |prog: &mut Vec<Inst>, lowering: &mut Lowering| -> Result<(), String> {
@@ -2605,6 +2611,24 @@ fn compile_repeat(
         }
         compile(inner, prog, lowering)
     };
+    if min > MAX_UNROLLED_REPEAT || max.is_some_and(|n| n > MAX_UNROLLED_REPEAT) {
+        let slot = lowering.marks;
+        lowering.marks += 2;
+        prog.push(Inst::ResetCount(slot));
+        let head = prog.len();
+        prog.push(Inst::Jmp(0));
+        body_with_clear(prog, lowering)?;
+        prog.push(Inst::CheckProgress(slot + 1));
+        prog.push(Inst::Jmp(head));
+        prog[head] = Inst::Counted {
+            slot,
+            min,
+            max,
+            greedy,
+            end: prog.len(),
+        };
+        return Ok(());
+    }
     for _ in 0..min {
         body_with_clear(prog, lowering)?;
     }
@@ -3228,6 +3252,8 @@ impl<I: ReInput> Matcher<I> {
                 | Inst::LookBehind { .. }
                 | Inst::PushFlags(..)
                 | Inst::PopFlags
+                | Inst::ResetCount(_)
+                | Inst::Counted { .. }
                 | Inst::CheckProgress(_) => return None,
             }
         }
@@ -3563,7 +3589,7 @@ mod internal_engine_diagnostics {
             "/\\2/u",
             "/(?<a>x)\\k<b>/u",
             "/(?<a>x)(?<a>y)/u",
-            "/(?:ab){1001}/",
+            "/(?:ab){1001,1000}/",
         ] {
             let source = format!("function unused() {{ return {literal}; }}");
             assert!(
@@ -3573,6 +3599,7 @@ mod internal_engine_diagnostics {
         }
         for literal in [
             "/a{1001}/",
+            "/(?:ab){1001}/",
             "/(?:ab){2,4}/",
             "/(?<a>x)\\k<a>/u",
             "/[a-z]/gi",
@@ -3758,6 +3785,39 @@ mod internal_engine_diagnostics {
             {
                 let re = super::Regex::new(pattern, flags).unwrap();
                 assert_eq!(re.exec_text_shared(&text, 0).unwrap().is_some(), matches);
+            }
+        }
+    }
+
+    #[test]
+    fn counted_group_repeats_restore_choices_and_bound_program_size() {
+        for (pattern, input, expected) in [
+            (r"^(?:ab|c){1,1024}$", "abc", Some((0, 3))),
+            (r"^(?:ab|c){1,1024}$", "", None),
+            (r"^(?:ab|c){1,1024}?c", "abcc", Some((0, 3))),
+            (r"^(?:ab|c){1,1024}c", "abcc", Some((0, 4))),
+            (r"^(?:a?){1001,}b$", "ab", Some((0, 2))),
+            (r"^(?:a?|b){0,1024}c$", "bc", Some((0, 2))),
+            (r"^(?:(?:ab){1,1024}c){2}$", "abcabc", Some((0, 6))),
+            (r"(?<=(?:ab){1,1024})c", "abc", Some((2, 3))),
+            (r"^(?:ab){1000000000}$", "ab", None),
+        ] {
+            let re = super::Regex::new(pattern, "").unwrap();
+            assert!(re.prog.len() < 64);
+            let input = crate::lstr::LStr::from(input);
+            let text = super::ReText::new_rc(false, &input);
+            let m = re.exec_text_shared(&text, 0).unwrap();
+            assert_eq!(m.and_then(|m| m[0]), expected, "{pattern}");
+        }
+        let re = super::Regex::new(r"^((a)|b){1,1024}b$", "").unwrap();
+        for n in [1024, 1025] {
+            let input = crate::lstr::LStr::from(format!("{}bb", "a".repeat(n - 1)).as_str());
+            let text = super::ReText::new_rc(false, &input);
+            let m = re.exec_text_shared(&text, 0).unwrap();
+            assert_eq!(m.is_some(), n == 1024);
+            if let Some(m) = m {
+                assert_eq!(m[1], Some((1023, 1024)));
+                assert_eq!(m[2], None);
             }
         }
     }

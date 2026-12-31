@@ -14,7 +14,7 @@ Run JavaScript from the command line, serve HTTP requests, or embed the engine i
 
 Use trusted scripts when [embedding JavaScript in Rust](docs/development.md#embedding-javascript-in-rust).
 The runtime builder's Node module allowlist controls module resolution; it does not sandbox scripts or disable host globals.
-If your application must execute untrusted scripts, enforce isolation outside Lumen in a separate least-privileged process.
+For untrusted scripts, use a separate least-privileged process. Rust embedders on Linux (x86-64 or ARM64), macOS and 64-bit Windows can try the [experimental sandbox worker](docs/sandbox.md).
 
 ## Install
 
@@ -24,7 +24,7 @@ Install the nightly runtime on Windows x64 from PowerShell or Command Prompt.
 powershell -NoProfile -c "irm https://lumenjs.org/install.ps1 | iex"
 ```
 
-On macOS or Linux, run
+On an Apple Silicon Mac or Linux, run
 
 ```sh
 curl -fsSL https://lumenjs.org/install.sh | bash
@@ -66,6 +66,21 @@ lumen remove is-odd @types/is-odd
 Lumen hard-links content-addressed files into shared dependency trees.
 Projects with identical resolutions can reuse a tree through symlinks. See the [package manager guide](docs/package-manager.md)
 for store configuration and current limitations.
+
+## Bundle an application
+
+```sh
+lumen build ./a.ts ./b.jsx -o app.js
+lumen app.js
+lumen compile ./cli.ts
+./cli --help
+```
+
+`build` writes one JavaScript file and runs the entries in order when you launch it.
+Omit `-o` to print the bundle. Experimental `compile` is shorthand for
+`build --compile --native`. It uses Rust and Cargo to link an executable.
+Use `build --compile` for the default embedded image. See the
+[bundling guide](docs/development.md#application-bundles) for target options and limitations.
 
 ## Start a server
 

@@ -122,3 +122,68 @@ fn huffman_decoder_recovers_after_invalid_first_input() {
         panic!("uncaught {name}: {message}");
     }
 }
+
+#[test]
+fn hpack_encodes_array_fields_separately_and_enforces_single_value_headers() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const codec = globalThis.__lumenHttp2Codec;
+
+        const dated = "a=1; Expires=Wed, 21 Oct 2026 07:28:00 GMT";
+        const block = new codec.Hpack().encode({
+          "Set-Cookie": dated,
+          "set-cookie": ["b=2; Path=/; HttpOnly"],
+          "cookie": ["c1=1", "c2=2"],
+          "x-multi": ["one", "two"],
+          "x-empty": [],
+          "x-undef": undefined,
+          "content-length": ["2"],
+          "constructor": "safe",
+          ":status": 200,
+        });
+        const raw = [];
+        const decoded = new codec.Hpack().decode(block, raw);
+        assert.strictEqual(Object.getPrototypeOf(decoded), null);
+        assert.strictEqual(raw[0], ":status");
+        assert.strictEqual(raw[1], "200");
+        assert.deepStrictEqual(decoded["set-cookie"], [dated, "b=2; Path=/; HttpOnly"]);
+        assert.strictEqual(decoded["cookie"], "c1=1; c2=2");
+        assert.strictEqual(decoded["x-multi"], "one, two");
+        assert.strictEqual(decoded["content-length"], "2");
+        assert.strictEqual(decoded["constructor"], "safe");
+        assert.strictEqual("x-empty" in decoded, false);
+        assert.strictEqual("x-undef" in decoded, false);
+        assert.deepStrictEqual(raw, [
+          ":status", "200",
+          "set-cookie", dated,
+          "set-cookie", "b=2; Path=/; HttpOnly",
+          "cookie", "c1=1",
+          "cookie", "c2=2",
+          "x-multi", "one",
+          "x-multi", "two",
+          "content-length", "2",
+          "constructor", "safe",
+        ]);
+
+        const singleCookie = new codec.Hpack().decode(
+          new codec.Hpack().encode({ ":status": 200, "set-cookie": "only=1" }),
+        );
+        assert.deepStrictEqual(singleCookie["set-cookie"], ["only=1"]);
+
+        for (const invalid of [
+          { ":status": [200, 201] },
+          { ":path": ["/a", "/b"] },
+          { ":status": 200, "content-length": ["1", "2"] },
+          { ":status": 200, "Location": "/a", "location": "/b" },
+        ]) {
+          assert.throws(
+            () => new codec.Hpack().encode(invalid),
+            error => error instanceof TypeError && error.code === "ERR_HTTP2_HEADER_SINGLE_VALUE",
+          );
+        }
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).expect("source parses") {
+        panic!("uncaught {name}: {message}");
+    }
+}

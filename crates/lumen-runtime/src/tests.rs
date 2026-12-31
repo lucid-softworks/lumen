@@ -1,3 +1,5 @@
+mod async_context;
+
 use super::*;
 use std::cell::RefCell;
 use std::io::Write;
@@ -210,7 +212,7 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
         const { EventEmitter } = require("node:events");
         const emit = EventEmitter.prototype.emit;
         const descriptor = Object.getOwnPropertyDescriptor(EventEmitter.prototype, "emit");
-        if (emit.name !== "emit" || emit.length !== 1 || descriptor.enumerable ||
+        if (emit.name !== "emit" || emit.length !== 1 || !descriptor.enumerable ||
             !descriptor.writable || !descriptor.configurable) throw Error("descriptor");
         const symbol = Symbol("data");
         const table = Object.create(null);
@@ -252,6 +254,56 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
             "true"
         ]
     );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_emitter_prototype_methods_are_enumerable() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const EventEmitter = require("node:events");
+        const proto = EventEmitter.prototype;
+        const methods = [
+            "setMaxListeners",
+            "getMaxListeners",
+            "addListener",
+            "on",
+            "prependListener",
+            "once",
+            "prependOnceListener",
+            "removeListener",
+            "off",
+            "removeAllListeners",
+            "listeners",
+            "rawListeners",
+            "listenerCount",
+            "eventNames",
+            "emit",
+        ];
+        const ctorDesc = Object.getOwnPropertyDescriptor(proto, "constructor");
+        if (ctorDesc.enumerable) throw Error("constructor enumerable");
+        const target = Object.assign({}, proto);
+        if (Object.prototype.hasOwnProperty.call(target, "constructor")) {
+            throw Error("constructor copied");
+        }
+        for (const name of methods) {
+            const desc = Object.getOwnPropertyDescriptor(proto, name);
+            if (!desc || !desc.enumerable || !desc.writable || !desc.configurable) {
+                throw Error("bad descriptor: " + name);
+            }
+            if (typeof target[name] !== "function") {
+                throw Error("missing copied method: " + name);
+            }
+        }
+        const seen = [];
+        target.on("ping", (v) => seen.push(v));
+        target.emit("ping", 42);
+        console.log(typeof target.on, typeof target.emit, seen.join(","));
+        "#,
+    );
+    assert_eq!(out.lines(), ["function function 42"]);
     assert!(err.lines().is_empty());
 }
 
@@ -719,7 +771,9 @@ fn spawn_blocking_completion_settles_on_the_loop() {
             let n = *payload.downcast::<u64>().expect("u64 payload");
             Ok(vec![Value::Num((n * 2) as f64)])
         },
-    );
+    )
+    .unwrap_or_else(|_| panic!("task registration failed"));
+
     // The in-flight task must hold the loop open until its completion arrives.
     rt.run_to_completion();
     assert_eq!(out.lines(), ["got 42"]);
@@ -1144,6 +1198,303 @@ fn bun_sqlite_attach_honors_readonly_uri() {
         ),
     );
     assert_eq!(out.lines(), ["42", "true"]);
+}
+
+// POSIX expectations: `%5C` decodes to a backslash here, and Windows refuses it. The Windows
+// side is covered by `node_url_file_path_round_trips_windows_drive_paths` below.
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_round_trips_special_characters() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a ", "/tmp/a\\b"]) {
+            const url = pathToFileURL(p);
+            console.log(fileURLToPath(url) === p && fileURLToPath(url.href) === p);
+        }
+        console.log(pathToFileURL("/tmp/a#b").href);
+        console.log(pathToFileURL("/tmp/a ").href);
+        console.log(pathToFileURL("/tmp/a\\b").href);
+        console.log(fileURLToPath("file:///tmp/a%5Cb"));
+        console.log(fileURLToPath("file:///tmp/a%20b"));
+        console.log(fileURLToPath("file:///tmp/a%252Fb"));
+        console.log(fileURLToPath("file:///tmp/a?q#f"));
+        for (const bad of ["file:///tmp/a%2Fb", "file:///tmp/a%2fb"]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
+        console.log(fileURLToPath("file://localhost/tmp/a"));
+        console.log(fileURLToPath(new URL("file://localhost/tmp/a")));
+        for (const bad of ["file://server/tmp/a", new URL("file://server/tmp/a")]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true", "true", "true", "true", "true", "true", "true", "true", "true",
+            "file:///tmp/a%23b", "file:///tmp/a%20", "file:///tmp/a%5Cb", "/tmp/a\\b",
+            "/tmp/a b", "/tmp/a%2Fb", "/tmp/a",
+            "ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH",
+            "/tmp/a", "/tmp/a",
+            "ERR_INVALID_FILE_URL_HOST", "ERR_INVALID_FILE_URL_HOST",
+        ]
+    );
+}
+
+/// A relative path must map to the same absolute file that `path.resolve` names, not to a URL
+/// whose first segment becomes the host (`dir/a b.mjs` used to give host `dir`).
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_resolves_relative_paths() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const path = require("node:path");
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["dir/a b.mjs", "./dir/a b.mjs", "a#b?c%20d"]) {
+            console.log(fileURLToPath(pathToFileURL(p)) === path.resolve(p));
+            console.log(fileURLToPath(pathToFileURL(p).href) === path.resolve(p));
+        }
+        "#,
+    );
+    assert_eq!(out.lines(), ["true"; 6]);
+}
+
+/// A `file://` URL from `pathToFileURL` must import the file it names, even when the name
+/// has a space and a literal `%20` side by side (`b.mjs` and `a%20b.mjs` are different files).
+#[test]
+fn node_url_file_path_imports_escaped_module_names() {
+    use std::fs;
+    let dir = TempDir::new("escaped-import");
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(
+        root.join("a%20b.mjs"),
+        "export default 'literal'; export const url = import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL }} from "node:url";
+            const space = await import(pathToFileURL({space:?}).href);
+            const literal = await import(pathToFileURL({literal:?}).href);
+            const again = await import(literal.url);
+            console.log(space.default, literal.default, literal.url.endsWith("/a%2520b.mjs"), again === literal);
+            "#,
+            space = root.join("a b.mjs").to_string_lossy(),
+            literal = root.join("a%20b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["space literal true true"]);
+}
+
+#[test]
+fn node_url_file_path_worker_round_trip() {
+    let dir = TempDir::new("url-worker-drive");
+    let file = dir.0.join("with space.cjs");
+    std::fs::write(&file, "require('node:worker_threads').parentPort.postMessage('ok');").unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.eval(&format!(r#"
+        const {{ Worker }} = require("node:worker_threads");
+        const url = require("node:url").pathToFileURL({:?});
+        new Worker(url).on("message", msg => console.log(msg));
+    "#, file.to_string_lossy())).unwrap();
+    assert_eq!(out.lines(), ["ok"]);
+}
+
+/// On Windows, `pathToFileURL` must turn `C:\\dir\\a b.mjs` into `file:///C:/dir/a%20b.mjs`,
+/// `fileURLToPath` must invert it, and the generated URL must import the real file.
+#[cfg(windows)]
+#[test]
+fn node_url_file_path_round_trips_windows_drive_paths() {
+    use std::fs;
+    let dir = TempDir::new("windows-drive-url");
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(
+        root.join("w.mjs"),
+        "import { parentPort } from \"node:worker_threads\"; parentPort.postMessage('worker ok');",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL, fileURLToPath }} from "node:url";
+            import {{ Worker }} from "node:worker_threads";
+            const p = {path:?};
+            const url = pathToFileURL(p);
+            console.log(url.href.startsWith("file:///"), fileURLToPath(url) === p, fileURLToPath(url.href) === p);
+            const m = await import(url.href);
+            console.log(m.default);
+            // The worker_threads Worker must decode the same drive-letter URL and load the real file.
+            const w = new Worker(pathToFileURL({worker:?}).href);
+            w.on("message", (msg) => console.log(msg));
+            "#,
+            path = root.join("a b.mjs").to_string_lossy(),
+            worker = root.join("w.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["true true true", "space", "worker ok"]);
+}
+
+/// `%2F`/`%2f` in a file URL must never load `a/b.mjs`, while `%252F` names the literal
+/// file `a%2Fb.mjs` and must still load it.
+// Windows rejects the tab-named fixture at `fs::write`, so this test is Unix-only.
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_refuses_encoded_separator_modules() {
+    use std::fs;
+    let dir = TempDir::new("encoded-slash-import");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export default 'slash';").unwrap();
+    fs::write(root.join("a%2Fb.mjs"), "export default 'literal';").unwrap();
+    fs::write(root.join("a%ZZ.mjs"), "export default 'zz';").unwrap();
+    // A file whose name contains a tab: `%+9` must not select it (from_str_radix takes a leading `+`).
+    fs::write(root.join("a\tb.mjs"), "export default 'tab';").unwrap();
+    // A literal backslash-escape name: `%255C` must name `a%5Cb.mjs`, not a backslash.
+    fs::write(root.join("a%5Cb.mjs"), "export default 'bs';").unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            const base = "file://" + {root:?};
+            const outcomes = [];
+            for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs", "/a%ZZ.mjs", "/a%+9b.mjs"]) {{
+                try {{ await import(base + s); outcomes.push("loaded"); }}
+                catch (e) {{ outcomes.push("refused"); }}
+            }}
+            const literal = await import(base + "/a%252Fb.mjs");
+            const zz = await import(base + "/a%25ZZ.mjs");
+            const tab = await import(base + "/a%09b.mjs");
+            const bs = await import(base + "/a%255Cb.mjs");
+            console.log(outcomes.join(" "), literal.default, zz.default, tab.default, bs.default);
+            "#,
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["refused refused refused refused literal zz tab bs"]);
+}
+
+#[test]
+fn worker_entry_url_with_space_and_literal_percent_loads_own_file() {
+    // `file://…/w%20b.mjs` is the space file; `%2520` is the literal `w%20b.mjs` file.
+    let mut lines = worker_drive(
+        &[
+            ("w b.mjs", "postMessage('space'); close();"),
+            ("w%20b.mjs", "postMessage('literal'); close();"),
+        ],
+        r#"
+        const a = new Worker("file://{DIR}/w%20b.mjs", { type: "module" });
+        const b = new Worker("file://{DIR}/w%2520b.mjs", { type: "module" });
+        a.onmessage = (e) => console.log("a", e.data);
+        b.onmessage = (e) => console.log("b", e.data);
+        "#,
+    );
+    lines.sort();
+    assert_eq!(lines, ["a space", "b literal"]);
+}
+
+/// The global `new Worker(...)` must refuse `%2F`/`%2f` before decoding, so it never loads
+/// `a/b.mjs` for `a%2Fb.mjs`; `%252F` names the literal file and still loads.
+#[test]
+fn global_worker_refuses_encoded_separator_paths() {
+    use std::fs;
+    let dir = TempDir::new("worker-encoded-slash");
+    fs::create_dir_all(dir.0.join("a")).unwrap();
+    fs::write(dir.0.join("a").join("b.mjs"), "postMessage('slash'); close();").unwrap();
+    fs::write(dir.0.join("a%2Fb.mjs"), "postMessage('literal'); close();").unwrap();
+    // On Windows a backslash is a separator, so an encoded %5C is refused like %2F.
+    // %255C decodes once to a literal %5C and stays a file name on every platform.
+    let mut refused = vec!["/a%2Fb.mjs", "/a%2fb.mjs"];
+    // Each literal success is (path, message) so a control that loads the wrong file is visible.
+    let mut literal = vec![("/a%252Fb.mjs", "literal")];
+    if cfg!(windows) {
+        fs::write(dir.0.join("a%5Cb.mjs"), "postMessage('percent-5c'); close();").unwrap();
+        refused.extend(["/a%5Cb.mjs", "/a%5cb.mjs"]);
+        literal.push(("/a%255Cb.mjs", "percent-5c"));
+    }
+    let (mut rt, out, _err) = test_runtime();
+    let list = refused.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let literal_list = literal.iter().map(|(p, _)| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let src = r#"
+        const base = require("node:url").pathToFileURL({ROOT}).href;
+        for (const s of [{LIST}]) {
+            try { new Worker(base + s, { type: "module" }); console.log("loaded"); }
+            catch (e) { console.log(e.code); }
+        }
+        // Start the literal controls one after another so the output order is fixed.
+        let chain = Promise.resolve();
+        for (const s of [{LITERAL}]) {
+            chain = chain.then(() => new Promise((done) => {
+                const w = new Worker(base + s, { type: "module" });
+                w.onmessage = (e) => { console.log("literal", e.data); done(); };
+            }));
+        }
+    "#
+    .replace("{ROOT}", &format!("{:?}", dir.0.to_string_lossy()))
+    .replace("{LIST}", &list)
+    .replace("{LITERAL}", &literal_list);
+    rt.eval(&src).expect("worker main parses and runs to quiescence");
+    let mut expected: Vec<String> = refused.iter().map(|_| "ERR_INVALID_FILE_URL_PATH".to_string()).collect();
+    expected.extend(literal.iter().map(|(_, msg)| format!("literal {msg}")));
+    assert_eq!(out.lines(), expected);
+}
+
+/// On POSIX `a\\b.mjs` is one file name next to `a/b.mjs`. Its module URL must escape the
+/// backslash as `%5C` so that `new URL(import.meta.url)` resolves back to the same module.
+#[cfg(unix)]
+#[test]
+fn module_url_round_trips_posix_backslash_names() {
+    use std::fs;
+    let dir = TempDir::new("posix-backslash-module");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export const kind = 'slash';").unwrap();
+    fs::write(
+        root.join("a\\b.mjs"),
+        "export const kind = 'backslash'; export const url = import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL }} from "node:url";
+            const backslash = await import(pathToFileURL({backslash:?}).href);
+            const again = await import(new URL(backslash.url).href);
+            const slash = await import(pathToFileURL({slash:?}).href);
+            console.log(backslash.kind, again === backslash, backslash.url.endsWith("/a%5Cb.mjs"), slash.kind);
+            "#,
+            backslash = root.join("a\\b.mjs").to_string_lossy(),
+            slash = root.join("a").join("b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["backslash true true slash"]);
 }
 
 #[test]
@@ -2398,6 +2749,43 @@ fn websocket_text_and_binary_round_trip() {
 }
 
 #[test]
+fn websocket_sends_scalar_text_and_close_reasons() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\ud800-\ud83d\ude00-\udc00");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\ufffd-\ud83d\ude00-\ufffd");
+            // 41 replacement characters use exactly the 123 bytes allowed for a reason.
+            const reason = "\ud800".repeat(41);
+            try { ws.close(1000, reason + "x"); } catch (err) { console.log(err.name); }
+            ws.close(1000, reason);
+        };
+        ws.onclose = (e) => console.log(e.code, e.reason === "\ufffd".repeat(41), e.wasClean);
+        "#,
+    );
+    assert_eq!(lines, ["true", "SyntaxError", "1000 true true"]);
+}
+
+#[test]
+fn websocket_preserves_scalars_in_the_surrogate_escape_range() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\u{10f800}");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\u{10f800}");
+            ws.close(1000, "\u{10ffff}");
+        };
+        ws.onclose = (e) => console.log(e.reason === "\u{10ffff}");
+        "#,
+    );
+    assert_eq!(lines, ["true", "true"]);
+}
+
+#[test]
 fn websocket_transparent_ping_pong() {
     // The server pings on connect; the client must answer with a pong transparently (no user
     // event), which the server then reports back as a text message.
@@ -2528,7 +2916,7 @@ fn perf_boot_breakdown() {
     println!("Engine::new (realm intrinsics)   {engine_us:8.1} us");
 
     // Per-extension install (state + ops + js_init parse+eval), in the real order.
-    let names = ["timers", "console", "process", "fs", "web", "node"];
+    let names = ["timers", "console", "process", "fs", "web", "node", "worker"];
     let mut totals = vec![Vec::new(); names.len()];
     for _ in 0..30 {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2543,10 +2931,15 @@ fn perf_boot_breakdown() {
             lumen_fs::extension(),
             lumen_web::extension(),
             lumen_node::extension(),
+            worker::extension(),
         ];
         for (i, ext) in exts.into_iter().enumerate() {
             let t = Instant::now();
-            install(&mut engine, std::slice::from_ref(&ext));
+            install_indexed(
+                &mut engine,
+                std::slice::from_ref(&ext),
+                bootstrap::EXTENSIONS,
+            );
             totals[i].push(t.elapsed().as_secs_f64() * 1e6);
         }
     }
@@ -3080,9 +3473,10 @@ fn esm_resolves_node_modules_packages() {
     fs::create_dir_all(&cjs).unwrap();
     fs::write(
         cjs.join("package.json"),
-        r#"{ "name":"cjspkg", "main":"index.js" }"#,
+        r#"{ "name":"cjspkg", "main":"index.js", "module":"bundler.js" }"#,
     )
     .unwrap();
+    fs::write(cjs.join("bundler.js"), "export default 'bundler';").unwrap();
     fs::write(
         cjs.join("index.js"),
         "module.exports = { from: 'cjs-pkg' };",
@@ -3101,6 +3495,70 @@ fn esm_resolves_node_modules_packages() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("runs");
     assert_eq!(out.lines(), ["esm-pkg cjs-pkg"]);
+}
+
+#[test]
+fn esm_default_import_leaves_this_based_cjs_getters_lazy() {
+    let dir = TempDir::new("cjs-this-getters");
+    std::fs::write(
+        dir.0.join("lib.cjs"),
+        r#"
+        Object.defineProperty(exports, "sideEffect", {
+            get() { console.log("getter ran"); return 42; }
+        });
+        Object.defineProperty(exports, "unsafe", { get() { return this.sideEffect; } });
+        Object.defineProperty(exports, "bracket", { get() { return this["sideEffect"]; } });
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import lib from "./lib.cjs";
+        console.log("loaded");
+        console.log(lib.unsafe, lib.bracket);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["loaded", "getter ran", "getter ran", "42 42"]);
+}
+
+#[test]
+fn esm_import_skips_effectful_cjs_accessors_but_keeps_forwarding_getters() {
+    let dir = TempDir::new("cjs-getters");
+    std::fs::write(
+        dir.0.join("lib.cjs"),
+        r#"
+        const dep = { answer: 42 };
+        Object.defineProperty(exports, "unused", {
+            get() { console.log("read unused"); return 1; }
+        });
+        Object.defineProperty(module.exports, "throws", {
+            enumerable: true, get: function () { throw Error("unexpected read"); }
+        });
+        Object.defineProperty(exports, "value", { value: 2 });
+        Object.defineProperty(exports, "forward", {
+            enumerable: true, get: function () { return dep.answer; }
+        });
+        Object.defineProperty(exports, "alias", { get() { return dep["answer"]; } });
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import lib, { value, forward, alias } from "./lib.cjs";
+        import * as ns from "./lib.cjs";
+        console.log(value, forward, alias, "unused" in ns, "throws" in ns);
+        console.log(lib.unused);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["2 42 42 false false", "read unused", "1"]);
 }
 
 #[test]
@@ -3158,6 +3616,49 @@ fn esm_prefers_exports_import_over_cjs_main() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("runs");
     assert_eq!(out.lines(), ["esm named subpath-esm"]);
+}
+
+#[test]
+fn esm_null_export_blocks_fallback_but_unmatched_conditions_continue() {
+    use std::fs;
+    let dir = TempDir::new("esm-null-export");
+    let pkg = dir.0.join("node_modules/limited");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"node":{"require":"./unused.cjs"},"import":"./fallback.js"},
+            "./first":{"import":"./fallback.js","node":null}
+        }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("fallback.js"), "export default 'fallback'").unwrap();
+    let entry = dir.0.join("app.mjs");
+    fs::write(
+        &entry,
+        r#"
+        import inactive from "limited/inactive";
+        import first from "limited/first";
+        console.log(inactive, first);
+        for (const name of ["blocked", "nested"]) {
+            try { await import("limited/" + name); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&entry.to_string_lossy()).expect("runs");
+    assert_eq!(
+        out.lines(),
+        [
+            "fallback fallback",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        ]
+    );
 }
 
 #[test]
@@ -3747,12 +4248,15 @@ fn completions_yield_to_the_next_immediate_batch_in_both_loops() {
                 false,
             )
             .unwrap();
-        let state = rt.engine.ctx().op_state();
-        let task = state.get_mut::<TaskRegistry>().unwrap().register(
+        let task = TaskRegistry::register(
+            rt.engine.ctx(),
             Value::Undefined,
             None,
             |_, _| unreachable!(),
-        );
+            "LUMENWORK",
+        )
+        .unwrap_or_else(|_| panic!("register completion test task"));
+        let state = rt.engine.ctx().op_state();
         let sender = state.get::<CompletionSender>().unwrap();
         for n in 0..=COMPLETIONS_PER_TURN {
             assert!(sender.post(task, n == COMPLETIONS_PER_TURN, move |ctx, _| {
@@ -3991,4 +4495,82 @@ fn runtime_drop_releases_the_realm_and_codec_helpers() {
         Rc::downgrade(value.as_obj().unwrap())
     };
     assert!(global.upgrade().is_none(), "runtime kept its global alive");
+}
+
+#[test]
+fn nested_ticks_share_cli_priority() {
+    for cli in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        if cli {
+            rt.throw_unhandled_rejections();
+        }
+        eval_ok(
+            &mut rt,
+            r#"
+            process.nextTick(() => {
+                console.log("first");
+                Promise.resolve().then(() => console.log("promise"));
+                queueMicrotask(() => console.log("microtask"));
+                process.nextTick(() => console.log("nested"));
+            });
+            process.nextTick(() => console.log("second"));
+        "#,
+        );
+        assert_eq!(
+            out.lines(),
+            ["first", "second", "nested", "promise", "microtask"]
+        );
+        assert!(err.lines().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn esm_symlink_and_target_share_identity_and_relative_imports() {
+    let root = TempDir::new("esm-symlink");
+    let dir = root.0.join("real");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("value.mjs"), "export default {};").unwrap();
+    std::fs::write(
+        dir.join("dep.mjs"),
+        "import v from './value.mjs'; export default {v};",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real/dep.mjs", root.0.join("alias.mjs")).unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import a from './alias.mjs';
+            import b from './real/dep.mjs';
+            import c from './alias.mjs?new';
+            if (a !== b || a === c || a.v !== c.v) throw Error('module identity');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
+}
+
+#[test]
+fn static_import_cache_expires_before_module_evaluation() {
+    let root = TempDir::new("static-import-cache");
+    std::fs::write(root.path("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(root.path("dep.js"), "export default 'first';").unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import { writeFileSync } from 'node:fs';
+            import first from './dep.js';
+            import again from './dep.js?again';
+            if (first !== 'first' || again !== first) throw Error('static imports');
+            writeFileSync(import.meta.dirname + '/dep.js', "export default 'second';");
+            if ((await import('./dep.js?fresh')).default !== 'second') throw Error('stale source');
+            writeFileSync(import.meta.dirname + '/package.json', '{"type":"commonjs"}');
+            writeFileSync(import.meta.dirname + '/other.js', "module.exports = 'third';");
+            if ((await import('./other.js')).default !== 'third') throw Error('stale package type');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
 }

@@ -2,7 +2,7 @@
 //! console. `log`/`info`/`debug` go to the out sink, `warn`/`error` to the err sink; the
 //! sinks live in `OpState` so tests (and later, embedders) can capture them.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 
 use lumen_host::{ops, CallbackQueue, Ctx, Extension, OpState, Value};
 
@@ -43,7 +43,7 @@ pub(crate) struct OutputErrorHandler(pub Value);
 
 // Both process streams and the native console write to these sinks. Keep
 // counters separate from ConsoleOut so embedders can replace the writers.
-pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) {
+pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) -> Value {
     let sinks = ctx
         .host_mut::<ConsoleOut>()
         .expect("console state installed");
@@ -52,29 +52,45 @@ pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) {
     } else {
         &mut sinks.out
     };
-    let mut broken = false;
     let mut written = 0;
-    while written < bytes.len() {
+    let result = loop {
+        if written == bytes.len() {
+            break Ok(());
+        }
         match sink.write(&bytes[written..]) {
-            Ok(0) => break,
+            Ok(0) => break Err(std::io::Error::from(ErrorKind::WriteZero)),
             Ok(n) => written += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                broken = e.kind() == std::io::ErrorKind::BrokenPipe;
-                break;
-            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
         }
-    }
-    broken |= sink
-        .flush()
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe);
-    if broken {
-        if let Some(handler) = ctx.host_mut::<OutputErrorHandler>() {
-            let cb = handler.0.clone();
-            CallbackQueue::enqueue(ctx.op_state(), cb, vec![Value::Bool(to_err)]);
-        }
-    }
+    };
+    // Flush even after a partial write, preserving the first failure.
+    let result = result.and(sink.flush());
     ctx.host_mut::<OutputCounts>().unwrap().0[usize::from(to_err)] += written as u64;
+    let Err(e) = result else {
+        return Value::Null;
+    };
+    let code = match e.kind() {
+        ErrorKind::BrokenPipe => "EPIPE",
+        ErrorKind::StorageFull => "ENOSPC",
+        ErrorKind::QuotaExceeded => "EDQUOT",
+        ErrorKind::FileTooLarge => "EFBIG",
+        ErrorKind::PermissionDenied => "EACCES",
+        ErrorKind::InvalidInput => "EINVAL",
+        ErrorKind::WouldBlock => "EAGAIN",
+        ErrorKind::Interrupted => "EINTR",
+        #[cfg(unix)]
+        _ if e.raw_os_error() == Some(9) => "EBADF",
+        _ => "EIO",
+    };
+    let error = ctx.make_error("Error", format!("write {code}"));
+    let _ = ctx.set_member(&error, "code", Value::str(code));
+    let _ = ctx.set_member(&error, "syscall", Value::str("write"));
+    if let Some(handler) = ctx.host_mut::<OutputErrorHandler>() {
+        let cb = handler.0.clone();
+        CallbackQueue::enqueue(ctx, cb, vec![Value::Bool(to_err), error.clone()]);
+    }
+    error
 }
 
 /// Where `console` output goes. Default: the process's stdout/stderr.

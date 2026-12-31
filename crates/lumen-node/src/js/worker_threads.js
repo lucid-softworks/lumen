@@ -149,7 +149,19 @@
         let p = filename;
         if (typeof URL === "function" && p instanceof URL) p = p.href;
         p = String(p);
-        if (p.startsWith("file://")) p = p.slice(7);
+        if (p.startsWith("file://")) {
+          // Refuse encoded separators before the single decode, as fileURLToPath does.
+          // On Windows an encoded backslash is a separator too.
+          const encodedSep = pathMod.sep === "\\" ? /%2f|%5c/i : /%2f/i;
+          if (encodedSep.test(p.slice(7))) {
+            const e = new TypeError("File URL path must not include encoded / characters");
+            e.code = "ERR_INVALID_FILE_URL_PATH";
+            throw e;
+          }
+          p = decodeURIComponent(p.slice(7));
+          // Windows: "file:///C:/x" leaves "/C:/x"; drop the leading slash so win32Root sees a drive.
+          if (pathMod.sep === "\\" && /^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+        }
         const relative = p.startsWith("./") || p.startsWith("../") ||
           (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));
         if (!relative && !pathMod.isAbsolute(p)) {
@@ -342,6 +354,10 @@
       return this;
     }
   }
+  Object.defineProperties(MessagePort.prototype, {
+    addListener: { value: MessagePort.prototype.on, writable: true, configurable: true },
+    removeListener: { value: MessagePort.prototype.off, writable: true, configurable: true },
+  });
   class MessageChannel extends (globalThis.MessageChannel ?? Object) {
     constructor() {
       super();
@@ -352,6 +368,7 @@
 
   // Real for the same-realm MessageChannel ports (messages queue on the receiving port until it
   // starts): a queued message pops synchronously, exactly Node's contract.
+  const schedulePortClose = globalThis.setTimeout;
   function receiveMessageOnPort(port) {
     if (!port || typeof port !== "object" || !Array.isArray(port._queue)) {
       throw new TypeError("receiveMessageOnPort expects a MessagePort");
@@ -359,7 +376,7 @@
     if (port._queue.length === 0) return undefined;
     const message = port._queue.shift().data;
     // The other port is closed and this was the last message it had sent.
-    if (port._closing && port._queue.length === 0) setTimeout(() => port._otherClosed(), 0);
+    if (port._closing && port._queue.length === 0) schedulePortClose(() => port._otherClosed(), 0);
     return { message };
   }
 

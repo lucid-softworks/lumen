@@ -61,6 +61,9 @@ engine as its JS backend (`backend-lumen`), with full git history.
 
 ## The runtime
 
+See [async context support](async-context.md) for context propagation, promise hooks, and Node.js
+async resource APIs.
+
 A curated `embed` API on the engine exposes just enough — native-function registration, a
 typed host-state slot, and event-loop hooks — for a runtime layer to be assembled from
 independent op crates, without leaking the interpreter's internals into the published API.
@@ -244,6 +247,27 @@ The allowlist controls module resolution in this runtime. Host globals (includin
 `console`, `process`, and `fetch`), internal dependencies, and separate worker runtimes
 remain available. Use it for trusted scripts only.
 
+### Precompiling an embedder's startup scripts
+
+Hosts using the `lumen` crate with the `embed` feature can keep a JavaScript
+function returned by a startup script, such as an HTTP dispatcher. In `build.rs`,
+call `lumen::compile_snapshot` on the script and `lumen::embedded_index` on the
+resulting bytes. Save both outputs under `OUT_DIR` and emit a
+`cargo:rerun-if-changed` line for each source file.
+
+```rust
+let result = engine.eval_embedded_snapshot_value(
+    include_bytes!(concat!(env!("OUT_DIR"), "/serve.snap")),
+    include!(concat!(env!("OUT_DIR"), "/serve.index.rs")),
+);
+```
+
+Use only trusted bytes paired with their own index from the same build.
+The outer result reports snapshot errors. The inner result contains the raw
+JavaScript value or thrown exception. As with `eval_value`, the host decides
+when to drain microtasks. See [the runtime bootstrap](../crates/lumen-runtime/src/bootstrap.rs)
+for an example of embedding multiple scripts.
+
 ## Usage
 
 For a local release on Linux x86-64 with glibc, install Node and the LLVM
@@ -269,6 +293,77 @@ cargo build --release -p lumen-cli
 ./target/release/lumen-cli file.js [args]  # run a script to loop quiescence
 ./target/release/lumen-cli -e 'code'       # evaluate a string
 ```
+
+### Application bundles
+
+```sh
+lumen build ./a.ts ./b.jsx > app.js
+lumen build ./a.ts ./b.jsx --outfile bundle.js
+lumen compile ./cli.ts -o my-cli
+./my-cli --help
+```
+
+Use either form of `build`. By default the JavaScript goes to stdout.
+`-o` and `--outfile` create a new file and refuse to replace one. When the
+bundle runs, it starts entries in command-line order, shares a module cache,
+and evaluates shared dependencies once. Repeating a failed dynamic ES module
+import rejects with the original error. If two `export *` sources provide different
+bindings under one name, the namespace omits that name and a named import
+throws `SyntaxError`. An explicit export resolves the conflict. Building does not run application code.
+
+Experimental `compile` is shorthand for `build --compile --native`.
+Both use the same module preparation, native compiler and target linker.
+They require Rust, Cargo and matching Lumen runtime sources at build time.
+Use `--target <triple>` with the appropriate target libraries and linker.
+The resulting executable runs without Cargo. The default name is the
+entry stem in the current directory with the target's executable suffix.
+For a host executable that embeds an image without invoking Cargo, use
+`build --compile` without `--native` or `--target`.
+
+The native compiler uses the JS bundler to lower TSX and unscoped TypeScript
+entries that cannot be prepared as CommonJS. Those inputs share the bundle
+limitations below. For ES modules requiring live bindings and cycles, use
+explicit `.mjs` entries with the native module loader.
+
+To build the CLI itself with only the
+workspace crates and Rust standard library, use
+`cargo build --locked --release -p lumen-cli --no-default-features`.
+This disables the existing optional Linux allocator and fiber dependencies.
+
+- The bundler recognizes static imports and re-exports, literal dynamic
+  imports in normal module expressions, literal CommonJS requires, and JSON.
+  Relative imports can omit extensions. Use `.mjs` or `.mts` for explicit
+  ES modules and `.cjs` or `.cts` for explicit CommonJS.
+- TypeScript uses erasable syntax without type checking. For JSX and TSX,
+  supply the classic `React.createElement` factory in the module.
+- Output is an application script. Builtins use the host's `require`.
+  Named imports capture values at module initialization. For mutable bindings
+  use namespace imports. For full ESM cycle semantics use the module loader
+  or `build --compile`. Computed loads, imports inside template substitutions,
+  mixed ESM and CommonJS within one file, and files read via filesystem APIs
+  can require external files. Bundles can contain absolute build paths.
+- Neither command minifies or tree-shakes the application.
+
+#### Reproduce the benchmarks
+
+```sh
+cargo bench --locked -p lumen --features bench --bench internals
+cargo build --locked --release -p lumen-cli
+rustc --edition 2021 -O scripts/bench-build.rs -o target/bench-build
+target/bench-build target/release/lumen-cli "$(bun -p process.execPath)"
+```
+
+The parser benchmark uses the engine's existing best-of-25 harness. For a
+baseline, use the same `internals.rs` and enable `snapshot::decode` for
+`feature = "bench"` on the base commit. The command benchmark compares native
+binaries, including process startup and output writes. It checks warmup
+outputs, alternates tool order and reports median time over 11 samples.
+Lumen `compile` times include Cargo with a warm runtime cache. Bun
+`build --compile` packages its runtime. Bun
+is needed only to run the comparison. The fixtures cover a small typed CLI,
+a TSX entry importing a typed function, the runtime's JavaScript type eraser,
+a graph of 100 imported TypeScript modules and a flat file with 4,096 typed
+declarations. They measure build time, excluding application startup.
 
 ### Standalone executables and ahead-of-time compilation
 
