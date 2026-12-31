@@ -9,7 +9,77 @@ const EventEmitter = __builtins.get("events");
 function Stream(opts) {
   EventEmitter.init.call(this, opts);
 }
-defineMethods(Stream, class extends EventEmitter {});
+defineMethods(Stream, class extends EventEmitter {
+  pipe(dest, options) {
+    const source = this;
+    function ondata(chunk) {
+      if (dest.writable && dest.write(chunk) === false && source.pause) {
+        source.pause();
+      }
+    }
+    source.on("data", ondata);
+
+    function ondrain() {
+      if (source.readable && source.resume) {
+        source.resume();
+      }
+    }
+    dest.on("drain", ondrain);
+
+    // If the 'end' option is not supplied, dest.end() will be called when
+    // source gets the 'end' or 'close' events. Only dest.end() once.
+    let didOnEnd = false;
+    function onend() {
+      if (didOnEnd) return;
+      didOnEnd = true;
+      dest.end();
+    }
+    function onclose() {
+      if (didOnEnd) return;
+      didOnEnd = true;
+      if (typeof dest.destroy === "function") dest.destroy();
+    }
+    if (!dest._isStdio && (!options || options.end !== false)) {
+      source.on("end", onend);
+      source.on("close", onclose);
+    }
+
+    // Don't leave dangling pipes when there are errors.
+    function cleanup() {
+      if (typeof source.removeListener === "function") {
+        source.removeListener("data", ondata);
+        source.removeListener("end", onend);
+        source.removeListener("close", onclose);
+        source.removeListener("error", onerror);
+        source.removeListener("end", cleanup);
+        source.removeListener("close", cleanup);
+      }
+      if (typeof dest.removeListener === "function") {
+        dest.removeListener("drain", ondrain);
+        dest.removeListener("error", onerror);
+        dest.removeListener("end", cleanup);
+        dest.removeListener("close", cleanup);
+      }
+    }
+    function onerror(er) {
+      cleanup();
+      const count = typeof this.listenerCount === "function"
+        ? this.listenerCount("error")
+        : EventEmitter.prototype.listenerCount.call(this, "error");
+      if (count === 0) throw er;
+    }
+
+    source.on("error", onerror);
+    dest.on("error", onerror);
+    source.on("end", cleanup);
+    source.on("close", cleanup);
+    dest.on("end", cleanup);
+    dest.on("close", cleanup);
+
+    if (typeof dest.emit === "function") dest.emit("pipe", source);
+    return dest;
+  }
+});
 
 function Readable(opts) {
   if (!(this instanceof Readable)) return new Readable(opts);
