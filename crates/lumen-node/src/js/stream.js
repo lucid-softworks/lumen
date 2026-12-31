@@ -463,13 +463,12 @@ function cancelPendingWrites(state) {
   }
 }
 
-// Only the synchronous filesystem writer opts in. A generic async writer would also
-// need to wait for its in-flight I/O. The active callback can still be on-stack at destroy().
-function finishFileDestroy(stream, state, originalError) {
+// File streams keep ownership of canceled callbacks until pending I/O settles.
+async function finishFileDestroy(stream, state, originalError) {
   const entries = takePendingWrites(state);
 
   let terminalError = originalError;
-  try { stream._closeOwnedFd(); }
+  try { await stream._closeOwnedFd(); }
   catch (closeError) { terminalError = terminalError || closeError; }
   if (terminalError) state.errored = terminalError;
   state.closed = true;
@@ -483,6 +482,8 @@ function finishFileDestroy(stream, state, originalError) {
     if (entry.kind === "batch") entry.batch.forEach(rejectCallback);
     else rejectCallback(entry);
   }
+  // During asynchronous _final the finish entry has already left the queue.
+  if (state.endCallbacks.length) queueMicrotask(() => settleEndCallbacks(state, canceled));
   queueMicrotask(() => {
     try { if (terminalError) stream.emit("error", terminalError); }
     finally { stream.emit("close"); }
