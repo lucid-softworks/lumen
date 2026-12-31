@@ -25,10 +25,30 @@ pub(super) fn reader(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
             if matches!(args.first(), Some(Value::Bool(true))) {
                 return Ok(Value::Null);
             }
-            let mut file = match open {
-                Some(file) => file,
-                None => File::open(&path).map_err(|e| read_error(ctx, &path, e))?,
+            let (mut file, regular) = match open {
+                Some(pair) => pair,
+                None => {
+                    let file = File::open(&path).map_err(|e| read_error(ctx, &path, e))?;
+                    let regular = file.metadata().is_ok_and(|m| m.is_file());
+                    (file, regular)
+                }
             };
+            // File::read_buf can fill spare capacity without clearing a
+            // large buffer first. Bound this to one chunk. Pipes and
+            // devices must yield after a short read instead of waiting.
+            if regular {
+                let mut bytes = Vec::with_capacity(size);
+                (&mut file)
+                    .take(size as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| read_error(ctx, &path, e))?;
+                if bytes.is_empty() {
+                    return Ok(Value::Null);
+                }
+                let chunk = ctx.make_owned_uint8array(bytes)?;
+                state.replace(Some(Some((file, regular))));
+                return Ok(chunk);
+            }
             let mut bytes = vec![0; size];
             loop {
                 match file.read(&mut bytes) {
@@ -36,7 +56,7 @@ pub(super) fn reader(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
                     Ok(n) => {
                         bytes.truncate(n);
                         let chunk = ctx.make_owned_uint8array(bytes)?;
-                        state.replace(Some(Some(file)));
+                        state.replace(Some(Some((file, regular))));
                         return Ok(chunk);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
