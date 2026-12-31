@@ -408,48 +408,28 @@
     const boundary = rest.search(/[?#]/);
     const end = boundary < 0 ? rest.length : boundary;
     rest = rest.slice(0, end).replace(/\\/g, "/") + rest.slice(end);
-    if (!/^javascript:/i.test(rest)) {
-      // A character that cannot belong to the authority starts the path. Preserve it there so
-      // escaping does not accidentally turn it into a valid hostname character.
-      const protocol = /^([a-z0-9.+-]+:)/i.exec(rest);
-      const authorityStart = protocol && rest.startsWith("//", protocol[1].length)
-        ? protocol[1].length + 2
-        : -1;
-      if (authorityStart >= 0) {
-        const authoritySuffix = rest.slice(authorityStart);
-        const authorityBoundary = authoritySuffix.search(/[/?#]/);
-        const authorityEnd = authorityBoundary < 0 ? rest.length : authorityStart + authorityBoundary;
-        // Node discards ASCII tabs and newlines in the authority instead of treating them as a
-        // path boundary. Remove them before looking for characters that really end the host.
-        const authority = rest.slice(authorityStart, authorityEnd).replace(/[\t\n\r]/g, "");
-        rest = rest.slice(0, authorityStart) + authority + rest.slice(authorityEnd);
-        const at = authority.lastIndexOf("@");
-        const hostStart = at >= 0 ? at + 1 : 0;
-        const unsafe = authority.slice(hostStart).search(/[ "'<>`^{}|]/);
-        if (unsafe >= 0) {
-          const pathStart = authorityStart + hostStart + unsafe;
-          rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
-        }
-      }
-      // Escape only the unsafe legacy URL characters, preserving existing escapes.
-      rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
-    }
-
-    const hashIdx = rest.indexOf("#");
-    if (hashIdx >= 0) { url.hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
-
     const protoMatch = /^([a-z0-9.+-]+:)/i.exec(rest);
     if (protoMatch) { url.protocol = protoMatch[1].toLowerCase(); rest = rest.slice(protoMatch[1].length); }
 
-    if ((url.protocol && rest.startsWith("//")) || (slashesDenoteHost && rest.startsWith("//"))) {
+    const hostless = url.protocol === "javascript:";
+    if (!hostless && (url.protocol || slashesDenoteHost) && rest.startsWith("//")) {
       url.slashes = true;
       rest = rest.slice(2);
-      let hostEnd = rest.length;
-      for (const ch of ["/", "?", "#"]) { const i = rest.indexOf(ch); if (i >= 0 && i < hostEnd) hostEnd = i; }
-      let host = rest.slice(0, hostEnd);
-      rest = rest.slice(hostEnd);
+    }
+    // Legacy Node URLs such as mailto:user@example.com have a host but no "//".
+    if (url.slashes || (url.protocol && !hostless && !slashedProtocol.test(url.protocol))) {
+      const hostEnd = rest.search(/[/?#]/);
+      const authority = hostEnd < 0 ? rest : rest.slice(0, hostEnd);
+      rest = rest.slice(authority.length);
+      let host = authority.replace(/[\t\n\r]/g, "");
       const at = host.lastIndexOf("@");
       if (at >= 0) { url.auth = decodeURIComponent(host.slice(0, at)); host = host.slice(at + 1); }
+      // A percent escape or semicolon can belong to userinfo. Only split after the last "@".
+      const pathStart = host.search(/[ "%'<>;`^{}|]/);
+      if (pathStart >= 0) {
+        rest = host.slice(pathStart) + rest;
+        host = host.slice(0, pathStart);
+      }
       // A colon in a bracketed IPv6 hostname is not a port separator.
       const bracketed = host.startsWith("[");
       const endBracket = bracketed ? host.indexOf("]") : -1;
@@ -465,15 +445,21 @@
       url.hostname = bracketed ? name.slice(1, -1) : name;
       if (!bracketed) url.hostname = punycode.toASCII(url.hostname);
       url.host = (bracketed ? name : url.hostname) + (url.port === null ? "" : suffix);
+      if (bracketed && !rest.startsWith("/")) rest = "/" + rest;
     }
 
+    if (!hostless) {
+      // Escape only the unsafe legacy URL characters, preserving existing escapes.
+      rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
+    }
+    const hashIdx = rest.indexOf("#");
+    if (hashIdx >= 0) { url.hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
     const qIdx = rest.indexOf("?");
-    if (qIdx >= 0) { url.search = rest.slice(qIdx); url.pathname = rest.slice(0, qIdx); }
-    else url.pathname = rest;
+    if (qIdx >= 0) { url.search = rest.slice(qIdx); rest = rest.slice(0, qIdx); }
     if (url.search) url.query = parseQueryString ? querystring.parse(url.search.slice(1)) : url.search.slice(1);
     else url.query = parseQueryString ? Object.create(null) : null;
-    if (url.pathname === "" && url.host && slashedProtocol.test(url.protocol)) url.pathname = "/";
-    url.path = url.pathname + (url.search || "");
+    url.pathname = rest || (url.host && slashedProtocol.test(url.protocol) ? "/" : null);
+    url.path = (url.pathname || "") + (url.search || "") || null;
     url.href = format(url);
     return url;
   }

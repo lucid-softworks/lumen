@@ -96,6 +96,30 @@ fn format_applies_options_to_url_objects() {
 }
 
 #[test]
+fn parse_reads_a_host_without_slashes_for_non_slashed_protocols() {
+    run(r##"
+      const assert = require("node:assert");
+      const { parse } = require("node:url");
+      for (const [input, auth, host, pathname, path] of [
+        ["mailto:a@b.c", "a", "b.c", null, null],
+        ["mailto:A@EXAMPLE.com?subject=Hi", "A", "example.com", null, "?subject=Hi"],
+        ["foo:bar/x", null, "bar", "/x", "/x"],
+        ["foo:User%20Name@HOST:81/x?q#frag", "User Name", "host:81", "/x", "/x?q"],
+        ["foo:/x", null, "", "/x", "/x"],
+        ["foo:[::1]?q", null, "[::1]", "/", "/?q"],
+        ["foo:bar%20baz", null, "bar", "%20baz", "%20baz"],
+        ["foo:bar;param/x", null, "bar", ";param/x", ";param/x"],
+        ["http:example.com/x", null, null, "example.com/x", "example.com/x"],
+        ["javascript://host/path", null, null, "//host/path", "//host/path"],
+      ]) {
+        const url = parse(input);
+        assert.deepStrictEqual([url.auth, url.host, url.pathname, url.path, url.slashes],
+          [auth, host, pathname, path, null], input);
+      }
+    "##);
+}
+
+#[test]
 fn parse_returns_the_normalized_href() {
     run(r##"
       const assert = require("node:assert");
