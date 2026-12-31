@@ -243,7 +243,11 @@ struct DataWalk {
     seen: Vec<usize>,
     // No JavaScript runs on this path. A checked prototype chain remains
     // valid for siblings until this walk ends or restarts on the general path.
-    checked_proto: Option<Gc>,
+    checked_proto: [Option<Gc>; 2],
+    // An ordinary shape identifies the ordered name sequence. Only remember
+    // names that need no escaping, reordering, filtering or hook checks.
+    // Property attributes and values are still read for every object.
+    plain_keys: [u32; 32],
 }
 
 /// Compact JSON for data trees. No user code may run here: if any read could
@@ -269,8 +273,8 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
                 return None;
             }
             if let Some(proto) = &obj.proto {
-                if !walk
-                    .checked_proto
+                let slot = usize::from(matches!(obj.exotic, Exotic::Array));
+                if !walk.checked_proto[slot]
                     .as_ref()
                     .is_some_and(|prior| Rc::ptr_eq(prior, proto))
                 {
@@ -289,7 +293,7 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
                     if current.is_some() {
                         return None;
                     }
-                    walk.checked_proto = Some(proto.clone());
+                    walk.checked_proto[slot] = Some(proto.clone());
                 }
             }
             walk.seen.push(ptr);
@@ -316,32 +320,66 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
                 out.push(']');
             } else {
                 out.push('{');
+                let shape = obj.props.shape();
+                let slot = shape as usize % walk.plain_keys.len();
+                let known = shape != 0 && walk.plain_keys[slot] == shape;
+                let mut plain = !known;
                 let mut first = true;
                 for (key, prop) in obj.props.iter() {
-                    // Fold the own hook checks into the data walk. Even a
-                    // non-enumerable hook must restart the whole operation.
-                    if matches!(&**key, "toJSON" | "\0raw_json") {
-                        return None;
-                    }
-                    if !prop.enumerable() || Interp::is_sym_key(key) || Interp::is_private_key(key)
-                    {
+                    if !known {
+                        if matches!(&**key, "toJSON" | "\0raw_json") {
+                            return None;
+                        }
+                        if !prop.enumerable()
+                            || Interp::is_sym_key(key)
+                            || Interp::is_private_key(key)
+                        {
+                            plain = false;
+                            continue;
+                        }
+                        if canonical_index(key).is_some() {
+                            return None;
+                        }
+                        plain &= scan::span::<true>(key.as_bytes()) == key.len();
+                    } else if !prop.enumerable() {
                         continue;
                     }
-                    // Indexed keys need numeric ordering, not insertion order.
-                    if prop.accessor() || canonical_index(key).is_some() {
+                    if prop.accessor() {
                         return None;
                     }
-                    let v = prop.value();
-                    if matches!(v, Value::Undefined | Value::Empty | Value::Sym(_)) {
-                        continue;
-                    }
+                    // Packed property tags occupy NaN encodings. Finite
+                    // numbers can be emitted without unpacking a JS value.
+                    let n = f64::from_bits(prop.packed_bits());
+                    let v = if n.is_finite() {
+                        None
+                    } else {
+                        match prop.value() {
+                            Value::Undefined | Value::Empty | Value::Sym(_) => continue,
+                            v => Some(v),
+                        }
+                    };
                     if !first {
                         out.push(',');
                     }
                     first = false;
-                    write_json_quote(out, key);
-                    out.push(':');
-                    write_json_data(i, &v, out, walk)?;
+                    if known || plain {
+                        out.push('"');
+                        out.push_str(key);
+                        out.push_str("\":");
+                    } else {
+                        write_json_quote(out, key);
+                        out.push(':');
+                    }
+                    if let Some(v) = v {
+                        write_json_data(i, &v, out, walk)?;
+                    } else if let Some(text) = crate::jstr::integer_digits(n, &mut [0; 11]) {
+                        out.push_str(text);
+                    } else {
+                        Interp::write_finite_number(out, n);
+                    }
+                }
+                if plain {
+                    walk.plain_keys[slot] = shape;
                 }
                 out.push('}');
             }

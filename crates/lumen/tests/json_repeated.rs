@@ -67,3 +67,28 @@ fn encoded_batches_recheck_properties_prototypes_and_elements() {
     "#,
     )
 }
+
+#[test]
+fn same_shape_keeps_descriptors_escapes_and_number_semantics() {
+    check(
+        r#"
+        const rows=Array.from({length:48},(_,k)=>({first:k,other:k%2 ? -0 : k+0.25,name:"z"}));
+        Object.defineProperty(rows[17],"other",{enumerable:false});
+        rows[18].first=NaN;
+        rows[20].first=1e24;
+        rows[21].other=undefined;
+        rows[22].first=-2147483648;
+        const reference = x => JSON.stringify(x, (key,v)=>v);
+        if(JSON.stringify(rows)!==reference(rows)) throw Error("attributes or numbers");
+        let calls=0;
+        Object.defineProperty(rows[36],"first",{get(){calls++;return 13}});
+        if(JSON.parse(JSON.stringify(rows))[36].first!==13 || calls!==1)throw Error("getter");
+        const weird = Array.from({length:16},()=>({"a\\b":undefined,'x"y':1,"a\nc":2}));
+        weird[7]["a\\b"] = 3;
+        if(JSON.stringify(weird)!==reference(weird)) throw Error("escaping");
+        const hooks = [{toJSON:null},{toJSON(){return 4}}];
+        if(JSON.stringify(hooks)!=='[{"toJSON":null},4]')throw Error("hook");
+        'passed'
+    "#,
+    )
+}
