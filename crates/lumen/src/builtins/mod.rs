@@ -2254,6 +2254,11 @@ pub(crate) fn regexp_exec_discard_direct(
     } else {
         0
     };
+    // A failed non-stateful search has no captures or lastIndex to
+    // update. Skip subject preparation for exact dictionary misses.
+    if !use_last && re.matches_word(input) == Some(false) {
+        return Ok(false);
+    }
     let text = i.re_text(re.unicode, input);
     let last_units = if use_last { read_units } else { 0 };
     let set_last = |n: usize| {
