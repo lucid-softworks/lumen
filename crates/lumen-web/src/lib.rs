@@ -160,11 +160,11 @@ pub fn extension() -> Extension {
                 "__encoding",
                 ops![
                     "encode" (1) => op_encode,
+                    "isProxy" (1) => op_is_proxy,
+                    "decode" (4) => op_decode,
                     "encodeInto" (2) => encoding::encode_into,
                     "atob" (1) => encoding::atob,
                     "btoa" (1) => encoding::btoa,
-                    "isProxy" (1) => op_is_proxy,
-                    "decode" (4) => op_decode,
                     "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
                 ],
             ),
