@@ -1244,13 +1244,17 @@ enum ExportTarget {
 }
 
 fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
-    let exports = json_field(pkg_json, "exports")?;
-    export_target(json_field(exports, &format!("./{subpath}"))?)
+    let exports = json_field(pkg_json, "exports").filter(|value| value.starts_with('{'))?;
+    json_field(exports, &format!("./{subpath}")).and_then(export_target)
 }
 
 /// Walk active conditions in declaration order. An unmatched nested object
-/// resumes at its next sibling, but an explicit null ends the search.
+/// resumes at its next sibling. Explicit null or exhaustion of the entire
+/// search blocks legacy resolution.
 fn export_target(target: &str) -> Option<ExportTarget> {
+    // Arrays are not yet interpreted here. Preserve their existing fallback
+    // instead of treating unvisited alternatives as exhausted conditions.
+    let mut saw_array = false;
     let mut pending = vec![target];
     while let Some(target) = pending.pop() {
         if target.starts_with("null") {
@@ -1258,6 +1262,9 @@ fn export_target(target: &str) -> Option<ExportTarget> {
         }
         if let Some(path) = parse_string(target) {
             return Some(ExportTarget::Path(path));
+        }
+        if target.starts_with('[') {
+            saw_array = true;
         }
         if target.starts_with('{') {
             let start = pending.len();
@@ -1271,7 +1278,7 @@ fn export_target(target: &str) -> Option<ExportTarget> {
             pending[start..].sort_unstable_by_key(|value| value.len());
         }
     }
-    None
+    (!saw_array).then_some(ExportTarget::Blocked)
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
@@ -1456,7 +1463,18 @@ mod tests {
             exports_subpath(pkg, "other"),
             Some(ExportTarget::Path("./other.js".into()))
         );
-        assert_eq!(exports_subpath(pkg, "missing"), None);
+        assert_eq!(exports_subpath(pkg, "missing"), Some(ExportTarget::Blocked));
+    }
+
+    #[test]
+    fn absent_and_null_exports_allow_legacy_resolution() {
+        for pkg in [
+            r#"{"main":"./main.js"}"#,
+            r#"{"exports":null,"main":"./main.js"}"#,
+        ] {
+            assert_eq!(exports_entry(pkg), None);
+            assert_eq!(exports_subpath(pkg, "feature"), None);
+        }
     }
 
     #[test]
