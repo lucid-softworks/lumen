@@ -285,6 +285,7 @@
     if (typeof fn !== "function") throw new TypeError("listener must be a function");
     let list = nodeListeners.get(port);
     if (!list) nodeListeners.set(port, list = []);
+    if (list.some(entry => entry.type === type && entry.fn === fn)) return port;
     const wrapped = event => {
       if (once) {
         // Remove this registration before calling user code, even if the

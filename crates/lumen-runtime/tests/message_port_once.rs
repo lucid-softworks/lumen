@@ -15,13 +15,17 @@ fn one_shot_listeners_remove_the_exact_registration_before_dispatch() {
             port2.postMessage("a");
             port2.postMessage("b");
             await new Promise(resolve => setTimeout(resolve, 30));
-            port1.off("message", record).once("message", record);
+            if (log.join() !== "a,true,false" || port1.hasRef()) throw Error(log);
+            if (receiveMessageOnPort(port1)?.message !== "b") throw Error("lost queued message");
+            const persistent = value => log.push(value);
+            port1.on("message", persistent).once("message", persistent);
+            port1.once("message", record).once("message", record);
             port2.postMessage("c");
             port2.postMessage("d");
             await new Promise(resolve => setTimeout(resolve, 30));
-            if (log.join("|") !== "a,true,true|a,true,true|b,true,true|c,true,false")
-                throw Error(log);
-            if (receiveMessageOnPort(port1)?.message !== "d") throw Error("lost queued message");
+            if (log.join("|") !== "a,true,false|c|c,true,true|d") throw Error(log);
+            port1.off("message", persistent);
+            if (port1.hasRef()) throw Error("duplicate listener retained");
             port1.close();
             port2.close();
             "#,
