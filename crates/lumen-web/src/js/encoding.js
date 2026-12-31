@@ -2,8 +2,6 @@
 
 const encoderTypedArray = Object.getPrototypeOf(Uint8Array.prototype);
 const encoderTypeTag = Object.getOwnPropertyDescriptor(encoderTypedArray, Symbol.toStringTag).get;
-const encoderByteLength = Object.getOwnPropertyDescriptor(encoderTypedArray, "byteLength").get;
-const encoderSet = encoderTypedArray.set;
 
 class TextEncoder {
   get encoding() {
@@ -18,31 +16,12 @@ class TextEncoder {
         code: "ERR_INVALID_ARG_TYPE",
       });
     }
-    let room;
-    try {
-      room = encoderTypeTag.call(dest) === "Uint8Array" ? encoderByteLength.call(dest) : undefined;
-    } catch {}
-    if (room === undefined) {
+    if (encoderTypeTag.call(dest) !== "Uint8Array") {
       throw Object.assign(new TypeError('The "dest" argument must be an instance of Uint8Array'), {
         code: "ERR_INVALID_ARG_TYPE",
       });
     }
-    // A UTF-16 code unit takes at least one byte, so the rest of a long text can't fit.
-    const bytes = __encoding.encode(src.length > room ? src.slice(0, room + 1) : src);
-    let written = bytes.length;
-    let read = src.length;
-    if (written > room) {
-      // Stop before the first character that doesn't fit as a whole.
-      written = room;
-      while ((bytes[written] & 0xc0) === 0x80) written--;
-      read = 0;
-      for (let i = 0; i < written; i++) {
-        // Four bytes stand for a surrogate pair, which is two code units.
-        if ((bytes[i] & 0xc0) !== 0x80) read += bytes[i] >= 0xf0 ? 2 : 1;
-      }
-    }
-    encoderSet.call(dest, written === bytes.length ? bytes : bytes.subarray(0, written));
-    return { read, written };
+    return __encoding.encodeInto(src, dest);
   }
 }
 
@@ -106,45 +85,23 @@ class TextDecoder {
   }
 }
 
-const B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
 function btoa(data) {
-  const s = String(data);
-  let out = "";
-  for (let i = 0; i < s.length; i += 3) {
-    const cs = [s.charCodeAt(i), s.charCodeAt(i + 1), s.charCodeAt(i + 2)];
-    if (cs[0] > 255 || cs[1] > 255 || cs[2] > 255) {
-      throw new DOMException("btoa: character beyond latin1 range", "InvalidCharacterError");
-    }
-    const n = (cs[0] << 16) | ((cs[1] || 0) << 8) | (cs[2] || 0);
-    out += B64_ALPHABET[(n >> 18) & 63];
-    out += B64_ALPHABET[(n >> 12) & 63];
-    out += i + 1 < s.length ? B64_ALPHABET[(n >> 6) & 63] : "=";
-    out += i + 2 < s.length ? B64_ALPHABET[n & 63] : "=";
+  const result = __encoding.btoa(String(data));
+  if (result === null) {
+    throw new DOMException("btoa: character beyond latin1 range", "InvalidCharacterError");
   }
-  return out;
+  return result;
 }
 
 function atob(data) {
-  let s = String(data).replace(/[\t\n\f\r ]/g, "");
-  if (s.length % 4 === 0) s = s.replace(/==?$/, "");
-  if (/[^A-Za-z0-9+/]/.test(s)) {
+  const result = __encoding.atob(String(data));
+  if (result === null) {
     throw new DOMException("Invalid character", "InvalidCharacterError");
   }
-  if (s.length % 4 === 1) {
+  if (result === undefined) {
     throw new DOMException("The string to be decoded is not correctly encoded.", "InvalidCharacterError");
   }
-  let out = "";
-  for (let i = 0; i < s.length; i += 4) {
-    const bits = [0, 1, 2, 3].map((j) =>
-      j + i < s.length ? B64_ALPHABET.indexOf(s[i + j]) : 0
-    );
-    const n = (bits[0] << 18) | (bits[1] << 12) | (bits[2] << 6) | bits[3];
-    out += String.fromCharCode((n >> 16) & 255);
-    if (i + 2 < s.length) out += String.fromCharCode((n >> 8) & 255);
-    if (i + 3 < s.length) out += String.fromCharCode(n & 255);
-  }
-  return out;
+  return result;
 }
 
 const transferBuffer = ArrayBuffer.prototype.transfer;

@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use lumen_host::{Ctx, SpawnHandle, TaskRegistry, Value};
 
+use crate::encoding::base64;
 use crate::sha1::sha1;
 use crate::url;
 
@@ -34,35 +35,6 @@ const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Message size cap (mirrors the HTTP body cap); exceeding it fails the connection with 1009.
 const MAX_MESSAGE: usize = 32 << 20;
-
-// ---- base64 (encode only — the handshake key/accept values) -----------------------------------
-
-const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub(crate) fn base64(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = u32::from_be_bytes([0, b[0], b[1], b[2]]);
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
 
 /// The `Sec-WebSocket-Accept` value for a handshake `Sec-WebSocket-Key` (RFC 6455 §4.2.2 step
 /// 5.4). Public: a WebSocket-capable server upgrade (and this crate's own tests) need it too.

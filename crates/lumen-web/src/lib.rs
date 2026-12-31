@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use lumen_host::{ops, sha256, Ctx, Extension, OpState, SpawnHandle, TaskRegistry, Value};
 
+mod encoding;
 mod http;
 pub use http::{PendingArchive, RegistryClient};
 mod server;
@@ -159,6 +160,9 @@ pub fn extension() -> Extension {
                 "__encoding",
                 ops![
                     "encode" (1) => op_encode,
+                    "encodeInto" (2) => encoding::encode_into,
+                    "atob" (1) => encoding::atob,
+                    "btoa" (1) => encoding::btoa,
                     "isProxy" (1) => op_is_proxy,
                     "decode" (4) => op_decode,
                     "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),

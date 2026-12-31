@@ -94,6 +94,6 @@ mod tests {
     fn rfc6455_handshake_example() {
         // The worked example from RFC 6455 §1.3.
         let d = sha1(b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        assert_eq!(crate::websocket::base64(&d), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(crate::encoding::base64(&d), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
     }
 }
