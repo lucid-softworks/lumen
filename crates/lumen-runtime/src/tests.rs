@@ -4625,3 +4625,33 @@ fn esm_null_exports_field_allows_main_but_null_root_blocks_it() {
     rt.run_module(&dir.path("app.mjs")).unwrap();
     assert_eq!(out.lines(), ["88", "blocked"]);
 }
+
+#[test]
+fn esm_missing_nested_export_does_not_load_another_entry() {
+    let dir = TempDir::new("esm-missing-nested");
+    let pkg = dir.0.join("node_modules/nestedmissing");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","main":"./main.js","exports":{
+            ".":{"import":{"default":"./missing.js"},"default":"./fallback.js"},
+            "./sub":{"import":{"default":"./missing.js"},"default":"./fallback.js"}
+        }}"#,
+    )
+    .unwrap();
+    for file in ["fallback.js", "main.js", "index.js", "sub.js"] {
+        std::fs::write(pkg.join(file), "export default 77;").unwrap();
+    }
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"
+        for (const name of ["nestedmissing", "nestedmissing/sub"]) {
+            try { console.log((await import(name)).default); }
+            catch { console.log(name); }
+        }
+        "#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(out.lines(), ["nestedmissing", "nestedmissing/sub"]);
+}

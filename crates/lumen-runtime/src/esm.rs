@@ -11,8 +11,8 @@
 //!   the nearest package decides. CommonJS modules bridge through the global `require`.
 //! - bare package -> the `node_modules` walk; an ESM entry (`.mjs`, or `package.json`
 //!   `type:module` / `exports` import condition / `module`) loads as real ESM, else it's
-//!   default-only CJS interop via `require`. A bare subpath (`hono/logger`) resolves as a
-//!   literal file first, then via the package's `exports` map, unless explicitly blocked.
+//!   default-only CJS interop via `require`. A selected export must resolve to the exact file.
+//!   Check subpath exports before probing literal files such as `hono/logger`.
 //!
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
 //! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
@@ -535,22 +535,31 @@ fn resolve_file(base: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Return the blocking manifest separately from a directory with no entry.
-/// A null export must stop both index probing and the ancestor package walk.
-fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, PathBuf> {
+enum DirectoryError {
+    Blocked(PathBuf),
+    MissingExport,
+}
+
+/// A selected export is final. Only legacy packages can fall back to index.js.
+fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
     let pkg = dir.join("package.json");
     if let Ok(text) = std::fs::read_to_string(&pkg) {
-        match pkg_entry(&text) {
-            Some(ExportTarget::Blocked) => return Err(pkg),
-            Some(ExportTarget::Path(entry)) => {
-                let target = normalize(&dir.join(entry));
-                if let Some(f) =
-                    resolve_file(&target).or_else(|| resolve_file(&target.join("index")))
-                {
-                    return Ok(Some(f));
-                }
+        let (path, exported) = match exports_entry(&text) {
+            Some(ExportTarget::Blocked) => return Err(DirectoryError::Blocked(pkg)),
+            Some(ExportTarget::Path(path)) => (Some(path), true),
+            None => (legacy_entry(&text), false),
+        };
+        if let Some(path) = path {
+            let target = normalize(&dir.join(path));
+            if exported {
+                return target
+                    .is_file()
+                    .then_some(Some(target))
+                    .ok_or(DirectoryError::MissingExport);
             }
-            None => {}
+            if let Some(f) = resolve_file(&target).or_else(|| resolve_file(&target.join("index"))) {
+                return Ok(Some(f));
+            }
         }
     }
     Ok(resolve_file(&dir.join("index")))
@@ -575,7 +584,6 @@ fn resolve_package_from(
             continue;
         }
         // Check explicit exclusions before probing literal files or ancestor packages.
-        let mut mapped = None;
         if let Some(subpath) = &subpath {
             let pkg_dir = package_dir(d, name);
             let manifest = pkg_dir.join("package.json");
@@ -585,7 +593,13 @@ fn resolve_package_from(
                         blocked(&manifest, subpath);
                         return None;
                     }
-                    Some(ExportTarget::Path(entry)) => mapped = Some(pkg_dir.join(entry)),
+                    Some(ExportTarget::Path(entry)) => {
+                        let file = normalize(&pkg_dir.join(entry));
+                        return file.is_file().then(|| {
+                            let esm = file_is_esm(&file);
+                            (file, esm)
+                        });
+                    }
                     None => {}
                 }
             }
@@ -594,7 +608,8 @@ fn resolve_package_from(
         if target.is_dir() {
             let entry = match resolve_directory(&target) {
                 Ok(entry) => entry,
-                Err(manifest) => {
+                Err(DirectoryError::MissingExport) => return None,
+                Err(DirectoryError::Blocked(manifest)) => {
                     blocked(&manifest, subpath.as_deref().unwrap_or(""));
                     return None;
                 }
@@ -610,12 +625,6 @@ fn resolve_package_from(
         if let Some(f) = resolve_file(&target) {
             let esm = file_is_esm(&f);
             return Some((f, esm));
-        }
-        if let Some(mapped) = mapped {
-            let mapped = normalize(&mapped);
-            if let Some(f) = resolve_file(&mapped).or_else(|| resolve_file(&mapped.join("index"))) {
-                return Some((f, true));
-            }
         }
         dir = d.parent();
     }
@@ -1194,9 +1203,8 @@ fn is_reserved_word(name: &str) -> bool {
     )
 }
 
-/// Prefer package exports over the legacy main and module fields.
-fn pkg_entry(pkg_json: &str) -> Option<ExportTarget> {
-    let root = json_field(pkg_json, "exports").and_then(|exports| {
+fn exports_entry(pkg_json: &str) -> Option<ExportTarget> {
+    json_field(pkg_json, "exports").and_then(|exports| {
         // A null field disables exports. A null target inside the map blocks resolution.
         if exports.starts_with("null") {
             return None;
@@ -1207,12 +1215,11 @@ fn pkg_entry(pkg_json: &str) -> Option<ExportTarget> {
             exports
         };
         export_target(target)
-    });
-    root.or_else(|| {
-        json_string_field(pkg_json, "main")
-            .or_else(|| json_string_field(pkg_json, "module"))
-            .map(ExportTarget::Path)
     })
+}
+
+fn legacy_entry(pkg_json: &str) -> Option<String> {
+    json_string_field(pkg_json, "main").or_else(|| json_string_field(pkg_json, "module"))
 }
 
 /// The subpath of a bare specifier, if any: `hono/logger` -> `logger`, `@sc/pkg/a/b` -> `a/b`,
@@ -1420,7 +1427,7 @@ mod tests {
             } }
         }"#;
         assert_eq!(
-            pkg_entry(pkg),
+            exports_entry(pkg),
             Some(ExportTarget::Path("./dist/index.js".into()))
         );
     }
@@ -1438,7 +1445,7 @@ mod tests {
             "./missing": { "require": { "default": "./wrong.cjs" } }
         } }"#;
         assert_eq!(
-            pkg_entry(pkg),
+            exports_entry(pkg),
             Some(ExportTarget::Path("./index.js".into()))
         );
         assert_eq!(
@@ -1460,30 +1467,30 @@ mod tests {
             "./blocked":{"import":{"default":null},"default":"./other.js"}
         }}"#;
         assert_eq!(
-            pkg_entry(pkg),
+            exports_entry(pkg),
             Some(ExportTarget::Path("./source.js".into()))
         );
-        assert_eq!(exports_subpath(pkg, "feature"), pkg_entry(pkg));
+        assert_eq!(exports_subpath(pkg, "feature"), exports_entry(pkg));
         assert_eq!(exports_subpath(pkg, "blocked"), Some(ExportTarget::Blocked));
     }
 
     #[test]
     fn pkg_entry_exports_string_then_main_then_module() {
         assert_eq!(
-            pkg_entry(r#"{ "exports": "./e.js", "main": "./m.js" }"#),
+            exports_entry(r#"{ "exports": "./e.js", "main": "./m.js" }"#),
             Some(ExportTarget::Path("./e.js".into()))
         );
         assert_eq!(
-            pkg_entry(r#"{ "module": "./mod.js", "main": "./m.js" }"#),
-            Some(ExportTarget::Path("./m.js".into()))
+            legacy_entry(r#"{ "module": "./mod.js", "main": "./m.js" }"#),
+            Some("./m.js".into())
         );
         assert_eq!(
-            pkg_entry(r#"{ "main": "./m.js" }"#),
-            Some(ExportTarget::Path("./m.js".into()))
+            legacy_entry(r#"{ "main": "./m.js" }"#),
+            Some("./m.js".into())
         );
         assert_eq!(
-            pkg_entry(r#"{ "module": "./mod.js" }"#),
-            Some(ExportTarget::Path("./mod.js".into()))
+            legacy_entry(r#"{ "module": "./mod.js" }"#),
+            Some("./mod.js".into())
         );
     }
 
