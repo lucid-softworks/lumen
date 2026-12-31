@@ -242,7 +242,7 @@ function defaultResolveFilename(specifier, fromDir, conditions = workerCondition
 // Normalizing a directory request loses its trailing separator. Do not let
 // extension probing pick a sibling file, or package exports override main.
 function isDirectoryRequest(specifier) {
-  return specifier === "." || specifier === "./";
+  return specifier === "." || specifier === "./" || specifier === ".." || specifier === "../";
 }
 
 function resolveNonCore(specifier, fromDir, conditions, paths) {
