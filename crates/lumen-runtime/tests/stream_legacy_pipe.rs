@@ -152,6 +152,32 @@ fn legacy_stream_pipe_cleans_up_on_error_and_rethrows_when_unhandled() {
         const { Stream, Readable } = require("node:stream");
         const { EventEmitter } = require("node:events");
 
+        for (const side of ["source", "destination"]) {
+          const src = new Stream();
+          const dest = new Stream();
+          const endpoint = side === "source" ? src : dest;
+          let observed;
+          endpoint.once("error", () => { observed = src.listenerCount("data"); });
+          src.pipe(dest);
+          assert.strictEqual(endpoint.emit("error", new Error("handled")), true);
+          assert.strictEqual(observed, 0);
+        }
+
+        // A duplex destination can still accept writes after its readable side ends.
+        for (const event of ["end", "close"]) {
+          const src = new Stream();
+          const dest = new Stream();
+          const log = [];
+          dest.writable = true;
+          dest.write = chunk => log.push(chunk);
+          dest.end = () => log.push("ended");
+          src.pipe(dest);
+          dest.emit(event);
+          src.emit("data", "hello");
+          src.emit("end");
+          assert.deepStrictEqual(log, event === "end" ? ["hello", "ended"] : []);
+        }
+
         // Error with another listener cleans up without throwing.
         {
           const src = new Stream();

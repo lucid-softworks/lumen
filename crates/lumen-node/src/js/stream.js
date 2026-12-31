@@ -57,7 +57,6 @@ defineMethods(Stream, class extends EventEmitter {
       if (typeof dest.removeListener === "function") {
         dest.removeListener("drain", ondrain);
         dest.removeListener("error", onerror);
-        dest.removeListener("end", cleanup);
         dest.removeListener("close", cleanup);
       }
     }
@@ -69,11 +68,10 @@ defineMethods(Stream, class extends EventEmitter {
       if (count === 0) throw er;
     }
 
-    source.on("error", onerror);
-    dest.on("error", onerror);
+    source.prependListener("error", onerror);
+    dest.prependListener("error", onerror);
     source.on("end", cleanup);
     source.on("close", cleanup);
-    dest.on("end", cleanup);
     dest.on("close", cleanup);
 
     if (typeof dest.emit === "function") dest.emit("pipe", source);
