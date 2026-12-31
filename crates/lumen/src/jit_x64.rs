@@ -52,7 +52,7 @@ mod typed;
 use super::{
     sys, JitCode, COND_PEEK_TRUTHY, COND_POP_TRUTHY, H_ADD_STRINGS, H_CALL, H_CALL_HIT, H_COND,
     H_EXEC, H_GET_PROP, H_INLINE_CLOSURE, H_NEW, H_POP_HANDLER, H_PUSH_HANDLER, H_RETURN,
-    H_SET_PROP, H_UNWIND,
+    H_SET_PROP, H_TERMINATE, H_UNWIND, JIT_CTX_INTERRUPT_OFF,
 };
 use crate::bytecode::{Chunk, Op, UpdKind};
 use std::{cell::RefCell, rc::Rc};
@@ -483,6 +483,18 @@ impl Asm {
     /// only reduce the distance. Remap every externally visible entry point
     /// with the same cumulative byte counts as the internal labels.
     pub(crate) fn finish(mut self, pcs: &mut [u32], entries: &mut [usize]) -> Vec<u8> {
+        // Large bodies can have thousands of labels. Keep their original
+        // instruction widths so each branch takes a single patch and all
+        // bytecode, stub and numeric entry offsets stay valid as emitted.
+        if self.patches.len() >= 128 {
+            for &(at, label) in &self.patches {
+                let target = self.labels[label].expect("unbound x64 JIT label");
+                let delta = target as i64 - (at + 4) as i64;
+                let delta = i32::try_from(delta).expect("x64 JIT branch exceeds rel32");
+                self.code[at..at + 4].copy_from_slice(&delta.to_le_bytes());
+            }
+            return self.code;
+        }
         let mut cuts = Vec::with_capacity(self.patches.len());
         let mut removed = 0;
         for &(at, label) in &self.patches {
@@ -1638,15 +1650,14 @@ fn emit_call_stub(
         if argc == 1 || argc == 2 {
             fast_paths::math(a, argc, strong, ilayout, method, done);
         }
-        if argc == 1 {
-            if method
-                && ilayout.valid
-                && i32::try_from(ilayout.depth).is_ok()
-                && i32::try_from(ilayout.gc_tick).is_ok()
-            {
-                let stub = *code_unit_stub.get_or_insert_with(|| a.label());
-                fast_paths::code_unit(a, stub, done);
-            }
+        if argc == 1
+            && method
+            && ilayout.valid
+            && i32::try_from(ilayout.depth).is_ok()
+            && i32::try_from(ilayout.gc_tick).is_ok()
+        {
+            let stub = *code_unit_stub.get_or_insert_with(|| a.label());
+            fast_paths::code_unit(a, stub, done);
         }
     }
     if method {
@@ -1737,6 +1748,7 @@ fn emit_code(
     let mut a = Asm::new();
     let pcs: Vec<_> = (0..ops.len()).map(|_| a.label()).collect();
     let unwind = a.label();
+    let interrupt = a.label();
     let ret_ok = a.label();
     let ret_throw = a.label();
     let rc_ok = layout.valid && layout.rc_strong_off <= i32::MAX as usize;
@@ -1758,6 +1770,10 @@ fn emit_code(
         0x4d, 0x8b, 0x7c, 0x24, 0x18, // r15 = [r12+24] (slots)
     ]);
 
+    let polls = super::poll_sites(ops, ilayout.interruptible);
+    if ilayout.interruptible {
+        a.helper_spflag(super::H_POLL, 0, unwind);
+    }
     if crate::bytecode::literal_factory::candidate(ops) {
         #[cfg(not(windows))]
         a.bytes(&[0x4c, 0x89, 0xe7]);
@@ -1781,6 +1797,7 @@ fn emit_code(
     let mut decode_stub = None;
     let mut calls = std::collections::BTreeMap::new();
     let mut element_stub = None;
+    let mut string_element_stub = None;
     let mut borrowed_element_stub = None;
     let integer_entry = prop_probe_offsets(layout).map(|_| (a.label(), rc_strong));
     let mut primitive_edges = Vec::new();
@@ -1815,6 +1832,28 @@ fn emit_code(
     let mut effects_end = 0;
     for (pc, op) in ops.iter().enumerate() {
         // Enter only on fallthrough. Backedges and exits still target the original body.
+        if back_edges[pc].is_some() {
+            if let Some(end) = crate::bytecode::string_fold::candidate(ops, pc) {
+                a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+                a.bytes(&(pc as u32).to_le_bytes());
+                a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+                a.bytes(&(crate::bytecode::string_fold::enter as *const () as usize).to_le_bytes());
+                a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+                a.jcc(0x88, interrupt); // negative: stopped before commit
+                a.jcc(0x85, pcs[end]);
+            }
+        }
+        if let Some(end) = back_edges[pc]
+            .filter(|_| !ilayout.interruptible)
+            .and_then(|jump| trace::counted::candidate(ops, pc, jump))
+        {
+            a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
+            a.bytes(&(pc as u32).to_le_bytes());
+            a.bytes(&[0x4c, 0x89, 0xea, 0x48, 0xb8]);
+            a.bytes(&(trace::counted::enter as *const () as usize).to_le_bytes());
+            a.bytes(&[0xff, 0xd0, 0x85, 0xc0]);
+            a.jcc(0x85, pcs[end]);
+        }
         if output_head == Some(pc) {
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
             a.bytes(&(pc as u32).to_le_bytes());
@@ -1825,6 +1864,9 @@ fn emit_code(
         }
         a.bind(pcs[pc]);
         pc_offsets.push(a.code.len() as u32);
+        if polls[pc] {
+            a.helper_spflag(super::H_POLL, pc as u32, unwind);
+        }
         if let Some(end) = crate::bytecode::region::candidate(ops, pc) {
             let miss = a.label();
             a.bytes(&[0x4c, 0x89, 0xe7, 0xbe]);
@@ -1837,13 +1879,20 @@ fn emit_code(
             a.jmp(pcs[end]);
             a.bind(miss);
         }
-        if pc == 0 {
+        if !ilayout.interruptible && pc == 0 {
             array_loop::nested::prefix(&mut a, chunk, &pcs, &mut array_guards);
         }
-        if matches!(op, Op::GetIter) {
+        if !ilayout.interruptible && matches!(op, Op::GetIter) {
             array_loop::pair::emit(&mut a, chunk, &pcs, pc, &mut array_guards);
         }
-        if let Some(jump) = back_edges[pc] {
+        if polls[pc] && back_edges[pc].is_some() {
+            // A bounded search returns to the ordinary header. Controlled
+            // backedges target pcs[pc], including its cancellation poll.
+            if search::emit(&mut a, chunk, pc) {
+                a.helper_spflag(super::H_POLL, pc as u32, unwind);
+            }
+        }
+        if let Some(jump) = back_edges[pc].filter(|_| !ilayout.interruptible) {
             if bigint_loop::emit(&mut a, chunk, pc, jump)
                 || search::emit(&mut a, chunk, pc)
                 || range_fill::emit(&mut a, chunk, pc, jump)
@@ -2001,7 +2050,7 @@ fn emit_code(
         // Give whole regions first refusal before fusing their condition.
         // A declined region leaves every original bytecode entry available.
         let region = match op {
-            Op::LoadLocal(_) => {
+            Op::LoadLocal(_) if !ilayout.interruptible => {
                 super::regexp_exec_loop_exit(ops, pc).map(|e| (e, super::H_REGEXP_EXEC_LOOP))
             }
             Op::MakeRegExp(..) => super::regexp_literal_exec_exit(ops, pc)
@@ -2531,6 +2580,16 @@ fn emit_code(
                 a.bind(done);
             }
             Op::Jump(target) => {
+                if !ilayout.interruptible && (*target as usize) <= pc {
+                    // mov rax, [r12 + JIT_CTX_INTERRUPT_OFF]; cmp byte ptr [rax], 0; jne interrupt
+                    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+                    a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+                    a.bytes(&[0x80, 0x38, 0x00]);
+                    a.jcc(0x85, interrupt);
+                    if super::loop_creates_objects(ops, *target as usize, pc) {
+                        a.helper_spflag(super::H_POLL, pc as u32, unwind);
+                    }
+                }
                 if !numeric_loop::emit(
                     &mut a,
                     chunk,
@@ -2538,11 +2597,18 @@ fn emit_code(
                     &pcs,
                     *target as usize,
                     pc,
+                    ilayout.interruptible,
                     prop_probes.map(|p| p[5]),
                     prop_probes.map(|p| p[6]),
                     &mut scalar_read_stub,
                     &mut typed_store_stub,
                 ) {
+                    // Only the bounded numeric lowering can return to a controlled
+                    // header poll. Other regions may loop internally without a poll.
+                    if ilayout.interruptible {
+                        a.jmp(pcs[*target as usize]);
+                        continue;
+                    }
                     if *target as usize >= region_end
                         && prop_probes.is_some_and(|p| {
                             scalar::region::emit(
@@ -2642,7 +2708,7 @@ fn emit_code(
             }
             Op::ReturnUndef => a.jmp(ret_ok),
             Op::PushHandler(target) => {
-                a.call_helper_ptr(H_PUSH_HANDLER, *target as u32);
+                a.call_helper_ptr(H_PUSH_HANDLER, *target);
                 a.bytes(&[0x49, 0x89, 0xc5]);
             }
             Op::PopHandler => {
@@ -2693,7 +2759,10 @@ fn emit_code(
                 a.rel32(stub);
                 a.jcc(0x82, unwind);
             }
-            Op::New(argc, _) => {
+            // H_NEW packs the argument count into the upper 16 bits. Larger
+            // instruction indices use H_EXEC below, which reads both operands
+            // from the opcode at the full-width index.
+            Op::New(argc, _) if pc <= u16::MAX as usize => {
                 a.helper_spflag(H_NEW, pc as u32 | ((*argc as u32) << 16), unwind);
             }
             Op::GetElem | Op::GetElemLocal(_) | Op::GetMethodElem => {
@@ -2726,6 +2795,12 @@ fn emit_code(
                 }
                 a.bind(slow);
                 let helper = if method { H_EXEC } else { super::H_GET_ELEM };
+                if !method && ilayout.valid && i32::try_from(ilayout.latin1_units).is_ok() {
+                    let stub = *string_element_stub.get_or_insert_with(|| a.label());
+                    let miss = a.label();
+                    elements::read_string(&mut a, stub, slot, miss, done);
+                    a.bind(miss);
+                }
                 a.helper_spflag(helper, pc as u32, unwind);
                 a.bind(done);
             }
@@ -2930,6 +3005,10 @@ fn emit_code(
     a.bytes(&[0x49, 0x89, 0xc5]);
     a.jmp(ret_ok);
 
+    a.bind(interrupt);
+    a.call_helper_ptr(H_TERMINATE, 0);
+    a.jmp(ret_throw);
+
     a.bind(unwind);
     a.call_helper_pair(H_UNWIND, 0);
     a.bytes(&[0x48, 0x85, 0xc0]); // test returned catch address
@@ -3027,6 +3106,9 @@ fn emit_code(
     if let Some(stub) = element_stub {
         elements::emit(&mut a, stub, layout, Some(integer_entry.unwrap().0));
     }
+    if let Some(stub) = string_element_stub {
+        elements::string_stub(&mut a, stub, ilayout.latin1_units as i32);
+    }
     if let Some(stub) = borrowed_element_stub {
         elements::emit(&mut a, stub, layout, None);
     }
@@ -3097,4 +3179,35 @@ extern "sysv64" fn next_random() -> f64 {
 
 unsafe extern "sysv64" fn enter_fields(ctx: *mut crate::jit::JitCtx, pc: u32, count: u32) -> u32 {
     unsafe { crate::bytecode::field_run::enter(ctx, pc, count) }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    use super::Asm;
+
+    #[test]
+    fn wide_branches_keep_entries_and_target_both_directions() {
+        let mut a = Asm::new();
+        let head = a.label();
+        let tail = a.label();
+        a.bind(head);
+        for _ in 0..64 {
+            a.jcc(0x85, tail);
+            a.jmp(head);
+        }
+        a.bind(tail);
+        let mut pcs = [0, 6, 11, 704];
+        let mut entries = [11, 704];
+        let code = a.finish(&mut pcs, &mut entries);
+        assert_eq!(pcs, [0, 6, 11, 704]);
+        assert_eq!(entries, [11, 704]);
+        assert_eq!(code.len(), 704);
+        for (i, pair) in code.as_chunks::<11>().0.iter().enumerate() {
+            let start = i as i32 * 11;
+            let forward = i32::from_le_bytes(pair[2..6].try_into().unwrap());
+            let back = i32::from_le_bytes(pair[7..11].try_into().unwrap());
+            assert_eq!(start + 6 + forward, 704);
+            assert_eq!(start + 11 + back, 0);
+        }
+    }
 }

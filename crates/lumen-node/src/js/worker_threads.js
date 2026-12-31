@@ -13,7 +13,7 @@
 // Honest throws (semantics lumen cannot honor): SHARE_ENV (realms snapshot the env; there is no
 // shared store), a non-empty transferList (messages are always copied — no SharedArrayBuffer or
 // port transfer), the stdin/stdout/stderr capture options (workers share the process stdio),
-// moveMessagePortToContext, postMessageToThread. BroadcastChannel is the same-realm web one.
+// moveMessagePortToContext, postMessageToThread. BroadcastChannel uses the runtime worker registry.
 {
   const EventEmitter = __builtins.get("events");
   const pathMod = __builtins.get("path");
@@ -53,9 +53,80 @@
     return m ? new Ctor(m[2]) : new Error(String(text));
   }
 
+  // Build the call tree in the parent. Each row is a delta (microseconds or
+  // shallow object bytes) followed by a root-to-leaf stack from the worker.
+  function encodeProfile(heap, [elapsed, rows]) {
+    const nodes = [];
+    const edges = new Map();
+    const samples = [];
+    const timeDeltas = [];
+    function node(functionName) {
+      const callFrame = {functionName, scriptId: "0", url: "", lineNumber: -1, columnNumber: -1};
+      const entry = {id: nodes.length + 1, callFrame, children: []};
+      if (heap) entry.selfSize = 0;
+      else entry.hitCount = 0;
+      nodes.push(entry);
+      edges.set(entry, new Map());
+      return entry;
+    }
+    const head = node("(root)");
+    for (const [delta, stack] of rows) {
+      let current = head;
+      for (const name of stack) {
+        const children = edges.get(current);
+        if (!children.has(name)) {
+          const child = node(name);
+          children.set(name, child);
+          current.children.push(heap ? child : child.id);
+        }
+        current = children.get(name);
+      }
+      if (heap) {
+        current.selfSize += delta;
+        samples.push({size: delta, nodeId: current.id, ordinal: samples.length + 1});
+      } else {
+        current.hitCount++;
+        samples.push(current.id);
+        timeDeltas.push(delta);
+      }
+    }
+    return JSON.stringify(heap ? {head, samples} : {nodes, startTime: 0, endTime: elapsed, samples, timeDeltas});
+  }
+
+  function profileError(code, message) {
+    return Object.assign(new Error(message), {code});
+  }
+
+  async function startProfile(id, heap, options = {}) {
+    if (!options || typeof options !== "object" || Array.isArray(options)) throw new TypeError("Expected profile options");
+    if (heap && (options.forceGC || options.includeObjectsCollectedByMajorGC || options.includeObjectsCollectedByMinorGC)) {
+      throw new Error("Worker heap profiles do not support GC controls in Lumen");
+    }
+    const interval = options.sampleInterval ?? (heap ? 524288 : 0);
+    const depth = heap ? options.stackDepth ?? 16 : 128;
+    if (!Number.isSafeInteger(interval) || interval < 0) throw new RangeError("Invalid sampleInterval");
+    if (!Number.isSafeInteger(depth) || depth < 1 || depth > 256) throw new RangeError("Invalid stackDepth");
+    const ops = getWorkerOps();
+    const token = ops.startProfile(id, heap, heap ? interval : (interval || 1) * 1000, depth);
+    const stopped = () => profileError("ERR_WORKER_NOT_RUNNING", "Worker is not running");
+    if (token === undefined) throw stopped();
+    if (token === null) throw profileError("ERR_HEAP_PROFILE_HAVE_BEEN_STARTED", "Heap profile already active");
+    let result;
+    const stop = async () => {
+      if (result === undefined) {
+        const rows = ops.stopProfile(id, token);
+        if (rows === undefined) throw stopped();
+        result = encodeProfile(heap, rows);
+      }
+      return result;
+    };
+    return {stop, async [Symbol.asyncDispose]() { await stop(); }};
+  }
+
   class Worker extends EventEmitter {
     #id;
     #exited = false;
+    #referenced = true;
     #exitCode = null;
     #exitResolvers = [];
     constructor(filename, options = {}) {
@@ -78,8 +149,22 @@
         let p = filename;
         if (typeof URL === "function" && p instanceof URL) p = p.href;
         p = String(p);
-        if (p.startsWith("file://")) p = p.slice(7);
-        if (!(p.startsWith("/") || p.startsWith("./") || p.startsWith("../"))) {
+        if (p.startsWith("file://")) {
+          // Refuse encoded separators before the single decode, as fileURLToPath does.
+          // On Windows an encoded backslash is a separator too.
+          const encodedSep = pathMod.sep === "\\" ? /%2f|%5c/i : /%2f/i;
+          if (encodedSep.test(p.slice(7))) {
+            const e = new TypeError("File URL path must not include encoded / characters");
+            e.code = "ERR_INVALID_FILE_URL_PATH";
+            throw e;
+          }
+          p = decodeURIComponent(p.slice(7));
+          // Windows: "file:///C:/x" leaves "/C:/x"; drop the leading slash so win32Root sees a drive.
+          if (pathMod.sep === "\\" && /^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+        }
+        const relative = p.startsWith("./") || p.startsWith("../") ||
+          (pathMod.sep === "\\" && (p.startsWith(".\\") || p.startsWith("..\\")));
+        if (!relative && !pathMod.isAbsolute(p)) {
           throw new TypeError(
             "The worker script or module filename must be an absolute path or a relative path " +
               `starting with './' or '../'. Received ${JSON.stringify(p)}`,
@@ -97,11 +182,16 @@
         const v = envSrc[k];
         if (v !== undefined) env[k] = String(v);
       }
+      if (options.execArgv !== undefined && (!Array.isArray(options.execArgv) ||
+          options.execArgv.some(arg => typeof arg !== "string"))) {
+        throw new TypeError("execArgv must be an array of strings");
+      }
       const argv = Array.isArray(options.argv) ? options.argv.map(String) : [];
       // One structured-clone payload carries everything the worker realm needs at boot; a
       // DataCloneError from workerData surfaces to the caller, like Node.
       const init = ser({
         workerData: options.workerData,
+        execArgv: options.execArgv === undefined ? process.execArgv : options.execArgv,
         argv,
         env,
         envData: environmentData,
@@ -113,6 +203,14 @@
         init,
       });
       this.#id = res.id;
+      // An unreferenced worker can acquire a separate message-port reference.
+      // A once listener removes itself just before delivering the last message.
+      this.on("newListener", event => {
+        if (event === "message" && !this.#referenced && !this.#exited) ops.setRef(this.#id, true);
+      });
+      this.on("removeListener", event => {
+        if (event === "message" && !this.#referenced && this.listenerCount(event) === 0) ops.setRef(this.#id, false);
+      });
       this.threadId = res.threadId;
       this.resourceLimits = {};
       this.performance = { eventLoopUtilization: () => ({ idle: 0, active: 0, utilization: 0 }) };
@@ -156,12 +254,20 @@
       return new Promise((resolve) => this.#exitResolvers.push(resolve));
     }
     ref() {
+      this.#referenced = true;
       getWorkerOps().setRef(this.#id, true);
       return this;
     }
     unref() {
+      this.#referenced = false;
       getWorkerOps().setRef(this.#id, false);
       return this;
+    }
+    startCpuProfile(options) {
+      return startProfile(this.#id, false, options);
+    }
+    startHeapProfile(options) {
+      return startProfile(this.#id, true, options);
     }
     getHeapSnapshot() {
       return Promise.reject(new Error("worker.getHeapSnapshot is not supported in lumen"));
@@ -171,13 +277,107 @@
     }
   }
 
+  // Node ports share the web queue, but message listeners control both
+  // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
+  const referencedPorts = new Set();
+  const nodeListeners = new WeakMap();
+  // The worker channel has a native transport and EventEmitter listeners.
+  // Brand the actual endpoint independently of the mutable module exports.
+  let workerEndpoint = null;
+  class MessagePort extends (globalThis.MessagePort ?? Object) {
+    static [Symbol.hasInstance](value) {
+      if (this === MessagePort && workerEndpoint !== null && value === workerEndpoint) return true;
+      return Function.prototype[Symbol.hasInstance].call(this, value);
+    }
+    ref() {
+      if (!this._closed && !referencedPorts.has(this)) {
+        referencedPorts.add(this);
+        if (referencedPorts.size === 1) __node.setPortRef(true);
+      }
+      return this;
+    }
+    unref() {
+      if (referencedPorts.delete(this) && !referencedPorts.size) __node.setPortRef(false);
+      return this;
+    }
+    hasRef() { return referencedPorts.has(this); }
+    close() {
+      this.unref();
+      super.close();
+    }
+    dispatchEvent(event) {
+      if (event.type === "close" && this._closed) this.unref();
+      return super.dispatchEvent(event);
+    }
+    start() {
+      // Clearing onmessage also invokes start() in the web IDL setter.
+      if (this._listeners.get("message")?.length) super.start();
+    }
+    addEventListener(type, fn, options) {
+      const first = !this._listeners.get("message")?.length;
+      super.addEventListener(type, fn, options);
+      if (first && this._listeners.get("message")?.length) {
+        this.ref();
+        this.start();
+      }
+    }
+    removeEventListener(type, fn, options) {
+      const hadMessages = this._listeners.get("message")?.length;
+      super.removeEventListener(type, fn, options);
+      if (hadMessages && !this._listeners.get("message")?.length) {
+        this._started = false;
+        this.unref();
+      }
+    }
+    on(type, fn) {
+      if (typeof fn !== "function") throw new TypeError("listener must be a function");
+      const wrapped = event => {
+        if (type === "close") fn.call(this);
+        else fn.call(this, type === "message" ? event.data : event);
+      };
+      let list = nodeListeners.get(this);
+      if (!list) nodeListeners.set(this, list = []);
+      list.push({ type, fn, wrapped });
+      this.addEventListener(type, wrapped);
+      return this;
+    }
+    off(type, fn) {
+      const list = nodeListeners.get(this);
+      if (list) {
+        for (let i = list.length - 1; i >= 0; i--) {
+          if (list[i].type !== type || list[i].fn !== fn) continue;
+          this.removeEventListener(type, list[i].wrapped);
+          list.splice(i, 1);
+          break;
+        }
+      }
+      return this;
+    }
+  }
+  Object.defineProperties(MessagePort.prototype, {
+    addListener: { value: MessagePort.prototype.on, writable: true, configurable: true },
+    removeListener: { value: MessagePort.prototype.off, writable: true, configurable: true },
+  });
+  class MessageChannel extends (globalThis.MessageChannel ?? Object) {
+    constructor() {
+      super();
+      Object.setPrototypeOf(this.port1, MessagePort.prototype);
+      Object.setPrototypeOf(this.port2, MessagePort.prototype);
+    }
+  }
+
   // Real for the same-realm MessageChannel ports (messages queue on the receiving port until it
   // starts): a queued message pops synchronously, exactly Node's contract.
+  const schedulePortClose = globalThis.setTimeout;
   function receiveMessageOnPort(port) {
     if (!port || typeof port !== "object" || !Array.isArray(port._queue)) {
       throw new TypeError("receiveMessageOnPort expects a MessagePort");
     }
-    return port._queue.length > 0 ? { message: port._queue.shift() } : undefined;
+    if (port._queue.length === 0) return undefined;
+    const message = port._queue.shift().data;
+    // The other port is closed and this was the last message it had sent.
+    if (port._closing && port._queue.length === 0) schedulePortClose(() => port._otherClosed(), 0);
+    return { message };
   }
 
   const notSupported = (name) =>
@@ -196,8 +396,8 @@
     Worker,
     // The same-realm entangled pair from the web glue; transferring a port across threads is what
     // the non-empty-transferList throw above refuses.
-    MessageChannel: globalThis.MessageChannel,
-    MessagePort: globalThis.MessagePort,
+    MessageChannel,
+    MessagePort,
     BroadcastChannel: globalThis.BroadcastChannel,
     markAsUntransferable: () => {},
     isMarkedAsUntransferable: () => false,
@@ -235,6 +435,8 @@
         for (const [k, v] of init.envData) environmentData.set(k, v);
       }
       if (init.env && typeof init.env === "object") process.env = init.env;
+      process.execArgv = init.execArgv;
+      setWorkerConditions(process.execArgv);
       process.argv = [
         process.execPath,
         init.entry ?? "[worker]",
@@ -296,6 +498,7 @@
         }
       }
       const parentPort = new ParentPort();
+      workerEndpoint = parentPort;
       wt.parentPort = parentPort;
 
       // Node kills a worker on an uncaught exception or unhandled rejection: the parent Worker

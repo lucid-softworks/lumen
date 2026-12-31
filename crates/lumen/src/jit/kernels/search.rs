@@ -187,8 +187,18 @@ unsafe fn skip(ctx: &JitCtx, args: u64, copies: u32) {
     };
     // Only the final skipped element can be observed in a local. Keep
     // all previous elements borrowed, including strings with long payloads.
+    // Controlled backedges revisit the header poll. Stop after a bounded
+    // number of cheap comparisons, leaving one ordinary iteration before
+    // that backedge. Avoid unbounded string/BigInt comparisons here.
+    let mut limit = end as u32;
+    if let Some(control) = &(&*ctx.interp).execution_control {
+        if !matches!(needle, Value::Num(_)) || control.expired() {
+            return;
+        }
+        limit = limit.min(i.saturating_add(1024));
+    }
     let mut last = None;
-    while i < end as u32 {
+    while i < limit {
         let Some(p) = array.props.get_index(i) else {
             break;
         };
@@ -196,6 +206,8 @@ unsafe fn skip(ctx: &JitCtx, args: u64, copies: u32) {
             break;
         }
         let matched = match needle {
+            // Non-number property tags are NaNs and cannot compare equal.
+            Value::Num(value) => f64::from_bits(p.packed_bits()) == *value,
             Value::Str(text) => p.string_equals(text),
             _ => (&*ctx.interp).strict_equals(needle, &p.value()),
         };
@@ -284,4 +296,64 @@ fn array_search_resumes_with_live_locals_and_observable_reads() {
     }
     let skipped = SKIPPED.with(|count| count.get());
     assert!(skipped > 1800, "only {skipped} iterations skipped");
+}
+
+#[test]
+fn controlled_array_search_respects_poll_boundaries() {
+    use crate::{bytecode::Tier, execution::ExecutionControl, Completion, Engine};
+    use std::time::{Duration, Instant};
+    for controlled in [false, true] {
+        let mut engine = Engine::new();
+        let control = ExecutionControl::default();
+        if controlled {
+            engine.interp.set_execution_control(control.clone());
+        }
+        let _guard = control.enter(Duration::from_secs(30));
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        let setup = engine
+            .eval(
+                r#"
+            function findValue(a, x) {
+                for(let i=0; i<a.length; ++i) if(a[i]===x) return i;
+                return -1;
+            }
+            const a = new Array(8192).fill(0);
+            function probe() {
+                for(let j=0; j<16; j++) if(findValue(a,1)!==-1) throw 'miss';
+                return 42;
+            }
+            probe()
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(setup, Completion::Value(ref v) if v=="42"));
+        SKIPPED.set(0);
+        let mut times = [Duration::ZERO; 5];
+        for time in &mut times {
+            let start = Instant::now();
+            let result = engine.eval("probe()", false).unwrap();
+            *time = start.elapsed();
+            assert!(matches!(result, Completion::Value(ref v) if v=="42"));
+        }
+        times.sort();
+        eprintln!(
+            "{} controlled={controlled} 131072 comparisons median {:?}, skipped {}",
+            std::env::consts::ARCH,
+            times[2],
+            SKIPPED.get()
+        );
+        assert!(SKIPPED.get() > 600_000);
+        if controlled {
+            // At least seven ordinary iterations per 8192-element search.
+            assert!(SKIPPED.get() <= 5 * 16 * (8192 - 7));
+        }
+        for index in [0, 1023, 1024, 1025, 8191] {
+            let code = format!("a[{index}]=1; var found=findValue(a,1); a[{index}]=0; found");
+            assert!(
+                matches!(engine.eval(&code, false).unwrap(), Completion::Value(v) if v == index.to_string())
+            );
+        }
+    }
 }

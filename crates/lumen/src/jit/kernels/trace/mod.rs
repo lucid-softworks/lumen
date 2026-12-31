@@ -13,6 +13,8 @@ use crate::{
     interpreter::{Interp, MAX_EVAL_DEPTH},
     value::{Callable, Exotic, Gc, Object, Property, Value},
 };
+#[cfg(lumen_x64)]
+pub(crate) use record::counted;
 use std::{
     cell::RefCell,
     rc::{Rc, Weak},
@@ -29,6 +31,14 @@ enum V {
     Num(usize),
     Obj(usize),
     Local(usize),
+    #[cfg(lumen_x64)]
+    Buffer,
+    #[cfg(lumen_x64)]
+    Row,
+    #[cfg(lumen_x64)]
+    Key,
+    #[cfg(lumen_x64)]
+    Table,
 }
 impl V {
     fn scalar(self, data: &[f64]) -> Option<Value> {
@@ -57,6 +67,7 @@ impl V {
 }
 enum Source {
     Captured(Rc<str>),
+    Closure(usize, Rc<str>),
     This,
     Arg(usize),
     Field(usize, Rc<str>),
@@ -131,22 +142,16 @@ fn lookup(i: &Interp, o: &Gc, key: &str, write: bool, receiver: &Gc) -> Option<V
 fn allowed(i: &Interp) -> bool {
     i.depth + DEPTH + 4 < MAX_EVAL_DEPTH && i.proxies.is_empty() && !i.multi_realm()
 }
-impl Code {
-    pub(crate) fn run(&self, i: &Interp, this: &Value, args: &[Value]) -> Option<Value> {
-        self.execute(i, this, args, None)
-    }
-    fn execute(
+impl Plan {
+    fn reload(
         &self,
         i: &Interp,
         this: &Value,
         args: &[Value],
         scope: Option<&RefCell<Scope>>,
-    ) -> Option<Value> {
-        let p = &self.plan;
-        if args.len() != p.argc || !allowed(i) {
-            return None;
-        }
-        let mut data = self.data.try_borrow_mut().ok()?;
+        data: &mut [f64],
+    ) -> Option<Vec<Gc>> {
+        let p = self;
         let mut objects = vec![i.global.clone()];
         let env = i.global_env.borrow();
         if p.global
@@ -157,7 +162,15 @@ impl Code {
         }
         for r in &p.reads {
             let v = match &r.src {
-                Source::Captured(key) => output::captured(i, scope?, key)?,
+                Source::Captured(key) => output::resolve(i, scope?, key)?,
+                Source::Closure(j, key) => {
+                    let obj: &Gc = objects.get(*j)?;
+                    let b = obj.try_borrow().ok()?;
+                    let Callable::User(u) = &b.call else {
+                        return None;
+                    };
+                    output::resolve(i, &u.env, key)?
+                }
                 Source::This => this.clone(),
                 Source::Arg(k) => args.get(*k)?.clone(),
                 Source::Field(j, key) => {
@@ -190,6 +203,26 @@ impl Code {
                 return None;
             }
         }
+        Some(objects)
+    }
+}
+impl Code {
+    pub(crate) fn run(&self, i: &Interp, this: &Value, args: &[Value]) -> Option<Value> {
+        self.execute(i, this, args, None)
+    }
+    fn execute(
+        &self,
+        i: &Interp,
+        this: &Value,
+        args: &[Value],
+        scope: Option<&RefCell<Scope>>,
+    ) -> Option<Value> {
+        let p = &self.plan;
+        if args.len() != p.argc || !allowed(i) {
+            return None;
+        }
+        let mut data = self.data.try_borrow_mut().ok()?;
+        let objects = p.reload(i, this, args, scope, &mut data)?;
         for (j, key) in &p.inherited {
             lookup(i, &objects[*j], key, true, &objects[1])?;
         }

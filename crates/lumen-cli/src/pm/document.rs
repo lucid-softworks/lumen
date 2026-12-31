@@ -325,6 +325,37 @@ impl Indexer {
         }
     }
 
+    // Only expose a complete record. The resolver may use its children
+    // as lookup hints, never as a selection or an archive URL.
+    pub fn hint(&self, bytes: &[u8], range: &str) -> Option<Value> {
+        if self.done {
+            return None;
+        }
+        let version = if super::version::valid(range) {
+            range
+        } else {
+            let tags = self.tags.as_ref()?;
+            if let Some(tag) = tags.get(range) {
+                tag.text().ok()?
+            } else {
+                let latest = tags["latest"].text().ok()?;
+                if !super::extras::compatible(latest, range) {
+                    return None;
+                }
+                latest
+            }
+        };
+        if !self.seen.contains(version) {
+            return None;
+        }
+        let (_, span) = self.versions.iter().rev().find(|(v, _)| v == version)?;
+        parse(
+            std::str::from_utf8(bytes.get(span.clone())?).ok()?,
+            Format::Json,
+        )
+        .ok()
+    }
+
     fn advance(&mut self, suffix: &str, end: usize) -> Result<()> {
         let mut p = Parser {
             rest: suffix,
@@ -446,7 +477,7 @@ fn string_boundary(input: &[u8]) -> Option<usize> {
             let quote = _mm_set1_epi8(b'"' as i8);
             let slash = _mm_set1_epi8(b'\\' as i8);
             let control = _mm_set1_epi8(31);
-            for chunk in input.chunks_exact(16) {
+            for chunk in input.as_chunks::<16>().0 {
                 let bytes = _mm_loadu_si128(chunk.as_ptr().cast());
                 let special =
                     _mm_or_si128(_mm_cmpeq_epi8(bytes, quote), _mm_cmpeq_epi8(bytes, slash));
@@ -753,6 +784,26 @@ mod tests {
         for (version, _) in &doc.versions {
             assert_eq!(doc.record(version).unwrap(), full["versions"][version]);
         }
+    }
+
+    #[test]
+    fn hints_need_a_complete_matching_release_and_never_commit_the_document() {
+        let prefix=br#"{"dist-tags":{"latest":"1.2.3"},"versions":{"1.2.3":{"dependencies":{"child":"^1"}},"2.0.0":{"x":"#;
+        let mut index = Indexer::default();
+        index.progress(prefix);
+        for range in ["1.2.3", "latest", "^1.0.0"] {
+            assert_eq!(
+                index.hint(prefix, range).unwrap()["dependencies"]["child"]
+                    .text()
+                    .unwrap(),
+                "^1"
+            );
+        }
+        assert!(index.hint(prefix, "^2.0.0").is_none());
+        assert!(index.hint(prefix, "2.0.0").is_none());
+        assert!(index
+            .finish(String::from_utf8(prefix.to_vec()).unwrap())
+            .is_err());
     }
 
     #[test]

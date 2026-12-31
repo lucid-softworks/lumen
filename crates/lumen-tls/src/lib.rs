@@ -6,6 +6,10 @@
 
 #![cfg(any(unix, windows))]
 
+pub mod aead;
+pub mod ec;
+#[cfg(unix)]
+mod ticket;
 use std::ffi::CString;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -113,8 +117,7 @@ impl Api {
     }
 
     fn load() -> Result<Self, String> {
-        let crypto = Library::open_candidates(crypto_candidates())?;
-        let ssl = Library::open_candidates(ssl_candidates())?;
+        let (ssl, crypto) = open_matching_pair(Library::open, Library::uses_crypto)?;
         unsafe {
             let init: InitSsl = ssl.function("OPENSSL_init_ssl")?;
             if init(0, std::ptr::null()) != 1 {
@@ -171,6 +174,8 @@ impl Api {
 }
 
 pub struct TlsStream {
+    #[cfg(unix)]
+    ticket: Option<std::path::PathBuf>,
     stream: TcpStream,
     api: std::sync::Arc<Context>,
     ssl: *mut Ssl,
@@ -312,6 +317,29 @@ impl ClientContext {
         hostname: &str,
         protocols: &[String],
     ) -> Result<TlsStream, String> {
+        self.handshake_ticket(stream, hostname, protocols, None)
+    }
+
+    /// Optional registry resumption, with ordinary verified TLS on cache misses.
+    #[cfg(unix)]
+    pub fn connect_registry(
+        &self,
+        stream: TcpStream,
+        hostname: &str,
+        dir: &std::path::Path,
+        slot: usize,
+    ) -> Result<TlsStream, String> {
+        let path = ticket::path(dir, hostname, slot);
+        self.handshake_ticket(stream, hostname, &["h2".into(), "http/1.1".into()], path)
+    }
+
+    fn handshake_ticket(
+        &self,
+        stream: TcpStream,
+        hostname: &str,
+        protocols: &[String],
+        _path: Option<std::path::PathBuf>,
+    ) -> Result<TlsStream, String> {
         let fd = socket_fd(&stream)?;
         let api = self.inner.clone();
         let verify_peer = self.verify_peer;
@@ -352,6 +380,10 @@ impl ClientContext {
             }
             return Err("failed to configure TLS hostname or socket".into());
         }
+        #[cfg(unix)]
+        if let Some(path) = &_path {
+            ticket::restore(&api, ssl, path);
+        }
         let result = unsafe { (api.ssl_connect)(ssl) };
         if result != 1 {
             let code = unsafe { (api.ssl_get_error)(ssl, result) };
@@ -373,11 +405,35 @@ impl ClientContext {
             api,
 
             ssl,
+            #[cfg(unix)]
+            ticket: _path,
             _alpn_config: None,
         })
     }
 }
 impl TlsStream {
+    /// Copy the borrowed OpenSSL ticket before any more I/O on this stream.
+    pub fn session_ticket(&self) -> Option<Vec<u8>> {
+        type GetSession = unsafe extern "C" fn(*const Ssl) -> *mut c_void;
+        type GetTicket = unsafe extern "C" fn(*const c_void, *mut *const u8, *mut usize);
+        // SAFETY: the stream owns SSL and the loaded library for this entire call.
+        unsafe {
+            let session: GetSession = self.api._ssl_lib.function("SSL_get_session").ok()?;
+            let ticket: GetTicket = self.api._ssl_lib.function("SSL_SESSION_get0_ticket").ok()?;
+            let session = session(self.ssl);
+            if session.is_null() {
+                return None;
+            }
+            let mut data = std::ptr::null();
+            let mut len = 0;
+            ticket(session, &mut data, &mut len);
+            if data.is_null() || len == 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(data, len).to_vec())
+        }
+    }
+
     pub fn accept(
         stream: TcpStream,
         certificate_pem: &[u8],
@@ -483,6 +539,8 @@ impl TlsStream {
             stream,
             api: std::sync::Arc::new(Context { api, context }),
             ssl,
+            #[cfg(unix)]
+            ticket: None,
             _alpn_config: alpn_config,
         })
     }
@@ -618,6 +676,11 @@ impl Read for TlsStream {
             (self.api.ssl_read)(self.ssl, buffer.as_mut_ptr() as *mut _, length as c_int)
         };
         if result > 0 {
+            // TLS 1.3 tickets arrive after the handshake.
+            #[cfg(unix)]
+            if let Some(path) = self.ticket.take() {
+                ticket::save(&self.api, self.ssl, &path);
+            }
             Ok(result as usize)
         } else if result == 0 {
             Ok(0)
@@ -665,6 +728,27 @@ fn socket_fd(stream: &TcpStream) -> Result<c_int, String> {
     }
 }
 
+/// Opens libssl and libcrypto from one OpenSSL installation, because objects created by one are
+/// passed to the other. Entries at the same position in the two candidate lists form a pair.
+fn open_matching_pair<L>(
+    open: impl Fn(&str) -> Result<L, String>,
+    matches: impl Fn(&L, &L) -> bool,
+) -> Result<(L, L), String> {
+    let mut errors = Vec::new();
+    for (ssl_path, crypto_path) in ssl_candidates().iter().zip(crypto_candidates()) {
+        match open(crypto_path).and_then(|crypto| Ok((open(ssl_path)?, crypto))) {
+            Ok((ssl, crypto)) if matches(&ssl, &crypto) => return Ok((ssl, crypto)),
+            Ok(_) => errors.push(format!("{ssl_path} does not use {crypto_path}")),
+            Err(error) => errors.push(error),
+        }
+    }
+    Err(format!(
+        "no compatible OpenSSL library found: {}",
+        errors.join("; ")
+    ))
+}
+
+// Keep in the same order as `crypto_candidates`.
 fn ssl_candidates() -> &'static [&'static str] {
     #[cfg(windows)]
     {
@@ -680,9 +764,10 @@ fn ssl_candidates() -> &'static [&'static str] {
     }
     #[cfg(target_os = "linux")]
     {
-        &["libssl.so.3", "libssl.so"]
+        &["libssl.so.3", "libssl.so.4", "libssl.so"]
     }
 }
+// Keep in the same order as `ssl_candidates`.
 fn crypto_candidates() -> &'static [&'static str] {
     #[cfg(windows)]
     {
@@ -698,7 +783,7 @@ fn crypto_candidates() -> &'static [&'static str] {
     }
     #[cfg(target_os = "linux")]
     {
-        &["libcrypto.so.3", "libcrypto.so"]
+        &["libcrypto.so.3", "libcrypto.so.4", "libcrypto.so"]
     }
 }
 
@@ -726,6 +811,11 @@ impl Library {
         // Never search the working directory for OpenSSL or its dependencies.
         let root = std::env::var_os("OPENSSL_DIR")
             .map(PathBuf::from)
+            .or_else(|| {
+                let executable = std::env::current_exe().ok()?;
+                let bundled = executable.parent()?.join("openssl");
+                bundled.is_dir().then_some(bundled)
+            })
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\OpenSSL-Win64"));
         if !root.is_absolute() {
             return Err("OPENSSL_DIR must be absolute".into());
@@ -759,6 +849,19 @@ impl Library {
         } else {
             Ok(Self { handle })
         }
+    }
+    /// Whether this libssl was loaded with the given libcrypto. On Linux a lookup through libssl
+    /// also searches the libcrypto it depends on, so both lookups must find the same function.
+    #[cfg(target_os = "linux")]
+    fn uses_crypto(&self, crypto: &Self) -> bool {
+        let version =
+            |library: &Self| unsafe { library.function::<*const c_void>("OpenSSL_version_num") };
+        matches!((version(self), version(crypto)), (Ok(a), Ok(b)) if a == b)
+    }
+    // The candidates here all name version 3, so a pair cannot mix major versions.
+    #[cfg(not(target_os = "linux"))]
+    fn uses_crypto(&self, _crypto: &Self) -> bool {
+        true
     }
     unsafe fn function<T: Copy>(&self, name: &str) -> Result<T, String> {
         let name = CString::new(name).map_err(|_| "symbol contains NUL".to_string())?;
@@ -808,6 +911,48 @@ mod tests {
     #[test]
     fn loads_verified_client_api() {
         Api::load().expect("system OpenSSL should load");
+    }
+
+    /// Runs the pair selection on a machine with only the given files, each with a major version.
+    #[cfg(target_os = "linux")]
+    fn select_pair(installed: &[(&str, u32)]) -> Result<((String, u32), (String, u32)), String> {
+        open_matching_pair(
+            |path| {
+                installed
+                    .iter()
+                    .find(|(name, _)| *name == path)
+                    .map(|(name, major)| (name.to_string(), *major))
+                    .ok_or_else(|| format!("cannot load {path}"))
+            },
+            |ssl, crypto| ssl.1 == crypto.1,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selects_ssl_and_crypto_from_the_same_openssl() {
+        let v4 = [("libssl.so.4", 4), ("libcrypto.so.4", 4)];
+        let v4_pair = (("libssl.so.4".into(), 4), ("libcrypto.so.4".into(), 4));
+
+        // Only half of version 3 is installed, next to all of version 4.
+        for stray in [("libcrypto.so.3", 3), ("libssl.so.3", 3)] {
+            let selected = select_pair(&[stray, v4[0], v4[1]]);
+            assert_eq!(selected, Ok(v4_pair.clone()));
+        }
+
+        // Version 3 stays the first choice when it is complete.
+        let v3 = [("libssl.so.3", 3), ("libcrypto.so.3", 3)];
+        let selected = select_pair(&[v3[0], v3[1], v4[0], v4[1]]);
+        assert_eq!(selected.unwrap().0 .0, "libssl.so.3");
+
+        // Halves of different versions are refused, also through the unversioned names.
+        assert!(select_pair(&[("libcrypto.so.3", 3), ("libssl.so.4", 4)]).is_err());
+        let error = select_pair(&[("libssl.so", 4), ("libcrypto.so", 3)]).unwrap_err();
+        assert!(
+            error.contains("libssl.so does not use libcrypto.so"),
+            "{error}"
+        );
+        assert!(select_pair(&[("libssl.so", 4), ("libcrypto.so", 4)]).is_ok());
     }
 
     #[test]

@@ -34,6 +34,13 @@ impl<I: ReInput> Matcher<I> {
         }
     }
 
+    fn mark(&mut self, slot: usize, value: Option<usize>, guarded: bool) {
+        if guarded && self.marks[slot] != value {
+            self.push(Frame::Mark(slot, self.marks[slot]));
+        }
+        self.marks[slot] = value;
+    }
+
     fn save(&mut self, slot: usize, value: Option<usize>, guarded: bool) {
         if guarded && self.caps[slot] != value {
             self.push(Frame::Capture(slot, self.caps[slot]));
@@ -46,6 +53,9 @@ impl<I: ReInput> Matcher<I> {
         self.stack.clear();
         'execute: loop {
             self.steps += 1;
+            if self.steps & 1023 == 0 && crate::interpreter::deadline_elapsed() {
+                self.steps = STEP_LIMIT + 1;
+            }
             if self.steps > STEP_LIMIT {
                 return false;
             }
@@ -131,11 +141,42 @@ impl<I: ReInput> Matcher<I> {
                         continue 'execute;
                     }
                     Inst::SetMark(id) => {
-                        if guarded {
-                            self.push(Frame::Mark(*id, self.marks[*id]));
-                        }
-                        self.marks[*id] = Some(pos);
+                        self.mark(*id, Some(pos), guarded);
                         pc += 1;
+                        continue 'execute;
+                    }
+                    Inst::ResetCount(slot) => {
+                        self.mark(*slot, Some(0), guarded);
+                        pc += 1;
+                        continue 'execute;
+                    }
+                    Inst::Counted {
+                        slot,
+                        min,
+                        max,
+                        greedy,
+                        end,
+                    } => {
+                        let count = self.marks[*slot].unwrap_or_default();
+                        if *max == Some(count) {
+                            pc = *end;
+                            continue 'execute;
+                        }
+                        // Required iterations may be empty. Record both slots before
+                        // splitting so a lazy retry enters the body with the same state.
+                        let optional = count >= *min;
+                        self.mark(*slot, Some(count + 1), guarded);
+                        self.mark(*slot + 1, optional.then_some(pos), guarded);
+                        let body = pc + 1;
+                        pc = body;
+                        if optional {
+                            if *greedy {
+                                self.push(Frame::Branch(*end, pos));
+                            } else {
+                                self.push(Frame::Branch(body, pos));
+                                pc = *end;
+                            }
+                        }
                         continue 'execute;
                     }
                     Inst::CheckProgress(id) => {
@@ -255,6 +296,13 @@ impl<I: ReInput> Matcher<I> {
                         let ok = pos == self.input.len()
                             || (self.multiline() && is_line_terminator_u32(self.input.at(pos)));
                         if !ok {
+                            break 'try_path;
+                        }
+                        pc += 1;
+                        continue 'execute;
+                    }
+                    Inst::BufferBoundary(boundary) => {
+                        if !self.at_buffer_boundary(*boundary, pos) {
                             break 'try_path;
                         }
                         pc += 1;

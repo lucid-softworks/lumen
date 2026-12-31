@@ -5,6 +5,32 @@ use crate::value::{canonical_index, Property, Value};
 use std::rc::Rc;
 
 impl Props {
+    pub(crate) fn set_array_integrity(&mut self, freeze: bool) {
+        self.note_descriptor_change();
+        if freeze {
+            // The numeric mirror assumes all indexed data is writable.
+            self.mirror_invalidate();
+        }
+        let restrict = |p: &mut Property| {
+            p.set_configurable(false);
+            if freeze && !p.accessor() {
+                p.set_writable(false);
+            }
+        };
+        if let Some(packed) = self.elems.packed_slice_mut() {
+            for p in packed {
+                if !p.is_hole() {
+                    restrict(p);
+                }
+            }
+        }
+        for (key, p) in self.entries.iter_mut() {
+            if !crate::interpreter::Interp::is_private_key(key) {
+                restrict(p);
+            }
+        }
+    }
+
     /// Whether adding `key` should create the string-key hash index. Dense array elements already
     /// have O(1) lookup through `elems`, so counting them toward the generic-map threshold creates
     /// a redundant hash table for every modest-sized array. Sparse elements, however, may
@@ -53,6 +79,18 @@ impl Props {
         self.shape = super::SHAPE_EMPTY;
     }
 
+    fn index_append(&mut self, key: &Rc<str>, slot: usize, next_shape: u32) {
+        if self.elems.index.get().is_none() {
+            if !self.should_build_index(key) {
+                return;
+            }
+            self.build_index();
+        }
+        self.elems.index_mut().unwrap().insert(key.clone(), slot);
+        let index = self.elems.buffers_mut().index.get_mut().unwrap();
+        index.last_append = Some((self.shape, next_shape));
+    }
+
     /// Insert a key *known to be absent* (the caller shape-validated the map), landing on a
     /// *known* child shape: skips both the existence scan and the transition-table lookup that
     /// [`Props::insert`] pays. `new_shape` must be the memoized `shape_transition(shape, key)`
@@ -70,12 +108,7 @@ impl Props {
             self.shape = new_shape;
             return;
         }
-        if let Some(index) = self.elems.index_mut() {
-            index.insert(key.clone(), slot);
-        } else if self.should_build_index(&key) {
-            self.build_index();
-            self.elems.index_mut().unwrap().insert(key.clone(), slot);
-        }
+        self.index_append(&key, slot, new_shape);
         self.shape = new_shape;
         self.reserve_entry();
         self.entries.push((key, prop));
@@ -175,12 +208,7 @@ impl Props {
                 (key, shape)
             };
             self.note_structural();
-            if let Some(index) = self.elems.index_mut() {
-                index.insert(key.clone(), slot);
-            } else if self.should_build_index(&key) {
-                self.build_index();
-                self.elems.index_mut().unwrap().insert(key.clone(), slot);
-            }
+            self.index_append(&key, slot, next_shape);
             self.shape = next_shape;
             if &*key == "length" {
                 self.len_slot.set(slot as u32);
@@ -241,20 +269,60 @@ impl Props {
             return false;
         };
         self.note_structural();
+        #[cfg(target_arch = "x86_64")]
+        if i == 0
+            && self.elems.len() == 0
+            && self.elems.index.get().is_some()
+            && canonical_index(key).is_none()
+            && self.entries.remove_front()
+        {
+            let index = self.elems.buffers_mut().index.get_mut().unwrap();
+            index.strings.take();
+            index.slots.remove(key);
+            index.front += 1;
+            self.shape = shape_fresh();
+            self.len_slot.set(NO_SLOT);
+            self.proto_slot.set(NO_SLOT);
+            return true;
+        }
+        // A tail delete leaves all earlier slots intact. Only reverse a
+        // recorded append on an ordinary map whose shape tracks every key.
+        let previous = if i + 1 == self.entries.len()
+            && !self.elem_mode.get()
+            && canonical_index(key).is_none()
+        {
+            self.elems
+                .index
+                .get()
+                .and_then(|index| index.last_append)
+                .filter(|&(_, child)| child == self.shape)
+                .map(|(parent, _)| parent)
+        } else {
+            None
+        };
         self.entries.remove(i);
         // Slots shifted — deopt to a fresh shape id (see remove_indices_from). Array maps skip
         // this for ELEMENT keys: their shape tracks named keys only, and array entry slots are
         // only ever trusted through key-checked ICs (IC_ARR_KEYCHK), which re-verify on hit.
         if !(self.elem_mode.get() && canonical_index(key).is_some()) {
-            self.shape = shape_fresh();
+            self.shape = previous.unwrap_or_else(shape_fresh);
         }
         self.len_slot.set(NO_SLOT);
         self.proto_slot.set(NO_SLOT);
         if let Some(index) = self.elems.index_mut() {
             index.remove(key);
-            // Re-index everything after the removed slot.
-            for (j, (k, _)) in self.entries.iter().enumerate().skip(i) {
-                index.insert(k.clone(), j);
+            // index_mut rebases front deletions. A middle deletion changes only
+            // slot numbers, so avoid hashing and cloning every shifted key.
+            // For short tails (or a mostly empty table), touch just the suffix.
+            let shifted = self.entries.len() - i;
+            if shifted > index.capacity() / 8 {
+                for slot in index.values_mut() {
+                    *slot -= usize::from(*slot > i);
+                }
+            } else {
+                for (j, (k, _)) in self.entries.iter().enumerate().skip(i) {
+                    index.insert(k.clone(), j);
+                }
             }
         }
         if self.mirror_flags & MIRROR_OK != 0 {
@@ -328,7 +396,19 @@ fn named_slots_survive_index_creation_and_reinsertion() {
         props.elems.index.get().unwrap().slots.len(),
         INDEX_THRESHOLD + 1
     );
+    assert!(props.get_keyed("field1").is_some());
+    assert_eq!(props.elems.index.get().unwrap().hint.get(), 1);
+    props
+        .get_keyed_mut("field1")
+        .unwrap()
+        .set_value(Value::Null);
+    assert!(matches!(props.get("field1").unwrap().value(), Value::Null));
     assert!(props.remove("field1"));
+    assert!(props.get_keyed_mut("field1").is_none());
+    assert!(matches!(
+        props.get("field2").unwrap().value(),
+        Value::Num(2.0)
+    ));
     assert_eq!(props.slot_of("extra"), Some(INDEX_THRESHOLD - 1));
     props.insert("field1", Property::plain(Value::Bool(false)));
     assert_eq!(props.slot_of("field1"), Some(INDEX_THRESHOLD));
@@ -377,6 +457,27 @@ fn borrowed_data_names_match_generic_insertion() {
 }
 
 #[test]
+fn deleting_from_indexed_objects_preserves_order_and_shared_snapshots() {
+    let mut props = Props::new();
+    let mut keys: Vec<_> = (0..128).map(|n| format!("item{n}")).collect();
+    for key in &keys {
+        props.insert_data(key, Value::from_string(key.clone()));
+    }
+    let original = props.clone();
+    // Exercise the front offset, large and small suffixes, and a tail delete.
+    for at in [0, 0, 36, 120, 123, 1, 60] {
+        let removed = keys.remove(at);
+        assert!(props.remove(&removed));
+        assert!(props.get(&removed).is_none());
+        assert!(original.get(&removed).is_some());
+        for (slot, key) in keys.iter().enumerate() {
+            assert_eq!(props.slot_of(key), Some(slot));
+            assert!(matches!(props.get(key).unwrap().value(), Value::Str(s) if &*s == key));
+        }
+    }
+}
+
+#[test]
 fn enumeration_cache_validates_shifted_slots() {
     let mut props = Props::new();
     for n in 0..=INDEX_THRESHOLD {
@@ -397,4 +498,23 @@ fn enumeration_cache_validates_shifted_slots() {
     assert_eq!(&*before, "field1");
     assert!(props.remove("field1"));
     assert!(props.get_keyed("field1").is_none());
+}
+
+#[test]
+fn only_a_matching_tail_delete_restores_the_prefix_shape() {
+    let mut props = Props::new();
+    for i in 0..100 {
+        props.insert(format!("key{i}"), Property::plain(Value::Null));
+    }
+    let prefix = props.shape();
+    for _ in 0..100 {
+        props.insert("last", Property::plain(Value::Null));
+        assert!(props.remove("last"));
+        assert_eq!(props.shape(), prefix);
+    }
+    props.insert("last", Property::plain(Value::Null));
+    assert!(props.remove("key30"));
+    assert!(props.remove("last"));
+    assert_ne!(props.shape(), prefix);
+    assert_eq!(props.slot_of("key31"), Some(30));
 }

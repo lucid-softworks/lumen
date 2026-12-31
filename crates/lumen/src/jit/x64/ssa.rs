@@ -375,10 +375,7 @@ pub(super) fn function(
 ) {
     let Source::Live(chunk) = source else { return };
     let (argc, _) = chunk.jit_frame();
-    if argc > 8
-        || pcs.len() > 64
-        || !chunk.jit_no_activation()
-    {
+    if argc > 8 || pcs.len() > 64 || !chunk.jit_no_activation() {
         return;
     }
     let mut g = Graph::default();

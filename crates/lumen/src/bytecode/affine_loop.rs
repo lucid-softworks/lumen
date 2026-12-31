@@ -204,6 +204,9 @@ pub(super) fn run(
     env: &Env,
     slots: &mut [Value],
 ) -> bool {
+    if i.is_interrupted() {
+        return false;
+    }
     let Some(p) = chunk.affine_loops.iter().find(|p| p.jump == jump) else {
         return false;
     };

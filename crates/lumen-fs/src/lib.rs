@@ -45,7 +45,7 @@ pub fn extension() -> Extension {
                     // Positional / fd-based ops backing node:fs's fd surface and FileHandle.
                     "preadSync" (3) => op_pread_sync,
                     "pwriteSync" (3) => op_pwrite_sync,
-                    "fstatSync" (1) => op_fstat_sync,
+                    "fstatSync" (2) => op_fstat_sync,
                     "ftruncateSync" (2) => op_ftruncate_sync,
                     "fsyncSync" (1) => op_fsync_sync,
                     "fdatasyncSync" (1) => op_fdatasync_sync,
@@ -78,7 +78,7 @@ pub fn extension() -> Extension {
                     "closeSync" (1) => op_close_sync,
                     "preadSync" (3) => op_pread_sync,
                     "pwriteSync" (3) => op_pwrite_sync,
-                    "fstatSync" (1) => op_fstat_sync,
+                    "fstatSync" (2) => op_fstat_sync,
                     "ftruncateSync" (2) => op_ftruncate_sync,
                     "fsyncSync" (1) => op_fsync_sync,
                     "fdatasyncSync" (1) => op_fdatasync_sync,
@@ -116,7 +116,13 @@ fn arg_string(ctx: &mut Ctx, args: &[Value], i: usize) -> Result<String, Value> 
 }
 
 fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
-    ctx.make_error("Error", format!("{op} '{path}': {e}"))
+    let error = ctx.make_error("Error", format!("{op} '{path}': {e}"));
+    if e.kind() == std::io::ErrorKind::NotFound {
+        let _ = ctx.set_member(&error, "code", Value::str("ENOENT"));
+    } else if e.kind() == std::io::ErrorKind::AlreadyExists {
+        let _ = ctx.set_member(&error, "code", Value::str("EEXIST"));
+    }
+    error
 }
 
 // ---- sync path ops ----
@@ -124,23 +130,25 @@ fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
 fn op_read_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
     match std::fs::read(&path) {
-        Ok(bytes) => Ok(Value::from_string(
+        Ok(bytes) => Ok(Value::from_string(lumen_host::scalar_to_engine_string(
             String::from_utf8_lossy(&bytes).into_owned(),
-        )),
+        ))),
         Err(e) => Err(io_error(ctx, "readFileSync", &path, e)),
     }
 }
 
 fn op_write_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
-    std::fs::write(&path, data).map_err(|e| io_error(ctx, "writeFileSync", &path, e))?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data);
+    std::fs::write(&path, data.as_bytes()).map_err(|e| io_error(ctx, "writeFileSync", &path, e))?;
     Ok(Value::Undefined)
 }
 
 fn op_append_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data);
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -183,10 +191,36 @@ fn op_readdir_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
 
 /// The `ResourceTable` entry for an open file. `RefCell` because reads/writes need `&mut
 /// File` while the table hands out shared `Rc`s.
-type FsHandle = RefCell<File>;
+struct FsHandle {
+    file: RefCell<File>,
+    // OpenOptions requires write access for create_new even when the
+    // descriptor requested by the caller is read-only.
+    read_only: bool,
+}
+
+impl FsHandle {
+    fn check_write(&self, ctx: &mut Ctx) -> Result<(), Value> {
+        if self.read_only {
+            let error = ctx.make_error("Error", "EBADF: descriptor is read-only");
+            ctx.member_set(&error, "code", Value::str("EBADF"))?;
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+/// Decode a path argument without replacing non-UTF-8 bytes in Unix buffer views.
+pub fn path_arg(ctx: &mut Ctx, args: &[Value], index: usize) -> Result<std::path::PathBuf, Value> {
+    #[cfg(unix)]
+    if let Some(bytes) = args.get(index).and_then(|v| ctx.typed_array_bytes(v)) {
+        use std::os::unix::ffi::OsStringExt;
+        return Ok(std::ffi::OsString::from_vec(bytes).into());
+    }
+    Ok(arg_string(ctx, args, index)?.into())
+}
 
 fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let path = arg_string(ctx, args, 0)?;
+    let path = path_arg(ctx, args, 0)?;
     let mode = match args.get(1) {
         None | Some(Value::Undefined) => "r".to_string(),
         Some(v) => ctx.coerce_string(v)?.to_string(),
@@ -198,6 +232,13 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         opts.mode(bits as u32);
     }
     let file = match mode.as_str() {
+        "rx" => opts.read(true).write(true).create_new(true).open(&path),
+        "wx" | "wx+" | "ax" | "ax+" => opts
+            .read(mode.ends_with('+'))
+            .write(true)
+            .append(mode.starts_with('a'))
+            .create_new(true)
+            .open(&path),
         "r" => opts.read(true).open(&path),
         "w" => opts.write(true).create(true).truncate(true).open(&path),
         "a" => opts.append(true).create(true).open(&path),
@@ -212,9 +253,23 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         "a+" => opts.read(true).append(true).create(true).open(&path),
         other => return Err(ctx.make_error("TypeError", format!("openSync: bad mode '{other}'"))),
     }
-    .map_err(|e| io_error(ctx, "openSync", &path, e))?;
-    let rid = ctx.resource_table().add::<FsHandle>(RefCell::new(file));
+    .map_err(|e| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
+    let rid = ctx.resource_table().add(FsHandle {
+        file: RefCell::new(file),
+        read_only: mode == "rx",
+    });
     Ok(Value::Num(rid as f64))
+}
+
+/// Duplicate an open file for child stdio without transferring the parent's handle.
+pub fn clone_for_stdio(ctx: &mut Ctx, fd: u32, output: bool) -> Result<File, Value> {
+    let handle = fd_handle(ctx, &[Value::Num(fd as f64)])?;
+    if output {
+        handle.check_write(ctx)?;
+    }
+    let file = handle.file.borrow();
+    file.try_clone()
+        .map_err(|e| ctx.make_error("Error", e.to_string()))
 }
 
 fn fd_handle(ctx: &mut Ctx, args: &[Value]) -> Result<std::rc::Rc<FsHandle>, Value> {
@@ -230,6 +285,7 @@ fn op_read_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     let handle = fd_handle(ctx, args)?;
     let mut bytes = Vec::new();
     handle
+        .file
         .borrow_mut()
         .read_to_end(&mut bytes)
         .map_err(|e| io_error(ctx, "readSync", "fd", e))?;
@@ -241,7 +297,9 @@ fn op_read_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
 fn op_write_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let data = arg_string(ctx, args, 1)?;
     let handle = fd_handle(ctx, args)?;
+    handle.check_write(ctx)?;
     handle
+        .file
         .borrow_mut()
         .write_all(data.as_bytes())
         .map_err(|e| io_error(ctx, "writeSync", "fd", e))?;
@@ -250,18 +308,98 @@ fn op_write_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
 
 fn op_close_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let fd = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))?;
-    if fd.is_finite() && fd >= 0.0 {
-        // Drop closes the file once the last Rc clone (a read/write mid-flight) is gone.
-        ctx.resource_table().close(fd as u32);
-    }
+    // Only the table owns a live file between ops: all descriptor ops are synchronous.
+    // Remove the entry before closing, even if the OS reports a write-back failure.
+    close_fd_with(ctx, fd, close_file)
+}
+
+fn close_fd_with(
+    ctx: &mut Ctx,
+    fd: f64,
+    close: impl FnOnce(File) -> std::io::Result<()>,
+) -> Result<Value, Value> {
+    let handle = if (0.0..=f64::from(u32::MAX)).contains(&fd) && fd.fract() == 0.0 {
+        ctx.resource_table().get::<FsHandle>(fd as u32)
+    } else {
+        None
+    };
+    let Some(handle) = handle else {
+        let error = ctx.make_error("Error", "EBADF: bad file descriptor, close");
+        ctx.member_set(&error, "code", Value::str("EBADF"))?;
+        ctx.member_set(&error, "syscall", Value::str("close"))?;
+        return Err(error);
+    };
+    ctx.resource_table().close(fd as u32);
+    let file = std::rc::Rc::try_unwrap(handle)
+        .map_err(|_| ctx.make_error("Error", "cannot close a borrowed file"))?
+        .file
+        .into_inner();
+    close(file).map_err(|e| {
+        // Preserve common close(2)/CloseHandle failures without a new OS crate.
+        let code = match e.raw_os_error() {
+            #[cfg(unix)]
+            Some(9) => "EBADF",
+            #[cfg(unix)]
+            Some(28) => "ENOSPC",
+            #[cfg(target_os = "linux")]
+            Some(122) => "EDQUOT",
+            #[cfg(target_os = "macos")]
+            Some(69) => "EDQUOT",
+            #[cfg(windows)]
+            Some(6) => "EBADF",
+            #[cfg(windows)]
+            Some(39 | 112) => "ENOSPC",
+            _ if e.kind() == std::io::ErrorKind::Interrupted => "EINTR",
+            _ => "EIO",
+        };
+        let error = io_error(ctx, "close", "fd", e);
+        let _ = ctx.member_set(&error, "code", Value::str(code));
+        let _ = ctx.member_set(&error, "syscall", Value::str("close"));
+        error
+    })?;
     Ok(Value::Undefined)
+}
+
+#[cfg(unix)]
+fn close_file(file: File) -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    extern "C" {
+        fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: take ownership from File exactly once. Never retry a possibly released fd.
+    if unsafe { close(file.into_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn close_file(file: File) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: this is an owned file handle, not a borrowed or pseudo handle.
+    if unsafe { CloseHandle(file.into_raw_handle()) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn close_file(file: File) -> std::io::Result<()> {
+    drop(file);
+    Ok(())
 }
 
 // ---- positional / fd-based ops (back node:fs fd surface + FileHandle) ----
 
-/// `preadSync(fd, length, position)` — read up to `length` bytes; seek to `position` first
-/// when it is a non-negative number, otherwise read from the handle's current offset. Returns
-/// a `Uint8Array` (may be shorter than `length` at EOF).
+/// `preadSync(fd, length, position)` — read up to `length` bytes. An explicit non-negative
+/// position leaves the handle's offset unchanged; otherwise read from and advance that offset.
+/// Returns a `Uint8Array` (may be shorter than `length` at EOF).
 fn op_pread_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let buf = read_bytes(ctx, args)?;
     ctx.make_uint8array(&buf)
@@ -277,23 +415,79 @@ fn op_pread_buffer_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<V
 fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
     let length = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let position = args.get(2).and_then(|v| v.as_num_opt());
-    let handle = fd_handle(ctx, args)?;
-    let mut file = handle.borrow_mut();
-    if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
-        file.seek(SeekFrom::Start(pos as u64))
-            .map_err(|e| io_error(ctx, "read", "fd", e))?;
-    }
     let cap = if length.is_finite() && length > 0.0 {
         length as usize
     } else {
         0
     };
+    if matches!(args.first(), Some(Value::Num(fd)) if *fd == 0.0) {
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0; cap.min(65536)];
+        let read = if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
+            // A redirected regular file can be seekable. Clone the descriptor
+            // so positional reads never take ownership of process stdin.
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                std::io::stdin()
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .and_then(|fd| read_at_position(&mut File::from(fd), &mut buf, pos as u64))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = pos;
+                Err(std::io::Error::from(std::io::ErrorKind::NotSeekable))
+            }
+        } else {
+            std::io::stdin().read(&mut buf)
+        };
+        let n = read.map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::NotSeekable => "ESPIPE",
+                std::io::ErrorKind::WouldBlock => "EAGAIN",
+                std::io::ErrorKind::Interrupted => "EINTR",
+                _ if e.raw_os_error() == Some(9) => "EBADF",
+                _ => "EIO",
+            };
+            let error = ctx.make_error("Error", format!("{code}: {e}, read"));
+            let _ = ctx.member_set(&error, "code", Value::str(code));
+            let _ = ctx.member_set(&error, "syscall", Value::str("read"));
+            error
+        })?;
+        buf.truncate(n);
+        return Ok(buf);
+    }
+    let handle = fd_handle(ctx, args)?;
+    let mut file = handle.file.borrow_mut();
     let mut buf = vec![0u8; cap];
-    let n = file
-        .read(&mut buf)
-        .map_err(|e| io_error(ctx, "read", "fd", e))?;
+    let n = match position.filter(|p| p.is_finite() && *p >= 0.0) {
+        Some(pos) => read_at_position(&mut file, &mut buf, pos as u64),
+        None => file.read(&mut buf),
+    }
+    .map_err(|e| io_error(ctx, "read", "fd", e))?;
     buf.truncate(n);
     Ok(buf)
+}
+
+fn read_at_position(file: &mut File, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buf, pos)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows FileExt::seek_read also changes the cursor. Keep the same exclusive
+        // borrow while reading and restoring, and attempt restoration even on failure.
+        let original = file.stream_position()?;
+        let read = file.seek(SeekFrom::Start(pos)).and_then(|_| file.read(buf));
+        let restore = file.seek(SeekFrom::Start(original));
+        let n = read?;
+        restore?;
+        Ok(n)
+    }
 }
 
 /// `pwriteSync(fd, data, position)` — `data` is a string or a `Uint8Array`; seek to `position`
@@ -308,7 +502,8 @@ fn op_pwrite_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     };
     let position = args.get(2).and_then(|v| v.as_num_opt());
     let handle = fd_handle(ctx, args)?;
-    let mut file = handle.borrow_mut();
+    handle.check_write(ctx)?;
+    let mut file = handle.file.borrow_mut();
     if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
         file.seek(SeekFrom::Start(pos as u64))
             .map_err(|e| io_error(ctx, "write", "fd", e))?;
@@ -319,12 +514,18 @@ fn op_pwrite_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 }
 
 /// A Node `Stats`-shaped raw object from a handle's metadata (JS `makeStats` adds the methods).
-fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
+fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     let ms = |t: std::io::Result<std::time::SystemTime>| -> f64 {
         t.ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
+    };
+    let ns = |t: std::io::Result<std::time::SystemTime>| -> i128 {
+        t.map_or(0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        })
     };
     let ft = meta.file_type();
     let kind = if ft.is_file() {
@@ -337,30 +538,45 @@ fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
         "other"
     };
     let o = Value::Obj(ctx.new_object());
-    let set = |k: &str, v: f64, ctx: &mut Ctx| {
-        let _ = ctx.set_member(&o, k, Value::Num(v));
+    let set = |k: &str, v: i128, ctx: &mut Ctx| {
+        let value = if bigint {
+            Value::bigint_from_i128(v)
+        } else {
+            Value::Num(v as f64)
+        };
+        let _ = ctx.set_member(&o, k, value);
     };
-    set("size", meta.len() as f64, ctx);
-    set("mtimeMs", ms(meta.modified()), ctx);
-    set("atimeMs", ms(meta.accessed()), ctx);
-    set("birthtimeMs", ms(meta.created()), ctx);
+    // Numbers keep the fraction of a millisecond; BigInts carry it in a separate `Ns` field.
+    let set_time = |name: &str, ms: f64, ns: i128, ctx: &mut Ctx| {
+        if bigint {
+            set(&format!("{name}Ms"), ns / 1_000_000, ctx);
+            set(&format!("{name}Ns"), ns, ctx);
+        } else {
+            let _ = ctx.set_member(&o, &format!("{name}Ms"), Value::Num(ms));
+        }
+    };
+    set("size", meta.len() as i128, ctx);
+    set_time("mtime", ms(meta.modified()), ns(meta.modified()), ctx);
+    set_time("atime", ms(meta.accessed()), ns(meta.accessed()), ctx);
+    set_time("birthtime", ms(meta.created()), ns(meta.created()), ctx);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        set("mode", meta.mode() as f64, ctx);
-        set(
-            "ctimeMs",
+        set("mode", meta.mode() as i128, ctx);
+        set_time(
+            "ctime",
             meta.ctime() as f64 * 1000.0 + meta.ctime_nsec() as f64 / 1e6,
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             ctx,
         );
-        set("ino", meta.ino() as f64, ctx);
-        set("dev", meta.dev() as f64, ctx);
-        set("nlink", meta.nlink() as f64, ctx);
-        set("uid", meta.uid() as f64, ctx);
-        set("gid", meta.gid() as f64, ctx);
-        set("rdev", meta.rdev() as f64, ctx);
-        set("blksize", meta.blksize() as f64, ctx);
-        set("blocks", meta.blocks() as f64, ctx);
+        set("ino", meta.ino() as i128, ctx);
+        set("dev", meta.dev() as i128, ctx);
+        set("nlink", meta.nlink() as i128, ctx);
+        set("uid", meta.uid() as i128, ctx);
+        set("gid", meta.gid() as i128, ctx);
+        set("rdev", meta.rdev() as i128, ctx);
+        set("blksize", meta.blksize() as i128, ctx);
+        set("blocks", meta.blocks() as i128, ctx);
     }
     #[cfg(not(unix))]
     {
@@ -368,38 +584,42 @@ fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
         let readonly = meta.permissions().readonly();
         set(
             "mode",
-            (type_bits | if readonly { 0o444 } else { 0o666 }) as f64,
+            (type_bits | if readonly { 0o444 } else { 0o666 }) as i128,
             ctx,
         );
-        set("ctimeMs", ms(meta.modified()), ctx);
-        set("ino", 0.0, ctx);
-        set("dev", 0.0, ctx);
-        set("nlink", 1.0, ctx);
-        set("uid", 0.0, ctx);
-        set("gid", 0.0, ctx);
-        set("rdev", 0.0, ctx);
-        set("blksize", 4096.0, ctx);
-        set("blocks", ((meta.len() + 511) / 512) as f64, ctx);
+        set_time("ctime", ms(meta.modified()), ns(meta.modified()), ctx);
+        set("ino", 0, ctx);
+        set("dev", 0, ctx);
+        set("nlink", 1, ctx);
+        set("uid", 0, ctx);
+        set("gid", 0, ctx);
+        set("rdev", 0, ctx);
+        set("blksize", 4096, ctx);
+        set("blocks", ((meta.len() + 511) / 512) as i128, ctx);
     }
     let _ = ctx.set_member(&o, "kind", Value::str(kind));
     o
 }
 
-/// `fstatSync(fd)`.
+/// `fstatSync(fd, bigint)`.
 fn op_fstat_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let handle = fd_handle(ctx, args)?;
     let meta = handle
+        .file
         .borrow()
         .metadata()
         .map_err(|e| io_error(ctx, "fstat", "fd", e))?;
-    Ok(stat_value(ctx, &meta))
+    let bigint = matches!(args.get(1), Some(Value::Bool(true)));
+    Ok(stat_value(ctx, &meta, bigint))
 }
 
 /// `ftruncateSync(fd, len)`.
 fn op_ftruncate_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let len = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let handle = fd_handle(ctx, args)?;
+    handle.check_write(ctx)?;
     handle
+        .file
         .borrow()
         .set_len(if len.is_finite() && len >= 0.0 {
             len as u64
@@ -414,6 +634,7 @@ fn op_ftruncate_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Valu
 fn op_fsync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let handle = fd_handle(ctx, args)?;
     handle
+        .file
         .borrow()
         .sync_all()
         .map_err(|e| io_error(ctx, "fsync", "fd", e))?;
@@ -424,6 +645,7 @@ fn op_fsync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 fn op_fdatasync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let handle = fd_handle(ctx, args)?;
     handle
+        .file
         .borrow()
         .sync_data()
         .map_err(|e| io_error(ctx, "fdatasync", "fd", e))?;
@@ -442,6 +664,7 @@ fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     #[cfg(not(unix))]
     let perms = {
         let mut p = handle
+            .file
             .borrow()
             .metadata()
             .map_err(|e| io_error(ctx, "fchmod", "fd", e))?
@@ -450,6 +673,7 @@ fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
         p
     };
     handle
+        .file
         .borrow()
         .set_permissions(perms)
         .map_err(|e| io_error(ctx, "fchmod", "fd", e))?;
@@ -462,7 +686,7 @@ fn op_fchown_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     let handle = fd_handle(ctx, args)?;
     #[cfg(unix)]
     {
-        let result = std::os::unix::fs::fchown(&*handle.borrow(), Some(uid), Some(gid))
+        let result = std::os::unix::fs::fchown(&*handle.file.borrow(), Some(uid), Some(gid))
             .map(|()| Value::Undefined)
             .map_err(|error| io_error(ctx, "fchown", "fd", error));
         result
@@ -483,7 +707,7 @@ fn op_futimes_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::io::AsRawFd;
-        let fd = handle.borrow().as_raw_fd();
+        let fd = handle.file.borrow().as_raw_fd();
         let times = [timeval_from_secs(atime), timeval_from_secs(mtime)];
         // SAFETY: `fd` is a live descriptor from the handle; `times` is a valid 2-element array.
         let rc = unsafe { futimes(fd, times.as_ptr()) };
@@ -538,10 +762,7 @@ extern "C" {
 fn op_read_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
     let (resolve, reject) = settle_args(ctx, args, "__fs_async.read")?;
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_read);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_read, "FSREQPROMISE")?;
     let spawn = spawn_handle(ctx);
     spawn.spawn_blocking(id, move || {
         Box::new(
@@ -556,12 +777,10 @@ fn op_read_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 /// `(path, data, resolve, reject)`.
 fn op_write_async(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let data = arg_string(ctx, args, 1)?;
+    let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let data = lumen_host::engine_to_scalar_string(&data).into_owned();
     let (resolve, reject) = settle_args(ctx, &args[1..], "__fs_async.write")?;
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_write);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "FSREQPROMISE")?;
     let spawn = spawn_handle(ctx);
     spawn.spawn_blocking(id, move || {
         Box::new(std::fs::write(&path, data).map_err(|e| format!("writeFile '{path}': {e}")))
@@ -591,7 +810,9 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
         .downcast::<Result<String, String>>()
         .expect("read payload")
     {
-        Ok(text) => Ok(vec![Value::from_string(text)]),
+        Ok(text) => Ok(vec![Value::from_string(
+            lumen_host::scalar_to_engine_string(text),
+        )]),
         Err(message) => Err(ctx.make_error("Error", message)),
     }
 }
@@ -606,5 +827,31 @@ fn decode_write(
     {
         Ok(()) => Ok(Vec::new()),
         Err(message) => Err(ctx.make_error("Error", message)),
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    #[test]
+    fn failed_close_reports_eio_and_removes_the_descriptor() {
+        let mut engine = lumen_host::Engine::new();
+        let ctx = engine.ctx();
+        let path = std::env::temp_dir().join(format!("lumen-close-error-{}", std::process::id()));
+        let file = File::create(&path).unwrap();
+        let rid = ctx.resource_table().add(FsHandle {
+            file: RefCell::new(file),
+            read_only: false,
+        });
+        let result = close_fd_with(ctx, rid.into(), |file| {
+            drop(file);
+            Err(std::io::Error::other("simulated write-back failure"))
+        });
+        std::fs::remove_file(path).unwrap();
+        let error = result.err().expect("the close error must reach JS");
+        assert!(!ctx.resource_table().has(rid));
+        assert!(matches!(ctx.member_get(&error, "code"), Ok(Value::Str(s)) if &*s == "EIO"));
+        assert!(matches!(ctx.member_get(&error, "syscall"), Ok(Value::Str(s)) if &*s == "close"));
     }
 }

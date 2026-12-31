@@ -1,23 +1,37 @@
 name: Scripts
 
-# Runs the shell-based tests for the helper scripts in scripts/ (e.g. the Octane benchmark runner's
-# scripts/run-octane.test.sh) on every push and pull request, so their logic can't silently rot.
-# These tests stub out cargo and the lumen binary, so they need only bash — no Rust build.
+# Test helper scripts without building Rust.
 on:
   push:
     branches: [main]
-    paths: ['scripts/**', '.github/workflows/scripts.yml']
+    paths: ['scripts/**', 'release-plz.toml', '.github/workflows/release-plz.yml', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
   pull_request:
-    paths: ['scripts/**', '.github/workflows/scripts.yml']
+    paths: ['scripts/**', 'release-plz.toml', '.github/workflows/release-plz.yml', 'crates/lumen/benches/engine.rs', '.github/workflows/scripts.yml']
 
 permissions:
   contents: read
 
+concurrency:
+  group: scripts-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            .github/maintainer-skills
+            crates/lumen/benches
+      - run: node --test scripts/*.test.mjs
       - name: Run scripts/*.test.sh
         run: |
           shopt -s nullglob

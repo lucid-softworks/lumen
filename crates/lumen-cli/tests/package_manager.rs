@@ -859,3 +859,57 @@ fn root_peers_and_optional_requests_remain_separate() {
         true,
     );
 }
+
+#[test]
+fn parallel_scoped_alias_links_repair_without_replacing_shared_files() {
+    let root = TempDir::new();
+    let dir = root.path().join("aliases");
+    fs::create_dir(&dir).unwrap();
+    let base = registry(2);
+    let deps = (0..64)
+        .map(|i| format!(r#""@one/alias-{i}":"npm:leaf@2""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    fs::write(
+        dir.join("package.json"),
+        format!(r#"{{"dependencies":{{{deps}}}}}"#),
+    )
+    .unwrap();
+    let install = |workers: &str, offline: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_lumen-cli"));
+        cmd.current_dir(&dir)
+            .env("LUMEN_REGISTRY", &base)
+            .env("LUMEN_STORE_DIR", root.path().join("store"))
+            .env("LUMEN_FS_CONCURRENCY", workers)
+            .arg("install");
+        if offline {
+            cmd.args(["--offline", "--frozen-lockfile"]);
+        }
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    install("4", false);
+    let tree = dir.join("node_modules");
+    let file = tree.join("@one/alias-0/index.js");
+    let inode = fs::metadata(&file).unwrap().ino();
+    let lock = fs::read(dir.join("lumen.lock")).unwrap();
+    for workers in ["1", "4"] {
+        fs::remove_file(tree.join("@one/alias-33")).unwrap();
+        install(workers, true);
+        for i in 0..64 {
+            let alias = tree.join(format!("@one/alias-{i}"));
+            assert_eq!(
+                fs::read_link(&alias).unwrap(),
+                Path::new("../.lumen/graph/leaf@2.0.0/node_modules/leaf")
+            );
+            let meta = fs::metadata(alias.join("index.js")).unwrap();
+            assert_eq!(meta.ino(), inode);
+            assert_eq!(meta.nlink(), 2);
+            assert_eq!(meta.mode() & 0o7777, 0o444);
+        }
+        assert_eq!(fs::read(dir.join("lumen.lock")).unwrap(), lock);
+    }
+}
+
+#[path = "package_manager/bench.rs"]
+mod bench;

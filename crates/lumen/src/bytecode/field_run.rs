@@ -18,7 +18,7 @@ fn store(op: Op) -> Option<(Option<u16>, u32, u32)> {
 pub(crate) fn candidate(ops: &[Op], pc: usize) -> Option<usize> {
     let (receiver, _, _) = store(*ops.get(pc + 1)?)?;
     let mut n = 0;
-    for pair in ops[pc..].chunks_exact(2).take(LIMIT) {
+    for pair in ops[pc..].as_chunks::<2>().0.iter().take(LIMIT) {
         if !matches!(pair[0], Op::Const(_) | Op::LoadLocal(_) | Op::Undef)
             || !store(pair[1]).is_some_and(|(r, _, _)| r == receiver)
         {
@@ -59,7 +59,7 @@ pub(crate) unsafe extern "C" fn enter(raw: *mut crate::jit::JitCtx, pc: u32, n: 
     let proto = b.proto.as_ref().map_or(0, |p| Rc::as_ptr(p) as usize);
     let mut shape = b.props.shape();
     let mut fields = [None; LIMIT];
-    for (field, pair) in fields.iter_mut().zip(ops.chunks_exact(2)) {
+    for (field, pair) in fields.iter_mut().zip(ops.as_chunks::<2>().0) {
         let (_, name, cache) = store(pair[1]).unwrap();
         // A rarer receiver shape can displace the hot transition from
         // the first way. Match the whole chain against live entries.

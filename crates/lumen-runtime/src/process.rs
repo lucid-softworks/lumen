@@ -1,19 +1,73 @@
-//! Minimal `process`: argv/env/platform snapshots, `cwd()`, `exit()`, `nextTick()`, `hrtime()`,
+//! Minimal `process`: argv, env, platform, `cwd()`, `exit()`, `nextTick()`, `hrtime()`,
 //! and `stdout`/`stderr` writable streams. Enough for scripts to orient themselves and for the
 //! Node ecosystem (morgan et al.) to log and time; the fuller `node:process` surface is layered
 //! on in lumen-node.
 
-use std::io::{Read, Write};
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::io::Read;
+use std::time::{Duration, Instant};
 
 use lumen_host::{
-    ops, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState, TaskRegistry, Value,
+    ops, AsyncScope, CallbackQueue, CompletionSender, Ctx, Engine, Extension, OpState,
+    TaskRegistry, Value,
 };
 
-use crate::console::ConsoleOut;
+use crate::console::{write_output, OutputCounts};
+
+/// Per-realm event loop counters. Waiting events were ready without a blocking poll.
+#[derive(Default)]
+pub(crate) struct LoopMetrics {
+    pub turns: u64,
+    pub events: u64,
+    pub waiting: u64,
+}
+
+fn op_loop_metrics(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let m = ctx
+        .host_mut::<LoopMetrics>()
+        .expect("loop metrics installed");
+    let values = [m.turns, m.events, m.waiting];
+    Ok(ctx.make_array(values.into_iter().map(|n| Value::Num(n as f64)).collect()))
+}
 
 /// Process-start monotonic reference for `hrtime()`.
-struct ProcStart(Instant);
+struct ProcStart {
+    start: Instant,
+    origin: Duration,
+}
+
+impl ProcStart {
+    fn new() -> Self {
+        let start = Instant::now();
+        // Calibrate once so even a failed clock query leaves intervals
+        // consistent. Instant uses CLOCK_MONOTONIC on Linux.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        let origin = {
+            #[repr(C)]
+            struct Timespec {
+                seconds: i64,
+                nanos: i64,
+            }
+            extern "C" {
+                fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+            }
+            const CLOCK_MONOTONIC: i32 = 1;
+            let mut time = Timespec {
+                seconds: 0,
+                nanos: 0,
+            };
+            // SAFETY: LP64 Linux timespec contains two signed longs.
+            if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut time) } == 0 {
+                Duration::new(time.seconds as u64, time.nanos as u32)
+            } else {
+                Duration::ZERO
+            }
+        };
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let origin = Duration::ZERO;
+        Self { start, origin }
+    }
+}
 
 pub(crate) fn extension() -> Extension {
     Extension {
@@ -26,6 +80,7 @@ pub(crate) fn extension() -> Extension {
                     "cwd" (0) => op_cwd,
                     "exit" (1) => op_exit,
                     "nextTick" (1) => op_next_tick,
+                    "_watchSigint" (1) => crate::sigint::watch,
                 ],
             ),
             // Internal primitives the js_init below wraps into process.stdout/stderr/hrtime, then
@@ -33,10 +88,30 @@ pub(crate) fn extension() -> Extension {
             (
                 "__proc",
                 ops![
+                    "isTerminal" (1) => |_, _, args| {
+                        use std::io::IsTerminal;
+                        Ok(Value::Bool(if matches!(args.first(), Some(Value::Bool(true))) {
+                            std::io::stderr().is_terminal()
+                        } else {
+                            std::io::stdout().is_terminal()
+                        }))
+                    },
+                    "bytesWritten" (1) => |ctx, _, args| {
+                        let to_err = matches!(args.first(), Some(Value::Bool(true)));
+                        Ok(Value::Num(ctx.host_mut::<OutputCounts>().unwrap().get(to_err) as f64))
+                    },
+                    "onOutputError" (1) => |ctx, _, args| {
+                        if let Some(cb) = args.first().filter(|v| v.is_callable()) {
+                            ctx.op_state().put(crate::console::OutputErrorHandler(cb.clone()));
+                        }
+                        Ok(Value::Undefined)
+                    },
                     "writeStdout" (1) => op_write_stdout,
                     "writeStderr" (1) => op_write_stderr,
                     "readStdin" (2) => op_read_stdin,
                     "hrtime" (0) => op_hrtime,
+                    "envSnapshot" (0) => op_env_snapshot,
+                    "updateEnv" (2) => op_update_env,
                     "chdir" (1) => op_chdir,
                     "abort" (0) => op_abort,
                     "kill" (2) => op_kill,
@@ -54,112 +129,27 @@ pub(crate) fn extension() -> Extension {
                     "getgroups" (0) => op_getgroups,
                     "setgroups" (1) => op_setgroups,
                     "initgroups" (2) => op_initgroups,
+                    "loopMetrics" (0) => op_loop_metrics,
                     "metrics" (0) => op_metrics,
+                    "rss" (0) => op_rss,
                 ],
             ),
         ],
-        state_init: Some(|state: &mut OpState| state.put(ProcStart(Instant::now()))),
+        state_init: Some(|state: &mut OpState| {
+            state.put(ProcStart::new());
+            state.put(LoopMetrics::default());
+        }),
         js_init: Some(JS_INIT),
-        js_init_snapshot: None,
+        js_init_snapshot: Some(crate::bootstrap::PROCESS.0),
     }
 }
 
 /// Shapes `process.stdout`/`stderr` (over the raw write ops) and `process.hrtime` (over the
 /// monotonic op), and stamps `version`/`versions`. We report a Node version string because the
 /// ecosystem branches on it for feature detection; `versions.lumen` records the real engine.
-const JS_INIT: &str = r#"(() => {
-  const proc = globalThis.__proc;
-  const readStdin = proc.readStdin;
-  const rawExecve = proc.execve;
-  const metrics = proc.metrics;
-  delete globalThis.__proc;
-  const process = globalThis.process;
+const JS_INIT: &str = include_str!("process.js");
 
-  const makeStream = (writeFn, fd) => ({
-    write(chunk) { writeFn(chunk); return true; },
-    end(chunk) { if (chunk != null) writeFn(chunk); return this; },
-    isTTY: false,
-    fd,
-    columns: 80,
-    rows: 24,
-    // morgan/debug attach listeners; accept and ignore them (nothing emits).
-    on() { return this; },
-    once() { return this; },
-    removeListener() { return this; },
-    cork() {},
-    uncork() {},
-  });
-  Object.defineProperty(process, "stdout", { value: makeStream(proc.writeStdout, 1), enumerable: true, configurable: true });
-  Object.defineProperty(process, "stderr", { value: makeStream(proc.writeStderr, 2), enumerable: true, configurable: true });
-  Object.defineProperty(process, "_readStdin", { value: readStdin, configurable: true });
-  Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
-
-  const raw = proc.hrtime;
-  const hrtime = (prev) => {
-    const t = raw();
-    if (prev) {
-      let s = t[0] - prev[0], n = t[1] - prev[1];
-      if (n < 0) { s -= 1; n += 1e9; }
-      return [s, n];
-    }
-    return t;
-  };
-  hrtime.bigint = () => { const t = raw(); return BigInt(t[0]) * 1000000000n + BigInt(t[1]); };
-  process.hrtime = hrtime;
-
-  // Seconds (fractional) since process start, from the same monotonic clock hrtime uses.
-  process.uptime = () => { const t = raw(); return t[0] + t[1] / 1e9; };
-
-  process.version = "v20.11.0";
-  process.versions = { node: "20.11.0", lumen: "0.1.1", v8: "0.0.0" };
-
-  // Real OS-identity / control surface over the native ops. These need the (about-to-be-deleted)
-  // `__proc` namespace, so they are wired here rather than in the lumen-node JS glue.
-  process.chdir = proc.chdir;
-  process.abort = proc.abort;
-  process.umask = proc.umask;
-  process.ppid = proc.getppid();
-  process.execve = (file, args, env) => {
-    if (typeof file !== "string") throw new TypeError('The "file" argument must be of type string');
-    if (!Array.isArray(args)) throw new TypeError('The "args" argument must be an Array');
-    if (env === null || typeof env !== "object" || Array.isArray(env)) throw new TypeError('The "env" argument must be an object');
-    const argv = args.map(value => String(value));
-    const entries = Object.keys(env).filter(key => env[key] !== undefined).map(key => `${key}=${String(env[key])}`);
-    if ([file, ...argv, ...entries].some(value => value.includes("\0"))) throw new TypeError("execve arguments may not contain null bytes");
-    return rawExecve(file, argv.join("\0"), entries.join("\0"));
-  };
-  // getuid/getgid/geteuid/getegid are POSIX-only; the ops return undefined off unix (where Node
-  // omits these entirely). We keep them defined but honest — `undefined` when the OS can't answer.
-  const uid = proc.getuid(), gid = proc.getgid();
-  if (uid !== undefined) {
-    process.getuid = proc.getuid;
-    process.geteuid = proc.geteuid;
-    process.getgid = proc.getgid;
-    process.getegid = proc.getegid;
-    process.setuid = proc.setuid;
-    process.seteuid = proc.seteuid;
-    process.setgid = proc.setgid;
-    process.setegid = proc.setegid;
-    process.getgroups = proc.getgroups;
-    process.setgroups = groups => {
-      if (!Array.isArray(groups)) throw new TypeError('The "groups" argument must be an Array');
-      return proc.setgroups(groups.map(group => Number(group)).join(","));
-    };
-    process.initgroups = (user, extraGroup) => proc.initgroups(String(user), Number(extraGroup));
-  }
-  // Portable signal numbers (identical on Linux/macOS); named signals outside this set fall back
-  // to SIGTERM's number so `process.kill(pid)` still delivers a terminating signal.
-  const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGABRT: 6, SIGFPE: 8,
-    SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
-  const rawKill = proc.kill;
-  process.kill = (pid, sig = "SIGTERM") => {
-    const n = typeof sig === "number" ? sig : (SIGNALS[sig] ?? 15);
-    rawKill(pid | 0, n);
-    return true;
-  };
-})();"#;
-
-/// The data properties (`argv`, `env`, `platform`) — snapshots taken at startup, like Node's.
+/// The data properties (`argv`, `platform`) — snapshots taken at startup, like Node's.
 /// Runs after `install` because it needs the `process` object that install created.
 pub(crate) fn install_data_props(engine: &mut Engine) {
     let global = engine.global_this();
@@ -172,16 +162,28 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
     let argv0_str = std::env::args()
         .next()
         .unwrap_or_else(|| "lumen".to_string());
-    // Tier flags before the entry point belong to the host. Keep script arguments intact.
+    // Only interpret flags before the entry point. Keep script arguments intact.
+    let mut update_snapshots = false;
     let mut args = std::env::args();
-    let argv =
-        args.next()
-            .into_iter()
-            .chain(args.skip_while(|arg| {
-                arg.starts_with("--tier=") || arg.starts_with("--tier-threshold=")
-            }))
-            .map(Value::from_string)
-            .collect();
+    let argv = args
+        .next()
+        .into_iter()
+        .chain(args.skip_while(|arg| {
+            if arg == "--test-update-snapshots" {
+                update_snapshots = true;
+                return true;
+            }
+            arg.starts_with("--allow-env=")
+                || arg.starts_with("--allow-read=")
+                || arg.starts_with("--tier=")
+                || arg.starts_with("--tier-threshold=")
+        }))
+        .map(Value::from_string)
+        .collect();
+    if update_snapshots {
+        let flags = ctx.make_array(vec![Value::str("--test-update-snapshots")]);
+        let _ = ctx.set_member(&process, "execArgv", flags);
+    }
     let argv = ctx.make_array(argv);
     let _ = ctx.set_member(&process, "argv", argv);
 
@@ -198,15 +200,9 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
         .to_string();
     let _ = ctx.set_member(&process, "title", Value::from_string(title));
 
-    let env = ctx.new_object();
-    let env = Value::Obj(env);
-    for (k, v) in std::env::vars() {
-        let _ = ctx.set_member(&env, &k, Value::from_string(v));
-    }
-    let _ = ctx.set_member(&process, "env", env);
-
     let platform = match std::env::consts::OS {
         "macos" => "darwin", // Node's name for it
+        "windows" => "win32", // Node's name for it; `process.platform` checks in the shims expect it
         other => other,
     };
     let _ = ctx.set_member(&process, "platform", Value::str(platform));
@@ -220,6 +216,32 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
         other => other,
     };
     let _ = ctx.set_member(&process, "arch", Value::str(arch));
+}
+
+fn op_env_snapshot(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    let env = Value::Obj(ctx.new_object());
+    for (key, value) in std::env::vars() {
+        let _ = ctx.set_member(&env, &key, Value::from_string(value));
+    }
+    Ok(env)
+}
+
+fn op_update_env(_ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(key)) = args.first() else {
+        return Ok(Value::Undefined);
+    };
+    let key = key.as_str();
+    // Invalid environment entries would panic in std::env. Keep them JS-only.
+    if !key.is_empty() && !key.contains(['=', '\0']) {
+        match args.get(1) {
+            Some(Value::Str(value)) if !value.as_str().contains('\0') => {
+                std::env::set_var(key, value.as_str());
+            }
+            None => std::env::remove_var(key),
+            _ => {}
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 /// `(chunk)` — write raw bytes to stdout (no trailing newline, unlike `console.log`). A typed
@@ -244,10 +266,7 @@ fn op_read_stdin(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
             ))
         }
     };
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs task registry")
-        .register(resolve, Some(reject), decode_stdin_read);
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_stdin_read, "PIPEWRAP")?;
     let sender = ctx
         .op_state()
         .get::<CompletionSender>()
@@ -287,32 +306,33 @@ fn write_raw(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, Value
         Some(b) => b,
         None => ctx.coerce_string(arg)?.as_bytes().to_vec(),
     };
-    let sinks = ctx
-        .host_mut::<ConsoleOut>()
-        .expect("console state installed");
-    let sink = if to_err {
-        &mut sinks.err
-    } else {
-        &mut sinks.out
-    };
-    // A broken pipe shouldn't crash the runtime (matches console's behavior).
-    let _ = sink.write_all(&bytes);
-    let _ = sink.flush();
-    Ok(Value::Undefined)
+    Ok(write_output(ctx, &bytes, to_err))
 }
 
-/// `[seconds, nanoseconds]` elapsed since process start, from a monotonic clock (Node's
+/// `[seconds, nanoseconds]` from a monotonic clock (Node's
 /// `process.hrtime()` contract). The js_init wrapper handles the optional `prev` diff + `.bigint`.
-fn op_hrtime(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+fn op_hrtime(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let start = ctx
         .host_mut::<ProcStart>()
-        .expect("process start installed")
-        .0;
-    let e = start.elapsed();
+        .expect("process start installed");
+    let mut e = start.start.elapsed();
+    if !matches!(args.first(), Some(Value::Bool(true))) {
+        e += start.origin;
+    }
     Ok(ctx.make_array(vec![
         Value::Num(e.as_secs() as f64),
         Value::Num(e.subsec_nanos() as f64),
     ]))
+}
+
+// RSS-only callers do not need CPU counters or system/cgroup memory limits.
+// Leave the full metrics path responsible for platform-specific fallbacks.
+fn op_rss(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    #[cfg(unix)]
+    if let Some(bytes) = current_rss_bytes() {
+        return Ok(Value::Num(bytes as f64));
+    }
+    Ok(Value::Undefined)
 }
 
 /// Real per-process CPU, resident-memory, and kernel resource counters from `getrusage(2)`.
@@ -465,16 +485,22 @@ fn op_exit(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
     std::process::exit(code);
 }
 
-/// Queued on the loop's callback queue: runs next turn, before timers. (Node runs nextTick
-/// callbacks even sooner — between microtask checkpoints — but "before any timer" is the
-/// part programs rely on; noted as a deliberate approximation.)
+/// Drain nested ticks together before checking unhandled rejections.
+#[derive(Default)]
+pub(crate) struct NextTicks(pub(crate) VecDeque<(Value, Vec<Value>, AsyncScope)>);
+
 fn op_next_tick(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let callback = match args.first() {
         Some(cb) if cb.is_callable() => cb.clone(),
         _ => return Err(ctx.make_error("TypeError", "process.nextTick expects a function")),
     };
     let extra: Vec<Value> = args.iter().skip(1).cloned().collect();
-    CallbackQueue::enqueue(ctx.op_state(), callback, extra);
+    let scope = AsyncScope::context_only(ctx);
+    if let Some(ticks) = ctx.host_mut::<NextTicks>() {
+        ticks.0.push_back((callback, extra, scope));
+    } else {
+        CallbackQueue::enqueue(ctx, callback, extra);
+    }
     Ok(Value::Undefined)
 }
 
@@ -496,18 +522,20 @@ fn op_abort(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Valu
     std::process::abort();
 }
 
-/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)`. Real on unix; a no-op that
-/// reports failure elsewhere (lumen ships unix-first). The JS wrapper maps signal names to numbers.
+/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)` and return its errno, or 0. Real
+/// on unix; a no-op that reports failure elsewhere (lumen ships unix-first). The JS wrapper maps
+/// signal names to numbers.
 #[cfg(unix)]
 fn op_kill(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let pid = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))? as i32;
     let sig = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))? as i32;
     let rc = unsafe { ffi::kill(pid, sig) };
-    if rc == 0 {
-        Ok(Value::Undefined)
+    let errno = if rc == 0 {
+        0
     } else {
-        Err(ctx.make_error("Error", format!("kill {pid} failed (errno set)")))
-    }
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    };
+    Ok(Value::Num(errno.into()))
 }
 #[cfg(not(unix))]
 fn op_kill(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {

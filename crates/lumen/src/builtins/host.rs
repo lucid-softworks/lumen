@@ -29,12 +29,7 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
             Some(Value::Str(s)) if s.is_empty() => Ok(Value::Null),
             _ => Ok(Value::Null),
         });
-        it.htmldda.push(ddda.clone());
-        // An [[IsHTMLDDA]] object is falsy and compares loosely equal to undefined/null; the
-        // JIT's inline Not / loose-equality templates assume neither of an ordinary object, and
-        // gate on the receiver's `ic_plain` byte — clear it so this object always takes the
-        // checked helper.
-        ddda.borrow().ic_plain.set(false);
+        it.register_html_dda(ddda.clone());
         set_builtin(&host, "IsHTMLDDA", Value::Obj(ddda));
     }
     it.def_method(&host, "createRealm", 0, |i, _t, _a| {
@@ -64,6 +59,9 @@ fn make_262(it: &mut Interp, realm_global: Option<Value>) -> Value {
     it.def_method(&host, "detachArrayBuffer", 1, |i, _t, args| {
         if let Value::Obj(o) = arg(args, 0) {
             let p = Rc::as_ptr(&o) as usize;
+            if i.array_buffers.is_host_owned(p) {
+                return Err(i.make_error("TypeError", "cannot detach a host ArrayBuffer"));
+            }
             // Truly detach: drop the backing store (so views see it as detached) and zero the views.
             i.array_buffers.remove(&p);
             let views: Vec<usize> = i
@@ -115,8 +113,8 @@ fn make_abstract_module_source(it: &mut Interp) -> Value {
         "constructor",
         Property::data(Value::Obj(ctor.clone()), true, false, true),
     );
-    // `.prototype` is non-writable, non-enumerable, non-configurable — and the prototype of every
-    // source-phase ModuleSource object (see Interp::module_source_of).
+    // `.prototype` is non-writable, non-enumerable, non-configurable — and the parent of the
+    // concrete source-phase ModuleSource prototype (see Interp::module_source_of).
     it.extra_protos
         .insert("%AbstractModuleSourceProto%", proto.clone());
     ctor.borrow_mut().props.insert(
@@ -131,10 +129,11 @@ fn agent_make_shared(i: &mut Interp, id: u64, len: usize) -> Value {
     let obj = Object::new(i.extra_protos.get("SharedArrayBuffer").cloned());
     let p = Rc::as_ptr(&obj) as usize;
     i.gc_pin(&obj);
-    i.array_buffers.insert(p, vec![0u8; len]); // length placeholder; bytes live in the registry
-    set_internal(&obj, "__abMaxByteLength", Value::Num(len as f64));
-    set_internal(&obj, "__abResizable", Value::Bool(false));
-    set_internal(&obj, "__sab_id", Value::Num(id as f64));
+    i.array_buffers.insert(p, Vec::new());
+    obj.borrow_mut().exotic = Exotic::SharedArrayBuffer {
+        max_byte_length: len,
+        growable: false,
+    };
     i.shared_buffers.insert(p, id);
     Value::Obj(obj)
 }
@@ -183,7 +182,7 @@ pub(super) fn install_agent(it: &mut Interp, host: &Gc) {
             .shared_buffers
             .get(&p)
             .ok_or_else(|| i.make_error("TypeError", "broadcast requires a SharedArrayBuffer"))?;
-        let len = i.array_buffers.get(&p).map(|b| b.len()).unwrap_or(0);
+        let len = i.buffer_len(p).unwrap_or(0);
         if let Some(ag) = &i.agent {
             for tx in &ag.agent_broadcast_txs {
                 let _ = tx.send((id, len));

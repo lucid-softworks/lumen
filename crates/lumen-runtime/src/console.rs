@@ -2,9 +2,9 @@
 //! console. `log`/`info`/`debug` go to the out sink, `warn`/`error` to the err sink; the
 //! sinks live in `OpState` so tests (and later, embedders) can capture them.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 
-use lumen_host::{ops, Ctx, Extension, OpState, Value};
+use lumen_host::{ops, CallbackQueue, Ctx, Extension, OpState, Value};
 
 pub(crate) fn extension() -> Extension {
     Extension {
@@ -21,10 +21,76 @@ pub(crate) fn extension() -> Extension {
                 "__reportUncaught" (1) => op_report_uncaught,
             ],
         )],
-        state_init: Some(|state: &mut OpState| state.put(ConsoleOut::default())),
+        state_init: Some(|state: &mut OpState| {
+            state.put(ConsoleOut::default());
+            state.put(OutputCounts::default());
+        }),
         js_init: None,
         js_init_snapshot: None,
     }
+}
+
+#[derive(Default)]
+pub(crate) struct OutputCounts([u64; 2]);
+
+impl OutputCounts {
+    pub(crate) fn get(&self, to_err: bool) -> u64 {
+        self.0[usize::from(to_err)]
+    }
+}
+
+pub(crate) struct OutputErrorHandler(pub Value);
+
+// Both process streams and the native console write to these sinks. Keep
+// counters separate from ConsoleOut so embedders can replace the writers.
+pub(crate) fn write_output(ctx: &mut Ctx, bytes: &[u8], to_err: bool) -> Value {
+    let sinks = ctx
+        .host_mut::<ConsoleOut>()
+        .expect("console state installed");
+    let sink = if to_err {
+        &mut sinks.err
+    } else {
+        &mut sinks.out
+    };
+    let mut written = 0;
+    let result = loop {
+        if written == bytes.len() {
+            break Ok(());
+        }
+        match sink.write(&bytes[written..]) {
+            Ok(0) => break Err(std::io::Error::from(ErrorKind::WriteZero)),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    // Flush even after a partial write, preserving the first failure.
+    let result = result.and(sink.flush());
+    ctx.host_mut::<OutputCounts>().unwrap().0[usize::from(to_err)] += written as u64;
+    let Err(e) = result else {
+        return Value::Null;
+    };
+    let code = match e.kind() {
+        ErrorKind::BrokenPipe => "EPIPE",
+        ErrorKind::StorageFull => "ENOSPC",
+        ErrorKind::QuotaExceeded => "EDQUOT",
+        ErrorKind::FileTooLarge => "EFBIG",
+        ErrorKind::PermissionDenied => "EACCES",
+        ErrorKind::InvalidInput => "EINVAL",
+        ErrorKind::WouldBlock => "EAGAIN",
+        ErrorKind::Interrupted => "EINTR",
+        #[cfg(unix)]
+        _ if e.raw_os_error() == Some(9) => "EBADF",
+        _ => "EIO",
+    };
+    let error = ctx.make_error("Error", format!("write {code}"));
+    let _ = ctx.set_member(&error, "code", Value::str(code));
+    let _ = ctx.set_member(&error, "syscall", Value::str("write"));
+    if let Some(handler) = ctx.host_mut::<OutputErrorHandler>() {
+        let cb = handler.0.clone();
+        CallbackQueue::enqueue(ctx, cb, vec![Value::Bool(to_err), error.clone()]);
+    }
+    error
 }
 
 /// Where `console` output goes. Default: the process's stdout/stderr.
@@ -62,18 +128,9 @@ fn render(ctx: &mut Ctx, v: &Value) -> String {
 /// Space-joined arguments, one line, to the chosen sink.
 fn write_line(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, Value> {
     let parts: Vec<String> = args.iter().map(|a| render(ctx, a)).collect();
-    let line = parts.join(" ");
-    let sinks = ctx
-        .host_mut::<ConsoleOut>()
-        .expect("console state installed");
-    let sink = if to_err {
-        &mut sinks.err
-    } else {
-        &mut sinks.out
-    };
-    // A broken pipe shouldn't take the whole runtime down; console errors are swallowed.
-    let _ = writeln!(sink, "{line}");
-    let _ = sink.flush();
+    let mut line = parts.join(" ");
+    line.push('\n');
+    write_output(ctx, line.as_bytes(), to_err);
     Ok(Value::Undefined)
 }
 
@@ -105,6 +162,12 @@ pub fn render_value(ctx: &mut Ctx, v: &Value) -> String {
 
 /// `"TypeError: boom"` for an Error object, else the rendered value — for uncaught reports.
 pub fn describe_error(ctx: &mut Ctx, error: &Value) -> String {
+    let mut text = error_summary(ctx, error);
+    ctx.append_file_diagnostic(error, &mut text);
+    text
+}
+
+fn error_summary(ctx: &mut Ctx, error: &Value) -> String {
     if error.as_obj().is_some() {
         let name = ctx
             .get_member(error, "name")
@@ -127,10 +190,7 @@ pub fn describe_error(ctx: &mut Ctx, error: &Value) -> String {
 }
 
 /// A line straight to the err sink (uncaught-exception reports, not `console.error`).
-pub(crate) fn write_err_line(ctx: &mut Ctx, line: String) {
-    let sinks = ctx
-        .host_mut::<ConsoleOut>()
-        .expect("console state installed");
-    let _ = writeln!(sinks.err, "{line}");
-    let _ = sinks.err.flush();
+pub(crate) fn write_err_line(ctx: &mut Ctx, mut line: String) {
+    line.push('\n');
+    write_output(ctx, line.as_bytes(), true);
 }

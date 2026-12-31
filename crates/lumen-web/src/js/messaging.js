@@ -1,6 +1,6 @@
 // Channel messaging (HTML §9.4) + the web event classes beyond the DOM core: MessageEvent,
 // CloseEvent, ErrorEvent, PromiseRejectionEvent, MessageChannel/MessagePort (in-process
-// entangled pair), BroadcastChannel (same-realm), and AbortSignal.any. Message data is
+// entangled pair), BroadcastChannel, and AbortSignal.any. Message data is
 // serialized SYNCHRONOUSLY at postMessage time via structuredClone and delivered as a task;
 // each BroadcastChannel receiver gets its own clone (mutation isolation, like the spec's
 // per-destination deserialize).
@@ -52,6 +52,8 @@ class PromiseRejectionEvent extends Event {
   }
 }
 
+for (const event of [MessageEvent, CloseEvent, ErrorEvent, PromiseRejectionEvent]) defineTypeTag(event);
+
 // Event-handler IDL attribute (`onmessage` and friends): the assigned function participates in
 // dispatch as a real listener, so handler + addEventListener fire in registration order.
 function defineEventHandler(proto, name, afterSet) {
@@ -79,16 +81,25 @@ function defineEventHandler(proto, name, afterSet) {
   });
 }
 
+// Port tasks must keep running when user code replaces the global timers.
+const schedulePortTask = globalThis.setTimeout;
 const kPortCreate = Symbol("MessagePort-create");
 
 class MessagePort extends EventTarget {
+  #context;
   constructor(token) {
     if (token !== kPortCreate) throw new TypeError("Illegal constructor");
     super();
-    this._other = null;
-    this._queue = [];
-    this._started = false;
-    this._closed = false;
+    this.#context = __webAsyncContext.capture();
+    // Keep the entangled pair and EventTarget state out of JSON and object spreads.
+    Object.defineProperties(this, {
+      _listeners: { enumerable: false },
+      _other: { value: null, writable: true },
+      _queue: { value: [], writable: true },
+      _started: { value: false, writable: true },
+      _closed: { value: false, writable: true },
+      _closing: { value: false, writable: true }, // peer closed with messages pending
+    });
   }
   postMessage(message, options) {
     if (this._closed) return;
@@ -102,36 +113,57 @@ class MessagePort extends EventTarget {
     const data = transfer.length ? structuredClone(message, { transfer }) : structuredClone(message);
     const target = this._other;
     if (!target || target._closed) return;
-    setTimeout(() => target._deliver(data), 0);
+    // Synchronous readers and delivery tasks consume the same FIFO. A
+    // ticket distinguishes equal values when a reader wins the race.
+    const entry = { data, scheduled: false };
+    target._queue.push(entry);
+    if (target._started) target._schedule(entry);
   }
   start() {
     if (this._started || this._closed) return;
     this._started = true;
-    const queued = this._queue.splice(0);
-    for (const data of queued) {
-      setTimeout(() => this._dispatch(data), 0);
-    }
+    for (const entry of this._queue) this._schedule(entry);
+  }
+  _schedule(entry) {
+    if (entry.scheduled) return;
+    entry.scheduled = true;
+    schedulePortTask(() => {
+      entry.scheduled = false;
+      if (this._closed || !this._started || this._queue[0] !== entry) return;
+      this._queue.shift();
+      this._dispatch(entry.data);
+      if (this._closing && !this._queue.length) this._otherClosed();
+    }, 0);
   }
   close() {
-    this._closed = true;
-    if (this._other) this._other._other = null;
-    this._other = null;
-  }
-  _deliver(data) {
     if (this._closed) return;
-    if (!this._started) {
-      this._queue.push(data);
-      return;
+    this._closed = true;
+    const other = this._other;
+    this._other = null;
+    schedulePortTask(() => this.dispatchEvent(new Event("close")), 0);
+    if (other) {
+      other._other = null;
+      // Runs after the timers that deliver messages posted before the close.
+      schedulePortTask(() => other._otherClosed(), 0);
     }
-    this._dispatch(data);
+  }
+  _otherClosed() {
+    if (this._closed) return;
+    this._closing = this._queue.length > 0;
+    if (this._closing) return; // called again once the last message is delivered
+    this._closed = true;
+    this.dispatchEvent(new Event("close"));
   }
   _dispatch(data) {
     if (this._closed) return;
-    this.dispatchEvent(new MessageEvent("message", { data }));
+    __webAsyncContext.run(this.#context, () => {
+      this.dispatchEvent(new MessageEvent("message", { data }));
+    });
   }
 }
 defineEventHandler(MessagePort.prototype, "message", (port) => port.start());
 defineEventHandler(MessagePort.prototype, "messageerror");
+defineEventHandler(MessagePort.prototype, "close");
 
 class MessageChannel {
   constructor() {
@@ -148,11 +180,13 @@ class MessageChannel {
 const broadcastChannels = new Map();
 
 class BroadcastChannel extends EventTarget {
+  #context;
   constructor(name) {
     if (arguments.length === 0) {
       throw new TypeError("BroadcastChannel requires a name");
     }
     super();
+    this.#context = __webAsyncContext.capture();
     this.name = String(name);
     this._closed = false;
     let set = broadcastChannels.get(this.name);
@@ -161,24 +195,38 @@ class BroadcastChannel extends EventTarget {
       broadcastChannels.set(this.name, set);
     }
     set.add(this);
+    this._subscription = globalThis.__lumenWorkerOps?.subscribe(this.name, bytes => {
+      if (!this._closed) this.dispatchEvent(new MessageEvent("message", {
+        data: globalThis.__deserializeClone(bytes),
+      }));
+    });
   }
   postMessage(message) {
     if (this._closed) {
       throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
     }
     const data = structuredClone(message); // serialize now, once
+    if (this._subscription !== undefined) {
+      globalThis.__lumenWorkerOps.broadcast(this._subscription, globalThis.__serializeForClone(data));
+    }
     const peers = [...(broadcastChannels.get(this.name) ?? [])].filter(
       (c) => c !== this && !c._closed,
     );
     setTimeout(() => {
       for (const peer of peers) {
         if (peer._closed) continue;
-        peer.dispatchEvent(new MessageEvent("message", { data: structuredClone(data) }));
+        __webAsyncContext.run(peer.#context, () => {
+          peer.dispatchEvent(new MessageEvent("message", { data: structuredClone(data) }));
+        });
       }
     }, 0);
   }
   close() {
     this._closed = true;
+    if (this._subscription !== undefined) {
+      globalThis.__lumenWorkerOps.unsubscribe(this._subscription);
+      this._subscription = undefined;
+    }
     const set = broadcastChannels.get(this.name);
     if (set) {
       set.delete(this);
@@ -186,6 +234,7 @@ class BroadcastChannel extends EventTarget {
     }
   }
 }
+defineTypeTag(BroadcastChannel);
 defineEventHandler(BroadcastChannel.prototype, "message");
 defineEventHandler(BroadcastChannel.prototype, "messageerror");
 

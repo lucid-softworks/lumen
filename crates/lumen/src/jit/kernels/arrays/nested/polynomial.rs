@@ -440,15 +440,11 @@ pub(super) fn emit(
     entry: Option<&forward::Entry>,
     depth: usize,
 ) -> Option<(bool, bool)> {
-    let Some(inner) = AffinePlan::build(s, start, end) else {
-        return None;
-    };
+    let inner = AffinePlan::build(s, start, end)?;
     if inner.guards.increments.len() > 2 {
         return None;
     }
-    let Some(mut model) = Model::analyze(&inner, p) else {
-        return None;
-    };
+    let mut model = Model::analyze(&inner, p)?;
     let slot = |k| p.locals.iter().position(|x| x.0 == k).unwrap();
     let index = |k| {
         [3, 5][inner

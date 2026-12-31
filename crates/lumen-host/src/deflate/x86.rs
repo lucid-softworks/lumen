@@ -11,12 +11,12 @@ pub(super) unsafe fn adler(data: &[u8]) -> u32 {
     );
     // Reduce modulo 65521 before the scalar sum of lanes could overflow.
     for chunk in data.chunks(5536) {
-        let mut blocks = chunk.chunks_exact(32);
+        let (blocks, remainder) = chunk.as_chunks::<32>();
         b += a * (blocks.len() * 32) as u32;
         let mut sum = _mm256_setzero_si256();
         let mut prior = sum;
         let mut weighted = sum;
-        for block in &mut blocks {
+        for block in blocks {
             let bytes = _mm256_loadu_si256(block.as_ptr().cast());
             prior = _mm256_add_epi32(prior, sum);
             sum = _mm256_add_epi32(sum, _mm256_sad_epu8(bytes, _mm256_setzero_si256()));
@@ -28,7 +28,7 @@ pub(super) unsafe fn adler(data: &[u8]) -> u32 {
         a += lanes.iter().sum::<u32>();
         let lanes: [u32; 8] = std::mem::transmute(total);
         b += lanes.iter().sum::<u32>();
-        for &byte in blocks.remainder() {
+        for &byte in remainder {
             a += byte as u32;
             b += a;
         }
@@ -61,20 +61,20 @@ unsafe fn fold(v: __m128i, k: __m128i) -> __m128i {
 #[target_feature(enable = "pclmulqdq")]
 pub(super) unsafe fn crc(seed: u32, data: &[u8]) -> u32 {
     let k512 = _mm_set_epi64x(const { multiplier(448) }, const { multiplier(512) });
-    let mut chunks = data.chunks_exact(64);
-    let first = chunks.next().unwrap();
+    let (chunks, remainder) = data.as_chunks::<64>();
+    let (first, chunks) = chunks.split_first().unwrap();
     let mut lanes = [_mm_setzero_si128(); 4];
     for i in 0..4 {
         lanes[i] = _mm_loadu_si128(first.as_ptr().add(i * 16).cast());
     }
     lanes[0] = _mm_xor_si128(lanes[0], _mm_cvtsi32_si128(!seed as i32));
-    for chunk in &mut chunks {
+    for chunk in chunks {
         for i in 0..4 {
             let bytes = _mm_loadu_si128(chunk.as_ptr().add(i * 16).cast());
             lanes[i] = _mm_xor_si128(fold(lanes[i], k512), bytes);
         }
     }
-    finish(lanes, chunks.remainder())
+    finish(lanes, remainder)
 }
 
 // VPCLMULQDQ operates independently in the two 128-bit halves. Use
@@ -85,8 +85,8 @@ pub(super) unsafe fn crc_wide(seed: u32, data: &[u8]) -> u32 {
         const { multiplier(960) },
         const { multiplier(1024) },
     ));
-    let mut chunks = data.chunks_exact(128);
-    let first = chunks.next().unwrap();
+    let (chunks, remainder) = data.as_chunks::<128>();
+    let (first, chunks) = chunks.split_first().unwrap();
     let mut lanes = [_mm256_setzero_si256(); 4];
     for i in 0..4 {
         lanes[i] = _mm256_loadu_si256(first.as_ptr().add(i * 32).cast());
@@ -95,7 +95,7 @@ pub(super) unsafe fn crc_wide(seed: u32, data: &[u8]) -> u32 {
         lanes[0],
         _mm256_setr_epi32(!seed as i32, 0, 0, 0, 0, 0, 0, 0),
     );
-    for chunk in &mut chunks {
+    for chunk in chunks {
         for i in 0..4 {
             let lo: __m256i;
             let hi: __m256i;
@@ -116,7 +116,7 @@ pub(super) unsafe fn crc_wide(seed: u32, data: &[u8]) -> u32 {
     for i in 0..4 {
         reduced[i] = _mm_xor_si128(fold(halves[i], k512), halves[i + 4]);
     }
-    finish(reduced, chunks.remainder())
+    finish(reduced, remainder)
 }
 
 #[target_feature(enable = "pclmulqdq")]
@@ -206,13 +206,13 @@ unsafe fn finish(lanes: [__m128i; 4], rest: &[u8]) -> u32 {
     let a = _mm_xor_si128(fold(lanes[0], k256), lanes[2]);
     let b = _mm_xor_si128(fold(lanes[1], k256), lanes[3]);
     let mut v = _mm_xor_si128(fold(a, k128), b);
-    let mut tail = rest.chunks_exact(16);
-    for bytes in &mut tail {
+    let (tail, remainder) = rest.as_chunks::<16>();
+    for bytes in tail {
         v = _mm_xor_si128(fold(v, k128), _mm_loadu_si128(bytes.as_ptr().cast()));
     }
     let bytes: [u8; 16] = std::mem::transmute(v);
     let reduced = super::crc_scalar(u32::MAX, &bytes);
-    super::crc_scalar(reduced, tail.remainder())
+    super::crc_scalar(reduced, remainder)
 }
 
 #[cfg(lumen_avx512)]

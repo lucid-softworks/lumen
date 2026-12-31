@@ -64,6 +64,64 @@ pub(crate) fn wide_units<T: From<u16> + Copy>(mut s: &str) -> Vec<T> {
     out
 }
 
+/// Byte offsets in `s` of the UTF-16 unit indices `start <= end`, so a code-unit slice can copy the
+/// stored UTF-8 directly instead of round-tripping through code units. `None` when either index
+/// falls inside a surrogate pair (the slice would split a supplementary character into lone
+/// surrogates) or lies past the end; callers then take the code-unit path. A smuggled scalar is one
+/// unit, so slicing between a smuggled high and low keeps both halves in canonical form.
+pub fn unit_range_bytes(s: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    debug_assert!(start <= end);
+    let bytes = s.as_bytes();
+    let (mut units, mut at) = (0usize, 0usize);
+    let mut lo = None;
+    loop {
+        if lo.is_none() && units == start {
+            lo = Some(at);
+        }
+        if units == end {
+            return Some((lo?, at));
+        }
+        let target = if lo.is_none() { start } else { end };
+        let b = *bytes.get(at)?;
+        if b < 0x80 {
+            // Every ASCII byte is one unit: skip the run toward the next boundary in 64-byte windows
+            // (std's `is_ascii` checks a word at a time), then finish byte by byte.
+            let window = &bytes[at..at + (target - units).min(bytes.len() - at)];
+            let mut run = 0;
+            for chunk in window.as_chunks::<64>().0 {
+                if !chunk.is_ascii() {
+                    break;
+                }
+                run += 64;
+            }
+            run += window[run..].iter().take_while(|b| b.is_ascii()).count();
+            at += run;
+            units += run;
+            continue;
+        }
+        let c = s[at..].chars().next()?;
+        let width = if smuggled(c).is_some() {
+            1
+        } else {
+            c.len_utf16()
+        };
+        if units + width > target {
+            return None;
+        }
+        units += width;
+        at += c.len_utf8();
+    }
+}
+
+/// Whether [`unit_range_bytes`] beats re-encoding cached code units for the slice `start..end`.
+/// The byte scan walks O(end) bytes, mostly 16 at a time; the unit path re-encodes O(end - start)
+/// units at several times the per-byte cost. Prefer bytes while the slice is at least 1/32 of the
+/// scanned prefix, so a short slice deep inside a long string still uses the cached units.
+#[inline]
+pub fn byte_slice_pays(start: usize, end: usize) -> bool {
+    (end - start).saturating_mul(32) >= end
+}
+
 /// The UTF-16 length of `s` without materializing the units.
 pub fn unit_len(s: &str) -> usize {
     if s.is_ascii() {
@@ -223,23 +281,85 @@ impl Iterator for UnitIter<'_> {
     }
 }
 
-/// Whether `s` contains a lone surrogate: a smuggled scalar NOT part of an adjacent
-/// high+low pair (which canonically encodes a real smuggle-range character).
-pub fn has_lone_surrogate(s: &str) -> bool {
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if smuggled_high(c).is_some() {
-            if chars.peek().copied().and_then(smuggled_low).is_some() {
-                chars.next();
+/// Byte offsets and stored scalars for lone surrogates. A smuggled high+low pair
+/// represents a real character and must be skipped as a unit.
+fn lone_surrogates(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = s.char_indices().peekable();
+    std::iter::from_fn(move || {
+        while let Some((at, c)) = chars.next() {
+            if smuggled(c).is_none() {
                 continue;
             }
-            return true;
+            if chars
+                .next_if(|&(_, next)| paired_char(c, next).is_some())
+                .is_none()
+            {
+                return Some((at, c));
+            }
         }
-        if smuggled(c).is_some() {
-            return true;
-        }
+        None
+    })
+}
+
+pub fn has_lone_surrogate(s: &str) -> bool {
+    lone_surrogates(s).next().is_some()
+}
+
+/// Copy intact spans in their stored form, allocating only when a replacement is needed.
+pub(crate) fn replace_lone_surrogates(s: &str) -> Option<String> {
+    let mut lone = lone_surrogates(s).peekable();
+    lone.peek()?;
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0;
+    for (at, c) in lone {
+        out.push_str(&s[start..at]);
+        out.push(char::REPLACEMENT_CHARACTER);
+        start = at + c.len_utf8();
     }
-    false
+    out.push_str(&s[start..]);
+    Some(out)
+}
+
+/// The bytes `units` add when appended after the unit `prev` and stored by [`from_units`].
+pub fn stored_len_after(mut prev: Option<u16>, units: &[u16]) -> usize {
+    let mut len = 0;
+    for &unit in units {
+        len += match unit {
+            0..0x80 => 1,
+            0x80..0x800 => 2,
+            // A high half is stored in four bytes, and so is the character a low half completes.
+            // Characters in the smuggle range (high halves from 0xDBFE) keep both halves.
+            0xDC00..0xE000 if matches!(prev, Some(0xD800..0xDBFE)) => 0,
+            0xD800..0xE000 => 4,
+            _ => 3,
+        };
+        prev = Some(unit);
+    }
+    len
+}
+
+/// Whether a literal search for `needle` can match only one half of a surrogate pair in `s`. A
+/// byte search misses those matches, because a paired character is stored as one scalar. An empty
+/// needle also matches between the two halves.
+pub fn search_can_split_pair(s: &str, needle: &str) -> bool {
+    let splits = match (needle.chars().next(), needle.chars().next_back()) {
+        (Some(first), Some(last)) => smuggled_low(first).is_some() || smuggled_high(last).is_some(),
+        _ => true,
+    };
+    // Four-byte scalars, the only ones that need a pair, start at the lead byte 0xF0.
+    splits && s.bytes().any(|b| b >= 0xF0)
+}
+
+/// The start of every non-overlapping match of `needle` in `text`, left to right. An empty needle
+/// matches at every position, including the end.
+pub fn unit_matches<'a>(text: &'a [u16], needle: &'a [u16]) -> impl Iterator<Item = usize> + 'a {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = (from..=text.len().checked_sub(needle.len())?)
+            .find(|&at| text[at..].starts_with(needle))?;
+        from = at + needle.len().max(1);
+        Some(at)
+    })
 }
 
 /// If `a` and `b` are a smuggled high+low pair, the real character they encode.
@@ -385,6 +505,28 @@ pub fn from_code_points(cps: &[u32]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unit_range_bytes_maps_code_unit_boundaries_to_utf8_offsets() {
+        use super::unit_range_bytes as r;
+        let ascii = "x".repeat(150);
+        assert_eq!(r(&ascii, 3, 140), Some((3, 140)));
+        assert_eq!(r(&ascii, 150, 150), Some((150, 150)));
+        assert_eq!(r(&ascii, 0, 151), None);
+        // é is 2 bytes and 1 unit; 😀 is 4 bytes and 2 units.
+        let mixed = format!("{}é{}😀z", "a".repeat(70), "b".repeat(64));
+        assert_eq!(r(&mixed, 70, 71), Some((70, 72)));
+        assert_eq!(r(&mixed, 71, 135), Some((72, 136)));
+        assert_eq!(r(&mixed, 135, 137), Some((136, 140)));
+        assert_eq!(r(&mixed, 137, 138), Some((140, 141)));
+        // A boundary inside the surrogate pair falls back to code units.
+        assert_eq!(r(&mixed, 136, 138), None);
+        assert_eq!(r(&mixed, 0, 136), None);
+        // A smuggled lone surrogate is one unit; slicing between a smuggled high and low is allowed.
+        let lone = format!("q{}{}r", super::smuggle(0xd83d), super::smuggle(0xde00));
+        assert_eq!(r(&lone, 1, 2), Some((1, 5)));
+        assert_eq!(r(&lone, 2, 4), Some((5, 10)));
+    }
+
     #[test]
     fn join_fixup_only_combines_adjacent_high_and_low_surrogates() {
         let high = super::unit_str(0xd83d);

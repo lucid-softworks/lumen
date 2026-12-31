@@ -145,6 +145,7 @@ impl<'a> Fold<'a> {
             obj,
             prop,
             optional: false,
+            ..
         } = base
         {
             if prop.starts_with('#') {

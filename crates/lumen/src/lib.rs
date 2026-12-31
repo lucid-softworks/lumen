@@ -28,7 +28,9 @@ mod builtins;
 pub mod bytecode;
 mod compile_cache;
 mod coroutine;
+mod diagnostics;
 mod eval;
+pub mod execution;
 /// The engine's size-class caching allocator — allocation-bound workloads (one refcounted box
 /// per JS object/scope) run 15-30% faster than on the system allocator. NOT registered here: a
 /// library must not preempt an embedder's `#[global_allocator]` (the test262 runner caps
@@ -45,6 +47,7 @@ mod jit;
 mod jit_ir;
 mod jstr;
 mod lexer;
+pub use lexer::is_qualified_name;
 mod lstr;
 mod modules;
 #[cfg(feature = "embed")]
@@ -141,6 +144,12 @@ pub struct Engine {
     interp: Box<Interp>,
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.interp.dispose_for_host();
+    }
+}
+
 impl Default for Engine {
     fn default() -> Self {
         Self::new()
@@ -182,8 +191,39 @@ impl Engine {
     /// Parse and run `src`. `strict` forces strict mode (used for the test262 strict variant); a
     /// `"use strict"` directive in the source also enables it.
     pub fn eval(&mut self, src: &str, strict: bool) -> Result<Completion, ParseError> {
-        let body = parser::parse_script(src, strict).map_err(|e| ParseError {
-            message: e.message,
+        self.eval_script(src, strict, None)
+    }
+
+    /// Enable CLI diagnostics for subsequently loaded modules and CommonJS files.
+    pub fn enable_file_diagnostics(&mut self) {
+        self.interp.file_diagnostics = true;
+    }
+
+    /// Run a script with source context in parse errors and uncaught completions.
+    pub fn eval_file(&mut self, src: &str, path: &str) -> Result<Completion, ParseError> {
+        let mut locations = diagnostics::Locations::new(path, src, 0, src.len());
+        self.eval_script(src, false, Some(&mut locations))
+    }
+
+    fn eval_script(
+        &mut self,
+        src: &str,
+        strict: bool,
+        mut locations: Option<&mut diagnostics::Locations>,
+    ) -> Result<Completion, ParseError> {
+        let body = parser::parse_script_with_locations(
+            src,
+            strict,
+            false,
+            false,
+            &[],
+            locations.as_deref_mut(),
+        )
+        .map_err(|e| ParseError {
+            message: match &locations {
+                Some(locations) => format!("{}{}", e.message, locations.syntax(&e)),
+                None => e.message,
+            },
             line: e.line,
             at_eof: e.at_eof,
         })?;
@@ -193,9 +233,11 @@ impl Engine {
             Some(ast::Stmt::Expr(ast::Expr::Str(s))) if &**s == "use strict"
         );
         self.interp.strict = strict || directive_strict;
-        let result = self.interp.run_program(&body);
+        let result = self.interp.run_script(&body, None, locations.as_deref());
         // Run queued promise reactions (the microtask checkpoint after the script).
-        self.interp.run_agent_event_loop();
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -232,7 +274,21 @@ impl Engine {
         index: EmbeddedIndex,
         strict: bool,
     ) -> Result<Completion, ParseError> {
-        self.run_snapshot(snapshot::decode_embedded(bytes, index), strict)
+        // The web and Node bootstrap wrappers run once. Compiling their loops
+        // would scan nested closures and decode otherwise deferred bodies.
+        // Restore the caller's tier before any application code runs, including
+        // when the snapshot fails validation and the host falls back to source.
+        self.with_bootstrap_tier(|engine| {
+            engine.run_snapshot(snapshot::decode_embedded(bytes, index), strict)
+        })
+    }
+
+    fn with_bootstrap_tier<T>(&mut self, run: impl FnOnce(&mut Self) -> T) -> T {
+        let tier = self.interp.tier;
+        self.interp.tier = bytecode::Tier::Interp;
+        let result = run(self);
+        self.interp.tier = tier;
+        result
     }
 
     fn run_snapshot(
@@ -251,7 +307,7 @@ impl Engine {
         );
         self.interp.strict = strict || directive_strict;
         let result = self.interp.run_program(&body);
-        self.interp.run_agent_event_loop();
+        self.interp.finish_agent_turn();
         match result {
             Ok(v) => Ok(Completion::Value(self.render(&v))),
             Err(thrown) => Ok(self.describe_throw(thrown)),
@@ -282,9 +338,18 @@ impl Engine {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
     }
 
+    /// Register a lookup mapping a module cache key back to its resolved filesystem path
+    /// for `import.meta.filename` and `import.meta.dirname`.
+    pub fn set_module_path_resolver(
+        &mut self,
+        resolver: impl Fn(&str) -> Option<String> + 'static,
+    ) {
+        self.interp.module_path_resolver = Some(std::rc::Rc::new(resolver));
+    }
+
     /// The default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub fn set_import_base(&mut self, base: &str) {
-        self.interp.import_base = base.to_string();
+        self.interp.set_import_base_for_host(base);
     }
 
     /// Evaluate `src` as an ES module identified by `key`. `loader(specifier, referrer)` resolves an
@@ -306,16 +371,33 @@ impl Engine {
         key: &str,
         loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
     ) -> Result<Completion, ParseError> {
+        self.eval_module_attrs_with_cleanup(src, key, loader, || {})
+    }
+
+    /// Like [`Engine::eval_module_attrs`], with a hook to discard transient
+    /// loader state once the static graph has been fetched, including on a
+    /// parse error. Dynamic imports during evaluation use the same loader.
+    pub fn eval_module_attrs_with_cleanup(
+        &mut self,
+        src: &str,
+        key: &str,
+        loader: impl Fn(&str, &str, Option<&str>) -> Option<(String, String)> + 'static,
+        after_parse: impl FnOnce(),
+    ) -> Result<Completion, ParseError> {
         self.interp.module_loader = Some(std::rc::Rc::new(loader));
-        let result = self.interp.load_module(key, src);
-        self.interp.run_agent_event_loop();
+        let parsed = self.interp.parse_and_register(key, Some(src.to_owned()));
+        after_parse();
+        let result = parsed.and_then(|()| self.interp.link_and_evaluate(key));
+        if !self.interp.is_interrupted() {
+            self.interp.finish_agent_turn();
+        }
         Ok(match result {
             Ok(_) => Completion::Value(String::new()),
             Err(a) => self.describe_throw(interpreter::abrupt_value(a)),
         })
     }
 
-    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` — the default — never
+    /// Select the execution tier (see [`bytecode::Tier`]). `Interp` never
     /// touches any codegen path; `Bytecode` compiles eligible functions after
     /// [`set_tier_threshold`](Engine::set_tier_threshold) calls.
     pub fn set_tier(&mut self, tier: bytecode::Tier) {
@@ -354,16 +436,20 @@ impl Engine {
             }
             Ok(v) => self.render(&v),
         };
-        let message = match &thrown {
+        let mut message = match &thrown {
             Value::Obj(_) => match self.interp.get_member(&thrown, "message") {
                 Ok(Value::Undefined) | Err(_) => String::new(),
                 Ok(v) => self.render(&v),
             },
             other => self.render(other),
         };
+        self.interp.append_file_diagnostic(&thrown, &mut message);
         Completion::Throw { name, message }
     }
 }
+
+#[cfg(feature = "embed")]
+mod host_plan;
 
 /// The curated embedder surface (`feature = "embed"`), for runtime layers (event loop, host
 /// APIs) built on top of the engine. Gated because everything here is a semver commitment on a
@@ -371,16 +457,17 @@ impl Engine {
 #[cfg(feature = "embed")]
 pub mod embed {
     pub use crate::host::{OpState, ResourceId, ResourceTable};
+    pub use crate::host_plan::{HostExpr, HostFunctionPlan};
     /// The context a [`NativeFn`] receives: a curated view of the interpreter. Only the
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.
-    pub use crate::interpreter::Interp as Ctx;
+    pub use crate::interpreter::{Interp as Ctx, PromiseHooks, SharedBufferHandle};
     /// Decode the engine's internal string representation into JavaScript UTF-16 units.
     pub use crate::jstr::{from_units as string_from_utf16, units as string_utf16_units};
     /// JS values. Matching/constructing the primitive variants is supported API; object
     /// internals stay opaque — an object handle is only usable through [`Ctx`] methods.
     /// A data-carrying native callable, unlike the bare-`fn` [`NativeFn`]. Register one with
     /// [`Ctx::new_native_fn`] when the host function must capture state (N-API callbacks).
-    pub use crate::value::{NativeClosure, NativeFn, Value};
+    pub use crate::value::{HostHandle, NativeClosure, NativeFn, Value, WeakObject};
 }
 
 /// Embedder methods (`feature = "embed"`). Native functions registered here are bare `fn`
@@ -392,6 +479,16 @@ impl Engine {
     /// or the rejection reason if top-level await failed.
     pub fn module_namespace(&self, key: &str) -> Result<Option<embed::Value>, embed::Value> {
         self.interp.settled_namespace(key)
+    }
+
+    /// Attach a shared cooperative interrupt flag (e.g. from `Worker.terminate()`).
+    pub fn set_interrupt_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.interp.set_interrupt_flag(flag);
+    }
+
+    /// Whether the engine's interrupt flag has been triggered.
+    pub fn is_interrupted(&self) -> bool {
+        self.interp.is_interrupted()
     }
 
     /// Direct access to the native-function context (also where [`embed::OpState`] lives, via
@@ -419,15 +516,44 @@ impl Engine {
             line: e.line,
             at_eof: e.at_eof,
         })?;
-        let directive_strict = matches!(
+        Ok(self.run_value(&body))
+    }
+
+    /// Run trusted, build-time bootstrap code with [`Engine::eval_value`]
+    /// semantics. Returns the actual JS value (for example a dispatcher
+    /// function) or exception, leaving microtasks for the host to drain.
+    /// Supply only the static bytes and matching [`embedded_index`] generated
+    /// at build time. A decode error is reported before executing any code.
+    pub fn eval_embedded_snapshot_value(
+        &mut self,
+        bytes: &'static [u8],
+        index: EmbeddedIndex,
+    ) -> Result<Result<embed::Value, embed::Value>, ParseError> {
+        let body = snapshot::decode_embedded(bytes, index).map_err(|message| ParseError {
+            message,
+            line: 0,
+            at_eof: false,
+        })?;
+        Ok(self.with_bootstrap_tier(|engine| engine.run_value(&body)))
+    }
+
+    fn run_value(&mut self, body: &[ast::Stmt]) -> Result<embed::Value, embed::Value> {
+        self.interp.strict = matches!(
             body.first(),
             Some(ast::Stmt::Expr(ast::Expr::Str(s))) if &**s == "use strict"
         );
-        self.interp.strict = directive_strict;
-        Ok(match self.interp.run_program(&body) {
+        match self.interp.run_program(body) {
             Ok(Value::Empty) => Ok(Value::Undefined),
             result => result,
-        })
+        }
+    }
+
+    /// Enable native stack checks for the dedicated interpreter worker.
+    /// This does not provide process isolation. Call before any guest code.
+    #[doc(hidden)]
+    pub fn configure_sandbox_worker(&mut self) {
+        self.interp.worker_stack_floor = usize::MAX;
+        self.set_tier(bytecode::Tier::Interp);
     }
 
     /// Define `globalThis.<name>` as a native function (non-enumerable, like built-ins).
@@ -460,13 +586,41 @@ impl Engine {
         args: &[embed::Value],
     ) -> Result<embed::Value, embed::Value> {
         self.interp
-            .call(func.clone(), this, args)
+            .call_callback(func, this, args)
             .map_err(interpreter::abrupt_value)
     }
 
-    /// Drain the microtask (promise-reaction) queue to quiescence.
+    /// The host's event loop settles `Atomics.waitAsync` through [`Engine::settle_async_waits`] and
+    /// [`Engine::next_async_wait_deadline`], so evaluating code does not block on a pending wait.
+    pub fn settle_async_waits_from_host(&mut self) {
+        self.interp.host_settles_async_waits = true;
+    }
+
+    /// When the next `Atomics.waitAsync` runs out of time.
+    pub fn next_async_wait_deadline(&self) -> Option<std::time::Instant> {
+        self.interp
+            .pending_async_waits
+            .iter()
+            .filter_map(|wait| wait.deadline)
+            .min()
+    }
+
+    /// Drain the microtask (promise-reaction) queue to quiescence, including the reactions of
+    /// every `Atomics.waitAsync` that completed.
     pub fn run_microtasks(&mut self) {
         self.interp.drain_microtasks();
+        self.settle_async_waits();
+        self.interp.kept_targets.borrow_mut().clear();
+    }
+
+    /// Resolve every `Atomics.waitAsync` that completed and run its reactions. `false` if none was.
+    pub fn settle_async_waits(&mut self) -> bool {
+        let mut settled = false;
+        while !self.interp.is_interrupted() && self.interp.settle_async_waits() {
+            settled = true;
+            self.interp.drain_microtasks();
+        }
+        settled
     }
 
     /// Drain and return the reasons of promises rejected without a handler (after a microtask
@@ -487,6 +641,24 @@ impl Engine {
         }
         std::mem::take(&mut self.interp.unhandled_rejections)
             .into_values()
+            .map(|entry| (entry.promise, entry.reason))
+            .collect()
+    }
+
+    /// Preserve primitive throw sites when the CLI wraps rejection reasons
+    /// in an UnhandledPromiseRejection error for Node compatibility.
+    #[doc(hidden)]
+    pub fn take_cli_rejections(&mut self) -> Vec<(embed::Value, embed::Value, String)> {
+        if self.interp.unhandled_rejections.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.interp.unhandled_rejections)
+            .into_values()
+            .map(|entry| {
+                let mut suffix = String::new();
+                interpreter::Interp::write_frames(&mut suffix, &entry.primitive_frames, None);
+                (entry.promise, entry.reason, suffix)
+            })
             .collect()
     }
 

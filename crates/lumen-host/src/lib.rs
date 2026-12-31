@@ -16,22 +16,51 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 
 pub use lumen::bytecode::Tier;
 pub use lumen::embed::{string_from_utf16, string_utf16_units};
-pub use lumen::embed::{Ctx, NativeClosure, NativeFn, OpState, ResourceId, ResourceTable, Value};
+pub use lumen::embed::{
+    Ctx, HostHandle, NativeClosure, NativeFn, OpState, PromiseHooks, ResourceId, ResourceTable,
+    SharedBufferHandle, Value,
+};
+pub use lumen::embed::{HostExpr, HostFunctionPlan};
+
+/// Convert native Unicode scalar text into the engine's UTF-16 string encoding.
+/// The engine reserves part of plane 16 for escaped surrogate units.
+pub fn scalar_to_engine_string(text: String) -> String {
+    if text.as_bytes().contains(&0xf4) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        string_from_utf16(&units)
+    } else {
+        text
+    }
+}
+
+/// Convert an engine string to native scalar text, replacing isolated surrogate units.
+pub fn engine_to_scalar_string(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.as_bytes().contains(&0xf4) {
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&string_utf16_units(text)))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+mod async_scope;
+pub use async_scope::{AsyncLifecycle, AsyncScope, MicrotaskReporter};
 /// Optional engine allocator for executable hosts; libraries do not install it globally.
 #[cfg(not(target_arch = "wasm32"))]
 pub use lumen::fastalloc::ClassAlloc;
 pub use lumen::native;
-pub use lumen::{Completion, EmbeddedIndex, Engine, ParseError};
+pub use lumen::{is_qualified_name, Completion, EmbeddedIndex, Engine, ParseError};
 
 /// DEFLATE/zlib/gzip codec (std-only), shared by web CompressionStream and node:zlib.
 pub mod deflate;
 
 /// SHA-256 shared by Web Crypto and node:crypto.
 pub mod sha256;
+/// SHA-512 family shared by fetch integrity checks and node:crypto.
+pub mod sha512;
 
 /// Brotli (RFC 7932) codec (std-only), for node:zlib brotli* APIs.
 pub mod brotli;
@@ -212,12 +241,14 @@ pub struct TaskCompletion {
 /// `enqueue_callback` primitive. Lives in [`OpState`]; the runtime drains it each turn.
 #[derive(Default)]
 pub struct CallbackQueue {
-    pub queue: VecDeque<(Value, Vec<Value>)>,
+    pub queue: VecDeque<(Value, Vec<Value>, AsyncScope)>,
 }
 
 impl CallbackQueue {
     /// Queue `callback(args...)` for the next loop turn.
-    pub fn enqueue(state: &mut OpState, callback: Value, args: Vec<Value>) {
+    pub fn enqueue(ctx: &mut Ctx, callback: Value, args: Vec<Value>) {
+        let scope = AsyncScope::context_only(ctx);
+        let state = ctx.op_state();
         if !state.has::<CallbackQueue>() {
             state.put(CallbackQueue::default());
         }
@@ -225,7 +256,7 @@ impl CallbackQueue {
             .get_mut::<CallbackQueue>()
             .expect("just installed")
             .queue
-            .push_back((callback, args));
+            .push_back((callback, args, scope));
     }
 }
 
@@ -234,12 +265,14 @@ struct Task {
     work: Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>,
 }
 
+type WorkSender = Arc<Mutex<Option<mpsc::Sender<Task>>>>;
+
 /// A fixed pool of std worker threads running blocking work (`std::fs`, blocking
 /// `std::net`); completions come back over the `mpsc` channel given at construction. This is
 /// the whole async-I/O story until (if ever) a hand-rolled readiness reactor on raw platform
 /// syscalls is explicitly authorized — never via a crate.
 pub struct ThreadPool {
-    work_tx: Option<mpsc::Sender<Task>>,
+    work_tx: WorkSender,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -247,14 +280,27 @@ impl ThreadPool {
     /// `size` worker threads sending [`TaskCompletion`]s to `completions` (the loop thread
     /// holds the receiving end).
     pub fn new(size: usize, completions: mpsc::Sender<TaskCompletion>) -> ThreadPool {
+        Self::try_new(size, completions).expect("failed to start worker pool")
+    }
+
+    /// Return the OS error after shutting down any workers already started.
+    pub fn try_new(
+        size: usize,
+        completions: mpsc::Sender<TaskCompletion>,
+    ) -> std::io::Result<ThreadPool> {
         let (work_tx, work_rx) = mpsc::channel::<Task>();
         // std's mpsc receiver is single-consumer: share it across workers behind a mutex.
         let work_rx = std::sync::Arc::new(std::sync::Mutex::new(work_rx));
-        let workers = (0..size.max(1))
-            .map(|_| {
-                let work_rx = std::sync::Arc::clone(&work_rx);
-                let completions = completions.clone();
-                std::thread::spawn(move || loop {
+        // ThreadPool::drop closes the queue and joins even a partial pool.
+        let mut pool = ThreadPool {
+            work_tx: Arc::new(Mutex::new(Some(work_tx))),
+            workers: Vec::new(),
+        };
+        for _ in 0..size.max(1) {
+            let work_rx = std::sync::Arc::clone(&work_rx);
+            let completions = completions.clone();
+            pool.workers
+                .push(std::thread::Builder::new().spawn(move || loop {
                     let task = match work_rx.lock().expect("worker queue poisoned").recv() {
                         Ok(t) => t,
                         Err(_) => return, // pool dropped: no more work
@@ -265,13 +311,9 @@ impl ThreadPool {
                         task: task.id,
                         result,
                     });
-                })
-            })
-            .collect();
-        ThreadPool {
-            work_tx: Some(work_tx),
-            workers,
+                })?);
         }
+        Ok(pool)
     }
 
     /// Run `work` on a pool thread; its return value comes back to the loop as a
@@ -281,30 +323,30 @@ impl ThreadPool {
         id: TaskId,
         work: impl FnOnce() -> Box<dyn Any + Send> + Send + 'static,
     ) {
-        self.work_tx
-            .as_ref()
-            .expect("pool shut down")
-            .send(Task {
+        submit(
+            &self.work_tx,
+            Task {
                 id,
                 work: Box::new(work),
-            })
-            .expect("worker threads gone");
+            },
+        );
     }
 
     /// A cloneable spawn handle. The runtime puts one in [`OpState`], which is how a native fn
     /// (holding only `&mut Ctx`) reaches the pool.
     pub fn handle(&self) -> SpawnHandle {
         SpawnHandle {
-            work_tx: self.work_tx.clone().expect("pool shut down"),
+            work_tx: Arc::clone(&self.work_tx),
         }
     }
 }
 
 /// [`ThreadPool::spawn_blocking`] as an [`OpState`]-storable handle, so op crates can spawn
-/// blocking work from inside a native fn.
+/// blocking work from inside a native fn. Retaining a handle does not keep its pool
+/// open. Submitting after the pool closes panics, as with a closed work channel.
 #[derive(Clone)]
 pub struct SpawnHandle {
-    work_tx: mpsc::Sender<Task>,
+    work_tx: WorkSender,
 }
 
 impl SpawnHandle {
@@ -313,13 +355,26 @@ impl SpawnHandle {
         id: TaskId,
         work: impl FnOnce() -> Box<dyn Any + Send> + Send + 'static,
     ) {
-        self.work_tx
-            .send(Task {
+        submit(
+            &self.work_tx,
+            Task {
                 id,
                 work: Box::new(work),
-            })
-            .expect("worker threads gone");
+            },
+        );
     }
+}
+
+fn submit(work_tx: &WorkSender, task: Task) {
+    let result = {
+        let sender = work_tx.lock().expect("worker sender poisoned");
+        match sender.as_ref() {
+            Some(tx) => tx.send(task),
+            None => Err(mpsc::SendError(task)),
+        }
+    };
+    // A rejected task can own resources with destructors. Release the lock first.
+    result.expect("worker threads gone");
 }
 
 /// Sends [`TaskCompletion`]s straight to the loop from a *dedicated* thread, bypassing the fixed
@@ -364,6 +419,11 @@ impl CompletionSender {
     pub fn new(tx: mpsc::Sender<TaskCompletion>) -> CompletionSender {
         CompletionSender { tx }
     }
+    /// Deliver one result from a long-lived worker. False means the loop has exited.
+    pub fn complete(&self, task: TaskId, result: Box<dyn Any + Send>) -> bool {
+        self.tx.send(TaskCompletion { task, result }).is_ok()
+    }
+
     /// Run `work` on a new dedicated thread; its result comes back to the loop as a
     /// [`TaskCompletion`] tagged with `id` (settled through the [`TaskRegistry`], like pool work).
     pub fn run_blocking(
@@ -371,10 +431,9 @@ impl CompletionSender {
         id: TaskId,
         work: impl FnOnce() -> Box<dyn Any + Send> + Send + 'static,
     ) {
-        let tx = self.tx.clone();
+        let sender = self.clone();
         std::thread::spawn(move || {
-            let result = work();
-            let _ = tx.send(TaskCompletion { task: id, result });
+            sender.complete(id, work());
         });
     }
 }
@@ -385,10 +444,11 @@ pub type TaskDecoder = fn(&mut Ctx, Box<dyn Any + Send>) -> Result<Vec<Value>, V
 
 /// In-flight async tasks: `TaskId -> (JS callback, payload decoder)`. Lives in [`OpState`];
 /// the op that spawns work registers here, the loop settles from [`TaskCompletion`]s. The
-/// event loop stays alive while this is non-empty.
+/// event loop stays alive while any registered task is referenced.
 #[derive(Default)]
 pub struct TaskRegistry {
     next: TaskId,
+    referenced: usize,
     map: std::collections::HashMap<TaskId, TaskEntry>,
 }
 
@@ -399,6 +459,7 @@ pub struct TaskEntry {
     pub on_ok: Value,
     pub on_err: Option<Value>,
     pub decode: TaskDecoder,
+    pub scope: AsyncScope,
     /// An `unref`'d task still settles when it completes, but does not by itself keep the event
     /// loop alive (Node's `child.unref()` — e.g. esbuild's persistent service child).
     pub unref: bool,
@@ -406,15 +467,37 @@ pub struct TaskEntry {
 
 impl TaskRegistry {
     /// Reserve an id for work about to be spawned, remembering how to settle it.
-    pub fn register(&mut self, on_ok: Value, on_err: Option<Value>, decode: TaskDecoder) -> TaskId {
+    pub fn register(
+        ctx: &mut Ctx,
+        on_ok: Value,
+        on_err: Option<Value>,
+        decode: TaskDecoder,
+        kind: &str,
+    ) -> Result<TaskId, Value> {
+        let scope = AsyncScope::capture(ctx, kind)?;
+        let registry = ctx
+            .host_mut::<Self>()
+            .expect("runtime installs the task registry");
+        Ok(registry.insert(on_ok, on_err, decode, scope))
+    }
+
+    fn insert(
+        &mut self,
+        on_ok: Value,
+        on_err: Option<Value>,
+        decode: TaskDecoder,
+        scope: AsyncScope,
+    ) -> TaskId {
         let id = self.next;
         self.next += 1;
+        self.referenced += 1;
         self.map.insert(
             id,
             TaskEntry {
                 on_ok,
                 on_err,
                 decode,
+                scope,
                 unref: false,
             },
         );
@@ -423,19 +506,26 @@ impl TaskRegistry {
     pub fn callback(&self, id: TaskId) -> Option<Value> {
         self.map.get(&id).map(|entry| entry.on_ok.clone())
     }
+    pub fn scope(&self, id: TaskId) -> Option<AsyncScope> {
+        self.map.get(&id).map(|entry| entry.scope.clone())
+    }
     /// Claim a completed task's settlement entry (a missing id means it was cancelled).
     pub fn take(&mut self, id: TaskId) -> Option<TaskEntry> {
-        self.map.remove(&id)
+        let entry = self.map.remove(&id)?;
+        self.referenced -= usize::from(!entry.unref);
+        Some(entry)
     }
     /// Mark a pending task as `unref`'d (see [`TaskEntry::unref`]).
     pub fn set_unref(&mut self, id: TaskId) {
         if let Some(e) = self.map.get_mut(&id) {
+            self.referenced -= usize::from(!e.unref);
             e.unref = true;
         }
     }
     /// Re-`ref` a pending task so it keeps the loop alive again (Node's `handle.ref()`).
     pub fn set_ref(&mut self, id: TaskId) {
         if let Some(e) = self.map.get_mut(&id) {
+            self.referenced += usize::from(e.unref);
             e.unref = false;
         }
     }
@@ -445,15 +535,22 @@ impl TaskRegistry {
     /// Whether any *ref*'d (loop-keeping) task is pending. Unref'd tasks are ignored — they
     /// settle if they complete but must not hold the process open.
     pub fn has_ref_pending(&self) -> bool {
-        self.map.values().any(|e| !e.unref)
+        self.referenced != 0
+    }
+
+    /// Whether work besides an optional long-lived inbox is still pending.
+    pub fn has_pending_other_than(&self, ignored: Option<TaskId>) -> bool {
+        let ignored = ignored.is_some_and(|id| self.map.contains_key(&id));
+        self.map.len() > usize::from(ignored)
     }
 }
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        // Closing the work channel ends each worker's recv loop; join so no worker outlives
-        // the runtime that owns the completion receiver.
-        self.work_tx.take();
+        // Stop admitting work even if callers still hold handles. Drop the sender
+        // outside the lock and let workers drain the jobs already accepted.
+        let sender = self.work_tx.lock().expect("worker sender poisoned").take();
+        drop(sender);
         for w in self.workers.drain(..) {
             let _ = w.join();
         }

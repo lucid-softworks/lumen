@@ -26,6 +26,7 @@ macro_rules! operations {
 
         impl Interp {
             pub(crate) fn $run(&mut $this, node: &$node, $env: &Env) -> Completion {
+                $this.poll_execution()?;
                 if let Some(program) = &$this.linked_program {
                     if let Some(&code) = program.$table.get(&std::ptr::from_ref(node)) {
                         return code($this, node, $env);
@@ -98,6 +99,7 @@ operations! {
     },
     op_stmt_throw: Stmt::Throw(e) => {
         let v = self.eval(e, env)?;
+        self.reset_primitive_trace(&v);
         Err(Abrupt::Throw(v))
     },
     op_stmt_if: Stmt::If { test, cons, alt } => {
@@ -148,6 +150,7 @@ operations! {
                 self.throw("TypeError", "Cannot convert undefined or null to object")
             );
         }
+        let o = crate::builtins::box_primitive_pub(self, o);
         let with_env = crate::interpreter::new_with_scope(env.clone(), o);
         match self.exec_stmt(body, &with_env) {
             Ok(v) => Ok(crate::interpreter::update_empty(v)),
@@ -211,7 +214,7 @@ operations! {
     op_expr_bool: Expr::Bool(b) => Ok(Value::Bool(*b)),
     op_expr_null: Expr::Null => Ok(Value::Null),
     op_expr_undefined: Expr::Undefined => Ok(Value::Undefined),
-    op_expr_ident: Expr::Ident(name) => self.get_var(name, env),
+    op_expr_ident: Expr::Ident(name) => self.get_var(name, env).inspect_err(|err| crate::diagnostics::expression_error(err, name.offset())),
     op_expr_this: Expr::This => self.lexical_this(env),
     op_expr_regex: Expr::Regex { body, flags } => self.make_regexp(body, flags),
     op_expr_array: Expr::Array(elems) => self.eval_array(elems, env),
@@ -311,14 +314,19 @@ operations! {
             }
         };
         match phase {
-            // A Source Text Module Record's GetModuleSource always throws a SyntaxError, so
-            // `import.source(x)` rejects once the specifier has been coerced.
+            // Source Text Module Records still have no module source. Resolve the same
+            // host-defined module source that static source imports already support.
             ImportPhase::Source => {
                 let p = self.new_promise();
-                let reason = crate::interpreter::abrupt_value(
-                    self.throw("SyntaxError", "source phase import is not available"),
-                );
-                self.reject_promise(&p, reason);
+                if &*s == "<module source>" {
+                    let source = self.module_source_of(&s);
+                    self.resolve_promise(&p, source);
+                } else {
+                    let reason = crate::interpreter::abrupt_value(
+                        self.throw("SyntaxError", "source phase import is not available"),
+                    );
+                    self.reject_promise(&p, reason);
+                }
                 Ok(p)
             }
             // `import.defer(x)` defers evaluation of the module; for specifier handling it
@@ -326,10 +334,10 @@ operations! {
             ImportPhase::Evaluation | ImportPhase::Defer => {
                 // `{ with: { type: ... } }` selects a JSON/text/bytes module. An abrupt
                 // attributes validation rejects the promise like the specifier coercion.
-                let mut attr_type = None;
+                let mut attributes = Vec::new();
                 if let Some(o) = &opts_val {
                     match self.import_attributes(o) {
-                        Ok(t) => attr_type = t,
+                        Ok(t) => attributes = t,
                         Err(e) => {
                             let p = self.new_promise();
                             let reason = crate::interpreter::abrupt_value(e);
@@ -338,13 +346,23 @@ operations! {
                         }
                     }
                 }
+                #[cfg(feature = "embed")]
+                if let Some(hook) = self.peek_binding("%importhook%", env) {
+                    let p = self.new_promise();
+                    let args = [Value::Str(s), opts_val.unwrap_or(Value::Undefined)];
+                    match self.invoke(hook, Value::Undefined, &args) {
+                        Ok(value) => self.resolve_promise(&p, value),
+                        Err(reason) => self.reject_promise(&p, reason),
+                    }
+                    return Ok(p);
+                }
                 // Capture the importing module's `import.meta` lexically (the
                 // `%importmeta%` binding), so the referrer is correct even when this
                 // `import()` runs from an async continuation after `await`.
                 let referrer = self.peek_binding("%importmeta%", env);
                 Ok(self.dynamic_import(
                     &s,
-                    attr_type.as_deref(),
+                    attributes,
                     matches!(phase, ImportPhase::Defer),
                     referrer,
                 ))
@@ -379,6 +397,7 @@ operations! {
         obj,
         prop,
         optional,
+        offset,
     } => {
         if matches!(**obj, Expr::Super) {
             // GetThisBinding first (TDZ ReferenceError), then Get(base, key, actualThis):
@@ -406,19 +425,20 @@ operations! {
             let k = self.resolve_private(prop, env);
             return self.get_private_member(&base, &k);
         }
-        self.get_member(&base, prop)
+        self.get_member(&base, prop).inspect_err(|err| crate::diagnostics::expression_error(err, *offset))
     },
     op_expr_index: Expr::Index {
         obj,
         index,
         optional,
+        offset,
     } => {
         if matches!(**obj, Expr::Super) {
             // GetThisBinding, the key expression, GetSuperBase, then ToPropertyKey.
             let this = self.get_var("this", env)?;
             let idx = self.eval(index, env)?;
             let home = self.super_base(env)?;
-            let key = self.to_property_key(&idx)?;
+            let key = self.property_key_view(&idx)?;
             if matches!(home, Value::Undefined | Value::Null) {
                 return Err(self.throw(
                     "TypeError",
@@ -437,13 +457,13 @@ operations! {
             return Ok(Value::Undefined);
         }
         let idx = self.eval(index, env)?;
-        crate::bytecode::get_element(self, &base, &idx)
+        crate::bytecode::get_element(self, &base, &idx).inspect_err(|err| crate::diagnostics::expression_error(err, *offset))
     },
     op_expr_call: Expr::Call {
         callee,
         args,
         optional,
-    } => self.eval_call(callee, args, *optional, env),
+    } => self.eval_call(callee, args, *optional, env).inspect_err(|err| crate::diagnostics::expression_error(err, callee.continuation())),
     op_expr_tagged_template: Expr::TaggedTemplate { tag, parts } => {
         self.eval_tagged_template(tag, &parts.quasis, &parts.subs, env)
     },
@@ -646,6 +666,16 @@ impl Interp {
         env: &Env,
         entry: Option<crate::snapshot::aot::Body>,
     ) -> Completion {
+        self.run_list_at(body, env, entry, None)
+    }
+
+    pub(crate) fn run_list_at(
+        &mut self,
+        body: &[Stmt],
+        env: &Env,
+        entry: Option<crate::snapshot::aot::Body>,
+        module: Option<&str>,
+    ) -> Completion {
         let has_using = body.iter().any(stmt_declares_using);
         if has_using {
             self.using_stack.push(Vec::new());
@@ -655,14 +685,43 @@ impl Interp {
         if let Some(code) = entry {
             result = code(self, env, body);
         } else {
-            for stmt in body {
-                match self.exec_stmt(stmt, env) {
+            let compiled_tier = matches!(
+                self.tier,
+                crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+            );
+            let last_expr = (compiled_tier && module.is_none())
+                .then(|| body.iter().rposition(|s| matches!(s, Stmt::Expr(_))))
+                .flatten();
+            for (index, stmt) in body.iter().enumerate() {
+                let outcome = if compiled_tier
+                    && (module.is_some() || last_expr.is_some_and(|pos| pos > index))
+                {
+                    let loc = matches!(
+                        stmt,
+                        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+                    )
+                    .then(|| {
+                        module
+                            .and_then(|key| self.module_recs.get(key))
+                            .and_then(|rec| rec.locations.as_ref())
+                            .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                    })
+                    .flatten();
+                    self.try_run_top_loop(stmt, env, loc)
+                        .unwrap_or_else(|| self.exec_stmt(stmt, env))
+                } else {
+                    self.exec_stmt(stmt, env)
+                };
+                match outcome {
                     Ok(v) => {
                         if !matches!(v, Value::Empty) {
                             last = v;
                         }
                     }
                     Err(e) => {
+                        if let (Some(key), Abrupt::Throw(error)) = (module, &e) {
+                            self.add_module_frames(error, key, index);
+                        }
                         result = Err(e);
                         break;
                     }
@@ -677,7 +736,7 @@ impl Interp {
         Ok(last)
     }
 
-    pub(crate) fn exec_block(&mut self, stmts: &[Stmt], parent: &Env) -> Completion {
+    pub(crate) fn exec_block(&mut self, stmts: &Block, parent: &Env) -> Completion {
         // An empty block needs no environment (a hot case in machine-generated code).
         if stmts.is_empty() {
             return Ok(Value::Empty);
@@ -687,14 +746,17 @@ impl Interp {
         // skips a scope allocation + declaration walk per entry (hot for loop and if bodies).
         if !stmts.iter().any(block_declares_lexical) {
             let mut v = Value::Empty;
-            for s in stmts {
+            for (index, s) in stmts.iter().enumerate() {
                 match self.exec_stmt(s, parent) {
                     Ok(sv) => {
                         if !matches!(sv, Value::Empty) {
                             v = sv;
                         }
                     }
-                    Err(e) => return Err(crate::interpreter::update_abrupt_empty(e, v)),
+                    Err(e) => {
+                        self.record_block_error(stmts, index, &e);
+                        return Err(crate::interpreter::update_abrupt_empty(e, v));
+                    }
                 }
             }
             return Ok(v);
@@ -702,7 +764,7 @@ impl Interp {
         self.exec_lexical_block(stmts, &new_scope(Some(parent.clone())))
     }
 
-    fn exec_lexical_block(&mut self, stmts: &[Stmt], scope: &Env) -> Completion {
+    fn exec_lexical_block(&mut self, stmts: &Block, scope: &Env) -> Completion {
         self.declare_block_lexicals(stmts, scope, true);
         // A block is a disposal boundary only when it actually declares a `using` resource.
         let has_using = stmts.iter().any(stmt_declares_using);
@@ -713,7 +775,7 @@ impl Interp {
         // break/continue escaping the block carries V per UpdateEmpty.
         let mut v = Value::Empty;
         let mut result = Ok(Value::Empty);
-        for s in stmts {
+        for (index, s) in stmts.iter().enumerate() {
             match self.exec_stmt(s, scope) {
                 Ok(sv) => {
                     if !matches!(sv, Value::Empty) {
@@ -722,6 +784,7 @@ impl Interp {
                     result = Ok(v.clone());
                 }
                 Err(e) => {
+                    self.record_block_error(stmts, index, &e);
                     result = Err(crate::interpreter::update_abrupt_empty(e, v.clone()));
                     break;
                 }
@@ -793,6 +856,9 @@ impl Interp {
         mut frame: Vec<Disposable>,
         result: Completion,
     ) -> Completion {
+        if matches!(result, Err(Abrupt::Terminate)) || self.is_interrupted() {
+            return Err(Abrupt::Terminate);
+        }
         // A null/undefined `await using` resource left an await-only marker (no method): the
         // block's end still performs one Await even with nothing to dispose.
         let mut await_pending = false;
@@ -833,8 +899,7 @@ impl Interp {
                             Err(Abrupt::Throw(self.make_suppressed(new_err, prev)))
                         }
                         // Disposal throwing over a normal / return / break completion: the throw wins.
-                        Ok(_) => Err(Abrupt::Throw(new_err)),
-                        Err(other) => Err(other),
+                        _ => Err(Abrupt::Throw(new_err)),
                     };
                 }
                 Err(other) => return Err(other),
@@ -933,7 +998,7 @@ impl Interp {
                             if scope.var_boundary {
                                 scope.lexical_names.push(name.to_owned());
                             }
-                            let tdz = Binding::data(Value::Undefined, true, false);
+                            let tdz = Binding::lexical(Value::Undefined, true, false);
                             if let Some(slot) = scope.vars.get_mut(name) {
                                 *slot = tdz;
                             } else {
@@ -960,6 +1025,7 @@ impl Interp {
                                 value: f,
                                 mutable: true,
                                 strict_immutable: false,
+                                lexical: false,
                                 initialized: true,
                                 import_ref: None,
                                 deletable: false,
@@ -977,6 +1043,7 @@ impl Interp {
                                 value: Value::Undefined,
                                 mutable: true,
                                 strict_immutable: false,
+                                lexical: false,
                                 initialized: false,
                                 import_ref: None,
                                 deletable: false,
@@ -1236,6 +1303,7 @@ impl Interp {
                                         value: Value::Undefined,
                                         mutable: true,
                                         strict_immutable: false,
+                                        lexical: false,
                                         initialized: false,
                                         import_ref: None,
                                         deletable: false,
@@ -1361,6 +1429,7 @@ impl Interp {
                         value: Value::Undefined,
                         mutable: true,
                         strict_immutable: false,
+                        lexical: false,
                         initialized: false,
                         import_ref: None,
                         deletable: false,
@@ -1492,7 +1561,7 @@ impl Interp {
             let collection = self.collection_next_intrinsic(&slots[1]);
             let entry_names = match (left, mode) {
                 (Pattern::Array(elems), BindMode::Lexical(constant))
-                    if collection && dispose.is_none() =>
+                    if collection.is_some() && dispose.is_none() =>
                 {
                     match elems.as_slice() {
                         [ArrayPatElem::Elem {
@@ -1545,8 +1614,8 @@ impl Interp {
                         return Ok(LoopStep::Done(result));
                     }
                 }
-                let step = if collection {
-                    match me.collection_step(&slots[0]).map_err(Abrupt::Throw)? {
+                let step = if let Some(kind) = collection {
+                    match me.collection_step(&slots[0], kind).map_err(Abrupt::Throw)? {
                         Some((k, Some(v))) => {
                             // An entries() array is fresh. Recheck its iterator and
                             // close behavior each time, since the body may change them.
@@ -1984,27 +2053,9 @@ impl Interp {
         Ok(())
     }
 
-    /// Collect every value an iterable yields. Strings and plain arrays use a fast path; everything
-    /// else goes through the `Symbol.iterator` protocol (call `@@iterator`, then drain `.next()`).
+    /// Collect every value an iterable yields through the `Symbol.iterator` protocol (call
+    /// `@@iterator`, then drain `.next()`). `iterate_with` shortcuts unmodified arrays.
     pub(crate) fn iterate(&mut self, v: &Value) -> Result<Vec<Value>, Abrupt> {
-        match v {
-            Value::Str(s) => {
-                return Ok(s
-                    .chars()
-                    .map(|c| Value::from_string(c.to_string()))
-                    .collect());
-            }
-            Value::Obj(o) if matches!(o.borrow().exotic, Exotic::Array) => {
-                let len = self.checked_array_len(o)?;
-                let mut out = Vec::with_capacity(len.min(1024));
-                for i in 0..len {
-                    out.push(self.get_member(v, &i.to_string())?);
-                }
-                return Ok(out);
-            }
-            _ => {}
-        }
-        // General iterator protocol.
         if let Some(sym) = self.iterator_sym.clone() {
             let key = Interp::sym_key(&sym);
             let itfn = self.get_member(v, &key)?;
@@ -2046,9 +2097,9 @@ impl Interp {
 
     fn exec_try(
         &mut self,
-        block: &[Stmt],
-        handler: &Option<P<(Option<Pattern>, Vec<Stmt>)>>,
-        finalizer: &Option<Vec<Stmt>>,
+        block: &Block,
+        handler: &Option<P<(Option<Pattern>, Block)>>,
+        finalizer: &Option<Block>,
         env: &Env,
     ) -> Completion {
         // HasCallInTailPosition: the try block is never a tail position (its calls must run
@@ -2059,45 +2110,38 @@ impl Interp {
         let result = self.exec_block(block, env);
         self.tco_ok = saved_tco;
         let after_catch = match result {
-            Err(Abrupt::Throw(ex)) => {
+            Err(Abrupt::Throw(ex)) => 'catch: {
                 if let Some((param, body)) = handler.as_deref() {
+                    self.reset_primitive_trace(&ex);
                     // The catch parameter lives in its own environment (flagged so a sloppy `eval`'s
                     // var-hoisting walk skips it); the body's lexicals + statements run in a child
                     // block environment.
                     let body_env = if let Some(pat) = param {
                         let catch_env = new_catch_scope(env.clone());
-                        self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false))?;
+                        // The finalizer still runs when destructuring the parameter throws.
+                        let bound =
+                            self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false));
+                        if let Err(e) = bound {
+                            break 'catch Err(e);
+                        }
                         new_scope(Some(catch_env))
                     } else {
                         new_scope(Some(env.clone()))
                     };
-                    let mut v = Value::Empty;
-                    let mut last = Ok(Value::Empty);
-                    self.declare_block_lexicals(body, &body_env, true);
                     let catch_tco = self.tco_ok && finalizer.is_none();
                     let saved_tco = std::mem::replace(&mut self.tco_ok, catch_tco);
-                    for s in body {
-                        match self.exec_stmt(s, &body_env) {
-                            Ok(sv) => {
-                                if !matches!(sv, Value::Empty) {
-                                    v = sv;
-                                }
-                                last = Ok(v.clone());
-                            }
-                            Err(e) => {
-                                last = Err(crate::interpreter::update_abrupt_empty(e, v.clone()));
-                                break;
-                            }
-                        }
-                    }
+                    let result = self.exec_lexical_block(body, &body_env);
                     self.tco_ok = saved_tco;
-                    last
+                    result
                 } else {
                     Err(Abrupt::Throw(ex))
                 }
             }
             other => other,
         };
+        if matches!(after_catch, Err(Abrupt::Terminate)) || self.is_interrupted() {
+            return Err(Abrupt::Terminate);
+        }
         if let Some(fin) = finalizer {
             // An abrupt completion in `finally` overrides the try/catch completion; its normal
             // value is discarded (the try/catch completion stands). A pending tail call from the
@@ -2178,41 +2222,15 @@ impl Interp {
 
     fn init_lexical(&mut self, name: &str, value: Value, is_const: bool, env: &Env) {
         let mut scope = env.borrow_mut();
-        let binding = Binding::data(value, !is_const, true);
+        let mut binding = Binding::data(value, !is_const, true);
         // Initializing a TDZ binding leaves its slot and name resolution intact.
         if let Some(slot) = scope.vars.get_mut(name) {
+            // Parameters use this initializer too, but have no lexical declaration.
+            binding.lexical = slot.lexical;
             *slot = binding;
         } else {
             scope.vars.insert(name, binding);
         }
-    }
-
-    /// Whether `name` resolves to a declared-but-uninitialized (TDZ) lexical binding — following a
-    /// live module import through to the exporter's binding (so `typeof importedName` throws when the
-    /// exporter has not yet initialized it).
-    fn binding_in_tdz(&self, name: &str, env: &Env) -> bool {
-        let mut cur = Some(env.clone());
-        while let Some(s) = cur {
-            let (import_ref, uninit, found) = {
-                let b = s.borrow();
-                match b.vars.get(name) {
-                    Some(binding) => (
-                        binding.import_ref.as_deref().cloned(),
-                        !binding.initialized,
-                        true,
-                    ),
-                    None => (None, false, false),
-                }
-            };
-            if found {
-                if let Some((src_env, local)) = import_ref {
-                    return self.binding_in_tdz(&local, &src_env);
-                }
-                return uninit;
-            }
-            cur = s.borrow().parent.clone();
-        }
-        false
     }
 
     /// Object-environment HasBinding for a `with (obj)` scope: HasProperty, then an object-valued
@@ -2240,11 +2258,12 @@ impl Interp {
     /// Compiled `typeof freeName`: unlike an ordinary name load, an unresolved name produces the
     /// string "undefined". A declared lexical still in its TDZ continues to throw.
     pub(crate) fn typeof_name_vm(&mut self, name: &str, env: &Env) -> Result<Value, Abrupt> {
-        match self.get_var(name, env) {
-            Ok(v) if self.is_htmldda(&v) => Ok(Value::str("undefined")),
-            Ok(v) => Ok(Value::from_string(v.type_of().to_string())),
-            Err(e) if self.binding_in_tdz(name, env) => Err(e),
-            Err(_) => Ok(Value::str("undefined")),
+        // Only an unresolvable reference skips GetValue. A binding that resolves but throws when
+        // read (TDZ, a throwing global getter, a `with` proxy trap) propagates its error.
+        match self.resolve_var_with(name, env)? {
+            None => Ok(Value::str("undefined")),
+            Some((v, _)) if self.is_htmldda(&v) => Ok(Value::str("undefined")),
+            Some((v, _)) => Ok(Value::from_string(v.type_of().to_string())),
         }
     }
 
@@ -2255,6 +2274,21 @@ impl Interp {
         name: &str,
         env: &Env,
     ) -> Result<(Value, Option<Value>), Abrupt> {
+        match self.resolve_var_with(name, env)? {
+            Some(found) => Ok(found),
+            None => Err(self.throw("ReferenceError", format!("{name} is not defined"))),
+        }
+    }
+
+    /// [`Interp::get_var_with`] that reports an unresolvable name as `Ok(None)` instead of a
+    /// ReferenceError. Errors raised while resolving or reading a binding that does exist (a TDZ
+    /// lexical, a throwing global getter, a `with` proxy trap) still propagate.
+    #[inline]
+    fn resolve_var_with(
+        &mut self,
+        name: &str,
+        env: &Env,
+    ) -> Result<Option<(Value, Option<Value>)>, Abrupt> {
         // Walk the scope chain by raw pointer: every scope is transitively kept alive by `env`
         // (the caller holds it) via the `parent` links, and nothing mutates the chain during a
         // lookup, so this avoids an `Rc` bump+drop per hop — the dominant cost when a free/global
@@ -2274,13 +2308,42 @@ impl Interp {
                 if let Some((src_env, local)) = binding.import_ref.as_deref() {
                     let (src_env, local) = (src_env.clone(), local.clone());
                     drop(b);
-                    return Ok((self.get_var(&local, &src_env)?, None));
+                    return Ok(Some((self.get_var(&local, &src_env)?, None)));
                 }
-                return Ok((binding.value.clone(), None));
+                return Ok(Some((binding.value.clone(), None)));
             }
             // `with (obj)`: resolve against the object's properties if it has the name (the proxy
             // `has` trap and @@unscopables participate here). Rare — fall to the owned path.
             if let Some(obj @ Value::Obj(_)) = &b.with_obj {
+                // The VM proxy claims all writes to keep them in the sandbox.
+                // For identifier reads distinguish absence from a present
+                // property whose value is undefined. Ordinary property reads
+                // such as this.missing still use the proxy's normal get trap.
+                #[cfg(feature = "embed")]
+                if let Some(target) = b.vars.get("%sandbox%") {
+                    let target = target.value.clone();
+                    let script_vars = b.parent.clone();
+                    let receiver = b.vars.get("%contextGlobal%").unwrap().value.clone();
+                    drop(b);
+                    if self.js_has_property(&target, name)? {
+                        return Ok(Some((self.get_member(&target, name)?, Some(receiver))));
+                    }
+                    if name == "globalThis" {
+                        return Ok(Some((receiver.clone(), Some(receiver))));
+                    }
+                    let global = Value::Obj(self.global.clone());
+                    if self.js_has_property(&global, name)? {
+                        return Ok(Some((self.get_member(&global, name)?, Some(receiver))));
+                    }
+                    // Script vars (including uninitialized var declarations)
+                    // live in the immediately enclosing variable environment.
+                    if let Some(parent) = script_vars {
+                        if let Some(binding) = parent.borrow().vars.get(name) {
+                            return Ok(Some((binding.value.clone(), None)));
+                        }
+                    }
+                    return Ok(None);
+                }
                 let obj = obj.clone();
                 drop(b);
                 if self.with_has_binding(&obj, name)? {
@@ -2292,9 +2355,9 @@ impl Interp {
                                 self.throw("ReferenceError", format!("{name} is not defined"))
                             );
                         }
-                        return Ok((Value::Undefined, Some(obj)));
+                        return Ok(Some((Value::Undefined, Some(obj))));
                     }
-                    return Ok((self.get_member(&obj, name)?, Some(obj)));
+                    return Ok(Some((self.get_member(&obj, name)?, Some(obj))));
                 }
                 // `with_has_binding` said no — continue up the chain. Re-borrow to read `parent`.
                 let b = unsafe { (*cur).borrow() };
@@ -2318,7 +2381,7 @@ impl Interp {
                     if !p.accessor() {
                         let v = p.value();
                         drop(b);
-                        return Ok((v, None));
+                        return Ok(Some((v, None)));
                     }
                 }
             }
@@ -2327,9 +2390,9 @@ impl Interp {
         // full trap-aware [[HasProperty]]: the global's prototype may be (or contain) a proxy.
         let g = Value::Obj(self.global.clone());
         if self.js_has_property(&g, name)? {
-            return Ok((self.get_member(&g, name)?, None));
+            return Ok(Some((self.get_member(&g, name)?, None)));
         }
-        Err(self.throw("ReferenceError", format!("{name} is not defined")))
+        Ok(None)
     }
 
     /// Walk the scope chain for an initialized binding without the `with`/global fallback or the
@@ -2385,19 +2448,19 @@ impl Interp {
         name.to_string()
     }
 
-    /// Validate a dynamic import's already-evaluated options value, returning the `with.type`
-    /// attribute. Non-object options/attributes and non-string attribute values are TypeErrors
+    /// Validate a dynamic import's already-evaluated options value, snapshotting each value
+    /// once for loader hooks. Non-object options/attributes and non-string attribute values are TypeErrors
     /// (which the caller turns into a rejected promise).
-    fn import_attributes(&mut self, o: &Value) -> Result<Option<String>, Abrupt> {
+    fn import_attributes(&mut self, o: &Value) -> Result<Vec<(String, crate::lstr::LStr)>, Abrupt> {
         if matches!(o, Value::Undefined) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !matches!(o, Value::Obj(_)) {
             return Err(self.throw("TypeError", "import options must be an object"));
         }
         let with = self.get_member(o, "with")?;
         if matches!(with, Value::Undefined) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         if !matches!(with, Value::Obj(_)) {
             return Err(self.throw("TypeError", "import attributes must be an object"));
@@ -2405,7 +2468,7 @@ impl Interp {
         // EnumerableOwnProperties(with, key+value): own string keys in order (through a proxy's
         // ownKeys/getOwnPropertyDescriptor traps), re-checking each descriptor before its Get;
         // every attribute value must be a string.
-        let mut ty = None;
+        let mut attributes = Vec::new();
         if let Some((t, h)) = crate::builtins::proxy_pair(self, &with) {
             let keys = crate::builtins::proxy_own_keys(self, &t, &h).map_err(Abrupt::Throw)?;
             for k in keys {
@@ -2426,11 +2489,9 @@ impl Interp {
                 let Value::Str(sv) = v else {
                     return Err(self.throw("TypeError", "import attribute values must be strings"));
                 };
-                if pk == "type" {
-                    ty = Some(sv.to_string());
-                }
+                attributes.push((pk, sv));
             }
-            return Ok(ty);
+            return Ok(attributes);
         }
         let keys: Vec<std::rc::Rc<str>> = with
             .as_obj()
@@ -2454,11 +2515,9 @@ impl Interp {
             let Value::Str(sv) = v else {
                 return Err(self.throw("TypeError", "import attribute values must be strings"));
             };
-            if &*k == "type" {
-                ty = Some(sv.to_string());
-            }
+            attributes.push((k.to_string(), sv));
         }
-        Ok(ty)
+        Ok(attributes)
     }
 
     /// Annex B.3.3 sync step: copy the block-scope binding of `name` (or a freshly-made function
@@ -2493,8 +2552,8 @@ impl Interp {
                     b.value = val;
                     return;
                 }
-                // The binding can be missing here only if a deletable (eval-created) one was
-                // deleted; B.3.3.3 re-creates it, still deletable.
+                // Sloppy SetMutableBinding creates a deletable binding when none exists
+                // (e.g. `arguments` with a separate body environment, or a deleted eval var).
                 if !Rc::ptr_eq(&s, &self.global_env) {
                     let mut b = Binding::data(val, true, true);
                     b.deletable = true;
@@ -2662,9 +2721,13 @@ impl Interp {
         self.set_member(&g, name, value)
     }
 
-    /// CreateListFromArrayLike: read `obj.length` then elements `0..length` into a Vec (used by the
-    /// Proxy `ownKeys` trap, which returns an array-like, not an iterable).
-    pub(crate) fn create_list_from_arraylike(&mut self, obj: &Value) -> Result<Vec<Value>, Abrupt> {
+    /// CreateListFromArrayLike with property-key elements: read `obj.length` then elements
+    /// `0..length` into a Vec, rejecting an element that is not a string or symbol before the next
+    /// read (used by the Proxy `ownKeys` trap, which returns an array-like, not an iterable).
+    pub(crate) fn create_key_list_from_arraylike(
+        &mut self,
+        obj: &Value,
+    ) -> Result<Vec<Value>, Abrupt> {
         let len_v = self.get_member(obj, "length")?;
         let len = self.to_number(&len_v)?;
         let len = if len.is_nan() || len < 0.0 {
@@ -2674,7 +2737,14 @@ impl Interp {
         };
         let mut out = Vec::with_capacity(len.min(1024));
         for k in 0..len {
-            out.push(self.get_member(obj, &k.to_string())?);
+            let key = self.get_member(obj, &k.to_string())?;
+            if !matches!(key, Value::Str(_) | Value::Sym(_)) {
+                return Err(self.throw(
+                    "TypeError",
+                    "ownKeys trap result must contain only strings and symbols",
+                ));
+            }
+            out.push(key);
         }
         Ok(out)
     }
@@ -2683,6 +2753,7 @@ impl Interp {
     /// trap, or forwarding to the target's own `[[HasProperty]]`), TypedArray index slots, then the
     /// ordinary own-property + prototype walk.
     pub(crate) fn js_has_property(&mut self, obj: &Value, key: &str) -> Result<bool, Abrupt> {
+        self.poll_execution()?;
         let o = match obj {
             Value::Obj(o) => o.clone(),
             _ => return Ok(false),
@@ -2907,11 +2978,26 @@ impl Interp {
                 // evaluate like a plain key/value for robustness.
                 PropDef::KeyValue { key, value } | PropDef::Cover { key, value } => {
                     let k = self.literal_key(key, env)?;
-                    let v = self.eval(value, env)?;
-                    if is_anonymous_fn(value) {
-                        let name = self.fn_name_for_key(&k);
-                        self.set_fn_name(&v, &name);
+                    let mut definition = value;
+                    while let Expr::Paren(inner) = definition {
+                        definition = inner;
                     }
+                    let v = if matches!(definition, Expr::Class(c) if c.name.is_none()) {
+                        // NamedEvaluation gives the constructor its name before static fields
+                        // run. They may replace or delete it; don't name the result again.
+                        let name = self.fn_name_for_key(&k);
+                        let saved = self.pending_fn_name.replace(name);
+                        let value = self.eval(value, env);
+                        self.pending_fn_name = saved;
+                        value?
+                    } else {
+                        let v = self.eval(value, env)?;
+                        if is_anonymous_fn(value) {
+                            let name = self.fn_name_for_key(&k);
+                            self.set_fn_name(&v, &name);
+                        }
+                        v
+                    };
                     obj.borrow_mut().props.insert_data(&k, v);
                 }
                 PropDef::Method { key, func } => {
@@ -2984,7 +3070,7 @@ impl Interp {
         }
     }
 
-    fn property_key_view<'a>(
+    pub(crate) fn property_key_view<'a>(
         &mut self,
         key: &'a Value,
     ) -> Result<std::borrow::Cow<'a, str>, Abrupt> {
@@ -3046,37 +3132,96 @@ impl Interp {
         subs: &[Expr],
         env: &Env,
     ) -> Result<Value, Abrupt> {
+        let (func, this) = self.tag_reference(tag, env)?;
         let strings = self.template_object(quasis)?;
-        // Evaluate the tag callee, capturing `this` for method tags (`obj.tag\`...\``).
-        let (func, this) = match tag {
-            Expr::Member { obj, prop, .. } => {
-                let base = self.eval(obj, env)?;
-                let f = self.get_member(&base, prop)?;
-                (f, base)
-            }
-            Expr::Index { obj, index, .. } => {
-                let base = self.eval(obj, env)?;
-                let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
-                let f = self.get_member(&base, &key)?;
-                (f, base)
-            }
-            _ => (self.eval(tag, env)?, Value::Undefined),
-        };
-        if !func.is_callable() {
-            return Err(self.throw("TypeError", "tag is not a function"));
-        }
         let mut argv = vec![strings];
         for s in subs {
             argv.push(self.eval(s, env)?);
         }
+        if !func.is_callable() {
+            return Err(self.throw("TypeError", "tag is not a function"));
+        }
         self.call(func, this, &argv)
+    }
+
+    /// Evaluate the tag reference, including the receiver of a parenthesized optional chain.
+    fn tag_reference(&mut self, tag: &Expr, env: &Env) -> Result<(Value, Value), Abrupt> {
+        match tag {
+            Expr::OptionalChain(inner) => {
+                let saved = std::mem::replace(&mut self.short_circuit, false);
+                let result = self.tag_reference(inner, env);
+                let short = std::mem::replace(&mut self.short_circuit, saved);
+                if short {
+                    Ok((Value::Undefined, Value::Undefined))
+                } else {
+                    result
+                }
+            }
+            Expr::Ident(name) => {
+                let (f, recv) = self.get_var_with(name, env)?;
+                Ok((f, recv.unwrap_or(Value::Undefined)))
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional,
+                ..
+            } => {
+                if matches!(**obj, Expr::Super) {
+                    let this = self.get_var("this", env)?;
+                    let home = self.super_base(env)?;
+                    let f = self.get_member_recv(&home, prop, this.clone())?;
+                    return Ok((f, this));
+                }
+                let base = self.eval(obj, env)?;
+                if self.short_circuit
+                    || (*optional && matches!(base, Value::Undefined | Value::Null))
+                {
+                    self.short_circuit = true;
+                    return Ok((Value::Undefined, Value::Undefined));
+                }
+                let f = if prop.starts_with('#') {
+                    let k = self.resolve_private(prop, env);
+                    self.get_private_member(&base, &k)?
+                } else {
+                    self.get_member(&base, prop)?
+                };
+                Ok((f, base))
+            }
+            Expr::Index { obj, index, .. } if matches!(**obj, Expr::Super) => {
+                let this = self.get_var("this", env)?;
+                let idx = self.eval(index, env)?;
+                let home = self.super_base(env)?;
+                let key = self.property_key_view(&idx)?;
+                let f = self.get_member_recv(&home, &key, this.clone())?;
+                Ok((f, this))
+            }
+            Expr::Index {
+                obj,
+                index,
+                optional,
+                ..
+            } => {
+                let base = self.eval(obj, env)?;
+                if self.short_circuit
+                    || (*optional && matches!(base, Value::Undefined | Value::Null))
+                {
+                    self.short_circuit = true;
+                    return Ok((Value::Undefined, Value::Undefined));
+                }
+                let idx = self.eval(index, env)?;
+                let key = self.property_key_view(&idx)?;
+                let f = self.get_member(&base, &key)?;
+                Ok((f, base))
+            }
+            _ => Ok((self.eval(tag, env)?, Value::Undefined)),
+        }
     }
 
     /// GetTemplateObject: one frozen strings array (with a frozen `.raw`) per template *site* —
     /// re-evaluating the same site passes the identical object.
     fn template_object(&mut self, quasis: &[(Option<String>, String)]) -> Result<Value, Abrupt> {
-        let site = quasis.as_ptr() as usize;
+        let site = (Rc::as_ptr(&self.global) as usize, quasis.as_ptr() as usize);
         let strings = match self.template_cache.get(&site) {
             Some(v) => v.clone(),
             None => {
@@ -3118,7 +3263,9 @@ impl Interp {
     fn eval_return_expr(&mut self, e: &Expr, env: &Env) -> Result<TailEval, Abrupt> {
         match e {
             Expr::Call { .. } => {
-                if let Some(result) = self.eval_tail_call(e, env)? {
+                if let Some(result) = self.eval_tail_call(e, env).inspect_err(|err| {
+                    crate::diagnostics::expression_error(err, e.continuation())
+                })? {
                     return Ok(result);
                 }
                 Ok(TailEval::Val(self.eval(e, env)?))
@@ -3195,6 +3342,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3235,15 +3383,7 @@ impl Interp {
         let Expr::TaggedTemplate { tag, parts } = e else {
             return Ok(None);
         };
-        let (func, this) = match &**tag {
-            Expr::Ident(_) | Expr::Call { .. } => (self.eval(tag, env)?, Value::Undefined),
-            Expr::Member { obj, prop, .. } if !matches!(**obj, Expr::Super) => {
-                let base = self.eval(obj, env)?;
-                let f = self.get_member(&base, prop)?;
-                (f, base)
-            }
-            _ => return Ok(None),
-        };
+        let (func, this) = self.tag_reference(tag, env)?;
         let strings = self.template_object(&parts.quasis)?;
         let mut argv = vec![strings];
         for s in parts.subs.iter() {
@@ -3391,7 +3531,7 @@ impl Interp {
             if matches!(**obj, Expr::Super) {
                 let home = self.super_base(env)?;
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&home, &key)?;
                 let this = self.get_var("this", env)?;
                 let argv = self.eval_args(args, env)?;
@@ -3423,6 +3563,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3444,6 +3585,7 @@ impl Interp {
                 obj,
                 index,
                 optional,
+                ..
             } => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -3454,7 +3596,7 @@ impl Interp {
                     return Ok(Value::Undefined);
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&base, &key)?;
                 (f, base)
             }
@@ -3534,11 +3676,24 @@ impl Interp {
     // ----- promises ---------------------------------------------------------------------------
 
     pub(crate) fn new_promise(&mut self) -> Value {
+        self.new_promise_from(&Value::Undefined)
+    }
+
+    pub(crate) fn promise_with_proto(proto: Option<Gc>) -> Value {
         Value::Obj(Object::new_with_parts(
-            self.extra_protos.get("Promise").cloned(),
+            proto,
             Props::with_capacity(0),
             Exotic::Promise(Box::default()),
         ))
+    }
+
+    /// A pending promise. `parent` is reported to the `init` promise hook.
+    pub(crate) fn new_promise_from(&mut self, parent: &Value) -> Value {
+        let promise = Self::promise_with_proto(self.extra_protos.get("Promise").cloned());
+        if self.promise_hooks.is_some() {
+            self.run_promise_hook(PromiseHook::Init, &promise, parent);
+        }
+        promise
     }
 
     /// One resolving function of a pair; both share `flag` — their [[AlreadyResolved]] record.
@@ -3612,12 +3767,14 @@ impl Interp {
                     let (res, rej) = self.make_resolver_pair(promise);
                     let runner =
                         crate::builtins::make_thenable_job(self, then, value.clone(), res, rej);
-                    self.microtasks.push_back(crate::interpreter::Job {
-                        handler: JobHandler::Call(runner),
-                        result: Value::Undefined,
+                    let job = crate::interpreter::Job {
+                        handler: JobHandler::ResolveThenable(runner),
+                        result: promise.clone(),
                         value: Value::Undefined,
                         fulfilled: true,
-                    });
+                    };
+                    self.microtasks
+                        .push_back(job.in_context(&self.async_context));
                     return;
                 }
                 Ok(_) => {}
@@ -3643,6 +3800,16 @@ impl Interp {
 
     fn settle(&mut self, promise: &Value, value: Value, fulfilled: bool) {
         let Value::Obj(obj) = promise else { return };
+        if self.promise_hooks.is_some() {
+            let pending =
+                matches!(&obj.borrow().exotic, Exotic::Promise(state) if state.status == 0);
+            if !pending {
+                return;
+            }
+            // A hook may register another reaction. Keep the promise pending until it returns
+            // so that reaction follows the ones registered before settlement.
+            self.run_promise_hook(PromiseHook::Resolve, promise, &Value::Undefined);
+        }
         let reactions = match &mut obj.borrow_mut().exotic {
             Exotic::Promise(s) if s.status == 0 => {
                 s.status = if fulfilled { 1 } else { 2 };
@@ -3654,8 +3821,14 @@ impl Interp {
         // A rejection with no reactions attached yet is (so far) unhandled — track it. A later
         // `.then`/`.catch` clears it (see `promise_then_into`).
         if !fulfilled && reactions.is_empty() {
+            let pending = crate::diagnostics::PendingRejection {
+                promise: promise.clone(),
+                reason: value.clone(),
+                #[cfg(feature = "embed")]
+                primitive_frames: self.primitive_frames(&value),
+            };
             self.unhandled_rejections
-                .insert(Rc::as_ptr(obj) as usize, (promise.clone(), value.clone()));
+                .insert(Rc::as_ptr(obj) as usize, pending);
         }
         for reaction in reactions {
             self.microtasks
@@ -3665,7 +3838,7 @@ impl Interp {
 
     /// The `then` operation: register reactions, returning a new dependent promise.
     pub(crate) fn promise_then(&mut self, promise: &Value, on_f: Value, on_r: Value) -> Value {
-        let result = self.new_promise();
+        let result = self.new_promise_from(promise);
         self.promise_then_into(promise, on_f, on_r, result.clone());
         result
     }
@@ -3684,6 +3857,7 @@ impl Interp {
 
     pub(crate) fn attach_reaction(&mut self, promise: &Value, reaction: Reaction) {
         let Value::Obj(obj) = promise else { return };
+        let reaction = reaction.in_context(&self.async_context);
         if let Exotic::Promise(state) = &mut obj.borrow_mut().exotic {
             if state.status == 0 {
                 if state.reactions.is_empty() {
@@ -3701,23 +3875,40 @@ impl Interp {
         }
     }
 
+    /// Resolve every `Atomics.waitAsync` that was notified or ran out of time. `false` if none was.
+    pub(crate) fn settle_async_waits(&mut self) -> bool {
+        if self.pending_async_waits.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        let mut done = Vec::new();
+        self.pending_async_waits.retain(|wait| {
+            let outcome = wait.outcome(now);
+            let waiting = outcome.is_none();
+            done.extend(outcome.map(|outcome| (outcome, wait.promise.clone())));
+            waiting
+        });
+        done.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let settled = !done.is_empty();
+        for (outcome, promise) in done {
+            let result = match outcome {
+                AsyncWaitOutcome::Notified(_) => "ok",
+                AsyncWaitOutcome::TimedOut(_) => "timed-out",
+            };
+            self.resolve_promise(&promise, Value::str(result));
+        }
+        settled
+    }
+
     /// Drive microtasks plus any pending `Atomics.waitAsync` operations to completion: resolve each
-    /// async wait as its waiter thread reports, running the scheduled reactions in between.
+    /// async wait as it completes, running the scheduled reactions in between.
     pub(crate) fn run_agent_event_loop(&mut self) {
         self.drain_microtasks();
         let mut spins = 0u32;
-        while !self.pending_async_waits.is_empty() || !self.pending_timers.is_empty() {
-            let mut resolved_any = false;
-            let mut i = 0;
-            while i < self.pending_async_waits.len() {
-                if let Ok(res) = self.pending_async_waits[i].1.try_recv() {
-                    let (promise, _) = self.pending_async_waits.remove(i);
-                    self.resolve_promise(&promise, Value::str(res));
-                    resolved_any = true;
-                } else {
-                    i += 1;
-                }
-            }
+        while (!self.host_settles_async_waits && !self.pending_async_waits.is_empty())
+            || !self.pending_timers.is_empty()
+        {
+            let mut resolved_any = self.settle_async_waits();
             // Fire due host timers ($262.agent.setTimeout), earliest first.
             let now = std::time::Instant::now();
             let mut due: Vec<Value> = Vec::new();
@@ -3730,6 +3921,9 @@ impl Interp {
                 }
             });
             for f in due {
+                // Each host timer starts a new turn, after the preceding microtasks.
+                self.drain_microtasks();
+                self.kept_targets.borrow_mut().clear();
                 let _ = self.call(f, Value::Undefined, &[]);
                 resolved_any = true;
             }
@@ -3747,21 +3941,71 @@ impl Interp {
         }
     }
 
+    pub(crate) fn finish_agent_turn(&mut self) {
+        self.run_agent_event_loop();
+        self.kept_targets.borrow_mut().clear();
+    }
+
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
-        while let Some(job) = self.microtasks.pop_front() {
+        while !self.is_interrupted() && self.poll_execution().is_ok() {
+            let Some(job) = self.microtasks.pop_front() else {
+                break;
+            };
             self.run_job(job, true);
         }
     }
 
+    /// Run a job in the async context captured when it was scheduled, then reinstate the context
+    /// that was current before. Every job reports its errors itself, so this always returns here.
+    #[inline(always)]
+    pub(crate) fn run_job(&mut self, job: crate::interpreter::Job, draining: bool) {
+        if self.track_async_jobs {
+            let previous = self.active_async_job;
+            self.async_job_sequence = self.async_job_sequence.wrapping_add(1).max(1);
+            self.active_async_job = self.async_job_sequence;
+            self.run_job_in_captured_context(job, draining);
+            self.active_async_job = previous;
+        } else {
+            self.run_job_in_captured_context(job, draining);
+        }
+    }
+
+    #[inline(always)]
+    fn run_job_in_captured_context(&mut self, job: crate::interpreter::Job, draining: bool) {
+        if !matches!(job.handler, JobHandler::InContext(_))
+            && matches!(self.async_context, Value::Undefined)
+        {
+            self.run_job_in_context(job, draining);
+            // A host callback may enter a context even when this job started without one.
+            if !matches!(self.async_context, Value::Undefined) {
+                self.async_context = Value::Undefined;
+            }
+            return;
+        }
+        self.run_job_switching_context(job, draining);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_job_switching_context(&mut self, job: crate::interpreter::Job, draining: bool) {
+        let (job, context) = job.take_context();
+        let previous = std::mem::replace(&mut self.async_context, context);
+        self.run_job_in_context(job, draining);
+        self.async_context = previous;
+    }
+
     /// Run a host callback, resume an await, or settle a promise reaction.
-    pub(crate) fn run_job(&mut self, mut job: crate::interpreter::Job, draining: bool) {
+    fn run_job_in_context(&mut self, mut job: crate::interpreter::Job, draining: bool) {
         let handler = match job.handler {
             JobHandler::Call(handler) => handler,
+            JobHandler::InContext(_) => unreachable!("run_job removes the context first"),
             JobHandler::Callback(callback) => {
                 // Unlike a promise reaction, a callback receives no arguments
                 // and its return value is ignored, even when it is thenable.
-                if let Err(Abrupt::Throw(error)) = self.call(callback, Value::Undefined, &[]) {
+                if let Err(Abrupt::Throw(error)) =
+                    self.call_callback(&callback, Value::Undefined, &[])
+                {
                     let _ = self.call(job.result, Value::Undefined, &[error]);
                 }
                 return;
@@ -3784,10 +4028,13 @@ impl Interp {
                         break;
                     }
                     if !draining || !self.microtasks.is_empty() {
-                        self.microtasks.push_back(Job {
+                        // The job's own context is current, so the requeued rest keeps it.
+                        let rest = Job {
                             handler: JobHandler::NumericChain(remaining),
                             ..job
-                        });
+                        };
+                        self.microtasks
+                            .push_back(rest.in_context(&self.async_context));
                         return;
                     }
                 }
@@ -3829,10 +4076,12 @@ impl Interp {
                 if values.len() == 0 {
                     self.resolve_promise(&job.result, job.value);
                 } else {
-                    self.microtasks.push_front(Job {
+                    let rest = Job {
                         handler: JobHandler::CollectNumbers(values),
                         ..job
-                    });
+                    };
+                    self.microtasks
+                        .push_front(rest.in_context(&self.async_context));
                 }
                 return;
             }
@@ -3853,29 +4102,79 @@ impl Interp {
                 return;
             }
             JobHandler::Await => {
-                if let Value::Obj(obj) = &job.result {
-                    use crate::coroutine::Resume;
-                    let signal = if job.fulfilled {
-                        Resume::Next(job.value)
-                    } else {
-                        Resume::Throw(job.value)
-                    };
-                    self.drive_async(Rc::as_ptr(obj) as usize, job.result, signal, draining);
+                self.resume_awaiting(job.result, job.value, job.fulfilled, draining);
+                return;
+            }
+            JobHandler::TrackedAwait(throwaway) => {
+                // The spec's await reaction: its capability is the throwaway promise, which
+                // settles with undefined once the async function has run to its next step.
+                let hooked = self.promise_hooks.is_some();
+                if hooked {
+                    self.run_promise_hook(PromiseHook::Before, &throwaway, &Value::Undefined);
+                }
+                self.resume_awaiting(job.result, job.value, job.fulfilled, draining);
+                self.resolve_promise(&throwaway, Value::Undefined);
+                // Keep after paired with before, and still observe hooks enabled mid-callback.
+                if hooked || self.promise_hooks.is_some() {
+                    self.run_promise_hook(PromiseHook::After, &throwaway, &Value::Undefined);
+                }
+                return;
+            }
+            JobHandler::ResolveThenable(runner) => {
+                // `job.result` is the promise being resolved. It is only reported to the hooks;
+                // the runner settles it through its resolving functions.
+                let hooked = self.promise_hooks.is_some();
+                if hooked {
+                    self.run_promise_hook(PromiseHook::Before, &job.result, &Value::Undefined);
+                }
+                let _ = self.call(runner, Value::Undefined, &[]);
+                if hooked || self.promise_hooks.is_some() {
+                    self.run_promise_hook(PromiseHook::After, &job.result, &Value::Undefined);
                 }
                 return;
             }
         };
+        let (result, value, fulfilled) = (job.result, job.value, job.fulfilled);
+        let hooked = self.promise_hooks.is_some();
+        if hooked {
+            self.run_promise_hook(PromiseHook::Before, &result, &Value::Undefined);
+        }
+        self.run_reaction(handler, &result, value, fulfilled);
+        if hooked || self.promise_hooks.is_some() {
+            self.run_promise_hook(PromiseHook::After, &result, &Value::Undefined);
+        }
+    }
+
+    /// PromiseReactionJob: run the handler and settle the derived promise with its outcome.
+    #[inline(always)]
+    fn run_reaction(&mut self, handler: Value, result: &Value, value: Value, fulfilled: bool) {
         if handler.is_callable() {
-            match self.call(handler, Value::Undefined, std::slice::from_ref(&job.value)) {
-                Ok(r) => self.resolve_promise(&job.result, r),
-                Err(Abrupt::Throw(e)) => self.reject_promise(&job.result, e),
+            match self.call_callback(&handler, Value::Undefined, std::slice::from_ref(&value)) {
+                Ok(r) => self.resolve_promise(result, r),
+                Err(Abrupt::Throw(e)) => self.reject_promise(result, e),
                 Err(_) => {}
             }
-        } else if job.fulfilled {
-            self.resolve_promise(&job.result, job.value);
+        } else if fulfilled {
+            self.resolve_promise(result, value);
         } else {
-            self.reject_promise(&job.result, job.value);
+            self.reject_promise(result, value);
         }
+    }
+
+    /// Resume the async function whose result promise is `promise` with an awaited outcome.
+    #[inline(always)]
+    fn resume_awaiting(&mut self, promise: Value, value: Value, fulfilled: bool, draining: bool) {
+        let Value::Obj(obj) = &promise else {
+            return;
+        };
+        use crate::coroutine::Resume;
+        let signal = if fulfilled {
+            Resume::Next(value)
+        } else {
+            Resume::Throw(value)
+        };
+        let key = Rc::as_ptr(obj) as usize;
+        self.drive_async(key, promise, signal, draining);
     }
 
     /// Compile a regular expression and build a RegExp object (its metadata stored as own props,
@@ -4018,6 +4317,62 @@ impl Interp {
         self.perform_eval(&code, env, true)
     }
 
+    /// Run a script with the sandbox proxy as its object environment. Functions
+    /// close over the script's own lexical scope and see later sandbox updates.
+    #[cfg(feature = "embed")]
+    pub fn run_sandbox_script(
+        &mut self,
+        code: &str,
+        proxy: &Value,
+        sandbox: &Value,
+        names: &Value,
+        hook: &Value,
+        context_global: &Value,
+    ) -> Result<Value, Value> {
+        let body = crate::parser::parse_script(code, false)
+            .map_err(|e| self.make_error("SyntaxError", e.message))?;
+        let strict = matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if &**s == "use strict");
+        let vars = new_var_scope(Some(self.global_env.clone()));
+        let object = new_with_scope(vars.clone(), proxy.clone());
+        bind(&object, "%sandbox%", sandbox.clone());
+        bind(&object, "%contextGlobal%", context_global.clone());
+        let lex = new_scope(Some(object));
+        self.eval_declaration_instantiation(&body, &vars, &lex, strict)
+            .map_err(abrupt_value)?;
+        for name in lex.borrow().vars.keys() {
+            if matches!(self.member_get(names, name)?, Value::Bool(true)) {
+                return Err(self.make_error(
+                    "SyntaxError",
+                    format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+        }
+        // Publish hoisted functions before executing the first statement, so
+        // they are available both to this script and to subsequent scripts.
+        let functions: Vec<_> = vars
+            .borrow()
+            .vars
+            .iter()
+            .filter(|(_, binding)| binding.value.is_callable())
+            .map(|(name, binding)| (name.to_string(), binding.value.clone()))
+            .collect();
+        for (name, function) in functions {
+            self.set_member(proxy, &name, function)
+                .map_err(abrupt_value)?;
+            self.set_member(names, &name, Value::Bool(true))
+                .map_err(abrupt_value)?;
+        }
+        bind(&vars, "this", context_global.clone());
+        if !matches!(hook, Value::Undefined) {
+            bind(&vars, "%importhook%", hook.clone());
+        }
+        let saved = self.strict;
+        self.strict = strict;
+        let result = self.run_eval_body(&body, &lex);
+        self.strict = saved;
+        result.map_err(abrupt_value)
+    }
+
     /// PerformEval: parse `code`, set up its variable + lexical environments, run
     /// EvalDeclarationInstantiation, then execute the body.
     ///
@@ -4062,6 +4417,7 @@ impl Interp {
             allow_new_target,
             allow_super,
             &private_names,
+            direct,
         )
         .map_err(|e| self.throw("SyntaxError", e.message))?;
         // A direct `eval` inherits the caller's super-call context: a `super(...)` in the eval is an
@@ -4115,7 +4471,7 @@ impl Interp {
         if in_field_init && stmts_have_arguments_ref(&body) {
             return Err(self.throw(
                 "SyntaxError",
-                "'arguments' is not allowed in class field initializer code",
+                "'arguments' is not allowed in class field initializers or static blocks",
             ));
         }
         let directive_strict = matches!(
@@ -4169,15 +4525,39 @@ impl Interp {
         lex_env: &Env,
         strict: bool,
     ) -> Result<(), Abrupt> {
-        // VarDeclaredNames (every `var` binding name plus hoisted function names, top-level and Annex
-        // B.3.3 block-scoped) together with their instantiation values — gathered by hoisting into a
-        // throwaway scope, which mirrors the interpreter's own var-scoping and function-precedence
-        // rules exactly. Its parent is the eval's lexical environment so any function closes over it.
-        // The hoist runs in the eval's strict mode so Annex B block functions apply only when sloppy.
+        let is_global = Rc::ptr_eq(var_env, &self.global_env);
+        let conflicts_with_lexical = |name: &str| {
+            let mut cur = Some(lex_env.clone());
+            while let Some(scope) = cur {
+                if Rc::ptr_eq(&scope, var_env) {
+                    break;
+                }
+                let s = scope.borrow();
+                // Object environments and simple catch parameters do not block a var.
+                if s.with_obj.is_none() && !s.catch_param && s.vars.contains_key(name) {
+                    return true;
+                }
+                cur = s.parent.clone();
+            }
+            // Function body lexicals share storage with vars; global vars instead
+            // live on the global object, outside the declarative environment.
+            let vars = var_env.borrow();
+            vars.lexical_names.iter().any(|n| n == name)
+                || (is_global && name != "this" && vars.vars.contains_key(name))
+        };
+
+        // Annex B promotions are optional: skip an ineligible declaration before it
+        // registers a declaration-time copy. A real var/function of the same name is
+        // still validated below and must throw on a lexical conflict.
+        let mut ops = collect_hoist_ops(body, strict, &[]);
+        ops.retain(|op| match op {
+            HoistOp::AnnexB(name, _) => !conflicts_with_lexical(name),
+            _ => true,
+        });
         let probe = new_scope(Some(lex_env.clone()));
         let saved_strict = self.strict;
         self.strict = strict;
-        self.hoist(body, &probe, &[]);
+        self.apply_hoist_ops(&ops, &probe);
         self.strict = saved_strict;
         let var_names: Vec<String> = probe.borrow().vars.keys().map(|k| k.to_string()).collect();
         // A callable hoisted value is a function declaration (which becomes a global *function*
@@ -4190,49 +4570,9 @@ impl Interp {
                 .map(|b| b.value.is_callable())
                 .unwrap_or(false)
         };
-        let is_global = Rc::ptr_eq(var_env, &self.global_env);
-
         if !strict {
-            // A sloppy eval must not hoist a `var` over a same-named global lexical declaration...
-            if is_global {
-                for name in &var_names {
-                    if name != "this" && self.global_env.borrow().vars.contains_key(name.as_str()) {
-                        return Err(self.throw(
-                            "SyntaxError",
-                            format!("Identifier '{name}' has already been declared"),
-                        ));
-                    }
-                }
-            }
-            // ...nor over a like-named lexical binding in any scope between the eval and its variable
-            // environment (block `let`/`const`, a parameter scope's `arguments`/parameters, etc.).
-            let mut cur = Some(lex_env.clone());
-            while let Some(s) = cur {
-                if Rc::ptr_eq(&s, var_env) {
-                    break;
-                }
-                let (skip, parent) = {
-                    let b = s.borrow();
-                    // A `with` object environment holds no lexical declarations, and a `catch`
-                    // parameter environment is exempt from the var/lexical conflict check.
-                    (b.with_obj.is_some() || b.catch_param, b.parent.clone())
-                };
-                if !skip {
-                    for name in &var_names {
-                        if s.borrow().vars.contains_key(name.as_str()) {
-                            return Err(self.throw(
-                                "SyntaxError",
-                                format!("Identifier '{name}' has already been declared"),
-                            ));
-                        }
-                    }
-                }
-                cur = parent;
-            }
-            // The variable environment itself may hold body-level lexicals (our function body
-            // scope carries both); a var may not hoist over one of those either.
             for name in &var_names {
-                if var_env.borrow().lexical_names.iter().any(|n| n == name) {
+                if conflicts_with_lexical(name) {
                     return Err(self.throw(
                         "SyntaxError",
                         format!("Identifier '{name}' has already been declared"),
@@ -4276,11 +4616,15 @@ impl Interp {
                     self.create_global_var_binding(name);
                 }
             } else if is_func(name) {
-                var_env.borrow_mut().vars.insert(name.clone(), {
-                    let mut b = Binding::data(value, true, true);
-                    b.deletable = true;
-                    b
-                });
+                let mut scope = var_env.borrow_mut();
+                if let Some(binding) = scope.vars.get_mut(name.as_str()) {
+                    // SetMutableBinding preserves the existing binding's attributes.
+                    binding.value = value;
+                } else {
+                    let mut binding = Binding::data(value, true, true);
+                    binding.deletable = true;
+                    scope.vars.insert(name.clone(), binding);
+                }
             } else if !var_env.borrow().vars.contains_key(name.as_str()) {
                 var_env.borrow_mut().vars.insert(name.clone(), {
                     let mut b = Binding::data(Value::Undefined, true, true);
@@ -4392,14 +4736,21 @@ impl Interp {
     fn eval_class(&mut self, class: &Rc<Class>, env: &Env) -> Result<Value, Abrupt> {
         // ClassDefinitionEvaluation is strict code throughout — the heritage expression and
         // computed member keys included, whatever the surrounding mode.
+        // Capture this class's name before its heritage can evaluate another class.
+        let inferred_name = self.pending_fn_name.take();
         let saved_strict = self.strict;
         self.strict = true;
-        let r = self.eval_class_strict(class, env);
+        let r = self.eval_class_strict(class, env, inferred_name);
         self.strict = saved_strict;
         r
     }
 
-    fn eval_class_strict(&mut self, class: &Rc<Class>, env: &Env) -> Result<Value, Abrupt> {
+    fn eval_class_strict(
+        &mut self,
+        class: &Rc<Class>,
+        env: &Env,
+        inferred_name: Option<String>,
+    ) -> Result<Value, Abrupt> {
         // The class scope opens before the heritage evaluates: a named class's own name is in
         // scope there — uninitialized (TDZ) until the constructor exists, and immutable.
         let outer_class_env = new_scope(Some(env.clone()));
@@ -4410,6 +4761,7 @@ impl Interp {
                     value: Value::Undefined,
                     mutable: false,
                     strict_immutable: true,
+                    lexical: false,
                     initialized: false,
                     import_ref: None,
                     deletable: false,
@@ -4543,7 +4895,7 @@ impl Interp {
         // NamedEvaluation: an anonymous class takes its target name *before* any static
         // initializer runs.
         if class.name.is_none() {
-            if let Some(n) = self.pending_fn_name.take() {
+            if let Some(n) = inferred_name {
                 self.set_fn_name(&ctor_val, &n);
             }
         }
@@ -4784,12 +5136,30 @@ impl Interp {
             }
         }
 
+        // The instance elements are complete here too. A static initializer can construct the class
+        // (`static instance = new C()`), so record them before running any.
+        self.gc_pin(&ctor_obj);
+        self.class_info.insert(
+            Rc::as_ptr(&ctor_obj) as usize,
+            ClassInfo {
+                fields: inst_fields,
+                field_env: inst_env,
+                derived,
+                implicit_super: derived
+                    && !class
+                        .members
+                        .iter()
+                        .any(|m| m.kind == MemberKind::Constructor),
+                instance_initializers: instance_inits,
+                private_members: priv_members,
+            },
+        );
+
         for (block, key, init, transforms) in static_els {
             let scope = new_scope(Some(static_env.clone()));
             bind(&scope, "this", ctor_val.clone());
-            if block.is_none() {
-                bind(&scope, "%fieldinit%", Value::Bool(true));
-            }
+            // Initializers and static blocks alike: a direct eval may not reference `arguments`.
+            bind(&scope, "%fieldinit%", Value::Bool(true));
             if let Some(func) = block {
                 // A static block instantiates its declarations like a function body,
                 // including a `using` disposal frame.
@@ -4818,7 +5188,8 @@ impl Interp {
                 Some(e) => {
                     let v = self.eval(e, &scope);
                     if let (Ok(v), true) = (&v, is_anonymous_fn(e)) {
-                        self.set_fn_name(v, private_display(&key));
+                        let name = self.fn_name_for_key(private_display(&key));
+                        self.set_fn_name(v, &name);
                     }
                     v
                 }
@@ -4842,18 +5213,6 @@ impl Interp {
             }
             ctor_obj.borrow_mut().props.insert(key, Property::plain(v));
         }
-
-        self.gc_pin(&ctor_obj);
-        self.class_info.insert(
-            Rc::as_ptr(&ctor_obj) as usize,
-            ClassInfo {
-                fields: inst_fields,
-                field_env: inst_env,
-                derived,
-                instance_initializers: instance_inits,
-                private_members: priv_members,
-            },
-        );
 
         // Class decorators apply after the body is built; a callable return replaces the class.
         let mut class_value = ctor_val;
@@ -5153,6 +5512,7 @@ impl Interp {
             // A bound-function parent constructs through its target with the bound arguments
             // prepended (BoundFunction [[Construct]]).
             Callable::Bound(bound) => {
+                self.poll_execution()?;
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
                 self.run_constructor_on(&Value::Obj(bound.target), this, &all)
@@ -5176,9 +5536,7 @@ impl Interp {
                 // constructors that require `new`. Run it, then graft its own props onto `this`.
                 let saved = self.constructing;
                 self.constructing = true;
-                let made = self
-                    .dispatch_native(&call, this.clone(), args)
-                    .map_err(Abrupt::Throw);
+                let made = self.dispatch_native(&call, this.clone(), args);
                 self.constructing = saved;
                 let made = made?;
                 if let (Value::Obj(src), Value::Obj(dst)) = (&made, this) {
@@ -5236,6 +5594,9 @@ impl Interp {
                         }
                         if let Some(v) = self.array_buffers.remove(&sp) {
                             self.array_buffers.insert(dp, v);
+                        }
+                        if let Some(v) = self.shared_buffers.remove(&sp) {
+                            self.shared_buffers.insert(dp, v);
                         }
                         if let Some(v) = self.regexps.remove(&sp) {
                             self.regexps.insert(dp, v);
@@ -5304,19 +5665,14 @@ impl Interp {
                         return Ok(());
                     }
                 }
-                let keys = src.borrow().props.ordered_keys();
-                for k in keys {
+                let ta = crate::builtins::ta_info(self, src);
+                for k in crate::builtins::untrapped_own_keys(self, src, ta.as_ref()) {
                     if is_excluded(&k) {
                         continue;
                     }
-                    let enumerable = src
-                        .borrow()
-                        .props
-                        .get(&k)
-                        .map(|p| p.enumerable())
-                        .unwrap_or(false);
-                    if enumerable {
-                        let v = self.get_member(value, &k)?;
+                    if let Some(v) =
+                        crate::builtins::enumerable_own_value(self, value, src, ta.as_ref(), &k)?
+                    {
                         rest.borrow_mut()
                             .props
                             .insert(k, crate::value::Property::plain(v));
@@ -5398,7 +5754,8 @@ impl Interp {
                         let e = class.members[index].value.as_ref().unwrap();
                         let v = me.eval(e, &scope)?;
                         if is_anonymous_fn(e) {
-                            me.set_fn_name(&v, private_display(&key));
+                            let name = me.fn_name_for_key(private_display(&key));
+                            me.set_fn_name(&v, &name);
                         }
                         v
                     }
@@ -5589,14 +5946,7 @@ impl Interp {
         if op == "typeof" {
             // typeof on an unresolved identifier yields "undefined" rather than throwing.
             if let Expr::Ident(name) = arg {
-                match self.get_var(name, env) {
-                    Ok(v) if self.is_htmldda(&v) => return Ok(Value::str("undefined")),
-                    Ok(v) => return Ok(Value::from_string(v.type_of().to_string())),
-                    // A binding in its temporal dead zone still throws; only a truly-unresolved
-                    // name yields "undefined".
-                    Err(e) if self.binding_in_tdz(name, env) => return Err(e),
-                    Err(_) => return Ok(Value::str("undefined")),
-                }
+                return self.typeof_name_vm(name, env);
             }
             let v = self.eval(arg, env)?;
             if self.is_htmldda(&v) {
@@ -5664,6 +6014,7 @@ impl Interp {
                 obj,
                 prop,
                 optional,
+                ..
             } if *optional => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -5679,6 +6030,7 @@ impl Interp {
                 obj,
                 index,
                 optional,
+                ..
             } if *optional => {
                 let base = self.eval(obj, env)?;
                 if self.short_circuit {
@@ -5689,7 +6041,7 @@ impl Interp {
                     return Ok(Value::Bool(true));
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.delete_prop_on(base, &key)
             }
             Expr::Member { obj, prop, .. } => {
@@ -5725,13 +6077,10 @@ impl Interp {
                     return Ok(Value::Bool(true));
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
                 if matches!(base, Value::Undefined | Value::Null) {
-                    return Err(self.throw(
-                        "TypeError",
-                        format!("cannot delete property '{key}' of null or undefined"),
-                    ));
+                    return Err(self.delete_nullish_elem_error(&idx));
                 }
+                let key = self.property_key_view(&idx)?;
                 self.delete_prop_on(base, &key)
             }
             // A parenthesized reference still deletes.
@@ -5742,6 +6091,25 @@ impl Interp {
                 self.eval(other, env)?;
                 Ok(Value::Bool(true))
             }
+        }
+    }
+
+    /// The TypeError for `delete base[key]` when `base` is null or undefined. The delete
+    /// operator calls ToObject on the base before ToPropertyKey on the key, so an object key
+    /// must not be converted here (its `toString`/`valueOf` would observably run first).
+    pub(crate) fn delete_nullish_elem_error(&mut self, idx: &Value) -> Abrupt {
+        match idx {
+            Value::Obj(_) | Value::Sym(_) => {
+                self.throw("TypeError", "cannot delete a property of null or undefined")
+            }
+            // Converting any other primitive has no side effects and can't fail.
+            _ => match self.to_property_key(idx) {
+                Ok(key) => self.throw(
+                    "TypeError",
+                    format!("cannot delete property '{key}' of null or undefined"),
+                ),
+                Err(e) => e,
+            },
         }
     }
 
@@ -5759,6 +6127,7 @@ impl Interp {
         prop: &str,
         strict: bool,
     ) -> Result<Value, Abrupt> {
+        self.poll_execution()?;
         {
             {
                 if let Value::Obj(o) = base {
@@ -5852,23 +6221,13 @@ impl Interp {
                         }
                         return Ok(Value::Bool(false));
                     }
-                    if let Some(wobj @ Value::Obj(o)) = &with_obj {
+                    if let Some(wobj @ Value::Obj(_)) = &with_obj {
                         // @@unscopables-blocked names skip this scope entirely; a present
                         // binding deletes via the object's [[Delete]] (own property only —
                         // an inherited one is untouched and reports true per OrdinaryDelete).
-                        let (wobj, o) = (wobj.clone(), o.clone());
-                        if self.with_has_binding(&wobj, name)? {
-                            let configurable = o
-                                .borrow()
-                                .props
-                                .get(name)
-                                .map(|p| p.configurable())
-                                .unwrap_or(true);
-                            if configurable {
-                                o.borrow_mut().props.remove(name);
-                                return Ok(Value::Bool(true));
-                            }
-                            return Ok(Value::Bool(false));
+                        // `with` exists only in sloppy code, so a refused delete never throws.
+                        if self.with_has_binding(wobj, name)? {
+                            return self.delete_prop_with(wobj, name, false);
                         }
                     }
                     cur = parent;
@@ -6137,13 +6496,13 @@ impl Interp {
                 if matches!(**obj, Expr::Super) {
                     self.super_base(env)?;
                     let idx = self.eval(index, env)?;
-                    let key = self.to_property_key(&idx)?;
+                    let key = self.property_key_view(&idx)?;
                     let this = self.get_var("this", env)?;
                     return self.set_member(&this, &key, value);
                 }
                 let base = self.eval(obj, env)?;
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.set_member(&base, &key, value)
             }
             // Destructuring assignment: an array/object literal reinterpreted as a target.
@@ -6328,9 +6687,10 @@ impl Interp {
                             }
                         }
                         PropDef::Spread(t) => {
-                            // CopyDataProperties(rest, ToObject(value), excludedNames = taken).
+                            // Resolve the rest target before a source getter can change its base.
+                            let mut lref = self.resolve_reference(t, env)?;
                             let rest = self.copy_data_properties(&value, &taken)?;
-                            self.assign_to_target(t, Value::Obj(rest), env)?;
+                            self.put_reference(&mut lref, Value::Obj(rest))?;
                         }
                         _ => return Err(self.throw("SyntaxError", "invalid destructuring target")),
                     }
@@ -6559,7 +6919,7 @@ impl Interp {
             "instanceof" => self.instanceof(&l, &r),
             "in" => {
                 if matches!(&r, Value::Obj(_)) {
-                    let key = self.to_property_key(&l)?;
+                    let key = self.property_key_view(&l)?;
                     Ok(Value::Bool(self.js_has_property(&r, &key)?))
                 } else {
                     Err(self.throw("TypeError", "'in' requires an object on the right"))
@@ -6872,9 +7232,17 @@ impl Interp {
             Value::Obj(x) if !matches!(x.borrow().call, Callable::None) => x.clone(),
             _ => return Ok(false),
         };
-        if let Callable::Bound(bound) = &co.borrow().call {
-            let target = Value::Obj(bound.target.clone());
-            return self.ordinary_has_instance(&target, o);
+        let bound_target = match &co.borrow().call {
+            Callable::Bound(bound) => Some(bound.target.clone()),
+            _ => None,
+        };
+        if let Some(target) = bound_target {
+            self.poll_execution()?;
+            // OrdinaryHasInstance unwraps to InstanceofOperator(O, BC), not back into
+            // OrdinaryHasInstance: a custom @@hasInstance on the target must still be observed.
+            let target = Value::Obj(target);
+            let result = self.instanceof(o, &target)?;
+            return Ok(self.to_boolean(&result));
         }
         let o_obj = match o {
             Value::Obj(x) => x.clone(),
@@ -7083,9 +7451,6 @@ impl Interp {
         if n.is_nan() {
             return "NaN".to_string();
         }
-        if n == 0.0 {
-            return "0".to_string();
-        }
         if n.is_infinite() {
             return if n > 0.0 {
                 "Infinity".to_string()
@@ -7093,41 +7458,69 @@ impl Interp {
                 "-Infinity".to_string()
             };
         }
-        let neg = n < 0.0;
-        // Rust's `{:e}` yields the shortest round-tripping mantissa + exponent (`d[.ddd]e±E`).
-        let sci = format!("{:e}", n.abs());
-        let (mantissa, exp_str) = sci.split_once('e').unwrap();
-        let exp: i32 = exp_str.parse().unwrap();
-        let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-        let digits = digits.trim_end_matches('0');
-        let digits = if digits.is_empty() { "0" } else { digits };
-        let k = digits.len() as i32;
-        let np = exp + 1; // the spec's `n`: value = digits × 10^(n-k)
-        let body = if k <= np && np <= 21 {
-            format!("{}{}", digits, "0".repeat((np - k) as usize))
-        } else if 0 < np && np <= 21 {
-            format!("{}.{}", &digits[..np as usize], &digits[np as usize..])
-        } else if -6 < np && np <= 0 {
-            format!("0.{}{}", "0".repeat((-np) as usize), digits)
+        let mut out = String::with_capacity(24);
+        Self::write_finite_number(&mut out, n);
+        out
+    }
+
+    /// Append the shortest JS rendering directly to an existing buffer.
+    pub(crate) fn write_finite_number(out: &mut String, n: f64) {
+        use std::fmt::Write;
+        debug_assert!(n.is_finite());
+        if n.trunc() == n && n.abs() <= 9_007_199_254_740_992.0 {
+            write!(out, "{}", n as i64).unwrap();
+            return;
+        }
+        let start = out.len();
+        if (1e-6..1e21).contains(&n.abs()) {
+            write!(out, "{n}").unwrap();
         } else {
-            let exp_part = np - 1;
-            let sign = if exp_part >= 0 { "+" } else { "-" };
-            if k == 1 {
-                format!("{}e{}{}", digits, sign, exp_part.abs())
-            } else {
-                format!(
-                    "{}.{}e{}{}",
-                    &digits[..1],
-                    &digits[1..],
-                    sign,
-                    exp_part.abs()
-                )
+            write!(out, "{n:e}").unwrap();
+            if n.abs() >= 1e21 {
+                // Rust omits the plus sign on positive exponents.
+                let e = out[start..].find('e').unwrap();
+                out.insert(start + e + 1, '+');
+                return;
             }
+        }
+        Self::round_shortest_tie(out, start, n);
+    }
+
+    // Rust can round a halfway shortest decimal away from zero. JS picks
+    // the even last digit if both nearest decimals round-trip. For a finite
+    // binary fraction in lowest terms with denominator 2^k, multiplying
+    // by 10^d leaves exactly half a unit iff k = d + 1.
+    fn round_shortest_tie(out: &mut String, start: usize, n: f64) {
+        let bits = n.abs().to_bits();
+        let exp = (bits >> 52) as i32;
+        let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+        let k = 1075 - exp - significand.trailing_zeros() as i32;
+        // A subnormal has a much larger denominator than its shortest
+        // decimal needs. Integers and exact halves need no correction.
+        if exp == 0 || k < 2 {
+            return;
+        }
+        let text = &out[start..];
+        let (mantissa, exponent) = match text.split_once('e') {
+            Some((m, e)) => (m, e.parse::<i32>().unwrap()),
+            None => (text, 0),
         };
-        if neg {
-            format!("-{body}")
-        } else {
-            body
+        let last = *mantissa.as_bytes().last().unwrap();
+        if last & 1 == 0 {
+            return;
+        }
+        let decimals = mantissa
+            .split_once('.')
+            .map_or(0, |(_, tail)| tail.len() as i32);
+        if k != decimals - exponent + 1 {
+            return;
+        }
+        let index = start + mantissa.len() - 1;
+        // Check the adjacent candidate too: a power of two can have
+        // asymmetric rounding intervals.
+        out.replace_range(index..=index, &((last - 1) as char).to_string());
+        if out[start..].parse::<f64>() != Ok(n) {
+            out.replace_range(index..=index, &(last as char).to_string());
         }
     }
 
@@ -7147,29 +7540,39 @@ impl Interp {
 
     /// IsConstructor: whether `v` has a [[Construct]] internal method.
     pub(crate) fn value_is_constructor(&self, v: &Value) -> bool {
-        let Value::Obj(o) = v else { return false };
-        if let Some((target, _)) = self.proxy_at(o) {
-            // A proxy is a constructor exactly when its target is.
-            return self.value_is_constructor(&target);
-        }
-        let b = o.borrow();
-        match &b.call {
-            Callable::User(user) => {
-                !(user.func.is_arrow
-                    || user.func.is_method
-                    || user.func.is_generator
-                    || user.func.is_async)
+        let mut current = match v {
+            Value::Obj(o) => o.clone(),
+            _ => return false,
+        };
+        loop {
+            if let Some((target, _)) = self.proxy_at(&current) {
+                match target {
+                    Value::Obj(next) => {
+                        current = next;
+                        continue;
+                    }
+                    _ => return false,
+                }
             }
-            Callable::Native(_) | Callable::NativeData(_) => {
-                b.is_constructor
-                    || b.props
-                        .get("prototype")
-                        .map(|p| !p.accessor())
-                        .unwrap_or(false)
-            }
-            // A bound function constructs exactly when its target does.
-            Callable::Bound(bound) => self.value_is_constructor(&Value::Obj(bound.target.clone())),
-            _ => false,
+            let b = current.borrow();
+            return match &b.call {
+                Callable::User(user) => {
+                    !(user.func.is_arrow
+                        || user.func.is_method
+                        || user.func.is_generator
+                        || user.func.is_async)
+                }
+                Callable::Native(_) | Callable::NativeData(_) => {
+                    b.is_constructor
+                        || b.props
+                            .get("prototype")
+                            .map(|p| !p.accessor())
+                            .unwrap_or(false)
+                }
+                // A bound function caches its target's constructor state at creation time.
+                Callable::Bound(_) => b.is_constructor,
+                _ => false,
+            };
         }
     }
 
@@ -7253,6 +7656,7 @@ pub(crate) fn bind(env: &Env, name: &str, value: Value) {
             value,
             mutable: true,
             strict_immutable: false,
+            lexical: false,
             initialized: true,
             import_ref: None,
             deletable: false,
@@ -7334,8 +7738,8 @@ fn stmt_contains(s: &Stmt, pred: fn(&Expr) -> bool) -> bool {
     let e = |x: &Expr| expr_contains(x, pred);
     match s {
         Stmt::Expr(x) | Stmt::Throw(x) => e(x),
-        Stmt::Return(x) => x.as_ref().is_some_and(&e),
-        Stmt::VarDecl { decls, .. } => decls.iter().any(|(_, init)| init.as_ref().is_some_and(&e)),
+        Stmt::Return(x) => x.as_ref().is_some_and(e),
+        Stmt::VarDecl { decls, .. } => decls.iter().any(|(_, init)| init.as_ref().is_some_and(e)),
         Stmt::If { test, cons, alt } => {
             e(test)
                 || stmt_contains(cons, pred)
@@ -7354,10 +7758,10 @@ fn stmt_contains(s: &Stmt, pred: fn(&Expr) -> bool) -> bool {
             init.as_deref().is_some_and(|i| match i {
                 ForInit::Expr(x) => e(x),
                 ForInit::VarDecl { decls, .. } => {
-                    decls.iter().any(|(_, x)| x.as_ref().is_some_and(&e))
+                    decls.iter().any(|(_, x)| x.as_ref().is_some_and(e))
                 }
-            }) || test.as_deref().is_some_and(&e)
-                || update.as_deref().is_some_and(&e)
+            }) || test.as_deref().is_some_and(e)
+                || update.as_deref().is_some_and(e)
                 || stmt_contains(body, pred)
         }
         Stmt::ForInOf { right, body, .. } => e(right) || stmt_contains(body, pred),
@@ -7376,7 +7780,7 @@ fn stmt_contains(s: &Stmt, pred: fn(&Expr) -> bool) -> bool {
             e(disc)
                 || cases
                     .iter()
-                    .any(|c| c.test.as_ref().is_some_and(&e) || stmts_contain(&c.body, pred))
+                    .any(|c| c.test.as_ref().is_some_and(e) || stmts_contain(&c.body, pred))
         }
         Stmt::Labeled { body, .. } | Stmt::With { body, .. } => stmt_contains(body, pred),
         // A (non-arrow) function or class declaration opens its own context.
@@ -7415,7 +7819,7 @@ pub(crate) fn expr_contains(x: &Expr, pred: fn(&Expr) -> bool) -> bool {
         }),
         // `Contains` descends into arrow functions; an ordinary function/class does not.
         Expr::Func(f) if f.is_arrow => {
-            f.params.iter().any(|p| p.default.as_ref().is_some_and(&e))
+            f.params.iter().any(|p| p.default.as_ref().is_some_and(e))
                 || stmts_contain(&f.body, pred)
         }
         _ => false,
@@ -7729,9 +8133,58 @@ pub(crate) fn to_int32(n: f64) -> i32 {
     }
 }
 
+/// The Number closest to an integer written in radix 2, 4, 8, 16 or 32, with ties to even. The
+/// digits must be valid. Folding them into an f64 one at a time would round more than once.
+pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
+    let bits = radix.trailing_zeros();
+    let mut head = 0u64;
+    let mut dropped = 0u32;
+    let mut sticky = false;
+    for digit in digits.chars().filter_map(|c| c.to_digit(radix)) {
+        for shift in (0..bits).rev() {
+            let bit = (digit >> shift) & 1;
+            if head >> 63 == 0 {
+                head = head << 1 | bit as u64;
+            } else {
+                dropped = dropped.saturating_add(1);
+                sticky |= bit == 1;
+            }
+        }
+    }
+    // A full head has more bits than the significand, so its lowest bit only affects ties.
+    let head = (head | sticky as u64) as f64;
+    // The largest finite Number has 1024 bits.
+    if dropped > 960 {
+        f64::INFINITY
+    } else {
+        head * 2f64.powi(dropped as i32)
+    }
+}
+
+/// Decimal digit strings through 15 places are exact in binary64. Leave
+/// signs (especially -0), prefixes and partial matches to the caller.
+#[inline]
+pub(crate) fn short_decimal(s: &str) -> Option<f64> {
+    if s.is_empty() || s.len() > 15 {
+        return None;
+    }
+    let mut n = 0u64;
+    for b in s.bytes() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        n = n * 10 + u64::from(digit);
+    }
+    Some(n as f64)
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
+    if let Some(n) = short_decimal(s) {
+        return n;
+    }
     // StrWhiteSpace includes U+FEFF (which Rust's char::is_whitespace omits).
     let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if t.is_empty() {
@@ -7742,7 +8195,7 @@ fn parse_number(s: &str) -> f64 {
         "-Infinity" => return f64::NEG_INFINITY,
         _ => {}
     }
-    // Radix literals take no sign and may exceed i64, so fold digit-by-digit into an f64.
+    // Radix literals take no sign.
     let radix = |digits: &str, r: u32| -> f64 {
         if digits.is_empty() {
             return f64::NAN;
@@ -7753,6 +8206,10 @@ fn parse_number(s: &str) -> f64 {
                 Some(d) => acc = acc * r as f64 + d as f64,
                 None => return f64::NAN,
             }
+        }
+        // Up to 13 hex digits fit the significand, so only a longer string can have rounded.
+        if digits.len() > 13 {
+            return parse_power_of_two_radix(digits, r);
         }
         acc
     };

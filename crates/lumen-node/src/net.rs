@@ -60,7 +60,7 @@ pub const NET_OPS: &[OpDecl] = ops![
     "setKeepAlive" (3) => op_set_keep_alive,
     "address" (1) => op_address,
     "socketRef" (2) => op_socket_ref,
-    "listen" (3) => op_listen,
+    "listen" (4) => op_listen,
     "listenPath" (2) => op_listen_path,
     "accept" (3) => op_accept,
     "closeServer" (1) => op_close_server,
@@ -224,6 +224,13 @@ struct UdpEntry {
     pending: Option<TaskId>,
 }
 
+impl Drop for UdpEntry {
+    fn drop(&mut self) {
+        // A pending recv still owns its socket reference after the registry goes away.
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
 #[derive(Default)]
 pub struct DgramRegistry {
     next: u64,
@@ -249,6 +256,7 @@ fn io_code(e: &std::io::Error) -> &'static str {
         ConnectionReset => "ECONNRESET",
         ConnectionAborted => "ECONNABORTED",
         NotConnected => "ENOTCONN",
+        InvalidInput => "EINVAL",
         AddrInUse => "EADDRINUSE",
         AddrNotAvailable => "EADDRNOTAVAIL",
         BrokenPipe => "EPIPE",
@@ -339,7 +347,7 @@ fn take_resolve_reject(
 }
 
 fn enqueue(ctx: &mut Ctx, cb: Value, args: Vec<Value>) {
-    CallbackQueue::enqueue(ctx.op_state(), cb, args);
+    CallbackQueue::enqueue(ctx, cb, args);
 }
 
 fn arg_u64(args: &[Value], i: usize) -> u64 {
@@ -429,9 +437,13 @@ pub(crate) fn take_stream(ctx: &mut Ctx, id: u64) -> Result<TcpStream, Value> {
     }
 }
 
+#[cfg(unix)]
 fn path_err(syscall: &'static str, path: String, error: std::io::Error) -> NetErr {
     NetErr {
-        code: io_code(&error),
+        code: match error.kind() {
+            std::io::ErrorKind::InvalidInput => "EINVAL",
+            _ => io_code(&error),
+        },
         syscall,
         message: error.to_string(),
         address: Some(path),
@@ -450,11 +462,7 @@ fn op_connect(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> 
     let port = arg_u64(args, 1) as u16;
     let (resolve, reject) = take_resolve_reject(ctx, args.get(2), args.get(3))?;
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_connect,
-    );
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_connect, "TCPCONNECTWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let result: Result<NetStream, NetErr> = (|| {
             let addrs: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
@@ -500,6 +508,77 @@ fn decode_connect(
     }
 }
 
+#[cfg(unix)]
+fn connect_path(path: &str) -> std::io::Result<UnixStream> {
+    // Linux accepts a full sun_path without a trailing NUL. std reserves one byte
+    // for it, so only this exact length needs a direct connect(2).
+    #[cfg(target_os = "linux")]
+    if let Ok(bytes) = <&[u8; 108]>::try_from(path.as_bytes()) {
+        if !bytes.contains(&0) {
+            return connect_full_path(bytes);
+        }
+    }
+    UnixStream::connect(path)
+}
+
+#[cfg(target_os = "linux")]
+fn stream_socket(domain: i32) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    }
+    const SOCK_STREAM: i32 = if cfg!(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6"
+    )) {
+        2
+    } else {
+        1
+    };
+    const SOCK_CLOEXEC: i32 = if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        0x400000
+    } else {
+        0o2000000
+    };
+
+    // SAFETY: socket takes integers and returns a new descriptor on success.
+    let fd = unsafe { socket(domain, SOCK_STREAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor is valid and has no other owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn connect_full_path(path: &[u8; 108]) -> std::io::Result<UnixStream> {
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    struct SockAddrUn {
+        family: u16,
+        path: [u8; 108],
+    }
+    extern "C" {
+        fn connect(fd: i32, addr: *const SockAddrUn, len: u32) -> i32;
+    }
+
+    const AF_UNIX: i32 = 1;
+    let addr = SockAddrUn {
+        family: AF_UNIX as u16,
+        path: *path,
+    };
+    let stream = UnixStream::from(stream_socket(AF_UNIX)?);
+    let fd = stream.as_raw_fd();
+    // SAFETY: stream keeps fd live and addr is a fully initialized Linux sockaddr_un.
+    if unsafe { connect(fd, &addr, std::mem::size_of_val(&addr) as u32) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(stream)
+}
+
 fn op_connect_path(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let path = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
@@ -507,13 +586,15 @@ fn op_connect_path(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
     let (resolve, reject) = take_resolve_reject(ctx, args.get(1), args.get(2))?;
     #[cfg(unix)]
     {
-        let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
+        let id = TaskRegistry::register(
+            ctx,
             resolve,
             Some(reject),
             decode_connect,
-        );
+            "PIPECONNECTWRAP",
+        )?;
         completions(ctx).run_blocking(id, move || {
-            let result = UnixStream::connect(&path)
+            let result = connect_path(&path)
                 .map(NetStream::Unix)
                 .map_err(|error| path_err("connect", path, error));
             Box::new(result)
@@ -547,8 +628,8 @@ fn op_read(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         }
     };
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_read, "TCPWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_read);
     if unref {
         reg.set_unref(id);
     }
@@ -612,11 +693,7 @@ fn op_write(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         return Ok(Value::Undefined);
     };
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_write,
-    );
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_write, "WRITEWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let mut s: &NetStream = &stream;
         let result: Result<(), NetErr> = s
@@ -677,7 +754,7 @@ fn op_set_no_delay(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
 }
 
 /// `(socketId, on, initialDelayMs)` — `socket.setKeepAlive`, via `setsockopt(SO_KEEPALIVE)` on
-/// unix (std exposes no keepalive). A no-op returning `false` elsewhere.
+/// Linux and macOS. Propagate socket option failures to the caller.
 fn op_set_keep_alive(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let sid = arg_u64(args, 0);
     let on = matches!(args.get(1), Some(Value::Bool(true)));
@@ -689,12 +766,18 @@ fn op_set_keep_alive(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, 
     let Some(stream) = stream else {
         return Ok(Value::Bool(false));
     };
-    Ok(Value::Bool(
-        stream
-            .tcp()
-            .map(|tcp| set_keep_alive(tcp, on, (delay_ms / 1000.0) as i32))
-            .unwrap_or(false),
-    ))
+    let Some(tcp) = stream.tcp() else {
+        return Ok(Value::Bool(false));
+    };
+    // Keep whole-second truncation but never turn a positive interval into zero.
+    let idle = if delay_ms > 0.0 {
+        ((delay_ms / 1000.0) as i32).max(1)
+    } else {
+        0
+    };
+    set_keep_alive(tcp, on, idle)
+        .map_err(|e| net_error_value(ctx, &net_err("setsockopt", &e, None)))?;
+    Ok(Value::Bool(true))
 }
 
 /// `(socketId)` — `socket.address()`; `null` if the socket is gone.
@@ -733,20 +816,93 @@ fn op_socket_ref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Valu
 
 // ---- TCP server ops -----------------------------------------------------------------------------
 
-/// `(host, port, backlog)` — bind a listener (synchronous, like `std`); returns
+// Linux requires IPV6_V6ONLY before bind. std::net only exposes bound listeners.
+#[cfg(target_os = "linux")]
+fn bind_ipv6_only(addr: std::net::SocketAddrV6) -> std::io::Result<TcpListener> {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_void;
+    #[repr(C)]
+    struct SockAddrIn6 {
+        family: u16,
+        port: u16,
+        flow: u32,
+        ip: [u8; 16],
+        scope: u32,
+    }
+    extern "C" {
+        fn setsockopt(fd: i32, level: i32, name: i32, value: *const c_void, len: u32) -> i32;
+        fn bind(fd: i32, addr: *const SockAddrIn6, len: u32) -> i32;
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    const AF_INET6: i32 = 10;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_V6ONLY: i32 = 26;
+    let socket = stream_socket(AF_INET6)?;
+    let fd = socket.as_raw_fd();
+    let enabled = 1i32;
+    let raw = SockAddrIn6 {
+        family: AF_INET6 as u16,
+        port: addr.port().to_be(),
+        flow: addr.flowinfo().to_be(),
+        ip: addr.ip().octets(),
+        scope: addr.scope_id(),
+    };
+    // SAFETY: socket owns fd throughout. The integer and initialized Linux
+    // sockaddr_in6 live through their calls and use their exact byte sizes.
+    unsafe {
+        if setsockopt(
+            fd,
+            IPPROTO_IPV6,
+            IPV6_V6ONLY,
+            (&enabled as *const i32).cast(),
+            std::mem::size_of_val(&enabled) as u32,
+        ) != 0
+            || bind(fd, &raw, std::mem::size_of_val(&raw) as u32) != 0
+            || listen(fd, 128) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(TcpListener::from(socket))
+}
+
+fn bind_tcp(host: &str, port: u16, ipv6_only: bool) -> std::io::Result<TcpListener> {
+    if ipv6_only {
+        if let Some(SocketAddr::V6(addr)) = (host, port).to_socket_addrs()?.next() {
+            #[cfg(target_os = "linux")]
+            return bind_ipv6_only(addr);
+            #[cfg(not(target_os = "linux"))]
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("ipv6Only unavailable for {addr}"),
+            ));
+        }
+    }
+    TcpListener::bind((host, port))
+}
+
+/// `(host, port, backlog, ipv6Only)` — bind a listener (synchronous, like `std`); returns
 /// `{ serverId, address, port, family }` or throws an errno-tagged error (`EADDRINUSE`, …). The
 /// `backlog` is accepted but inert (std uses its default and exposes no setter).
 fn op_listen(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let mut host = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    if host.is_empty() {
-        host = "0.0.0.0".to_string();
+    let unspecified = host.is_empty();
+    if unspecified {
+        host = "::".to_string();
     }
     let port = arg_u64(args, 1) as u16;
 
-    let listener = match TcpListener::bind((host.as_str(), port)) {
+    let ipv6_only = matches!(args.get(3), Some(Value::Bool(true)));
+    let listener = match bind_tcp(&host, port, ipv6_only) {
         Ok(l) => l,
+        // Only an omitted host allows a second bind on the IPv4 wildcard.
+        // Never turn an explicit IPv6 request into a different listener.
+        Err(_) if unspecified => TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|e| {
+            let err = net_err("listen", &e, Some(("0.0.0.0".into(), port)));
+            net_error_value(ctx, &err)
+        })?,
         Err(e) => {
             let err = net_err("listen", &e, Some((host, port)));
             return Err(net_error_value(ctx, &err));
@@ -840,8 +996,8 @@ fn op_accept(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
         }
     };
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_accept, "TCPSERVERWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_accept);
     if unref {
         reg.set_unref(id);
     }
@@ -1028,8 +1184,8 @@ fn op_udp_recv(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value>
         }
     };
 
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_recv, "UDPWRAP")?;
     let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
-    let id = reg.register(resolve, Some(reject), decode_recv);
     if unref {
         reg.set_unref(id);
     }
@@ -1124,11 +1280,7 @@ fn op_udp_send(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value>
         return Ok(Value::Undefined);
     };
 
-    let id = ctx.host_mut::<TaskRegistry>().expect("registry").register(
-        resolve,
-        Some(reject),
-        decode_send,
-    );
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_send, "UDPSENDWRAP")?;
     completions(ctx).run_blocking(id, move || {
         let result: Result<usize, NetErr> = (address.as_str(), port)
             .to_socket_addrs()
@@ -1165,9 +1317,7 @@ fn decode_send(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
 fn op_udp_close(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let sid = arg_u64(args, 0);
     if let Some(reg) = ctx.host_mut::<DgramRegistry>() {
-        if let Some(e) = reg.sockets.remove(&sid) {
-            e.closed.store(true, Ordering::SeqCst);
-        }
+        drop(reg.sockets.remove(&sid));
     }
     Ok(Value::Undefined)
 }
@@ -1762,7 +1912,7 @@ fn set_ipv6_unicast_hops(_socket: &UdpSocket, _hops: i32) -> std::io::Result<()>
 // ---- SO_KEEPALIVE via setsockopt (std exposes no keepalive) -------------------------------------
 
 #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
-fn set_keep_alive(stream: &TcpStream, on: bool, idle_secs: i32) -> bool {
+fn set_keep_alive(stream: &TcpStream, on: bool, idle_secs: i32) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
     #[cfg(target_os = "linux")]
@@ -1802,28 +1952,57 @@ fn set_keep_alive(stream: &TcpStream, on: bool, idle_secs: i32) -> bool {
         )
     };
     if rc != 0 {
-        return false;
+        return Err(std::io::Error::last_os_error());
     }
     if on && idle_secs > 0 {
         #[cfg(target_os = "linux")]
         let idle_opt = TCP_KEEPIDLE;
         #[cfg(target_os = "macos")]
         let idle_opt = TCP_KEEPALIVE;
-        // SAFETY: as above; failure to tune the idle interval is non-fatal (keepalive is still on).
-        unsafe {
+        // SAFETY: as above, with the live idle interval as optval.
+        let rc = unsafe {
             setsockopt(
                 fd,
                 IPPROTO_TCP,
                 idle_opt,
                 &idle_secs as *const i32 as *const _,
                 std::mem::size_of::<i32>() as u32,
-            );
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
         }
     }
-    true
+    Ok(())
 }
 
 #[cfg(not(all(unix, any(target_os = "macos", target_os = "linux"))))]
-fn set_keep_alive(_stream: &TcpStream, _on: bool, _idle_secs: i32) -> bool {
-    false
+fn set_keep_alive(_stream: &TcpStream, _on: bool, _idle_secs: i32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_dgram_registry_signals_pending_receivers() {
+        let mut registry = DgramRegistry::default();
+        let closed = Arc::new(AtomicBool::new(false));
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        registry.sockets.insert(
+            0,
+            UdpEntry {
+                socket: Arc::new(socket),
+                closed: Arc::clone(&closed),
+                kind6: false,
+                unref: true,
+                pending: None,
+            },
+        );
+
+        assert!(!closed.load(Ordering::SeqCst));
+        drop(registry);
+        assert!(closed.load(Ordering::SeqCst));
+    }
 }

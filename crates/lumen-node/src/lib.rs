@@ -24,6 +24,7 @@ use std::path::Path;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
+mod async_context;
 mod buffer;
 mod bunhash;
 mod child;
@@ -52,26 +53,111 @@ fn spawn_handle(ctx: &mut Ctx) -> SpawnHandle {
         .clone()
 }
 
+/// Whether this realm has any referenced same-thread Node message ports.
+#[derive(Default)]
+pub struct PortRef(pub bool);
+
+/// Immutable export names captured before user code can modify the registry.
+/// A disabled core name must never fall through to a package.
+#[derive(Clone, Default)]
+pub struct BuiltinModules(
+    pub std::rc::Rc<std::collections::HashMap<String, Option<BuiltinExports>>>,
+);
+
+/// Only the source is cached. Evaluation still reads live values from the registry.
+pub struct BuiltinExports {
+    pub keys: Vec<Value>,
+    pub source: std::cell::OnceCell<String>,
+}
+
+fn capture_builtin_exports(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [registry, allowed, Value::Str(process)] = args else {
+        return Err(ctx.make_error("TypeError", "Invalid builtin registry"));
+    };
+    let mut modules = std::collections::HashMap::new();
+    let mut names = Vec::new();
+    for (name, module) in ctx.map_entries(registry)? {
+        let Value::Str(name) = name else { continue };
+        let name = name.as_str();
+        let key = match name {
+            "bun" | "bun:sqlite" => name.to_owned(),
+            _ if name.contains(':') => continue,
+            _ => {
+                names.push(name.to_owned());
+                format!("node:{name}")
+            }
+        };
+        if matches!(allowed, Value::Str(list) if !list.split(',').any(|item| item == name)) {
+            modules.insert(key, None);
+            continue;
+        }
+        let mut keys = match (name, &module) {
+            ("process", _) => process.split(',').map(|k| Value::Str(k.into())).collect(),
+            (_, Value::Obj(_)) => ctx.enumerable_own_keys(&module)?,
+            _ => Vec::new(),
+        };
+        // Synthetic exports read each property at evaluation time. Keep service clients lazy.
+        if name == "bun" {
+            keys.retain(|k| !matches!(k, Value::Str(s) if matches!(s.as_str(), "redis" | "s3" | "sql" | "postgres")));
+        }
+        modules.insert(
+            key,
+            Some(BuiltinExports {
+                keys,
+                source: std::cell::OnceCell::new(),
+            }),
+        );
+    }
+    ctx.op_state().put(BuiltinModules(modules.into()));
+    Ok(Value::Str(names.join(",").into()))
+}
+
 pub fn extension() -> Extension {
     Extension {
         name: "node",
         globals: &[],
         namespaces: &[
+            ("__asyncContextOps", async_context::OPS),
             (
                 "__node",
                 ops![
+                    "captureBuiltinExports" (3) => capture_builtin_exports,
+                    "vmTimeout" (2) => op_vm_timeout,
+                    "cookieFields" (1) => op_cookie_fields,
+                    "setPortRef" (1) => |ctx, _, args| {
+                        ctx.op_state().put(PortRef(matches!(args.first(), Some(Value::Bool(true)))));
+                        Ok(Value::Undefined)
+                    },
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
                     "readText" (1) => op_read_text,
+                    "readJsonText" (1) => op_read_json_text,
                     "readBytes" (1) => op_read_bytes,
+                    "readBytesAsync" (3) => op_read_bytes_async,
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
+                    "stackFrameNames" (2) => op_stack_frame_names,
+                    "proxyTarget" (1) => op_proxy_target,
                     "isProxy" (1) => op_is_proxy,
+                    "isArrayBuffer" (1) => op_is_array_buffer,
+                    "boxedPrimitive" (1) => op_boxed_primitive,
+                    "vmRun" (6) => |ctx, _, args| {
+                        let [Value::Str(code), proxy, sandbox, names, hook, global, ..] = args else {
+                            return Err(ctx.make_error("TypeError", "Invalid VM script arguments"));
+                        };
+                        ctx.run_sandbox_script(code, proxy, sandbox, names, hook, global)
+                    },
+                    "vmHas" (2) => op_vm_has,
+                    "vmGet" (2) => op_vm_get,
                     "collectGarbage" (0) => op_collect_garbage,
                     "heapObjectCount" (0) => op_heap_object_count,
+                    "heapGraph" (0) => op_heap_graph,
+                    "arrayBufferStorageBytes" (0) => op_array_buffer_storage_bytes,
                     "glibcVersionRuntime" (0) => op_glibc_version_runtime,
                     "enableCompileCache" (1) => op_enable_compile_cache,
+                    "enableErrorStackLimits" (1) => op_enable_error_stack_limits,
+                    "errorFrames" (1) => op_error_frames,
                     "getCompileCacheDir" (0) => op_get_compile_cache_dir,
                     "pathNormalizePosix" (1) => path_posix::op_normalize,
                     "pathJoinPosix" (0) => path_posix::op_join,
@@ -81,13 +167,13 @@ pub fn extension() -> Extension {
                     "pathDirnamePosix" (1) => path_posix::op_dirname,
                     "bufferDecodeBase64" (1) => buffer::op_decode_base64,
                     "drainMicrotasks" (0) => op_drain_microtasks,
-                    "transformJsx" (1) => op_transform_jsx,
-                    "stat" (1) => op_stat,
-                    "lstat" (1) => op_lstat,
+                    "transformJsx" (2) => op_transform_jsx,
+                    "stat" (3) => op_stat,
+                    "lstat" (3) => op_lstat,
                     "rm" (3) => op_rm,
-                    "mkdir" (2) => op_mkdir,
+                    "mkdir" (3) => op_mkdir,
                     "rename" (2) => op_rename,
-                    "copyFile" (2) => op_copy_file,
+                    "copyFile" (3) => op_copy_file,
                     "readdirTypes" (1) => op_readdir_types,
                     "readlink" (1) => op_readlink,
                     "symlink" (2) => op_symlink,
@@ -121,7 +207,7 @@ pub fn extension() -> Extension {
             (
                 "__zlib",
                 ops![
-                    "bindSync" (3) => op_zlib_bind,
+                    "bindSync" (4) => op_zlib_bind,
                     "brotliCompress" (1) => op_zlib_brotli_compress,
                     "brotliDecompress" (1) => op_zlib_brotli_decompress,
                     "zstdCompress" (1) => op_zlib_zstd_compress,
@@ -172,7 +258,8 @@ pub fn extension() -> Extension {
                 "__dns",
                 ops![
                     "lookup" (4) => dns::op_lookup,
-                    "resolve" (4) => dns::op_resolve,
+                    "resolve" (6) => dns::op_resolve,
+                    "validServer" (1) => dns::op_valid_server,
                     "getServers" (0) => dns::op_get_servers,
                 ],
             ),
@@ -205,9 +292,60 @@ fn arg_path(ctx: &mut Ctx, args: &[Value]) -> Result<String, Value> {
         .to_string())
 }
 
+// Return alternating names and values to avoid allocating a JS array per field.
+// Keep decoding in JS so malformed escapes retain their original spelling.
+fn op_cookie_fields(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(header)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "Expected a cookie header"));
+    };
+    let whitespace = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let mut fields = Vec::new();
+    for field in header.split(';') {
+        if let Some((name, value)) = field.split_once('=') {
+            fields.push(Value::str(name.trim_matches(whitespace)));
+            fields.push(Value::str(value.trim_matches(whitespace)));
+        }
+    }
+    Ok(ctx.make_array(fields))
+}
+
 fn op_is_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     Ok(Value::Bool(Path::new(&p).is_file()))
+}
+
+fn op_vm_timeout(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let [callback, Value::Num(ms), ..] = args else {
+        return Err(ctx.make_error("TypeError", "Expected a numeric timeout"));
+    };
+    if ms.fract() != 0.0 || !(1.0..=u32::MAX as f64).contains(ms) {
+        return Err(ctx.make_error("RangeError", "timeout must be a positive uint32"));
+    }
+    ctx.invoke_with_timeout(callback.clone(), *ms as u32)
+        .unwrap_or_else(|| {
+            let error = ctx.make_error("Error", format!("Script execution timed out after {ms}ms"));
+            ctx.member_set(
+                &error,
+                "code",
+                Value::Str("ERR_SCRIPT_EXECUTION_TIMEOUT".into()),
+            )?;
+            Err(error)
+        })
+}
+
+fn op_stack_frame_names(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let names = match args {
+        [cutoff, Value::Num(limit), ..] => ctx.stack_frame_names_above(cutoff, *limit as usize),
+        _ => Vec::new(),
+    };
+    Ok(ctx.make_array(names))
+}
+
+fn op_proxy_target(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|value| ctx.proxy_target_value(value))
+        .unwrap_or(Value::Undefined))
 }
 
 fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -216,12 +354,48 @@ fn op_is_proxy(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
     ))
 }
 
+fn op_is_array_buffer(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(ctx.is_array_buffer(
+        args.first().unwrap_or(&Value::Undefined),
+    )))
+}
+
+fn op_boxed_primitive(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|value| ctx.boxed_primitive(value))
+        .unwrap_or(Value::Undefined))
+}
+
+fn op_vm_has(_: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(true))
+}
+
+fn op_vm_get(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    match args {
+        [target, key, ..] => ctx.sandbox_get(target, key),
+        _ => Ok(Value::Undefined),
+    }
+}
+
 fn op_collect_garbage(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Num(ctx.collect_garbage_for_host() as f64))
 }
 
+fn op_heap_graph(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(ctx.heap_graph())
+}
+
 fn op_heap_object_count(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
     Ok(Value::Num(ctx.live_object_count() as f64))
+}
+
+fn op_array_buffer_storage_bytes(
+    ctx: &mut Ctx,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, Value> {
+    Ok(Value::Num(ctx.array_buffer_storage_bytes() as f64))
 }
 
 fn op_drain_microtasks(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -229,11 +403,20 @@ fn op_drain_microtasks(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<V
     Ok(Value::Undefined)
 }
 
+/// File-aware JSX lowering supplied by the module loader.
+pub struct JsxFileTransform(pub fn(&Path, &str) -> Result<String, String>);
+
 fn op_transform_jsx(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let source = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    jsx::transform(&source)
+    let result = match (args.get(1), ctx.op_state().get::<JsxFileTransform>()) {
+        (Some(Value::Str(file)), Some(transform)) => {
+            (transform.0)(Path::new(file.as_str()), &source)
+        }
+        _ => jsx::transform(&source, jsx::FACTORY, jsx::FRAGMENT),
+    };
+    result
         .map(Value::from_string)
         .map_err(|message| ctx.make_error("SyntaxError", message))
 }
@@ -253,23 +436,94 @@ fn op_read_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     }
 }
 
+/// JSON file contents enter the JavaScript string representation, unlike source text
+/// used by the compiler or package metadata used by the native-path resolver.
+fn op_read_json_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let p = arg_path(ctx, args)?;
+    match std::fs::read_to_string(&p) {
+        Ok(s) => Ok(Value::from_string(lumen_host::scalar_to_engine_string(s))),
+        Err(e) => Err(ctx.make_error("Error", format!("cannot read '{p}': {e}"))),
+    }
+}
+
 /// Read a file as raw bytes (a Uint8Array), for `fs.readFileSync` without an encoding — the text
 /// path corrupts binary. Errors carry the errno `code` Node users switch on.
 fn op_read_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     match std::fs::read(&p) {
         Ok(bytes) => ctx.make_uint8array(&bytes),
-        Err(e) => {
-            let err = ctx.make_error("Error", format!("cannot read '{p}': {e}"));
-            let code = match e.kind() {
-                std::io::ErrorKind::NotFound => "ENOENT",
-                std::io::ErrorKind::PermissionDenied => "EACCES",
-                _ => "EIO",
-            };
-            let _ = ctx.set_member(&err, "code", Value::str(code));
-            Err(err)
+        Err(e) => Err(read_error(ctx, &p, e)),
+    }
+}
+
+fn read_error(ctx: &mut Ctx, path: &str, e: std::io::Error) -> Value {
+    let op = if e.kind() == std::io::ErrorKind::IsADirectory {
+        "read"
+    } else {
+        "open"
+    };
+    fs_error(ctx, op, path, &e)
+}
+
+struct ReadBufferPrototype(Value);
+type FileRead = Result<Vec<u8>, (String, std::io::Error)>;
+
+// Only the path and bytes cross threads. The callback and Buffer prototype
+// stay on the originating realm, including on error.
+fn op_read_bytes_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [Value::Str(path), callback, proto] = args else {
+        return Err(ctx.make_error("TypeError", "Expected path, callback and Buffer prototype"));
+    };
+    let path = path.to_string();
+    let state = ctx.op_state();
+    if !state.has::<ReadBufferPrototype>() {
+        state.put(ReadBufferPrototype(proto.clone()));
+    }
+    let id = lumen_host::TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        Some(callback.clone()),
+        decode_file_read,
+        "FSREQCALLBACK",
+    )?;
+    spawn_handle(ctx).spawn_blocking(id, move || {
+        Box::new(read_file_bytes(&path).map_err(|error| (path, error)))
+    });
+    Ok(Value::Undefined)
+}
+
+// Read a small prefix before asking the filesystem for a size. As in Bun's
+// readFile, a short read is not EOF: keep reading until zero, even for pipes.
+fn read_file_bytes(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    const PREFIX: usize = 4096;
+    let mut file = std::fs::File::open(path)?;
+    let mut prefix = [0; PREFIX];
+    let mut used = 0;
+    while used < PREFIX {
+        match file.read(&mut prefix[used..]) {
+            Ok(0) => return Ok(prefix[..used].to_vec()),
+            Ok(n) => used += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
+    let mut bytes = prefix.to_vec();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn decode_file_read(
+    ctx: &mut Ctx,
+    result: Box<dyn std::any::Any + Send>,
+) -> Result<Vec<Value>, Value> {
+    let bytes = (*result.downcast::<FileRead>().expect("file read result"))
+        .map_err(|(path, error)| read_error(ctx, &path, error))?;
+    let proto = ctx.host_mut::<ReadBufferPrototype>().unwrap().0.clone();
+    Ok(vec![
+        Value::Null,
+        ctx.make_owned_uint8array_with_proto(bytes, &proto)?,
+    ])
 }
 
 /// Canonicalize (resolve symlinks) for the module cache key; falls back to the input when the
@@ -284,12 +538,18 @@ fn op_realpath(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Val
 
 /// Build a Stats-shaped object from real filesystem metadata (the JS glue wraps it with the
 /// `isFile()`/`isDirectory()`/… methods). `kind` lets the glue answer those without re-probing.
-fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
+fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     let ms = |t: std::io::Result<std::time::SystemTime>| -> f64 {
         t.ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0)
+    };
+    let ns = |t: std::io::Result<std::time::SystemTime>| -> i128 {
+        t.map_or(0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_nanos() as i128,
+            Err(before) => -(before.duration().as_nanos() as i128),
+        })
     };
     let ft = meta.file_type();
     let kind = if ft.is_file() {
@@ -302,13 +562,27 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
         "other"
     };
     let o = Value::Obj(ctx.new_object());
-    let set = |o: &Value, k: &str, v: f64, ctx: &mut Ctx| {
-        let _ = ctx.set_member(o, k, Value::Num(v));
+    let set = |k: &str, v: i128, ctx: &mut Ctx| {
+        let value = if bigint {
+            Value::bigint_from_i128(v)
+        } else {
+            Value::Num(v as f64)
+        };
+        let _ = ctx.set_member(&o, k, value);
     };
-    set(&o, "size", meta.len() as f64, ctx);
-    set(&o, "mtimeMs", ms(meta.modified()), ctx);
-    set(&o, "atimeMs", ms(meta.accessed()), ctx);
-    set(&o, "birthtimeMs", ms(meta.created()), ctx);
+    // Numbers keep the fraction of a millisecond; BigInts carry it in a separate `Ns` field.
+    let set_time = |name: &str, ms: f64, ns: i128, ctx: &mut Ctx| {
+        if bigint {
+            set(&format!("{name}Ms"), ns / 1_000_000, ctx);
+            set(&format!("{name}Ns"), ns, ctx);
+        } else {
+            let _ = ctx.set_member(&o, &format!("{name}Ms"), Value::Num(ms));
+        }
+    };
+    set("size", meta.len() as i128, ctx);
+    set_time("mtime", ms(meta.modified()), ns(meta.modified()), ctx);
+    set_time("atime", ms(meta.accessed()), ns(meta.accessed()), ctx);
+    set_time("birthtime", ms(meta.created()), ns(meta.created()), ctx);
     // The rest of the Node `Stats` fields are OS-specific. Unix reads them straight from the inode;
     // Windows has no inode/uid/gid/mode, so — as Node does — we emulate: `mode` from the read-only
     // attribute + file type, `ino`/`dev` from the file index + volume serial, and 0/defaults for
@@ -316,22 +590,22 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        set(&o, "mode", meta.mode() as f64, ctx);
+        set("mode", meta.mode() as i128, ctx);
         // Unix has no true creation time everywhere; `ctime` is the inode change time.
-        set(
-            &o,
-            "ctimeMs",
+        set_time(
+            "ctime",
             meta.ctime() as f64 * 1000.0 + meta.ctime_nsec() as f64 / 1e6,
+            i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
             ctx,
         );
-        set(&o, "ino", meta.ino() as f64, ctx);
-        set(&o, "dev", meta.dev() as f64, ctx);
-        set(&o, "nlink", meta.nlink() as f64, ctx);
-        set(&o, "uid", meta.uid() as f64, ctx);
-        set(&o, "gid", meta.gid() as f64, ctx);
-        set(&o, "rdev", meta.rdev() as f64, ctx);
-        set(&o, "blksize", meta.blksize() as f64, ctx);
-        set(&o, "blocks", meta.blocks() as f64, ctx);
+        set("ino", meta.ino() as i128, ctx);
+        set("dev", meta.dev() as i128, ctx);
+        set("nlink", meta.nlink() as i128, ctx);
+        set("uid", meta.uid() as i128, ctx);
+        set("gid", meta.gid() as i128, ctx);
+        set("rdev", meta.rdev() as i128, ctx);
+        set("blksize", meta.blksize() as i128, ctx);
+        set("blocks", meta.blocks() as i128, ctx);
     }
     #[cfg(windows)]
     {
@@ -353,20 +627,20 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
             (false, false) => 0o666,
             (false, true) => 0o444,
         };
-        set(&o, "mode", (type_bits | perm) as f64, ctx);
+        set("mode", (type_bits | perm) as i128, ctx);
         // Windows has no change time; Node reports the last-write time here.
-        set(&o, "ctimeMs", ms(meta.modified()), ctx);
+        set_time("ctime", ms(meta.modified()), ns(meta.modified()), ctx);
         // `ino`/`dev`/`nlink` come from the by-handle info that stable std doesn't expose (the
         // `windows_by_handle` feature is nightly-only), and lumen takes no `winapi`-style
         // dependency, so report the neutral defaults rather than call into the Win32 API.
-        set(&o, "ino", 0.0, ctx);
-        set(&o, "dev", 0.0, ctx);
-        set(&o, "nlink", 1.0, ctx);
-        set(&o, "uid", 0.0, ctx);
-        set(&o, "gid", 0.0, ctx);
-        set(&o, "rdev", 0.0, ctx);
-        set(&o, "blksize", 4096.0, ctx);
-        set(&o, "blocks", ((meta.len() + 511) / 512) as f64, ctx);
+        set("ino", 0, ctx);
+        set("dev", 0, ctx);
+        set("nlink", 1, ctx);
+        set("uid", 0, ctx);
+        set("gid", 0, ctx);
+        set("rdev", 0, ctx);
+        set("blksize", 4096, ctx);
+        set("blocks", ((meta.len() + 511) / 512) as i128, ctx);
     }
     let _ = ctx.set_member(&o, "kind", Value::str(kind));
     o
@@ -374,20 +648,54 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata) -> Value {
 
 /// An errno-tagged filesystem error (the `code` Node users switch on), from a `std::io::Error`.
 fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
+    fs_error_with_dest(ctx, op, path, None, e)
+}
+
+/// `fs_error` for the operations that take a second path, which becomes `error.dest`.
+fn fs_error_with_dest(
+    ctx: &mut Ctx,
+    op: &str,
+    path: &str,
+    dest: Option<&str>,
+    e: &std::io::Error,
+) -> Value {
     let code = match e.kind() {
+        std::io::ErrorKind::InvalidInput => "EINVAL",
+        std::io::ErrorKind::NotADirectory => "ENOTDIR",
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::PermissionDenied => "EACCES",
         std::io::ErrorKind::AlreadyExists => "EEXIST",
+        std::io::ErrorKind::Unsupported => "ENOTSUP",
+        std::io::ErrorKind::CrossesDevices => "EXDEV",
+        std::io::ErrorKind::StorageFull => "ENOSPC",
+        std::io::ErrorKind::IsADirectory => "EISDIR",
+        std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
         _ => match e.raw_os_error() {
-            Some(20) => "ENOTDIR",
-            Some(21) => "EISDIR",
-            Some(39) | Some(66) => "ENOTEMPTY",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(36) => "ENAMETOOLONG",
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Some(40) => "ELOOP",
+            #[cfg(target_vendor = "apple")]
+            Some(63) => "ENAMETOOLONG",
+            #[cfg(target_vendor = "apple")]
+            Some(62) => "ELOOP",
             _ => "EIO",
         },
     };
-    let err = ctx.make_error("Error", format!("{code}: {e}, {op} '{path}'"));
+    let mut message = format!("{code}: {e}, {op} '{path}'");
+    if let Some(dest) = dest {
+        message.push_str(&format!(" -> '{dest}'"));
+    }
+    let err = ctx.make_error("Error", message);
     let _ = ctx.set_member(&err, "code", Value::str(code));
+    #[cfg(unix)]
+    if let Some(errno) = e.raw_os_error() {
+        let _ = ctx.set_member(&err, "errno", Value::Num(-f64::from(errno)));
+    }
     let _ = ctx.set_member(&err, "path", Value::str(path));
+    if let Some(dest) = dest {
+        let _ = ctx.set_member(&err, "dest", Value::str(dest));
+    }
     let _ = ctx.set_member(&err, "syscall", Value::str(op));
     err
 }
@@ -396,7 +704,11 @@ fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
 fn op_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     match std::fs::metadata(&p) {
-        Ok(m) => Ok(stat_object(ctx, &m)),
+        Ok(m) => Ok(stat_object(
+            ctx,
+            &m,
+            matches!(args.get(2), Some(Value::Bool(true))),
+        )),
         // A failed optional lookup should not allocate an Error and capture a stack.
         Err(e)
             if matches!(args.get(1), Some(Value::Bool(true)))
@@ -413,7 +725,11 @@ fn op_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
 fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     match std::fs::symlink_metadata(&p) {
-        Ok(m) => Ok(stat_object(ctx, &m)),
+        Ok(m) => Ok(stat_object(
+            ctx,
+            &m,
+            matches!(args.get(2), Some(Value::Bool(true))),
+        )),
         Err(e)
             if matches!(args.get(1), Some(Value::Bool(true)))
                 && e.kind() == std::io::ErrorKind::NotFound =>
@@ -424,37 +740,72 @@ fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     }
 }
 
-/// `rm(path, recursive, force)` — remove a file or directory tree.
+/// `rm(path, recursive, force, rmdir)` — remove a file or directory tree.
+/// With `rmdir`, only a directory can be removed.
 fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let force = matches!(args.get(2), Some(Value::Bool(true)));
-    let path = std::path::Path::new(&p);
-    let result = if path.is_dir() {
-        if recursive {
-            std::fs::remove_dir_all(path)
-        } else {
-            std::fs::remove_dir(path)
-        }
+    let rmdir = matches!(args.get(3), Some(Value::Bool(true)));
+    // A trailing separator makes even lstat follow the final symlink.
+    // Inspect and remove the same unadorned path so recursive deletion
+    // never traverses a link before failing to remove it as a directory.
+    let trimmed = p.trim_end_matches(std::path::is_separator);
+    let path = if trimmed.is_empty() || Path::new(&p).parent().is_none() {
+        p.as_str()
     } else {
-        std::fs::remove_file(path)
+        trimmed
     };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Err(e) if recursive && rmdir => return Err(fs_error(ctx, "lstat", &p, &e)),
+        result => result,
+    };
+    let result = metadata.and_then(|metadata| {
+        if metadata.is_dir() {
+            // Reject a final dot before remove_dir_all can empty the directory
+            // and only then fail to remove the dot entry.
+            #[cfg(unix)]
+            if path == "." || path.ends_with("/.") {
+                return Err(std::io::Error::from_raw_os_error(22));
+            }
+            if recursive {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_dir(path)
+            }
+        } else if rmdir {
+            // The OS refuses files and symlinks here and supplies the errno.
+            std::fs::remove_dir(path)
+        } else if path.len() != p.len() {
+            Err(std::io::ErrorKind::NotADirectory.into())
+        } else {
+            std::fs::remove_file(path)
+        }
+    });
     match result {
         Ok(()) => Ok(Value::Undefined),
         // `force` swallows a missing path, as Node's rmSync does.
         Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "rm", &p, &e)),
+        Err(e) => Err(fs_error(ctx, if rmdir { "rmdir" } else { "rm" }, &p, &e)),
     }
 }
 
-/// `mkdir(path, recursive)` — returns the first created directory (Node's recursive contract).
+/// `mkdir(path, recursive, mode)` — returns the first created directory (Node's recursive contract).
 fn op_mkdir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(recursive);
+    #[cfg(unix)]
+    if let Some(bits) = args.get(2).and_then(Value::as_num_opt) {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(bits as u32);
+    }
     let result = if recursive {
-        std::fs::create_dir_all(&p)
+        // A recursive create fails on a trailing `.`, which `components` drops.
+        builder.create(Path::new(&p).components().collect::<std::path::PathBuf>())
     } else {
-        std::fs::create_dir(&p)
+        builder.create(&p)
     };
     match result {
         Ok(()) => Ok(Value::from_string(p)),
@@ -473,20 +824,315 @@ fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         .to_string();
     match std::fs::rename(&from, &to) {
         Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "rename", &from, &e)),
+        Err(e) => Err(fs_error_with_dest(ctx, "rename", &from, Some(&to), &e)),
     }
 }
 
-/// `copyFile(from, to)`.
-fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let from = arg_path(ctx, args)?;
-    let to = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
-    match std::fs::copy(&from, &to) {
-        Ok(_) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "copyfile", &from, &e)),
+// FICLONE is _IOW(0x94, 9, int) on Linux targets using the generic ioctl ABI.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn force_clone(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    extern "C" {
+        fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
     }
+    let source = File::open(from)?;
+    let metadata = source.metadata()?;
+    let mut options = File::options();
+    options.write(true).create_new(true).mode(0o600);
+    let (dest, created) = match options.open(to) {
+        Ok(file) => (file, true),
+        Err(e) if !exclusive && e.kind() == ErrorKind::AlreadyExists => {
+            // Do not truncate an existing destination before knowing cloning works.
+            (File::options().write(true).open(to)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    // SAFETY: FICLONE takes the source fd by value. Both files remain open.
+    if unsafe { ioctl(dest.as_raw_fd(), 0x4004_9409, source.as_raw_fd()) } < 0 {
+        let error = Error::last_os_error();
+        if created {
+            let _ = std::fs::remove_file(to);
+        }
+        return Err(match error.raw_os_error() {
+            Some(25) => Error::from_raw_os_error(95),
+            _ => error,
+        });
+    }
+    dest.set_len(metadata.len())?;
+    dest.set_permissions(metadata.permissions())
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn force_clone(_from: &Path, _to: &Path, _exclusive: bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(target_os = "macos")]
+fn try_clone_exclusive(source: &std::fs::File, to: &Path) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fclonefileat(src: i32, dir: i32, dst: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    const AT_FDCWD: i32 = -2;
+    let dest = std::ffi::CString::new(to.as_os_str().as_encoded_bytes())
+        .map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    // SAFETY: the source fd and NUL-terminated destination remain live for the call.
+    if unsafe { fclonefileat(source.as_raw_fd(), AT_FDCWD, dest.as_ptr(), 0) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(18 | 45 | 102) => Ok(false), // EXDEV, ENOTSUP, EOPNOTSUPP
+        _ => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn copy_with_metadata(source: &std::fs::File, target: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    extern "C" {
+        fn fcopyfile(src: i32, dst: i32, state: *mut std::ffi::c_void, flags: u32) -> i32;
+    }
+    const COPYFILE_ALL: u32 = 0xf; // ACL, stat, extended attributes and data
+
+    // SAFETY: both descriptors are live and null requests an internal copy state.
+    if unsafe {
+        fcopyfile(
+            source.as_raw_fd(),
+            target.as_raw_fd(),
+            std::ptr::null_mut(),
+            COPYFILE_ALL,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Copy between two handles that are each opened once, as Node does. Renaming or replacing either
+/// path during the copy cannot redirect the write.
+#[cfg(unix)]
+fn copy_handles(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let eisdir = || Error::from_raw_os_error(21);
+    let mut source = File::open(from)?;
+    let metadata = source.metadata()?;
+    // fclonefileat refuses existing destinations but can recursively clone directories.
+    // Check the same descriptor we pass to the kernel.
+    #[cfg(target_os = "macos")]
+    if exclusive && metadata.is_file() && try_clone_exclusive(&source, to)? {
+        return Ok(());
+    }
+    // An exclusive copy reports an existing destination first.
+    if metadata.is_dir() && !exclusive {
+        return Err(eisdir());
+    }
+    let mut options = File::options();
+    options
+        .write(true)
+        .create_new(true)
+        .mode(metadata.permissions().mode());
+    let (mut dest, created) = match options.open(to) {
+        Ok(file) => (file, true),
+        Err(e) if !exclusive && e.kind() == ErrorKind::AlreadyExists => {
+            (options.create_new(false).create(true).open(to)?, false)
+        }
+        Err(e) => return Err(e),
+    };
+    let mut remove_on_error = created;
+    let mut copy = || {
+        if metadata.is_dir() {
+            return Err(eisdir());
+        }
+        let existing = dest.metadata()?;
+        // Truncating the destination would empty the source.
+        if (existing.dev(), existing.ino()) == (metadata.dev(), metadata.ino()) {
+            return Ok(());
+        }
+        if existing.is_file() {
+            dest.set_permissions(metadata.permissions())?;
+            // Truncating a new file is needless, and makes ext4 flush it on close.
+            if !created {
+                dest.set_len(0)?;
+                remove_on_error = true;
+            }
+        }
+        // Pipes and devices have no size and may have no end. Node copies nothing from them.
+        if metadata.is_file() {
+            #[cfg(target_os = "macos")]
+            if exclusive {
+                return copy_with_metadata(&source, &dest);
+            }
+            std::io::copy(&mut source, &mut dest)?;
+        }
+        Ok(())
+    };
+    let result = copy();
+    // Like Node, leave no partial copy behind. A destination that still has its contents stays.
+    if result.is_err() && remove_on_error {
+        let _ = std::fs::remove_file(to);
+    }
+    result
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
+    copy_handles(from, to, exclusive)
+}
+
+#[cfg(target_vendor = "apple")]
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Avoid emptying a file copied onto itself. Exclusive copies need control over
+    // destination creation even when cloning fails.
+    if let (false, Ok(source)) = (exclusive, std::fs::metadata(from)) {
+        let same =
+            std::fs::metadata(to).is_ok_and(|d| (d.dev(), d.ino()) == (source.dev(), source.ino()));
+        if source.is_file() && !same {
+            return std::fs::copy(from, to).map(|_| ());
+        }
+    }
+    copy_handles(from, to, exclusive)
+}
+
+/// Compare open handles so hard links and alternate path spellings are covered.
+#[cfg(windows)]
+fn same_windows_file(from: &Path, to: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    #[derive(PartialEq)]
+    struct FileId {
+        volume: u64,
+        id: [u8; 16],
+    }
+    fn identity(file: &std::fs::File) -> std::io::Result<FileId> {
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: *mut std::ffi::c_void,
+                class: i32,
+                data: *mut FileId,
+                size: u32,
+            ) -> i32;
+        }
+        const FILE_ID_INFO: i32 = 18;
+        let mut data = FileId {
+            volume: 0,
+            id: [0; 16],
+        };
+        // SAFETY: the handle is live and data has the FILE_ID_INFO layout and size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO,
+                &mut data,
+                std::mem::size_of::<FileId>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(data)
+    }
+    let mut options = std::fs::File::options();
+    options.access_mode(0);
+    let a = options.open(from)?;
+    let b = options.open(to)?;
+    Ok(a.metadata()?.is_file() && identity(&a)? == identity(&b)?)
+}
+
+#[cfg(windows)]
+fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
+    if !exclusive {
+        // CopyFileW can report ERROR_SHARING_VIOLATION for the same file.
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        return match std::fs::copy(from, to) {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                    && same_windows_file(from, to).unwrap_or(false) =>
+            {
+                Ok(())
+            }
+            result => result.map(|_| ()),
+        };
+    }
+    extern "system" {
+        fn CopyFileW(existing: *const u16, new: *const u16, fail_if_exists: i32) -> i32;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut raw: Vec<_> = path.as_os_str().encode_wide().collect();
+        if raw.is_empty() || raw.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        raw.push(0);
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if bytes.starts_with(br"\\?\") || bytes.starts_with(br"\\.\") {
+            return Ok(raw);
+        }
+        // Extended paths must be absolute and have no relative components.
+        let absolute = std::path::absolute(path)?;
+        let wide: Vec<_> = absolute.as_os_str().encode_wide().collect();
+        if wide.len() < 260 && raw.len() <= 260 {
+            return Ok(raw);
+        }
+        let (prefix, tail) = if wide.starts_with(&[92, 92]) {
+            (r"\\?\UNC\", &wide[2..])
+        } else {
+            (r"\\?\", &wide[..])
+        };
+        Ok(prefix
+            .encode_utf16()
+            .chain(tail.iter().copied())
+            .chain([0])
+            .collect())
+    }
+    let from = wide_path(from)?;
+    let to = wide_path(to)?;
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `copyFile(from, to, mode)`.
+fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let from = lumen_fs::path_arg(ctx, args, 0)?;
+    let to = lumen_fs::path_arg(ctx, args, 1)?;
+    let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
+    let result = if mode & 4 != 0 {
+        force_clone(&from, &to, mode & 1 != 0)
+    } else {
+        copy_file(&from, &to, mode & 1 != 0)
+    };
+    result.map(|()| Value::Undefined).map_err(|e| {
+        fs_error_with_dest(
+            ctx,
+            "copyfile",
+            &from.to_string_lossy(),
+            Some(&to.to_string_lossy()),
+            &e,
+        )
+    })
 }
 
 /// `readdirTypes(path)` — directory entries as `[name, kind]` pairs for `withFileTypes`.
@@ -502,10 +1148,18 @@ fn op_readdir_types(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
             Ok(ft) if ft.is_file() => "file",
             _ => "other",
         };
-        let pair = ctx.make_array(vec![Value::from_string(name), Value::str(kind)]);
-        items.push(pair);
+        items.push((name, kind));
     }
-    Ok(ctx.make_array(items))
+    // Only readdir requests the same Rust string order as lumen-fs.
+    // opendir and glob consume the filesystem's native order.
+    if matches!(args.get(1), Some(Value::Bool(true))) {
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let pairs = items
+        .into_iter()
+        .map(|(name, kind)| ctx.make_array(vec![Value::from_string(name), Value::str(kind)]))
+        .collect();
+    Ok(ctx.make_array(pairs))
 }
 
 /// `readlink(path)`.
@@ -539,7 +1193,7 @@ fn op_symlink(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     };
     match r {
         Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "symlink", &link, &e)),
+        Err(e) => Err(fs_error_with_dest(ctx, "symlink", &target, Some(&link), &e)),
     }
 }
 
@@ -657,6 +1311,9 @@ fn op_mkdtemp(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = arg_path(ctx, args)?;
     let mut random = lumen_host::OsRandom::default();
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -684,7 +1341,7 @@ fn op_link(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> 
         .to_string();
     match std::fs::hard_link(&existing, &new) {
         Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "link", &existing, &e)),
+        Err(e) => Err(fs_error_with_dest(ctx, "link", &existing, Some(&new), &e)),
     }
 }
 
@@ -844,6 +1501,24 @@ fn op_statfs(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         let _ = ctx.set_member(&err, "code", Value::str("ENOSYS"));
         Err(err)
     }
+}
+
+fn op_enable_error_stack_limits(
+    ctx: &mut Ctx,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    if let Some(ctor) = args.first() {
+        ctx.enable_error_stack_limits_for_host(ctor);
+    }
+    Ok(Value::Undefined)
+}
+
+fn op_error_frames(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(args
+        .first()
+        .and_then(|v| ctx.error_frames_for_host(v))
+        .unwrap_or(Value::Undefined))
 }
 
 fn op_get_compile_cache_dir(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -1084,7 +1759,7 @@ fn zlib_decompress_op(
 // be reused after copying into the fresh Buffer returned to the caller.
 fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     use lumen_host::deflate::*;
-    let [Value::Str(name), proto, convert] = args else {
+    let [Value::Str(name), proto, convert, dictionary_bytes] = args else {
         return Err(ctx.make_error("TypeError", "invalid codec binding"));
     };
     let codec: fn(&[u8], &mut Vec<u8>) -> Result<(), String> = match name.as_ref() {
@@ -1105,16 +1780,39 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         "inflateRaw" => inflate_into,
         _ => return Err(ctx.make_error("TypeError", "unknown codec")),
     };
-    let proto = proto.clone();
-    let convert = convert.clone();
+    // Native closure captures are opaque to the cycle collector. Anchor these
+    // shared JS helpers in the realm and only capture non-owning handles.
+    let global = ctx.global_this();
+    let mut bind = |key, value: &Value| {
+        ctx.set_realm_value_for_host(&global, key, value.clone());
+        std::rc::Rc::downgrade(value.as_obj().expect("zlib binding object"))
+    };
+    let proto = bind("zlib.bufferPrototype", proto);
+    let convert = bind("zlib.convert", convert);
+    let dictionary_bytes = bind("zlib.dictionaryBytes", dictionary_bytes);
+    let raw = matches!(name.as_ref(), "deflateRaw" | "inflateRaw");
+    let compress = name.as_ref() == "deflateRaw";
     Ok(ctx.new_native_fn(
         &format!("{name}Sync"), 1, std::rc::Rc::new(move |ctx, _, args| {
+            let unavailable = || ctx.make_error("Error", "zlib realm unavailable");
+            let proto = Value::Obj(proto.upgrade().ok_or_else(unavailable)?);
+            let dictionary = if raw && args.len() > 1 {
+                let dictionary_bytes = Value::Obj(dictionary_bytes.upgrade().ok_or_else(unavailable)?);
+                let view = ctx.invoke(dictionary_bytes, Value::Undefined, &args[1..2])?;
+                ctx.uint8array_bytes(&view).map(|bytes| {
+                    // Snapshot at most one DEFLATE window before input conversion can run JS.
+                    bytes[bytes.len().saturating_sub(32 * 1024)..].to_vec()
+                })
+            } else {
+                None
+            };
             let input = args.first().unwrap_or(&Value::Undefined);
             let converted;
             let bytes = if let Some(bytes) = ctx.uint8array_bytes(input) {
                 bytes
             } else {
-                converted = ctx.invoke(convert.clone(), Value::Undefined, std::slice::from_ref(input))?;
+                let convert = Value::Obj(convert.upgrade().ok_or_else(|| ctx.make_error("Error", "zlib realm unavailable"))?);
+                converted = ctx.invoke(convert, Value::Undefined, std::slice::from_ref(input))?;
                 let Some(bytes) = ctx.uint8array_bytes(&converted) else {
                     return Err(ctx.make_error("TypeError", "zlib expects a Buffer/TypedArray"));
                 };
@@ -1124,7 +1822,15 @@ fn op_zlib_bind(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
                 static OUTPUT: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
             }
             let mut out = OUTPUT.take();
-            if let Err(e) = codec(&bytes, &mut out) {
+            let result = match dictionary.as_deref() {
+                Some(dict) if !dict.is_empty() && compress => {
+                    deflate_with_dictionary(&bytes, dict, &mut out);
+                    Ok(())
+                }
+                Some(dict) if !dict.is_empty() => inflate_with_dictionary(&bytes, dict, &mut out),
+                _ => codec(&bytes, &mut out),
+            };
+            if let Err(e) = result {
                 return Err(ctx.make_error("Error", e));
             }
             // Transfer large allocations into the Buffer. Only small

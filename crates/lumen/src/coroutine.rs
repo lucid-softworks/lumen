@@ -1,6 +1,6 @@
 //! Stackful coroutines for generators (and async functions), using pooled threads by default.
 //!
-//! The opt-in Linux x86-64 fibers backend switches stacks on the driver thread.
+//! The opt-in Linux x86-64 and ARM64 fibers backend switches stacks on the driver thread.
 //! It falls back to the thread backend if stack allocation fails.
 //!
 //! lumen is a tree-walking interpreter, so suspending a generator mid-body means parking its native
@@ -21,7 +21,11 @@
 //!
 //! Engine owns a boxed interpreter so driver moves preserve suspended stack pointers.
 
-#[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "fibers",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod fiber;
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -64,6 +68,12 @@ pub enum Suspend {
 pub struct InterpPtr(pub *mut Interp);
 unsafe impl Send for InterpPtr {}
 
+// Both directions of the handoff carry the sender's current interpreter borrow. `&mut Interp` is
+// `noalias`: if the pointer never left the parking side, the optimizer could assume `strict`,
+// `depth` and `tco_ok` are unchanged across the channel calls and delete the writes restoring them.
+type ResumeMsg = (InterpPtr, Resume);
+type SuspendMsg = (InterpPtr, Suspend);
+
 /// The generator body, boxed. It captures `Rc`s (the function + its scope) so it is not really
 /// `Send`; the strict handoff makes moving it to the worker thread sound.
 pub struct SendBody(pub Box<dyn FnOnce(&mut Interp) -> Suspend>);
@@ -71,8 +81,8 @@ unsafe impl Send for SendBody {}
 
 /// The generator-thread side of the channels, kept in the worker thread's TLS.
 struct Yielder {
-    suspend_tx: Sender<Suspend>,
-    resume_rx: Receiver<Resume>,
+    suspend_tx: Sender<SuspendMsg>,
+    resume_rx: Receiver<ResumeMsg>,
 }
 
 thread_local! {
@@ -84,7 +94,11 @@ thread_local! {
 
 /// Whether the current thread is executing a generator body (so `yield` is legal here).
 pub fn in_coroutine() -> bool {
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if fiber::active() {
         return true;
     }
@@ -104,7 +118,11 @@ pub fn in_async_gen() -> bool {
 /// Compiled async bodies suspend in the VM. Generators and interpreted async
 /// bodies use a native call stack, either a fiber or a pooled worker.
 pub enum Coroutine {
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     Fiber(fiber::Fiber),
     Thread(ThreadCoro),
     Vm(crate::bytecode::VmCoro),
@@ -114,7 +132,11 @@ impl Coroutine {
     #[inline]
     pub(crate) fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
         match self {
-            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "fibers",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             Coroutine::Fiber(c) => c.resume(i, signal),
             Coroutine::Thread(c) => c.resume(i, signal),
             Coroutine::Vm(c) => c.resume(i, signal),
@@ -124,7 +146,11 @@ impl Coroutine {
     #[inline]
     pub fn done(&self) -> bool {
         match self {
-            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "fibers",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             Coroutine::Fiber(c) => c.done,
             Coroutine::Thread(c) => c.done,
             Coroutine::Vm(c) => c.done,
@@ -134,7 +160,11 @@ impl Coroutine {
     #[inline]
     pub fn started(&self) -> bool {
         match self {
-            #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(
+                feature = "fibers",
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             Coroutine::Fiber(c) => c.started,
             Coroutine::Thread(c) => c.started,
             Coroutine::Vm(c) => c.started,
@@ -146,9 +176,10 @@ impl Coroutine {
 pub struct ThreadCoro {
     // Until first drive, captures stay on the driver. Dropping an unstarted coroutine must
     // not release its Rc values concurrently with Engine teardown on another thread.
+    stack_floor: usize,
     pending: Option<(Sender<Job>, Job)>,
-    resume_tx: Sender<Resume>,
-    suspend_rx: Receiver<Suspend>,
+    resume_tx: Sender<ResumeMsg>,
+    suspend_rx: Receiver<SuspendMsg>,
     /// Set once the body has finished (Done/Throw); further resumes are no-ops.
     pub done: bool,
     /// Set on the first resume — distinguishes "suspendedStart" from a suspended yield.
@@ -182,15 +213,23 @@ impl ThreadCoro {
         }
         self.started = true;
         let (saved_strict, saved_depth, saved_tco) = (i.strict, i.depth, i.tco_ok);
+        let saved_compiled = i.compiled_frames;
         let saved_coro = std::mem::replace(&mut i.cur_coro, self.id);
-        let _ = self.resume_tx.send(signal);
+        let guarded = i.worker_stack_floor != 0;
+        if guarded {
+            std::mem::swap(&mut self.stack_floor, &mut i.worker_stack_floor);
+        }
+        let _ = self.resume_tx.send((InterpPtr(i), signal));
         let s = self.suspend_rx.recv();
+        if guarded {
+            std::mem::swap(&mut self.stack_floor, &mut i.worker_stack_floor);
+        }
         i.cur_coro = saved_coro;
         i.strict = saved_strict;
         i.depth = saved_depth;
         i.tco_ok = saved_tco;
         match s {
-            Ok(s) => {
+            Ok((_, s)) => {
                 if matches!(s, Suspend::Done(_) | Suspend::Throw(_)) {
                     self.done = true;
                 }
@@ -205,6 +244,7 @@ impl ThreadCoro {
             // through one.
             Err(_) => {
                 i.fn_frames.retain(|f| f.coro != self.id);
+                i.compiled_frames = saved_compiled;
                 self.done = true;
                 Suspend::Done(Value::Undefined)
             }
@@ -225,7 +265,11 @@ impl Drop for ThreadCoro {
 /// resumed. Restores the body's scalar context (which the driver mutated while it ran).
 fn park(i: &mut Interp, msg: Suspend) -> Resume {
     let (gen_strict, gen_depth, gen_tco) = (i.strict, i.depth, i.tco_ok);
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     if fiber::active() {
         let (interp, resumed) = fiber::park(msg);
         // SAFETY: Fiber::resume passes the live interpreter on every handoff,
@@ -237,14 +281,14 @@ fn park(i: &mut Interp, msg: Suspend) -> Resume {
     let resumed = YIELDER.with(|y| {
         let b = y.borrow();
         let yl = b.as_ref().expect("suspend outside a coroutine");
-        let _ = yl.suspend_tx.send(msg);
+        let _ = yl.suspend_tx.send((InterpPtr(i), msg));
         yl.resume_rx.recv()
     });
     match resumed {
-        Ok(r) => {
-            i.strict = gen_strict;
-            i.depth = gen_depth;
-            i.tco_ok = gen_tco;
+        Ok((InterpPtr(interp), r)) => {
+            // SAFETY: the driver sent its live interpreter and is now blocked in `recv`.
+            let i = unsafe { &mut *interp };
+            (i.strict, i.depth, i.tco_ok) = (gen_strict, gen_depth, gen_tco);
             r
         }
         // `recv` errors only when the driver's `resume_tx` was dropped — i.e. the `Coroutine` (and
@@ -272,19 +316,28 @@ pub fn coroutine_await(i: &mut Interp, value: Value) -> Resume {
 
 /// Thrown as a JS `Error` when a coroutine cannot start (wasm32 has no OS threads, so
 /// `std::thread::Builder::spawn` reports `Unsupported` there).
+#[cfg(target_arch = "wasm32")]
 pub const UNSUPPORTED_MSG: &str =
     "generators and async functions require OS threads, which this WebAssembly build does not have";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub const UNSUPPORTED_MSG: &str = "could not allocate a coroutine stack";
 
 /// One unit of work for a pooled worker: the interpreter pointer, the body to run, and this
 /// coroutine's channel ends. All fields are `Send` (via the `unsafe impl`s above / channel `Send`),
 /// so `Job` is `Send`; moving the captured `Rc`s to the worker is sound for the same ping-pong
 /// reason `spawn` was — the driver stops touching them the instant it sends.
 struct Job {
+    symbols: SendSymbols,
     ptr: InterpPtr,
     body: SendBody,
-    resume_rx: Receiver<Resume>,
-    suspend_tx: Sender<Suspend>,
+    resume_rx: Receiver<ResumeMsg>,
+    suspend_tx: Sender<SuspendMsg>,
 }
+
+// The symbol registry travels with the interpreter under the same strict handoff as InterpPtr.
+struct SendSymbols(crate::interpreter::CoroutineSymbols);
+unsafe impl Send for SendSymbols {}
 
 /// Idle worker threads waiting for their next coroutine. Guarded by a plain `Mutex`: under the
 /// strict ping-pong exactly one thread touches the interpreter at a time, so contention is
@@ -320,12 +373,14 @@ fn worker_loop(job_rx: Receiver<Job>, self_tx: Sender<Job>) {
 /// inherit from its previous job.
 fn run_job(job: Job) {
     let Job {
+        symbols,
         ptr,
         body,
         resume_rx,
         suspend_tx,
     } = job;
     let SendBody(body) = body;
+    let previous_symbols = symbols.0.replace();
     // A plain async body never sets ASYNC_GEN, so it must not inherit a previous async-generator
     // job's `true`.
     ASYNC_GEN.with(|c| c.set(false));
@@ -340,35 +395,47 @@ fn run_job(job: Job) {
     let outcome = match first {
         Err(_) => {
             YIELDER.with(|y| *y.borrow_mut() = None);
+            drop(body);
+            previous_symbols.replace();
             return; // dropped before first drive
         }
-        Ok(Resume::Next(_)) => {
+        Ok((ptr, Resume::Next(_))) => {
             let interp = unsafe { &mut *ptr.0 };
             body(interp)
         }
-        Ok(Resume::Return(v)) => {
+        Ok((_, Resume::Return(v))) => {
             drop(body);
             Suspend::Done(v)
         }
-        Ok(Resume::Throw(e)) => {
+        Ok((_, Resume::Throw(e))) => {
             drop(body);
             Suspend::Throw(e)
         }
     };
-    let _ = suspend_tx.send(outcome);
+    // Release this worker's symbol registry handle before waking the driver.
+    previous_symbols.replace();
+    let _ = suspend_tx.send((ptr, outcome));
     // Clear the TLS so the next job starts clean and `in_coroutine()` reads false between jobs.
     YIELDER.with(|y| *y.borrow_mut() = None);
 }
 
 /// Create a stackful coroutine, parked until its first [`Coroutine::resume`].
 /// `Err` when the platform cannot spawn threads (wasm32).
-pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
-    #[cfg(all(feature = "fibers", target_os = "linux", target_arch = "x86_64"))]
-    if let Ok(stack) = fiber::stack() {
+pub fn spawn_coroutine(interp: &mut Interp, body: SendBody) -> std::io::Result<Coroutine> {
+    #[cfg(all(
+        feature = "fibers",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if interp.worker_stack_floor != 0 {
+        // The sandbox cannot fall back to clone(2). Keep small stacks out of
+        // the pool used by ordinary engines with a larger recursion budget.
+        return fiber::worker(body);
+    } else if let Ok(stack) = fiber::stack() {
         return Ok(Coroutine::Fiber(fiber::Fiber::new(body, stack)));
     }
-    let (resume_tx, resume_rx) = channel::<Resume>();
-    let (suspend_tx, suspend_rx) = channel::<Suspend>();
+    let (resume_tx, resume_rx) = channel::<ResumeMsg>();
+    let (suspend_tx, suspend_rx) = channel::<SuspendMsg>();
     let worker = get_worker()?;
     let context = crate::value::gc_context();
     let body = SendBody(Box::new(move |interp| {
@@ -376,12 +443,14 @@ pub fn spawn_coroutine(interp: *mut Interp, body: SendBody) -> std::io::Result<C
         (body.0)(interp)
     }));
     let job = Job {
+        symbols: SendSymbols(crate::interpreter::CoroutineSymbols::capture()),
         ptr: InterpPtr(interp),
         body,
         resume_rx,
         suspend_tx,
     };
     Ok(Coroutine::Thread(ThreadCoro {
+        stack_floor: usize::MAX,
         pending: Some((worker, job)),
         id: CORO_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         resume_tx,

@@ -1,8 +1,24 @@
 use super::*;
 use emit::{Math, Node, Test};
+#[cfg(lumen_x64)]
+pub(crate) mod counted;
+
+struct Body<'a> {
+    scope: &'a RefCell<Scope>,
+    start: usize,
+    end: usize,
+    writes: Vec<(usize, Rc<str>, usize)>,
+    #[cfg(lumen_x64)]
+    feed: counted::feed::Plan,
+    #[cfg(lumen_x64)]
+    temps: u64,
+    locals: Vec<(usize, usize)>,
+    function: Option<usize>,
+}
 struct Record<'a> {
     i: &'a Interp,
     entry: Option<output::Entry<'a>>,
+    body: Option<Body<'a>>,
     captured: FastMap<Rc<str>, V>,
     plan: Plan,
     objects: Vec<Gc>,
@@ -28,29 +44,7 @@ pub(super) fn build(
     if log {
         eprintln!("trace {:?}", c.jit_slot_names());
     }
-    let mut r = Record {
-        i,
-        entry,
-        captured: Default::default(),
-        plan: Plan {
-            output: entry.map(|e| e.output),
-            stores: vec![],
-            reads: vec![],
-            pins: vec![],
-            inherited: vec![],
-            global: None,
-            receiver_write: None,
-            argc: args.len(),
-        },
-        objects: vec![i.global.clone()],
-        fields: vec![Default::default()],
-        locals: vec![],
-        nodes: vec![],
-        values: vec![],
-        unique: Default::default(),
-        steps: 0,
-        log,
-    };
+    let mut r = recorder(i, entry, args.len(), log);
     if r.input(Source::This, this.clone())? != V::Obj(1) {
         return None;
     }
@@ -113,6 +107,37 @@ pub(super) fn build(
         result,
     }))
 }
+fn recorder<'a>(
+    i: &'a Interp,
+    entry: Option<output::Entry<'a>>,
+    argc: usize,
+    log: bool,
+) -> Record<'a> {
+    Record {
+        body: None,
+        i,
+        entry,
+        captured: Default::default(),
+        plan: Plan {
+            output: entry.map(|e| e.output),
+            stores: vec![],
+            reads: vec![],
+            pins: vec![],
+            inherited: vec![],
+            global: None,
+            receiver_write: None,
+            argc,
+        },
+        objects: vec![i.global.clone()],
+        fields: vec![Default::default()],
+        locals: vec![],
+        nodes: vec![],
+        values: vec![],
+        unique: Default::default(),
+        steps: 0,
+        log,
+    }
+}
 impl Record<'_> {
     fn push(&mut self, n: Node, x: f64) -> usize {
         let j = self.nodes.len();
@@ -164,6 +189,8 @@ impl Record<'_> {
                 let z = self.constant(0.);
                 self.check(Test::Truthy, a, z)
             }
+            #[cfg(lumen_x64)]
+            V::Key => return None,
             V::Str => return None,
             _ => true,
         })
@@ -200,6 +227,10 @@ impl Record<'_> {
         Some(expect)
     }
     fn field(&mut self, v: V, key: &str) -> Option<V> {
+        #[cfg(lumen_x64)]
+        if matches!(v, V::Row | V::Table) {
+            return self.stream_field(v, key);
+        }
         // The output may have aliases. Indexed reads must see pending
         // stores, so only its unchanged length is readable.
         if v == V::Obj(1) && self.entry.is_some() && key != "length" {
@@ -238,6 +269,25 @@ impl Record<'_> {
             || crate::value::canonical_index(key).is_some()
         {
             return None;
+        }
+        if self.body.is_some() {
+            #[cfg(lumen_x64)]
+            if v == V::Row {
+                return self.stream_store(key, x);
+            }
+            let owner = v.obj()?;
+            let old = self.field(v, key)?.num()?;
+            x.num()?;
+            let body = self.body.as_mut()?;
+            if !body
+                .writes
+                .iter()
+                .any(|(j, k, _)| *j == owner && k.as_ref() == key)
+            {
+                body.writes.push((owner, Rc::from(key), old));
+            }
+            self.fields[owner].insert(Rc::from(key), x);
+            return Some(());
         }
         match v {
             V::Obj(1)
@@ -294,6 +344,19 @@ impl Record<'_> {
             Callable::Native(fun) if !new => {
                 let addr = *fun as usize;
                 let a = args.first()?.num()?;
+                #[cfg(lumen_x64)]
+                if self.body.is_some()
+                    && builtins::collection_lookup::intrinsic(addr)
+                        == builtins::collection_lookup::MAP_GET
+                {
+                    return self.map_row(recv, a);
+                }
+                if addr == builtins::nf_math_sin as *const () as usize {
+                    return Some(self.math(Math::Sin, a, a));
+                }
+                if addr == builtins::nf_math_cos as *const () as usize {
+                    return Some(self.math(Math::Cos, a, a));
+                }
                 if addr == builtins::nf_math_sqrt as *const () as usize {
                     return Some(self.math(Math::Sqrt, a, a));
                 }
@@ -301,6 +364,9 @@ impl Record<'_> {
                     return Some(self.math(Math::Floor, a, a));
                 }
                 let b = args.get(1)?.num()?;
+                if addr == builtins::nf_math_atan2 as *const () as usize {
+                    return Some(self.math(Math::Atan2, a, b));
+                }
                 if addr == builtins::nf_math_pow as *const () as usize {
                     return Some(self.math(Math::Pow, a, b));
                 }
@@ -311,6 +377,15 @@ impl Record<'_> {
             }
             Callable::User(u) if !u.func.is_arrow && !u.func.is_async && !u.func.is_generator => {
                 let c = u.func.code.get()?.as_ref()?;
+                if let Some(body) = &mut self.body {
+                    if new || !matches!(recv, V::Obj(_)) || u.env.borrow().under_with {
+                        return None;
+                    }
+                    let save = body.function.replace(j);
+                    let result = self.eval(c, recv, args, d)?;
+                    self.body.as_mut()?.function = save;
+                    return Some(result);
+                }
                 if new {
                     if !self.i.value_is_constructor(&Value::Obj(o.clone()))
                         || self.locals.len() >= 100000
@@ -366,7 +441,8 @@ impl Record<'_> {
         }
         let mut l = [V::U; 64];
         let entry = self.entry.filter(|_| d == 0);
-        let count = if entry.is_some() {
+        let root = self.body.is_some() && d == 0;
+        let count = if entry.is_some() || root {
             args.len()
         } else {
             c.jit_frame().0
@@ -374,15 +450,94 @@ impl Record<'_> {
         for (dst, v) in l.iter_mut().take(count).zip(args) {
             *dst = *v
         }
-        let mut s = Vec::with_capacity(12);
+        let mut s = Vec::<V>::with_capacity(12);
         let mut pc = entry.map_or(0, |e| e.head);
+        let mut tdz = 0u64;
+        #[cfg(lumen_x64)]
+        let mut select: Option<(usize, usize, usize, usize, Vec<V>, Option<usize>)> = None;
+        if root {
+            pc = self.body.as_ref()?.start;
+        }
         loop {
+            #[cfg(lumen_x64)]
+            if let Some((a, b, other, end, base, yes)) = &mut select {
+                if pc == *other - 1 && yes.is_none() {
+                    *yes = Some(s.pop()?.num()?);
+                    if s != *base {
+                        return None;
+                    }
+                    pc = *other;
+                }
+                if pc == *end {
+                    let y = s.pop()?.num()?;
+                    if s != *base {
+                        return None;
+                    }
+                    let x = (*yes)?;
+                    let val = if self.values[*a] < self.values[*b] {
+                        self.values[x]
+                    } else {
+                        self.values[y]
+                    };
+                    s.push(V::Num(self.intern(Node::Select(*a, *b, x, y), val)));
+                    select = None;
+                }
+            }
+            if let Some(body) = &mut self.body {
+                if self.steps >= 2048 || self.nodes.len() > 1024 {
+                    return None;
+                }
+                if root && pc == body.end {
+                    if !s.is_empty() {
+                        return None;
+                    }
+                    for (j, v) in l.iter().enumerate().take(count) {
+                        #[cfg(lumen_x64)]
+                        if body.temps & (1 << j) != 0 {
+                            if tdz & (1 << j) != 0 {
+                                return None;
+                            }
+                            if *v == V::Row {
+                                if body.feed.row_slot.replace(j).is_some() {
+                                    return None;
+                                }
+                            } else {
+                                body.feed.temps.push((j, v.num()?));
+                            }
+                            continue;
+                        }
+                        if *v != args[j] {
+                            body.locals.push((j, v.num()?));
+                        }
+                    }
+                    return Some(V::U);
+                }
+                if root && !(body.start..body.end).contains(&pc) {
+                    return None;
+                }
+            }
             let op = *c.jit_ops().get(pc)?;
             self.steps += 1;
             if self.steps > 6000000 || self.nodes.len() > 350000 || s.len() > 64 {
                 return None;
             }
             pc += 1;
+            if self.body.is_some() {
+                match op {
+                    GetPropThis(..) | SetPropThisDrop(..) if root => return None,
+                    GetPropLocal(j, ..) | SetPropLocalDrop(j, ..) | UpdateLocal(j, _)
+                        if tdz & (1 << j) != 0 =>
+                    {
+                        return None
+                    }
+                    Jump(t) | JumpIfFalse(t) | JumpIfFalsePeek(t) | JumpIfTruePeek(t)
+                        if (t as usize) < pc =>
+                    {
+                        return None
+                    }
+                    _ => {}
+                }
+            }
             match op {
                 Const(k) => s.push(match c.graph_const(k) {
                     Value::Null => V::Null,
@@ -392,13 +547,22 @@ impl Record<'_> {
                     _ => return None,
                 }),
                 Undef => s.push(V::U),
-                LoadThis if entry.is_some() => return None,
+                Tdz(j) if self.body.is_some() => tdz |= 1 << j,
+                #[cfg(lumen_x64)]
+                DestructureGuard if s.last() == Some(&V::Table) => {}
+                DestructureGuard if self.body.is_some() => {
+                    s.last()?.obj()?;
+                }
+                LoadThis if entry.is_some() || root => return None,
                 // Record the ordinary call with the actual callable. This
                 // path has its own identity guards and needs no inline IC.
                 InlineGuard(_, miss) => pc = miss as usize,
                 LoadThis => s.push(this),
-                LoadLocal(j) => s.push(l[j as usize]),
-                StoreLocal(j) => l[j as usize] = s.pop()?,
+                LoadLocal(j) if tdz & (1 << j) == 0 => s.push(l[j as usize]),
+                StoreLocal(j) => {
+                    tdz &= !(1 << j);
+                    l[j as usize] = s.pop()?;
+                }
                 UpdateLocal(j, UpdKind::IncDiscard | UpdKind::PostInc) => {
                     if matches!(op, UpdateLocal(_, UpdKind::PostInc)) {
                         s.push(l[j as usize])
@@ -410,6 +574,41 @@ impl Record<'_> {
                     s.pop()?;
                 }
                 Dup => s.push(*s.last()?),
+                LoadName(n, _) if self.body.is_some() => {
+                    let key = c.jit_name(n);
+                    let body = self.body.as_ref()?;
+                    let v = if let Some(j) = body.function {
+                        let env = match &self.objects[j].borrow().call {
+                            Callable::User(u) => u.env.clone(),
+                            _ => return None,
+                        };
+                        self.input(
+                            Source::Closure(j, Rc::from(key)),
+                            output::resolve(self.i, &env, key)?,
+                        )?
+                    } else if let Some(&v) = self.captured.get(key) {
+                        v
+                    } else {
+                        let val = output::resolve(self.i, body.scope, key)?;
+                        #[cfg(lumen_x64)]
+                        if val.as_obj().is_some_and(|o| {
+                            self.i.typed_arrays.contains_key(&(Rc::as_ptr(o) as usize))
+                        }) {
+                            let feed = &mut self.body.as_mut()?.feed;
+                            if feed.buffer.is_some() {
+                                return None;
+                            }
+                            feed.buffer = Some(Rc::from(key));
+                            self.captured.insert(Rc::from(key), V::Buffer);
+                            s.push(V::Buffer);
+                            continue;
+                        }
+                        let v = self.input(Source::Captured(Rc::from(key)), val)?;
+                        self.captured.insert(Rc::from(key), v);
+                        v
+                    };
+                    s.push(v);
+                }
                 LoadName(n, _) if entry.is_some() => {
                     let key = c.jit_name(n);
                     if let Some(&v) = self.captured.get(key) {
@@ -434,7 +633,7 @@ impl Record<'_> {
                     self.plan.stores.push(value)
                 }
                 LoadName(n, _) => s.push(self.field(V::Obj(0), c.jit_name(n))?),
-                StoreNameCached(n, _) => {
+                StoreNameCached(n, _) if self.body.is_none() => {
                     let key = c.jit_name(n);
                     if key.is_empty()
                         || key == "__proto__"
@@ -459,7 +658,31 @@ impl Record<'_> {
                     };
                     s.push(self.field(recv, c.jit_name(n))?)
                 }
-                GetElem | GetElemLocal(_) => {
+                #[cfg(lumen_x64)]
+                GetElem if root => {
+                    let k = s.pop()?;
+                    let recv = s.pop()?;
+                    s.push(self.stream_read(recv, k)?);
+                }
+                #[cfg(lumen_x64)]
+                SetElemDrop if root => {
+                    let value = s.pop()?.num()?;
+                    let index = s.pop()?.num()?;
+                    if s.pop()? != V::Buffer {
+                        return None;
+                    }
+                    self.buffer_access(index, Some(value))?;
+                }
+                #[cfg(lumen_x64)]
+                AppendProp(n, _) if self.body.is_some() => {
+                    let x = s.pop()?.num()?;
+                    let old = s.pop()?.num()?;
+                    let recv = s.pop()?;
+                    let key = c.jit_name(n);
+                    let value = self.math(Math::Add, old, x);
+                    self.put(recv, key, value)?;
+                }
+                GetElem | GetElemLocal(_) if self.body.is_none() => {
                     let k = s.pop()?.num()?;
                     if !self.fixed(k) {
                         return None;
@@ -491,6 +714,12 @@ impl Record<'_> {
                     }
                     let f = s[start - 1];
                     let recv = if new { V::U } else { s[start - 2] };
+                    #[cfg(lumen_x64)]
+                    if select.is_some()
+                        && !matches!(self.objects[f.obj()?].borrow().call, Callable::Native(_))
+                    {
+                        return None;
+                    }
                     let result = self.call(f, recv, &s[start..], new, d + 1)?;
                     s.truncate(start - 1 - usize::from(!new));
                     s.push(result)
@@ -498,6 +727,14 @@ impl Record<'_> {
                 Add | Sub | Mul | Div | Mod | Shr | Lt | Le | Gt | Ge => {
                     let b = s.pop()?.num()?;
                     let a = s.pop()?.num()?;
+                    #[cfg(lumen_x64)]
+                    if self.body.is_some() && matches!(op, Lt) && select.is_none() {
+                        if let Some((other, end)) = counted::conditional(c.jit_ops(), pc) {
+                            select = Some((a, b, other, end, s.clone(), None));
+                            pc += 1;
+                            continue;
+                        }
+                    }
                     s.push(match op {
                         Lt => V::Bool(self.check(Test::Lt, a, b)),
                         Le => V::Bool(self.check(Test::Le, a, b)),
@@ -517,7 +754,7 @@ impl Record<'_> {
                         ),
                     })
                 }
-                EqEq | StrictEq | NotEq | StrictNotEq => {
+                EqEq | StrictEq | NotEq | StrictNotEq if self.body.is_none() => {
                     let b = s.pop()?;
                     let a = s.pop()?;
                     let eq = match (a, b) {
@@ -558,8 +795,8 @@ impl Record<'_> {
                         pc = t as usize
                     }
                 }
-                Return => return s.pop(),
-                ReturnUndef => return Some(V::U),
+                Return if !root => return s.pop(),
+                ReturnUndef if !root => return Some(V::U),
                 _ => {
                     if self.log {
                         eprintln!("unsupported {op:?}")

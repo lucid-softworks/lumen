@@ -4,94 +4,53 @@ name: Release
 # lumen in release mode for each supported platform and publishes a GitHub release with the binaries
 # attached, named by target triple: lumen-<target-triple> (the bare engine shell) and
 # lumen-cli-<target-triple> (the Node/Deno-style runtime users run programs with).
-# Windows release assets contain only the standalone engine.
 #
 # Also dispatchable at a tag ref: tags created with the default GITHUB_TOKEN (release-plz's) do not
 # fire `push` events, so release-plz.yml dispatches this workflow explicitly after tagging.
+# The Windows runtime ZIP includes the OpenSSL DLLs needed for TLS.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write   # create the GitHub release + upload assets
+  contents: read
 
 jobs:
   build:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            ext: ''
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            ext: ''
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            ext: ''
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            ext: ''
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            ext: '.exe'
-    runs-on: ${{ matrix.os }}
-    # bash on every runner (Windows has git-bash) so the copy steps are one form everywhere.
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Cache Rust compilations
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
-        with:
-          version: '2.1.1'
-          cache-key-prefix: kache-release
-          max-size: '2GiB'
-          pr-comment: false
-      - run: cargo build --release -p lumen --bin lumen
-      - if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Build portable profile-optimized runtime
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          rustup component add llvm-tools-preview
-          bash scripts/build-profiled-cli.sh --portable
-          cp target/profiled-cli/lumen-cli target/release/lumen-cli
-      - if: runner.os != 'Windows' && matrix.target != 'x86_64-unknown-linux-gnu'
-        run: cargo build --release -p lumen-cli --bin lumen-cli
-      - run: cp target/release/lumen${{ matrix.ext }} lumen-${{ matrix.target }}${{ matrix.ext }}
-      - if: runner.os != 'Windows'
-        run: cp target/release/lumen-cli${{ matrix.ext }} lumen-cli-${{ matrix.target }}${{ matrix.ext }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lumen-${{ matrix.target }}
-          path: lumen-${{ matrix.target }}${{ matrix.ext }}
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: runner.os != 'Windows'
-        with:
-          name: lumen-cli-${{ matrix.target }}
-          path: lumen-cli-${{ matrix.target }}${{ matrix.ext }}
-          if-no-files-found: error
+    uses: ./.github/workflows/build-binaries.yml
 
   publish:
     needs: build
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: write
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            crates/lumen/CHANGELOG.md
+            scripts/release-notes.sh
+            scripts/release-credits.py
+      - name: Extract release notes from the tagged changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          bash scripts/release-notes.sh "$GITHUB_REF_NAME" < crates/lumen/CHANGELOG.md |
+            python3 scripts/release-credits.py > release-notes.md
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
       - name: Generate binary checksums
         run: (cd dist && sha256sum -- lumen-* > SHA256SUMS)
       - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: release-notes.md

@@ -28,6 +28,8 @@ use crate::dylib::DynLib;
 
 // ---- SQLite result / type constants ----------------------------------------------------------
 
+// URI recognition for ATTACH is inherited from the original sqlite3_open_v2 call.
+const SQLITE_OPEN_URI: c_int = 0x40;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
@@ -261,7 +263,7 @@ struct Stmt {
     db_id: u32,
 }
 
-/// All live SQLite state for the process, in `OpState`. `api` is loaded lazily on the first
+/// Live SQLite state for this runtime, in `OpState`. `api` is loaded lazily on the first
 /// `Database` construction so a program that never touches `bun:sqlite` pays nothing (and never
 /// fails for a missing libsqlite3).
 #[derive(Default)]
@@ -277,6 +279,22 @@ impl SqliteState {
     fn next_id(&mut self) -> u32 {
         self.next += 1;
         self.next
+    }
+}
+
+impl Drop for SqliteState {
+    fn drop(&mut self) {
+        let Some(api) = self.api.as_ref() else {
+            return;
+        };
+        // SAFETY: the registries own the remaining live handles. Explicit closes
+        // remove their entries. The API keeps libsqlite3 loaded through this drop.
+        for (_, stmt) in self.stmts.drain() {
+            unsafe { (api.finalize)(stmt.ptr) };
+        }
+        for (_, db) in self.dbs.drain() {
+            unsafe { (api.close_v2)(db.ptr) };
+        }
     }
 }
 
@@ -402,7 +420,7 @@ fn op_open(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let path = ctx
         .coerce_string(args.first().unwrap_or(&Value::Undefined))?
         .to_string();
-    let flags = arg_i32(args, 1);
+    let flags = arg_i32(args, 1) | SQLITE_OPEN_URI;
     ensure_api(ctx)?;
 
     let c_path = std::ffi::CString::new(path.clone())
@@ -463,9 +481,8 @@ fn op_close(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
 /// `prepare(dbId, sql) -> stmtId`. Compiles the first statement in `sql`.
 fn op_prepare(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let id = arg_u32(args, 0);
-    let sql = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let sql = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let sql = lumen_host::engine_to_scalar_string(&sql);
     let db = db_ptr(ctx, id)?;
 
     let mut stmt: *mut c_void = std::ptr::null_mut();
@@ -587,7 +604,7 @@ fn op_bind(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
                     (api.bind_int64)(stmt, index, value.bigint_as_i64().unwrap_or(0))
                 }
                 Value::Str(s) => {
-                    let text = s.to_string();
+                    let text = lumen_host::engine_to_scalar_string(s.as_str());
                     (api.bind_text)(
                         stmt,
                         index,
@@ -662,9 +679,9 @@ fn op_column_names(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
         let n = unsafe { (api.column_count)(stmt) };
         let mut names = Vec::with_capacity(n as usize);
         for i in 0..n {
-            names.push(Value::from_string(unsafe {
-                cstr((api.column_name)(stmt, i))
-            }));
+            names.push(Value::from_string(lumen_host::scalar_to_engine_string(
+                unsafe { cstr((api.column_name)(stmt, i)) },
+            )));
         }
         names
     };
@@ -739,7 +756,7 @@ fn op_row(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
                 }
             }
             Cell::Float(f) => Value::Num(f),
-            Cell::Text(s) => Value::from_string(s),
+            Cell::Text(s) => Value::from_string(lumen_host::scalar_to_engine_string(s)),
             Cell::Blob(b) => ctx.make_uint8array(&b)?,
             Cell::Null => Value::Null,
         };
@@ -767,7 +784,9 @@ fn op_bind_parameter_name(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Va
     if p.is_null() {
         Ok(Value::Null)
     } else {
-        Ok(Value::from_string(unsafe { cstr(p) }))
+        Ok(Value::from_string(lumen_host::scalar_to_engine_string(
+            unsafe { cstr(p) },
+        )))
     }
 }
 
@@ -775,11 +794,10 @@ fn op_bind_parameter_name(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Va
 /// there is no such parameter.
 fn op_bind_parameter_index(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let sid = arg_u32(args, 0);
-    let name = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let name = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let name = lumen_host::engine_to_scalar_string(&name);
     let stmt = stmt_ptr(ctx, sid)?;
-    let c_name = match std::ffi::CString::new(name) {
+    let c_name = match std::ffi::CString::new(name.as_bytes()) {
         Ok(c) => c,
         Err(_) => return Ok(Value::Num(0.0)),
     };
@@ -793,11 +811,10 @@ fn op_bind_parameter_index(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<V
 /// connection's total change count across the whole batch.
 fn op_exec(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
     let id = arg_u32(args, 0);
-    let sql = ctx
-        .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let sql = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
+    let sql = lumen_host::engine_to_scalar_string(&sql);
     let db = db_ptr(ctx, id)?;
-    let c_sql = std::ffi::CString::new(sql)
+    let c_sql = std::ffi::CString::new(sql.as_bytes())
         .map_err(|_| ctx.make_error("Error", "SQL contains a NUL byte"))?;
 
     let (rc, errmsg, before) = {
@@ -867,7 +884,8 @@ fn op_last_insert_rowid(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Valu
     let db = db_ptr(ctx, id)?;
     let api = state(ctx).api.as_ref().unwrap();
     let n = unsafe { (api.last_insert_rowid)(db) };
-    if safe {
+    // A rounded identifier can select a different row on the next query.
+    if safe || n.unsigned_abs() > 9_007_199_254_740_991 {
         Ok(Value::bigint_from_i64(n))
     } else {
         Ok(Value::Num(n as f64))
@@ -886,7 +904,7 @@ fn op_expanded_sql(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Va
     }
     let s = unsafe { cstr(p) };
     unsafe { (api.free)(p as *mut c_void) };
-    Ok(Value::from_string(s))
+    Ok(Value::from_string(lumen_host::scalar_to_engine_string(s)))
 }
 
 fn op_libversion(ctx: &mut Ctx, _t: Value, _args: &[Value]) -> Result<Value, Value> {
@@ -1052,7 +1070,7 @@ fn op_deserialize(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Val
             (api.open_v2)(
                 path.as_ptr() as *const c_char,
                 &mut db,
-                2 | 4,
+                2 | 4 | SQLITE_OPEN_URI,
                 std::ptr::null(),
             )
         }

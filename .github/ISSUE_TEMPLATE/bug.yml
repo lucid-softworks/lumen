@@ -1,0 +1,38 @@
+name: Bug report
+description: Report a crash, incorrect behavior, or regression in Lumen.
+labels: [bug, help wanted]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Reports are public, so remove secrets and private data.
+        For suspected vulnerabilities, follow the [security policy](https://github.com/lucid-softworks/lumen/blob/main/SECURITY.md) and omit exploit details.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the Lumen version or commit, OS, architecture, and any relevant build flags.
+      placeholder: Lumen 85aea5b3, Linux x86-64, debug build, default JIT
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Share a minimal example and the command to run it, or describe the steps you took.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Observed
+      description: Include the actual output, error, or behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: Describe the correct behavior. For compatibility bugs, cite the reference runtime and version or specification.
+    validations:
+      required: true

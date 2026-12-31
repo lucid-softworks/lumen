@@ -1,0 +1,4 @@
+self-hosted-runner:
+  labels:
+    - lucid-macos-arm64
+    - lucid-macos-x64

@@ -1,5 +1,8 @@
 // Capture the raw op namespaces; everything below closes over these. Runs in one IIFE.
 "use strict";
+// The timer wrappers bootstrap before node:async_hooks.
+
+const activeTimerResources = globalThis.__timers.activeResources;
 const __node = globalThis.__node;
 const __os = globalThis.__os;
 const __zlib = globalThis.__zlib;
@@ -22,20 +25,14 @@ if (typeof globalThis.global === "undefined") {
   globalThis.global = globalThis;
 }
 
-// V8's `Error.captureStackTrace` / `Error.prepareStackTrace` / CallSite API. The engine does not
-// implement these (grep confirms: no such symbol), and this preamble runs once — so we define them
-// outright rather than guarding on `typeof`. They are pervasive in the Node ecosystem: http-errors
-// and depd build Error subclasses with captureStackTrace, and depd reads *structured* frames
-// (a `prepareStackTrace` hook receiving CallSite objects it calls `.getFileName()`/`.getLineNumber()`
-// on). lumen has no per-frame source info, so we hand back placeholder CallSites — enough that the
-// deprecation machinery runs (with a `<lumen>` location) instead of crashing. `.stack` stays a
-// normal string when no custom `prepareStackTrace` hook is installed.
+// Explicit capture snapshots function names now and formats them when stack is read.
+// Reflected frames have no source positions, so keep the fallback location for CallSites.
 Error.stackTraceLimit = 10;
-const makeCallSite = () => ({
+const makeCallSite = name => ({
   getThis: () => undefined,
   getTypeName: () => null,
   getFunction: () => undefined,
-  getFunctionName: () => null,
+  getFunctionName: () => name,
   getMethodName: () => null,
   getFileName: () => "<lumen>",
   getLineNumber: () => 0,
@@ -46,16 +43,27 @@ const makeCallSite = () => ({
   isNative: () => false,
   isConstructor: () => false,
   isAsync: () => false,
-  toString: () => "<lumen>:0:0",
+  toString: () => name ? `${name} (<lumen>:0:0)` : "<lumen>:0:0",
 });
-Error.captureStackTrace = function (target, _ctorOpt) {
-  const sites = Array.from({ length: Error.stackTraceLimit || 10 }, makeCallSite);
+Error.captureStackTrace = function captureStackTrace(target, ctorOpt) {
+  const cutoff = typeof ctorOpt === "function" ? ctorOpt : captureStackTrace;
+  const limit = Error.stackTraceLimit;
+  const sites = typeof limit === "number" ? __node.stackFrameNames(cutoff, limit) : undefined;
+  if (sites) {
+    for (let i = 0; i < sites.length; i++) sites[i] = makeCallSite(sites[i]);
+  }
   Object.defineProperty(target, "stack", {
     configurable: true,
     get() {
+      if (!sites) return undefined;
       const prepare = Error.prepareStackTrace;
       if (typeof prepare === "function") return prepare(target, sites);
-      return `${target.name || "Error"}: ${target.message || ""}\n    at <lumen>:0:0`;
+      const name = target.name || "Error";
+      const message = target.message;
+      const header = message ? `${name}: ${message}` : name;
+      let frames = "";
+      for (let i = 0; i < sites.length; i++) frames += `\n    at ${sites[i]}`;
+      return header + frames;
     },
     set(value) {
       Object.defineProperty(target, "stack", { value, writable: true, configurable: true });
@@ -64,11 +72,85 @@ Error.captureStackTrace = function (target, _ctorOpt) {
   return target;
 };
 
+__node.enableErrorStackLimits(Error);
+// The native accessor owns the default rendering. Interpose only in the Node runtime, so
+// plain engine users keep the original Error.prototype.stack and its brand checks.
+const nativeStack = Object.getOwnPropertyDescriptor(Error.prototype, "stack");
+const isNativeError = Error.isError;
+const formattedStacks = new WeakMap();
+let preparingStack = false;
+Object.defineProperty(Error.prototype, "stack", {
+  ...nativeStack,
+  get() {
+    if (!isNativeError(this)) return nativeStack.get.call(this);
+    if (formattedStacks.has(this)) return formattedStacks.get(this);
+    if (preparingStack) return nativeStack.get.call(this);
+    const frames = __node.errorFrames(this);
+    if (frames === undefined) return undefined;
+    preparingStack = true;
+    try {
+      const prepare = Error.prepareStackTrace;
+      let result;
+      if (typeof prepare === "function") {
+        // Use the captured frames, never the name/message getters or the stack of this getter.
+        const sites = frames.map(name => makeCallSite(name));
+        result = Reflect.apply(prepare, Error, [this, sites]);
+      } else {
+        result = nativeStack.get.call(this);
+      }
+      formattedStacks.set(this, result);
+      return result;
+    } finally {
+      preparingStack = false;
+    }
+  },
+});
+
+// Errors keep these fields off their enumerable keys, so deep equality has to ask for them.
+// The stack is left out because it can differ between otherwise equal errors.
+function sameErrorFields(a, b, equal) {
+  if (!isNativeError(a) || !isNativeError(b)) return false;
+  for (const key of ["message", "name", "cause", "errors"]) {
+    if ((key === "cause" || key === "errors") && Object.hasOwn(a, key) !== Object.hasOwn(b, key)) return false;
+    if (!equal(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function bytesEqual(a, b) {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+// A shadowed property must not change which bytes belong to a DataView.
+const viewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer").get;
+const viewOffset = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset").get;
+const viewLength = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength").get;
+function dataViewBytes(value) {
+  if (!ArrayBuffer.isView(value)) return;
+  let buffer;
+  try { buffer = viewBuffer.call(value); } catch { return; } // Typed array.
+  return new Uint8Array(buffer, viewOffset.call(value), viewLength.call(value));
+}
+
+// The primitive inside a boxed value. Undefined for anything else, including an object that only
+// claims a boxed tag through Symbol.toStringTag. Reads the internal slot, so no `valueOf` runs.
+const boxedValue = (v) => __node.boxedPrimitive(v);
+
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
+// Private opt-in for transports whose abort signal requires a protocol-specific
+// error wrapper. Weak keys do not retain closed streams or expose a public hook.
+const transportAbortHandlers = new WeakMap();
+// HTTP/2 raw/compat writable queues share a private admission counter.
+const http2WriteAdmissions = new WeakMap();
+// Actual server-owned compatibility responses may emit finish on a reset.
+const http2CompatibilityDestinations = new WeakMap();
 
 // Internal dependencies still use the full registry. Filter public lookups only.
-const __allowedBuiltins = globalThis.__lumenAllowedBuiltins === undefined
-  ? null : new Set(globalThis.__lumenAllowedBuiltins.split(","));
+const __builtinAllowlist = globalThis.__lumenAllowedBuiltins;
+const __allowedBuiltins = __builtinAllowlist === undefined
+  ? null : new Set(__builtinAllowlist.split(","));
 delete globalThis.__lumenAllowedBuiltins;
 const __allowsBuiltin = name => __allowedBuiltins === null || __allowedBuiltins.has(name);

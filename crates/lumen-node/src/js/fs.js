@@ -2,18 +2,19 @@
 // (lumen-fs) plus the `__node` filesystem ops (real stat metadata, rm, rename, copy, …).
 // readFile returns a string with an encoding argument, else a Buffer.
 
-// Node's `Stats`. Built from the raw fields `__node.stat`/`lstat`/native fstat return.
-class Stats {
-  constructor(raw) {
-    this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode; this.nlink = raw.nlink;
-    this.uid = raw.uid; this.gid = raw.gid; this.rdev = raw.rdev; this.size = raw.size;
-    this.blksize = raw.blksize; this.blocks = raw.blocks;
-    this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
-    this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
-    this.atime = new Date(raw.atimeMs); this.mtime = new Date(raw.mtimeMs);
-    this.ctime = new Date(raw.ctimeMs); this.birthtime = new Date(raw.birthtimeMs);
-    this._kind = raw.kind;
-  }
+// Node's `Stats` and, for `{ bigint: true }`, `BigIntStats`. Built from the raw fields
+// `__node.stat`/`lstat`/native fstat return.
+function StatsBase(raw) {
+  this.dev = raw.dev; this.ino = raw.ino; this.mode = raw.mode; this.nlink = raw.nlink;
+  this.uid = raw.uid; this.gid = raw.gid; this.rdev = raw.rdev; this.size = raw.size;
+  this.blksize = raw.blksize; this.blocks = raw.blocks;
+  this.atimeMs = raw.atimeMs; this.mtimeMs = raw.mtimeMs;
+  this.ctimeMs = raw.ctimeMs; this.birthtimeMs = raw.birthtimeMs;
+  this.atime = new Date(Number(raw.atimeMs)); this.mtime = new Date(Number(raw.mtimeMs));
+  this.ctime = new Date(Number(raw.ctimeMs)); this.birthtime = new Date(Number(raw.birthtimeMs));
+  this._kind = raw.kind;
+}
+defineMethods(StatsBase, class {
   isFile() { return this._kind === "file"; }
   isDirectory() { return this._kind === "dir"; }
   isSymbolicLink() { return this._kind === "symlink"; }
@@ -21,10 +22,52 @@ class Stats {
   isCharacterDevice() { return false; }
   isFIFO() { return false; }
   isSocket() { return false; }
+});
+// The deprecated public constructor accepts positional fields and initializes
+// the receiver, including when called by a util.inherits-style subclass.
+// Internal stat results use the raw metadata path below.
+function Stats(dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks,
+               atimeMs, mtimeMs, ctimeMs, birthtimeMs) {
+  this.dev = dev; this.mode = mode; this.nlink = nlink;
+  this.uid = uid; this.gid = gid; this.rdev = rdev; this.blksize = blksize;
+  this.ino = ino; this.size = size; this.blocks = blocks;
+  this.atimeMs = atimeMs; this.mtimeMs = mtimeMs;
+  this.ctimeMs = ctimeMs; this.birthtimeMs = birthtimeMs;
+}
+defineMethods(Stats, class extends StatsBase {
+  isFile() { return (this.mode & 0xf000) === 0x8000; }
+  isDirectory() { return (this.mode & 0xf000) === 0x4000; }
+  isSymbolicLink() { return (this.mode & 0xf000) === 0xa000; }
+  isBlockDevice() { return process.platform !== "win32" && (this.mode & 0xf000) === 0x6000; }
+  isCharacterDevice() { return (this.mode & 0xf000) === 0x2000; }
+  isFIFO() { return process.platform !== "win32" && (this.mode & 0xf000) === 0x1000; }
+  isSocket() { return process.platform !== "win32" && (this.mode & 0xf000) === 0xc000; }
+});
+for (const name of ["atime", "mtime", "ctime", "birthtime"]) {
+  // The public constructor accepts milliseconds without coercing them yet.
+  const setDate = (stat, value) => {
+    Object.defineProperty(stat, name, { value, writable: true, enumerable: true, configurable: true });
+    return value;
+  };
+  Object.defineProperty(Stats.prototype, name, {
+    enumerable: true, configurable: true,
+    get() { return setDate(this, new Date(Math.round(Number(this[name + "Ms"])))); },
+    set(value) { setDate(this, value); },
+  });
+}
+class BigIntStats extends StatsBase {
+  constructor(raw) {
+    super(raw);
+    this.atimeNs = raw.atimeNs; this.mtimeNs = raw.mtimeNs;
+    this.ctimeNs = raw.ctimeNs; this.birthtimeNs = raw.birthtimeNs;
+  }
 }
 
-function makeStats(raw) {
-  return new Stats(raw);
+function makeStats(raw, bigint = false) {
+  if (bigint) return new BigIntStats(raw);
+  const stat = Object.create(Stats.prototype);
+  StatsBase.call(stat, raw);
+  return stat;
 }
 
 // A Dirent (readdir withFileTypes).
@@ -50,13 +93,128 @@ function makeDirent(name, kind, parentPath) {
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
 
+// The mode of a file or directory to create, which may be an octal string. A bad one must
+// throw: ignoring it would create the file with the default, wider permissions.
+function parseMode(mode) {
+  if (mode === undefined || mode === null) return undefined;
+  return parseRequiredMode(mode);
+}
+
+// chmod has no default mode, so a missing one throws too.
+function parseRequiredMode(mode) {
+  if (typeof mode === "string") {
+    if (!/^[0-7]+$/.test(mode)) {
+      throw Object.assign(
+        new TypeError(`The argument 'mode' must be a 32-bit unsigned integer or an octal string. Received '${mode}'`),
+        { code: "ERR_INVALID_ARG_VALUE" }
+      );
+    }
+    mode = parseInt(mode, 8);
+  }
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isInteger(mode)) throw outOfRange("mode", "an integer", mode);
+  if (mode < 0 || mode > 0xffffffff) throw outOfRange("mode", ">= 0 && <= 4294967295", mode);
+  return mode;
+}
+
+// The COPYFILE_* flags of a copy. A bad value must throw: ignoring it would drop
+// COPYFILE_EXCL and overwrite the destination.
+function parseCopyMode(mode) {
+  if (mode === undefined || mode === null) return 0;
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  // copyFile truncates fractions, so -0.5 and 7.5 are valid.
+  if (!(mode > -1 && mode < 8)) throw outOfRange("mode", ">= 0 && <= 7", mode);
+  return mode | 0;
+}
+
+function outOfRange(name, requirement, received) {
+  const err = new RangeError(
+    `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
+  );
+  err.code = "ERR_OUT_OF_RANGE";
+  return err;
+}
+
+function assertBufferView(buffer) {
+  if (!ArrayBuffer.isView(buffer)) {
+    throw Object.assign(
+      new TypeError('The "buffer" argument must be an instance of Buffer, TypedArray, or DataView'),
+      { code: "ERR_INVALID_ARG_TYPE" }
+    );
+  }
+}
+
+function resolveReadParams(buffer, offset, length, position) {
+  assertBufferView(buffer);
+  if (offset != null && typeof offset === "object") {
+    const o = offset;
+    const off = o.offset == null ? 0 : o.offset;
+    const len = o.length == null ? buffer.byteLength - off : o.length;
+    const pos = o.position == null ? null : o.position;
+    return [off, len, pos];
+  }
+  const off = offset == null ? 0 : offset;
+  const len = length == null ? buffer.byteLength - off : length;
+  const pos = position == null ? null : position;
+  return [off, len, pos];
+}
+
+function validateReadBounds(buffer, offset, length) {
+  assertBufferView(buffer);
+  if (typeof offset !== "number" || !Number.isInteger(offset)) {
+    throw outOfRange("offset", "an integer", offset);
+  }
+  if (offset < 0 || offset > buffer.byteLength) {
+    throw outOfRange("offset", `>= 0 && <= ${buffer.byteLength}`, offset);
+  }
+  if (
+    typeof length !== "number" ||
+    Number.isNaN(length) ||
+    length < 0 ||
+    length > buffer.byteLength - offset
+  ) {
+    throw outOfRange("length", `>= 0 && <= ${buffer.byteLength - offset}`, length);
+  }
+}
+
 // Node's fs accepts a path string, a Buffer, or a file: URL (string or URL object). Reduce any
 // of those to a filesystem path.
+function openPath(p) {
+  if (!(p instanceof Uint8Array) || process.platform === "win32") return toPath(p);
+  if (p.includes(0)) throw nullBytesInPath();
+  return p;
+}
+
 function toPath(p) {
-  if (typeof p === "string" && !p.startsWith("file://")) return p;
-  if (p instanceof URL) return __builtins.get("url").fileURLToPath(p);
-  const s = p instanceof Uint8Array ? Buffer.from(p).toString("utf8") : String(p);
-  return s.startsWith("file://") ? __builtins.get("url").fileURLToPath(s) : s;
+  let s = p;
+  if (p instanceof Uint8Array) {
+    s = Buffer.from(p).toString("utf8");
+  } else if (typeof p !== "string" && !(p instanceof URL)) {
+    throw Object.assign(
+      new TypeError('The "path" argument must be of type string or an instance of Buffer or URL'),
+      { code: "ERR_INVALID_ARG_TYPE" }
+    );
+  }
+  if (p instanceof URL || s.startsWith("file://")) s = __builtins.get("url").fileURLToPath(s);
+  if (s.includes("\0")) throw nullBytesInPath();
+  return s;
+}
+
+function nullBytesInPath() {
+  return Object.assign(
+    new TypeError('The argument "path" must be a string, Uint8Array, or URL without null bytes'),
+    { code: "ERR_INVALID_ARG_VALUE" }
+  );
+}
+
+function assertCallback(cb) {
+  if (typeof cb !== "function") {
+    throw Object.assign(new TypeError('The "cb" argument must be of type function'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
 }
 
 // Coerce write data (string | Buffer | TypedArray | DataView | ArrayBuffer) to a Buffer for the
@@ -76,14 +234,17 @@ function fsError(code, syscall, path, extra) {
   return err;
 }
 
-// Map a Node open-flags string (or numeric flag) to lumen-fs's r/w/a/r+/w+/a+ mode. The
-// exclusive ('x') and sync ('s') qualifiers are accepted but not separately enforced (lumen-fs
-// has no O_EXCL); the read/write/append intent is honoured.
+// Preserve exclusive creation through to the native open operation.
 function flagToMode(flags) {
   if (flags == null) return "r";
   if (typeof flags === "number") {
     const c = nodeFs.constants;
     const rw = flags & 3; // O_RDONLY=0, O_WRONLY=1, O_RDWR=2
+    if ((flags & c.O_CREAT) && (flags & c.O_EXCL)) {
+      if (rw === 0) return "rx";
+      const mode = flags & c.O_APPEND ? "ax" : "wx";
+      return rw === 1 ? mode : mode + "+";
+    }
     if (flags & c.O_APPEND) return rw === 0 ? "a" : "a+";
     if (flags & c.O_TRUNC || flags & c.O_CREAT) return rw === 2 ? "w+" : "w";
     if (rw === 2) return "r+";
@@ -92,24 +253,123 @@ function flagToMode(flags) {
   switch (String(flags)) {
     case "r": case "rs": return "r";
     case "r+": case "rs+": return "r+";
-    case "w": case "wx": return "w";
-    case "w+": case "wx+": return "w+";
-    case "a": case "ax": return "a";
-    case "a+": case "ax+": return "a+";
+    case "w": return "w";
+    case "wx": case "xw": return "wx";
+    case "w+": return "w+";
+    case "wx+": case "xw+": return "wx+";
+    case "a": return "a";
+    case "ax": case "xa": return "ax";
+    case "a+": return "a+";
+    case "ax+": case "xa+": return "ax+";
     default: return "r";
+  }
+}
+
+// Resolve the options at call time. A callback may only receive errors from the operation
+// itself, not argument validation errors, and the caller can mutate its options afterwards.
+function mkdirArgs(path, options) {
+  const isMode = typeof options === "number" || typeof options === "string";
+  const mode = parseMode(isMode ? options : options?.mode);
+  return [toPath(path), !!options?.recursive, mode];
+}
+
+function validateReadFileBuffer(buffer) {
+  if (buffer !== undefined && typeof buffer !== "function" && !ArrayBuffer.isView(buffer)) {
+    throw Object.assign(new TypeError("options.buffer must be a view or allocator function"), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+}
+
+// Read into the caller's view without allocating the entire file a second time.
+function readFileInto(fd, options) {
+  const stat = nodeFs.fstatSync(fd);
+  const size = stat.isFile() ? stat.size : 0;
+  const allocate = typeof options.buffer === "function";
+  const view = allocate ? options.buffer(size) : options.buffer;
+  const field = allocate ? "options.buffer()" : "options.buffer";
+  if (!ArrayBuffer.isView(view)) {
+    throw Object.assign(new TypeError(field + " must be a Buffer, TypedArray or DataView"), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  const buffer = new Buffer(view.buffer, view.byteOffset, view.byteLength);
+  const tooSmall = () => Object.assign(new TypeError(field + ".byteLength is too small for the file"), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
+  if (size > buffer.length) throw tooSmall();
+  const limit = size || buffer.length;
+  let pos = 0;
+  while (pos < limit) {
+    const n = nodeFs.readSync(fd, buffer, pos, Math.min(65536, limit - pos), null);
+    if (n === 0) break;
+    pos += n;
+  }
+  // Pipes and virtual files can report size zero. Only probe if the view filled up.
+  if (!size && pos === limit && nodeFs.readSync(fd, Buffer.alloc(1), 0, 1, null)) throw tooSmall();
+  const result = new Buffer(view.buffer, view.byteOffset, pos);
+  return options.encoding ? result.toString(options.encoding) : result;
+}
+
+// Keep one mutable binding so libraries can intercept path reads.
+const fsBinding = {
+  FSReqCallback: class FSReqCallback {},
+  kUsePromises: Symbol("kUsePromises"),
+  readFileUtf8(path) { return Buffer.from(__node.readBytes(toPath(path))).toString("utf8"); },
+  open(path, flags, mode, req) {
+    if (!req) return nodeFs.openSync(path, flags, mode);
+    process.nextTick(() => {
+      let fd;
+      try { fd = nodeFs.openSync(path, flags, mode); }
+      catch (error) { req.oncomplete(error); return; }
+      req.oncomplete(null, fd);
+    });
+  },
+};
+
+const defaultFsOpen = fsBinding.open;
+
+class ReadFileContext {
+  constructor(callback, encoding) {
+    this.callback = callback;
+    this.encoding = encoding;
+    this.size = this.pos = 0;
+    this.buffers = [];
+  }
+  read() {
+    try { this.result = nodeFs.readFileSync(this.fd, this.encoding); }
+    catch (error) { return this.close(error); }
+    this.close();
+  }
+  close(error) {
+    try { nodeFs.closeSync(this.fd); }
+    catch (closeError) { error ||= closeError; }
+    this.callback(error || null, this.result);
   }
 }
 
 const nodeFs = {
   readFileSync(path, options) {
+    if (options && options.buffer !== undefined) {
+      validateReadFileBuffer(options.buffer);
+      if (typeof path === "number") return readFileInto(path, options);
+      const fd = nodeFs.openSync(path, options.flag || "r");
+      try { return readFileInto(fd, options); } finally { nodeFs.closeSync(fd); }
+    }
+    // Route byte paths through openSync so they reach the OS without UTF-8 decoding.
+    if (path instanceof Uint8Array && process.platform !== "win32") {
+      const fd = nodeFs.openSync(path, options?.flag || "r");
+      try { return nodeFs.readFileSync(fd, options); } finally { nodeFs.closeSync(fd); }
+    }
     // A numeric fd reads via the handle; a path reads the file.
     if (typeof path === "number") {
       const bytes = nodeFs.readvBytes(path);
       const enc = encOf(options);
       return enc ? bytes.toString(enc) : bytes;
     }
-    const bytes = Buffer.from(__node.readBytes(toPath(path)));
     const enc = encOf(options);
+    if (enc === "utf8" || enc === "utf-8") return fsBinding.readFileUtf8(toPath(path), 0);
+    const bytes = Buffer.from(__node.readBytes(toPath(path)));
     return enc ? bytes.toString(enc) : bytes;
   },
   writeFileSync(path, data, options) {
@@ -118,24 +378,24 @@ const nodeFs = {
     if (typeof path === "number") { nodeFs.writeSync(path, buf, 0, undefined, null); return; }
     // Write raw bytes via a handle so binary content is preserved (the string op re-encodes UTF-8).
     const flag = (options && options.flag) || "w";
-    const fd = __fs_native.openSync(toPath(path), flagToMode(flag));
+    const fd = __fs_native.openSync(openPath(path), flagToMode(flag), parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   appendFileSync(path, data, options) {
     const enc = encOf(options);
     const buf = toBuffer(data, enc);
     if (typeof path === "number") { nodeFs.writeSync(path, buf); return; }
-    const fd = __fs_native.openSync(toPath(path), "a");
+    const fd = __fs_native.openSync(openPath(path), "a", parseMode(options?.mode));
     try { __fs_native.pwriteSync(fd, buf, -1); } finally { __fs_native.closeSync(fd); }
   },
   existsSync(path) {
     try { return __fs_native.existsSync(toPath(path)); } catch { return false; }
   },
   mkdirSync(path, options) {
-    return __node.mkdir(toPath(path), !!(options && options.recursive));
+    return __node.mkdir(...mkdirArgs(path, options));
   },
   rmdirSync(path, options) {
-    __node.rm(toPath(path), !!(options && options.recursive), false);
+    __node.rm(toPath(path), !!(options && options.recursive), false, true);
   },
   rmSync(path, options) {
     __node.rm(toPath(path), !!(options && options.recursive), !!(options && options.force));
@@ -143,7 +403,7 @@ const nodeFs = {
   readdirSync(path, options) {
     const p = toPath(path);
     if (options && options.withFileTypes) {
-      return __node.readdirTypes(p).map(([name, kind]) => makeDirent(name, kind, p));
+      return __node.readdirTypes(p, true).map(([name, kind]) => makeDirent(name, kind, p));
     }
     const names = __fs_native.readdirSync(p);
     return encOf(options) === "buffer" ? names.map((n) => Buffer.from(n, "utf8")) : names;
@@ -154,19 +414,21 @@ const nodeFs = {
   renameSync(from, to) {
     __node.rename(toPath(from), toPath(to));
   },
-  copyFileSync(from, to) {
-    __node.copyFile(toPath(from), toPath(to));
+  copyFileSync(from, to, mode) {
+    __node.copyFile(openPath(from), openPath(to), parseCopyMode(mode));
   },
   linkSync(existing, path) {
     __node.link(toPath(existing), toPath(path));
   },
   statSync(path, options = undefined) {
-    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.stat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   lstatSync(path, options = undefined) {
-    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false);
-    return raw === undefined ? undefined : makeStats(raw);
+    const bigint = !!options?.bigint;
+    const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false, bigint);
+    return raw === undefined ? undefined : makeStats(raw, bigint);
   },
   readlinkSync(path) {
     return __node.readlink(toPath(path));
@@ -178,7 +440,7 @@ const nodeFs = {
     __node.access(toPath(path));
   },
   chmodSync(path, mode) {
-    __node.chmod(toPath(path), Number(mode) || 0);
+    __node.chmod(toPath(path), parseRequiredMode(mode));
   },
   utimesSync(path, atime, mtime) {
     __node.utimes(toPath(path), toUnixSeconds(atime), toUnixSeconds(mtime));
@@ -207,14 +469,14 @@ const nodeFs = {
 
   // ---- file-descriptor ops ----
   openSync(path, flags, mode) {
-    if (typeof mode === "string" && /^[0-7]+$/.test(mode)) mode = parseInt(mode, 8);
-    return __fs_native.openSync(toPath(path), flagToMode(flags), mode);
+    return __fs_native.openSync(openPath(path), flagToMode(flags), parseMode(mode));
   },
   closeSync(fd) {
     __fs_native.closeSync(fd);
   },
-  fstatSync(fd) {
-    return makeStats(__fs_native.fstatSync(fd));
+  fstatSync(fd, options = undefined) {
+    const bigint = !!options?.bigint;
+    return makeStats(__fs_native.fstatSync(fd, bigint), bigint);
   },
   ftruncateSync(fd, len) {
     __fs_native.ftruncateSync(fd, Number(len) || 0);
@@ -226,37 +488,34 @@ const nodeFs = {
   },
   fsyncSync(fd) { __fs_native.fsyncSync(fd); },
   fdatasyncSync(fd) { __fs_native.fdatasyncSync(fd); },
-  fchmodSync(fd, mode) { __fs_native.fchmodSync(fd, Number(mode) || 0); },
+  fchmodSync(fd, mode) { __fs_native.fchmodSync(fd, parseRequiredMode(mode)); },
   futimesSync(fd, atime, mtime) {
     __fs_native.futimesSync(fd, toUnixSeconds(atime), toUnixSeconds(mtime));
   },
-  // Read a whole file descriptor to a Buffer, from position 0 (helper for readFileSync(fd)).
+  // Read through EOF from the descriptor's current position without closing it.
   readvBytes(fd) {
     const chunks = [];
     let total = 0;
-    let pos = 0;
     while (true) {
-      const bytes = __fs_native.preadSync(fd, 65536, pos);
+      const bytes = __fs_native.preadSync(fd, 65536, -1);
       if (bytes.length === 0) break;
       chunks.push(Buffer.from(bytes));
       total += bytes.length;
-      pos += bytes.length;
     }
     return Buffer.concat(chunks, total);
   },
   readSync(fd, buffer, offset, length, position) {
-    // Options-object overload: readSync(fd, buffer, { offset, length, position }).
-    if (offset != null && typeof offset === "object") {
-      const o = offset;
-      offset = o.offset || 0;
-      length = o.length == null ? buffer.length - offset : o.length;
-      position = o.position == null ? null : o.position;
+    const [off, len, pos] = resolveReadParams(buffer, offset, length, position);
+    validateReadBounds(buffer, off, len);
+    // The stream pump owns the blocking stdin lock until its read completes.
+    if (fd === 0 && len > 0 && process.stdin?._readableState?.reading) {
+      const error = new Error("EAGAIN: resource temporarily unavailable, read");
+      error.code = "EAGAIN";
+      error.syscall = "read";
+      throw error;
     }
-    offset = offset || 0;
-    if (length == null) length = buffer.length - offset;
-    const pos = position == null ? -1 : position;
-    const bytes = __fs_native.preadSync(fd, length, pos);
-    buffer.set(bytes, offset);
+    const bytes = __fs_native.preadSync(fd, len, pos == null ? -1 : pos);
+    new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(bytes, off);
     return bytes.length;
   },
   writeSync(fd, data, a, b, c) {
@@ -298,7 +557,7 @@ const nodeFs = {
   chownSync(path, uid, gid) { __node.chown(toPath(path), Number(uid), Number(gid)); },
   lchownSync(path, uid, gid) { __node.lchown(toPath(path), Number(uid), Number(gid)); },
   fchownSync(fd, uid, gid) { __fs_native.fchownSync(fd, Number(uid), Number(gid)); },
-  lchmodSync(path, mode) { __node.lchmod(toPath(path), Number(mode) || 0); },
+  lchmodSync(path, mode) { __node.lchmod(toPath(path), parseRequiredMode(mode)); },
 };
 nodeFs.realpathSync.native = nodeFs.realpathSync;
 
@@ -318,7 +577,7 @@ nodeFs._toUnixTimestamp = toUnixSeconds;
 function callbackify(syncFn) {
   return function (...args) {
     const cb = args.pop();
-    if (typeof cb !== "function") throw new TypeError("callback is not a function");
+    assertCallback(cb);
     process.nextTick(() => {
       let result;
       try {
@@ -332,29 +591,74 @@ function callbackify(syncFn) {
   };
 }
 
-nodeFs.readFile = callbackify(nodeFs.readFileSync);
+const readFileCallback = callbackify(nodeFs.readFileSync);
+nodeFs.readFile = function (...args) {
+  // Like Node, reject a bad path before returning, whichever read path is taken below.
+  if (typeof args[0] !== "number" && typeof args[args.length - 1] === "function") toPath(args[0]);
+  // Ordinary path reads use the pool. Keep descriptor position, caller-owned
+  // buffers and intercepted low-level bindings on their existing paths.
+  if (fsBinding.open === defaultFsOpen && typeof args[0] === "string" &&
+      !args[0].startsWith("file://")) {
+    if (args.length === 2 && typeof args[1] === "function") {
+      return __node.readBytesAsync(args[0], args[1], Buffer.prototype);
+    }
+    if (args.length === 3 && args[1] == null && typeof args[2] === "function") {
+      return __node.readBytesAsync(args[0], args[2], Buffer.prototype);
+    }
+  }
+  // Node rejects a malformed buffer immediately, not via the eventual callback.
+  if (typeof args[1] !== "function") validateReadFileBuffer(args[1]?.buffer);
+  const [path, options] = args;
+  if (fsBinding.open === defaultFsOpen || typeof path === "number" || options?.buffer !== undefined) return readFileCallback(...args);
+  const callback = args[args.length - 1];
+  assertCallback(callback);
+  const req = new fsBinding.FSReqCallback();
+  req.context = new ReadFileContext(callback, encOf(options));
+  req.oncomplete = function (error, fd) {
+    if (error) return callback(error);
+    this.context.fd = fd;
+    this.context.read();
+  };
+  fsBinding.open(path, 0, 0o666, req);
+};
 nodeFs.writeFile = callbackify(nodeFs.writeFileSync);
 nodeFs.appendFile = callbackify(nodeFs.appendFileSync);
-nodeFs.mkdir = callbackify(nodeFs.mkdirSync);
+const mkdirCallback = callbackify(__node.mkdir);
+nodeFs.mkdir = function (path, options, cb) {
+  if (typeof options === "function") { cb = options; options = undefined; }
+  return mkdirCallback(...mkdirArgs(path, options), cb);
+};
 nodeFs.rmdir = callbackify(nodeFs.rmdirSync);
 nodeFs.rm = callbackify(nodeFs.rmSync);
 nodeFs.readdir = callbackify(nodeFs.readdirSync);
 nodeFs.unlink = callbackify(nodeFs.unlinkSync);
 nodeFs.rename = callbackify(nodeFs.renameSync);
-nodeFs.copyFile = callbackify(nodeFs.copyFileSync);
+const copyFileCallback = callbackify(__node.copyFile);
+nodeFs.copyFile = function (from, to, mode, cb) {
+  if (typeof mode === "function") { cb = mode; mode = undefined; }
+  return copyFileCallback(openPath(from), openPath(to), parseCopyMode(mode), cb);
+};
 nodeFs.link = callbackify(nodeFs.linkSync);
 nodeFs.stat = callbackify(nodeFs.statSync);
 // Only synchronous lstat supports throwIfNoEntry.
-const lstatRequired = (path) => makeStats(__node.lstat(toPath(path)));
+const lstatRequired = (path, options) => nodeFs.lstatSync(path, { bigint: options?.bigint });
 nodeFs.lstat = callbackify(lstatRequired);
 nodeFs.fstat = callbackify(nodeFs.fstatSync);
 nodeFs.statfs = callbackify(nodeFs.statfsSync);
 nodeFs.readlink = callbackify(nodeFs.readlinkSync);
 nodeFs.symlink = callbackify(nodeFs.symlinkSync);
 nodeFs.access = callbackify(nodeFs.accessSync);
-nodeFs.chmod = callbackify(nodeFs.chmodSync);
-nodeFs.fchmod = callbackify(nodeFs.fchmodSync);
-nodeFs.lchmod = callbackify(nodeFs.lchmodSync);
+// Validate modes at call time, while keeping filesystem errors in the callback.
+const chmodCallback = callbackify((path, mode) => __node.chmod(path, mode));
+const fchmodCallback = callbackify((fd, mode) => __fs_native.fchmodSync(fd, mode));
+const lchmodCallback = callbackify((path, mode) => __node.lchmod(path, mode));
+nodeFs.chmod = (path, mode, cb) => chmodCallback(toPath(path), parseRequiredMode(mode), cb);
+nodeFs.fchmod = (fd, mode, cb) => fchmodCallback(fd, parseRequiredMode(mode), cb);
+nodeFs.lchmod = (path, mode, cb) => {
+  assertCallback(cb);
+  const parsedMode = parseRequiredMode(mode);
+  return lchmodCallback(toPath(path), parsedMode, cb);
+};
 nodeFs.chown = callbackify(nodeFs.chownSync);
 nodeFs.lchown = callbackify(nodeFs.lchownSync);
 nodeFs.fchown = callbackify(nodeFs.fchownSync);
@@ -364,7 +668,9 @@ nodeFs.futimes = callbackify(nodeFs.futimesSync);
 nodeFs.mkdtemp = callbackify(nodeFs.mkdtempSync);
 nodeFs.realpath = callbackify(nodeFs.realpathSync);
 nodeFs.realpath.native = nodeFs.realpath;
-nodeFs.close = callbackify(nodeFs.closeSync);
+// Node makes close's callback optional.
+const closeCallback = callbackify(nodeFs.closeSync);
+nodeFs.close = (fd, cb = (error) => { if (error) throw error; }) => closeCallback(fd, cb);
 nodeFs.truncate = callbackify(nodeFs.truncateSync);
 nodeFs.ftruncate = callbackify(nodeFs.ftruncateSync);
 nodeFs.fsync = callbackify(nodeFs.fsyncSync);
@@ -374,11 +680,13 @@ nodeFs.fdatasync = callbackify(nodeFs.fdatasyncSync);
 nodeFs.open = function (path, flags, mode, cb) {
   if (typeof flags === "function") { cb = flags; flags = "r"; mode = undefined; }
   else if (typeof mode === "function") { cb = mode; mode = undefined; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { cb(null, nodeFs.openSync(path, flags, mode)); } catch (e) { cb(e); }
   });
 };
 nodeFs.exists = function (path, cb) {
+  assertCallback(cb);
   process.nextTick(() => cb(nodeFs.existsSync(path)));
 };
 
@@ -387,15 +695,22 @@ nodeFs.exists = function (path, cb) {
 nodeFs.read = function (fd, a, b, c, d, e) {
   let buffer, offset, length, position, cb;
   if (typeof a === "function") {
-    cb = a; buffer = Buffer.alloc(16384); offset = 0; length = buffer.length; position = null;
+    cb = a; buffer = Buffer.alloc(16384); offset = 0; length = buffer.byteLength; position = null;
   } else if (a != null && typeof a === "object" && !ArrayBuffer.isView(a)) {
-    const o = a; buffer = o.buffer || Buffer.alloc(16384);
-    offset = o.offset || 0; length = o.length == null ? buffer.length - offset : o.length;
-    position = o.position == null ? null : o.position; cb = b;
+    buffer = a.buffer || Buffer.alloc(16384);
+    [offset, length, position] = resolveReadParams(buffer, a);
+    cb = b;
+  } else if (typeof b === "function") {
+    buffer = a;
+    [offset, length, position] = resolveReadParams(buffer);
+    cb = b;
   } else {
-    buffer = a; offset = b || 0; length = c == null ? buffer.length - offset : c;
-    position = d == null ? null : d; cb = e;
+    buffer = a;
+    [offset, length, position] = resolveReadParams(buffer, b, c, d);
+    cb = (b != null && typeof b === "object") ? c : e;
   }
+  validateReadBounds(buffer, offset, length);
+  assertCallback(cb);
   process.nextTick(() => {
     try { const n = nodeFs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); }
     catch (err) { cb(err); }
@@ -405,21 +720,24 @@ nodeFs.read = function (fd, a, b, c, d, e) {
 // write(fd, buffer, offset, length, position, cb) | write(fd, string, position, encoding, cb).
 // Callback receives (err, bytesWritten, buffer|string).
 nodeFs.write = function (fd, data, ...rest) {
-  const cb = typeof rest[rest.length - 1] === "function" ? rest.pop() : undefined;
+  const cb = rest.pop();
+  assertCallback(cb);
   process.nextTick(() => {
-    try { const n = nodeFs.writeSync(fd, data, rest[0], rest[1], rest[2]); if (cb) cb(null, n, data); }
-    catch (err) { if (cb) cb(err); }
+    try { const n = nodeFs.writeSync(fd, data, rest[0], rest[1], rest[2]); cb(null, n, data); }
+    catch (err) { cb(err); }
   });
 };
 
 nodeFs.readv = function (fd, buffers, position, cb) {
   if (typeof position === "function") { cb = position; position = null; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { const n = nodeFs.readvSync(fd, buffers, position); cb(null, n, buffers); } catch (e) { cb(e); }
   });
 };
 nodeFs.writev = function (fd, buffers, position, cb) {
   if (typeof position === "function") { cb = position; position = null; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { const n = nodeFs.writevSync(fd, buffers, position); cb(null, n, buffers); } catch (e) { cb(e); }
   });
@@ -428,38 +746,195 @@ nodeFs.writev = function (fd, buffers, position, cb) {
 // ---- cp / cpSync (recursive copy) ----
 const pathMod = () => __builtins.get("path");
 
-function cpSyncImpl(src, dest, opts) {
-  const o = opts || {};
-  const p = pathMod();
-  const srcStat = o.dereference ? nodeFs.statSync(src) : nodeFs.lstatSync(src);
-  if (srcStat.isDirectory()) {
-    if (!o.recursive) throw fsError("EISDIR", "cp", src, "recursive option not set for a directory");
-    nodeFs.mkdirSync(dest, { recursive: true });
-    for (const entry of __fs_native.readdirSync(toPath(src))) {
-      cpSyncImpl(p.join(toPath(src), entry), p.join(toPath(dest), entry), o);
+function cpOptions(options) {
+  if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+    throw Object.assign(new TypeError('The "options" argument must be of type object'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  // Omitted options take Node's defaults; an explicitly undefined boolean
+  // option is invalid. Snapshot own enumerable properties before validating
+  // or calling a filter, including getters that may mutate the input.
+  const result = {
+    dereference: false, errorOnExist: false, force: true,
+    preserveTimestamps: false, recursive: false, verbatimSymlinks: false,
+    ...options,
+  };
+  for (const key of ["dereference", "errorOnExist", "force", "preserveTimestamps",
+                     "recursive", "verbatimSymlinks"]) {
+    if (typeof result[key] !== "boolean") {
+      throw Object.assign(new TypeError(`The "options.${key}" property must be of type boolean`), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
     }
+  }
+  if (result.filter !== undefined && typeof result.filter !== "function") {
+    throw Object.assign(new TypeError('The "options.filter" property must be of type function'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  // Validate before unlinking an existing destination. copyFile flags accept
+  // null/undefined as mode zero, but cp never accepts a fractional bitmask.
+  const mode = result.mode ?? 0;
+  if (typeof mode !== "number") {
+    throw Object.assign(new TypeError('The "mode" argument must be of type number'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+  if (!Number.isInteger(mode)) throw outOfRange("mode", "an integer", mode);
+  if (mode < 0 || mode > 7) throw outOfRange("mode", ">= 0 && <= 7", mode);
+  if (result.dereference && result.verbatimSymlinks) {
+    throw Object.assign(new TypeError(
+      'Option "dereference" cannot be used in combination with option "verbatimSymlinks"'
+    ), { code: "ERR_INCOMPATIBLE_OPTION_PAIR" });
+  }
+  result.mode = mode;
+  return result;
+}
+
+function cpError(asyncCopy, code, errno, path, message) {
+  // Node constructs these errors in different layers for synchronous and async
+  // copies; only EEXIST exposes the system-error fields in both.
+  if (asyncCopy || code === "ERR_FS_CP_EEXIST") {
+    return Object.assign(fsError(code, "cp", path, message), { errno });
+  }
+  return Object.assign(new Error(message), { code });
+}
+
+const optionalCpStat = { bigint: true, throwIfNoEntry: false };
+const sameCpEntry = (a, b) => a !== undefined && b !== undefined && a.ino !== 0n &&
+  a.dev === b.dev && a.ino === b.ino;
+
+function cpReferent(path) {
+  // The optional identity comparison should not make a symlink uncopyable
+  // when only its target cannot be opened.
+  try { return nodeFs.statSync(path, optionalCpStat); }
+  catch { return undefined; }
+}
+
+function copyEntry(src, dest, o, asyncCopy) {
+  const p = pathMod();
+  const stat = o.dereference ? nodeFs.statSync : nodeFs.lstatSync;
+  const srcIdentity = stat(src, { bigint: true });
+  const destIdentity = stat(dest, optionalCpStat);
+  const directory = srcIdentity.isDirectory();
+  const copyLink = srcIdentity.isSymbolicLink() && !o.dereference;
+  const same = () => cpError(asyncCopy, "ERR_FS_CP_EINVAL", 22, dest, "src and dest cannot be the same");
+  const sameName = src === dest || (process.platform === "win32" && p.relative(src, dest) === "");
+  if (sameName || sameCpEntry(srcIdentity, destIdentity)) throw same();
+  // Node's synchronous path also compares referents. The async path can replace
+  // a destination symlink to the source, but it cannot replace the very file
+  // needed by a source link.
+  if (!o.dereference && destIdentity && (copyLink || destIdentity.isSymbolicLink())) {
+    const srcTarget = copyLink ? cpReferent(src) : srcIdentity;
+    const destTarget = destIdentity.isSymbolicLink() ? cpReferent(dest) : destIdentity;
+    if (sameCpEntry(srcTarget, destTarget)) {
+      if (!asyncCopy) throw same();
+      if (copyLink && !destIdentity.isSymbolicLink()) {
+        const target = p.resolve(p.dirname(src), nodeFs.readlinkSync(src));
+        throw Object.assign(fsError("EEXIST", "symlink", target, "file already exists"), {
+          errno: -17,
+          dest,
+        });
+      }
+    }
+  }
+  if (destIdentity && directory !== destIdentity.isDirectory()) {
+    throw directory
+      ? cpError(asyncCopy, "ERR_FS_CP_DIR_TO_NON_DIR", 21, dest, "cannot overwrite non-directory with directory")
+      : cpError(asyncCopy, "ERR_FS_CP_NON_DIR_TO_DIR", 20, dest, "cannot overwrite directory with non-directory");
+  }
+  const alreadyExists = () => cpError(asyncCopy, "ERR_FS_CP_EEXIST", 17, dest, "destination already exists");
+  const parent = p.dirname(dest);
+  if (directory) {
+    // Prevent recursive self-copies, including an alias of the source directory.
+    // Walk existing ancestors even when intermediate directories are missing.
+    const relative = p.relative(src, dest);
+    let insideSource = relative === "" ||
+      (relative !== ".." && !relative.startsWith(".." + p.sep) && !p.isAbsolute(relative));
+    for (let ancestor = p.resolve(parent); !insideSource;) {
+      insideSource = sameCpEntry(srcIdentity, nodeFs.statSync(ancestor, optionalCpStat));
+      const next = p.dirname(ancestor);
+      if (next === ancestor) break;
+      ancestor = next;
+    }
+    if (insideSource) {
+      throw cpError(asyncCopy, "ERR_FS_CP_EINVAL", 22, dest, "cannot copy a directory inside itself");
+    }
+    if (!o.recursive) throw cpError(asyncCopy, "ERR_FS_EISDIR", 21, src, "recursive option not set for a directory");
+    if (destIdentity && !o.force && o.errorOnExist) throw alreadyExists();
+    nodeFs.mkdirSync(dest, { recursive: true });
+    return __fs_native.readdirSync(src);
+  }
+
+  // A pipe or socket must not reach the unlink step. Stats exposes POSIX mode
+  // bits even for BigIntStats, whose convenience methods do not recognize special files.
+  const srcType = Number(srcIdentity.mode) & 0o170000;
+  if (srcType === 0o010000 || srcType === 0o140000) {
+    const fifo = srcType === 0o010000;
+    throw cpError(asyncCopy, fifo ? "ERR_FS_CP_FIFO_PIPE" : "ERR_FS_CP_SOCKET", 22,
+                  dest, fifo ? "cannot copy a FIFO pipe" : "cannot copy a socket file");
+  }
+  if (!o.force && destIdentity) {
+    if (o.errorOnExist) throw alreadyExists();
     return;
   }
-  if (srcStat.isSymbolicLink() && !o.dereference) {
+  if (copyLink) {
+    // Keep existing link-copy semantics; the data copy rules below apply to a
+    // regular file or a dereferenced source.
     const target = nodeFs.readlinkSync(src);
-    try { nodeFs.unlinkSync(dest); } catch {}
+    if (destIdentity) nodeFs.unlinkSync(dest);
     nodeFs.symlinkSync(target, dest);
     return;
   }
-  if (o.filter && !o.filter(toPath(src), toPath(dest))) return;
-  const parent = p.dirname(toPath(dest));
-  if (parent && parent !== ".") { try { nodeFs.mkdirSync(parent, { recursive: true }); } catch {} }
-  if (o.errorOnExist && !o.force && nodeFs.existsSync(dest)) {
-    throw fsError("ERR_FS_CP_EEXIST", "cp", toPath(dest), "destination already exists");
+  if (parent !== ".") nodeFs.mkdirSync(parent, { recursive: true });
+  // With force, replace the directory entry, not the data behind a link or
+  // the inode of a read-only file. Windows Stats do not identify hard links;
+  // retain the old behavior there until we can safely compare file identities.
+  const srcStat = o.preserveTimestamps ? nodeFs.statSync(src) : undefined;
+  if (destIdentity && process.platform !== "win32") nodeFs.unlinkSync(dest);
+  // A dangling link is a missing referent with dereference:true. In that
+  // mode copyFile follows the link, just as it did before.
+  // Until Windows can compare file identities, it still copies into an existing
+  // file directly. Only that path needs to mask COPYFILE_EXCL on forced copies.
+  const mode = destIdentity && process.platform === "win32"
+    ? o.mode & ~nodeFs.constants.COPYFILE_EXCL : o.mode;
+  nodeFs.copyFileSync(src, dest, mode);
+  if (srcStat) {
+    nodeFs.utimesSync(dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
   }
-  if (!o.force && o.errorOnExist !== true && nodeFs.existsSync(dest) && o.force === false) return;
-  nodeFs.copyFileSync(src, dest);
 }
-nodeFs.cpSync = function (src, dest, options) { cpSyncImpl(src, dest, options); };
+function cpSyncImpl(src, dest, o) {
+  if (o.filter && !o.filter(src, dest)) return;
+  const entries = copyEntry(src, dest, o, false);
+  if (!entries) return;
+  const p = pathMod();
+  for (const entry of entries) cpSyncImpl(p.join(src, entry), p.join(dest, entry), o);
+}
+async function cpAsyncImpl(src, dest, o) {
+  if (o.filter && !await o.filter(src, dest)) return;
+  const entries = copyEntry(src, dest, o, true);
+  if (!entries) return;
+  const p = pathMod();
+  for (const entry of entries) await cpAsyncImpl(p.join(src, entry), p.join(dest, entry), o);
+}
+async function cpPromise(src, dest, options) {
+  return cpAsyncImpl(toPath(src), toPath(dest), cpOptions(options));
+}
+nodeFs.cpSync = function (src, dest, options) {
+  const o = cpOptions(options);
+  cpSyncImpl(toPath(src), toPath(dest), o);
+};
 nodeFs.cp = function (src, dest, options, cb) {
-  if (typeof options === "function") { cb = options; options = {}; }
+  if (typeof options === "function") { cb = options; options = undefined; }
+  assertCallback(cb);
+  const o = cpOptions(options);
+  // Convert paths before scheduling the copy, so a malformed file URL throws
+  // to the caller instead of escaping the asynchronous callback.
+  src = toPath(src);
+  dest = toPath(dest);
   process.nextTick(() => {
-    try { cpSyncImpl(src, dest, options); cb(null); } catch (e) { cb(e); }
+    cpAsyncImpl(src, dest, o).then(() => cb(null), cb);
   });
 };
 
@@ -520,37 +995,56 @@ function globSyncImpl(pattern, options) {
 nodeFs.globSync = function (pattern, options) { return globSyncImpl(pattern, options); };
 nodeFs.glob = function (pattern, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { cb(null, globSyncImpl(pattern, options)); } catch (e) { cb(e); }
   });
 };
 
 // ---- opendir / Dir ----
+function dirClosedError() {
+  const error = new Error("Directory handle was closed");
+  error.code = "ERR_DIR_CLOSED";
+  return error;
+}
+
 class Dir {
   constructor(path, entries) {
     this.path = path;
     this._entries = entries;
     this._i = 0;
-    this._closed = false;
   }
   readSync() {
+    if (this._entries === null) throw dirClosedError();
     if (this._i >= this._entries.length) return null;
     return this._entries[this._i++];
   }
   read(cb) {
-    const next = this._i < this._entries.length ? this._entries[this._i++] : null;
-    if (cb) { process.nextTick(() => cb(null, next)); return; }
-    return Promise.resolve(next);
+    if (cb) {
+      const next = this.readSync();
+      process.nextTick(() => cb(null, next));
+      return;
+    }
+    if (this._entries === null) return Promise.reject(dirClosedError());
+    return Promise.resolve(this.readSync());
   }
-  closeSync() { this._closed = true; }
+  closeSync() {
+    if (this._entries === null) throw dirClosedError();
+    this._entries = null;
+  }
   close(cb) {
-    this._closed = true;
-    if (cb) { process.nextTick(() => cb(null)); return; }
-    return Promise.resolve();
+    const error = this._entries === null ? dirClosedError() : null;
+    this._entries = null;
+    if (cb) { process.nextTick(() => cb(error)); return; }
+    return error ? Promise.reject(error) : Promise.resolve();
   }
   async *[Symbol.asyncIterator]() {
-    let e;
-    while ((e = this.readSync()) !== null) yield e;
+    try {
+      let entry;
+      while ((entry = await this.read()) !== null) yield entry;
+    } finally {
+      await this.close();
+    }
   }
 }
 function opendirSyncImpl(path) {
@@ -561,6 +1055,7 @@ function opendirSyncImpl(path) {
 nodeFs.opendirSync = function (path, options) { return opendirSyncImpl(path); };
 nodeFs.opendir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = {}; }
+  assertCallback(cb);
   process.nextTick(() => {
     try { cb(null, opendirSyncImpl(path)); } catch (e) { cb(e); }
   });
@@ -569,8 +1064,44 @@ nodeFs.opendir = function (path, options, cb) {
 // ---- openAsBlob ----
 nodeFs.openAsBlob = function (path, options) {
   try {
-    const bytes = __node.readBytes(toPath(path));
-    return Promise.resolve(new Blob([bytes], { type: (options && options.type) || "" }));
+    const file = pathMod().resolve(toPath(path));
+    const original = nodeFs.statSync(file);
+    function checkFile() {
+      let current;
+      try { current = nodeFs.statSync(file); } catch { /* removed or inaccessible */ }
+      if (!current || current.dev !== original.dev || current.ino !== original.ino ||
+          current.size !== original.size || current.mtimeMs !== original.mtimeMs ||
+          current.ctimeMs !== original.ctimeMs) {
+        throw new DOMException("The backing file has changed", "NotReadableError");
+      }
+    }
+    // Keep the buffered Blob representation, including for slices, but check
+    // the original file when a consumer actually reads the snapshot.
+    class FileBlob extends Blob {
+      async text() { checkFile(); return super.text(); }
+      async arrayBuffer() { checkFile(); return super.arrayBuffer(); }
+      async bytes() { checkFile(); return super.bytes(); }
+      slice(start, end, type) {
+        const part = super.slice(start, end, type);
+        return new FileBlob([part], { type: part.type });
+      }
+      stream() {
+        return new ReadableStream({
+          pull: controller => {
+            try {
+              checkFile();
+              const chunk = super.stream().getReader()._readSync();
+              if (!chunk.done) controller.enqueue(chunk.value);
+              controller.close();
+            } catch (error) {
+              controller.error(error);
+            }
+          },
+        });
+      }
+    }
+    const bytes = __node.readBytes(file);
+    return Promise.resolve(new FileBlob([bytes], { type: (options && options.type) || "" }));
   } catch (e) {
     return Promise.reject(e);
   }
@@ -640,40 +1171,42 @@ function normalizeStreamOpts(options) {
   return options || {};
 }
 
-class ReadStream extends StreamMod.Readable {
-  constructor(path, options) {
-    const o = normalizeStreamOpts(options);
-    super({ encoding: o.encoding, highWaterMark: o.highWaterMark });
-    this.path = path;
-    this.flags = o.flags || "r";
-    this.bytesRead = 0;
-    this.pos = o.start || 0;
-    this._end = o.end == null ? Infinity : o.end;
-    this._chunk = o.highWaterMark || 65536;
-    this._autoClose = o.autoClose !== false;
-    this._ownFd = o.fd == null;
-    try {
-      this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-    } catch (e) {
-      this.fd = null;
-      process.nextTick(() => this.emit("error", e));
-      return;
-    }
-    process.nextTick(() => {
-      if (this.fd == null) return;
-      this.emit("open", this.fd);
-      this.emit("ready");
-      this._pump();
-    });
+function ReadStream(path, options) {
+  if (!(this instanceof ReadStream)) return new ReadStream(path, options);
+  const o = normalizeStreamOpts(options);
+  StreamMod.Readable.call(this, { encoding: o.encoding, highWaterMark: o.highWaterMark });
+  this.path = path;
+  this.flags = o.flags || "r";
+  this.bytesRead = 0;
+  this.pos = o.start;
+  this._end = o.end == null ? Infinity : o.end;
+  this._chunk = o.highWaterMark || 65536;
+  this._autoClose = o.autoClose !== false;
+  this._ownFd = o.fd == null;
+  try {
+    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
+  } catch (e) {
+    this.fd = null;
+    process.nextTick(() => this.emit("error", e));
+    return;
   }
+  process.nextTick(() => {
+    if (this.fd == null) return;
+    this.emit("open", this.fd);
+    this.emit("ready");
+    this._pump();
+  });
+}
+defineMethods(ReadStream, class extends StreamMod.Readable {
   _pump() {
     try {
-      while (this.pos <= this._end) {
+      // Without start, use the shared cursor and count end from the first byte read.
+      while ((this.pos ?? this.bytesRead) <= this._end) {
         let want = this._chunk;
-        if (this._end !== Infinity) want = Math.min(want, this._end - this.pos + 1);
-        const bytes = __fs_native.preadBufferSync(this.fd, want, this.pos, Buffer.prototype);
+        if (this._end !== Infinity) want = Math.min(want, this._end - (this.pos ?? this.bytesRead) + 1);
+        const bytes = __fs_native.preadBufferSync(this.fd, want, this.pos ?? -1, Buffer.prototype);
         if (bytes.length === 0) break;
-        this.pos += bytes.length;
+        if (this.pos != null) this.pos += bytes.length;
         this.bytesRead += bytes.length;
         this.push(bytes);
       }
@@ -695,38 +1228,43 @@ class ReadStream extends StreamMod.Readable {
     if (cb) this.once("close", cb);
     if (this.fd != null && this._ownFd) { try { nodeFs.closeSync(this.fd); } catch {} this.fd = null; }
   }
-}
+});
 
-class WriteStream extends StreamMod.Writable {
-  constructor(path, options) {
-    const o = normalizeStreamOpts(options);
-    super();
-    this.path = path;
-    this.flags = o.flags || "w";
-    this.bytesWritten = 0;
-    this.pos = o.start;
-    this._encoding = o.encoding || "utf8";
-    this._autoClose = o.autoClose !== false;
-    this._ownFd = o.fd == null;
-    try {
-      this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-    } catch (e) {
-      this.fd = null;
-      process.nextTick(() => this.emit("error", e));
-      return;
-    }
-    this.on("finish", () => {
-      if (this._autoClose) process.nextTick(() => this.emit("close"));
-    });
-    process.nextTick(() => {
-      if (this.fd == null) return;
-      this.emit("open", this.fd);
-      this.emit("ready");
-    });
+function WriteStream(path, options) {
+  if (!(this instanceof WriteStream)) return new WriteStream(path, options);
+  const o = normalizeStreamOpts(options);
+  StreamMod.Writable.call(this, { defaultEncoding: o.encoding });
+  this._writableState.cancelFileWrites = true;
+  this.path = path;
+  this.flags = o.flags || "w";
+  this.bytesWritten = 0;
+  this.pos = o.start;
+  this._autoClose = o.autoClose !== false;
+  this._ownFd = o.fd == null;
+  try {
+    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
+  } catch (e) {
+    this.fd = null;
+    process.nextTick(() => this.emit("error", e));
+    return;
   }
+  this.on("finish", () => {
+    if (this._autoClose) this.destroy();
+  });
+  process.nextTick(() => {
+    if (this.fd == null || this._writableState.destroyed) return;
+    this.emit("open", this.fd);
+    if (!this._writableState.destroyed) this.emit("ready");
+  });
+}
+defineMethods(WriteStream, class extends StreamMod.Writable {
   _write(chunk, encoding, cb) {
     try {
-      const buf = toBuffer(chunk, encoding || this._encoding);
+      const buf = toBuffer(chunk, encoding);
+      if (this._writableState.destroyed) {
+        cb(this._destroyedWriteError());
+        return;
+      }
       const pos = this.pos == null ? -1 : this.pos;
       const n = __fs_native.pwriteSync(this.fd, buf, pos);
       this.bytesWritten += n;
@@ -734,16 +1272,22 @@ class WriteStream extends StreamMod.Writable {
       cb();
     } catch (e) { cb(e); }
   }
+  _closeOwnedFd() {
+    if (!this._ownFd || !this._autoClose || this.fd == null) return;
+    const fd = this.fd;
+    this.fd = null;
+    nodeFs.closeSync(fd);
+  }
   _final(cb) {
-    if (this._ownFd && this._autoClose && this.fd != null) {
-      try { nodeFs.closeSync(this.fd); this.fd = null; cb(); } catch (e) { cb(e); }
-    } else cb();
+    let error;
+    try { this._closeOwnedFd(); } catch (e) { error = e; }
+    cb(error);
   }
   close(cb) {
     if (cb) this.once("close", cb);
     this.end();
   }
-}
+});
 
 nodeFs.createReadStream = function (path, options) { return new ReadStream(path, options); };
 nodeFs.createWriteStream = function (path, options) { return new WriteStream(path, options); };
@@ -890,9 +1434,9 @@ class FileHandle {
     return new Promise((resolve, reject) => {
       try {
         if (buffer != null && typeof buffer === "object" && !ArrayBuffer.isView(buffer)) {
-          const o = buffer; buffer = o.buffer || Buffer.alloc(16384);
-          offset = o.offset || 0; length = o.length == null ? buffer.length - offset : o.length;
-          position = o.position == null ? null : o.position;
+          const opts = buffer;
+          buffer = opts.buffer || Buffer.alloc(16384);
+          [offset, length, position] = resolveReadParams(buffer, opts);
         }
         const bytesRead = nodeFs.readSync(this.fd, buffer, offset, length, position);
         resolve({ bytesRead, buffer });
@@ -920,13 +1464,7 @@ class FileHandle {
     });
   }
   readFile(options) {
-    return new Promise((resolve, reject) => {
-      try {
-        const bytes = nodeFs.readvBytes(this.fd);
-        const enc = encOf(options);
-        resolve(enc ? bytes.toString(enc) : bytes);
-      } catch (e) { reject(e); }
-    });
+    return readFilePromise(this.fd, options);
   }
   writeFile(data, options) {
     return new Promise((resolve, reject) => {
@@ -942,7 +1480,7 @@ class FileHandle {
   }
   chmod(mode) { return promisedCall(() => nodeFs.fchmodSync(this.fd, mode)); }
   chown(uid, gid) { return promisedCall(() => nodeFs.fchownSync(this.fd, uid, gid)); }
-  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd)); }
+  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd, options)); }
   truncate(len) { return promisedCall(() => nodeFs.ftruncateSync(this.fd, len || 0)); }
   utimes(atime, mtime) { return promisedCall(() => nodeFs.futimesSync(this.fd, atime, mtime)); }
   sync() { return promisedCall(() => nodeFs.fsyncSync(this.fd)); }
@@ -960,13 +1498,36 @@ function promisedCall(fn) {
 }
 const promised = (syncFn) => (...args) => promisedCall(() => syncFn(...args));
 
+let pendingFileReads = 0;
+async function readFilePromise(path, options) {
+  pendingFileReads++;
+  try {
+    return await promisedCall(() => nodeFs.readFileSync(path instanceof FileHandle ? path.fd : path, options));
+  } finally {
+    pendingFileReads--;
+  }
+}
+
+async function writeStream(path, source, options) {
+  const own = !(path instanceof FileHandle);
+  const fd = own ? nodeFs.openSync(path, options?.flag || "w", options?.mode) : path.fd;
+  try {
+    for await (const chunk of source) {
+      nodeFs.writeFileSync(fd, chunk, options);
+    }
+  } finally {
+    if (own) nodeFs.closeSync(fd);
+  }
+}
+
 const fsPromises = {
-  readFile: (path, options) =>
-    promisedCall(() => nodeFs.readFileSync(path instanceof FileHandle ? path.fd : path, options)),
-  writeFile: (path, data, options) =>
-    path instanceof FileHandle
+  readFile: readFilePromise,
+  writeFile(path, data, options) {
+    if (typeof data?.[Symbol.asyncIterator] === "function") return writeStream(path, data, options);
+    return path instanceof FileHandle
       ? path.writeFile(data, options)
-      : promisedCall(() => nodeFs.writeFileSync(path, data, options)),
+      : promisedCall(() => nodeFs.writeFileSync(path, data, options));
+  },
   appendFile: (path, data, options) =>
     promisedCall(() => nodeFs.appendFileSync(path instanceof FileHandle ? path.fd : path, data, options)),
   open: (path, flags, mode) => promisedCall(() => new FileHandle(nodeFs.openSync(path, flags, mode))),
@@ -978,7 +1539,7 @@ const fsPromises = {
   rename: promised(nodeFs.renameSync),
   copyFile: promised(nodeFs.copyFileSync),
   link: promised(nodeFs.linkSync),
-  cp: promised(nodeFs.cpSync),
+  cp: cpPromise,
   stat: promised(nodeFs.statSync),
   lstat: promised(lstatRequired),
   statfs: promised(nodeFs.statfsSync),

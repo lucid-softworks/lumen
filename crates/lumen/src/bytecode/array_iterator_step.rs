@@ -154,48 +154,12 @@ fn try_yield(i: &Interp, iterator: &Value, captured_next: &Value) -> Option<Valu
     let Value::Obj(object) = iterator else {
         return None;
     };
-    let (target, index) = {
-        let b = object.borrow();
-        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
-            return None;
-        }
-        let kind = b.props.get("__ai_kind")?;
-        if kind.accessor() || !matches!(kind.value(), Value::Num(0.0)) {
-            return None;
-        }
-        let p = b.props.get("__ai_index")?;
-        if p.accessor() || !p.writable() {
-            return None;
-        }
-        let Value::Num(index) = p.value() else {
-            return None;
-        };
-        if !index.is_finite() || index < 0.0 || index.fract() != 0.0 || index >= u32::MAX as f64 {
-            return None;
-        }
-        let p = b.props.get("__ai_target")?;
-        if p.accessor() {
-            return None;
-        }
-        let Value::Obj(target) = p.value() else {
-            return None;
-        };
-        (target, index as u32)
-    };
-    let value = own_array_step(&target, index)??;
-    // All preflight is pure; no user code or GC occurred. Recheck on the mutable
-    // borrow anyway, and never fall back after replacing this Number with Number.
-    {
-        let mut b = object.borrow_mut();
-        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
-            return None;
-        }
-        let p = b.props.get_mut("__ai_index")?;
-        if p.accessor() || !p.writable() || !matches!(p.value(), Value::Num(_)) {
-            return None;
-        }
-        p.set_value(Value::Num(f64::from(index) + 1.0));
-    }
+    // No user code or GC can run below, so the borrow stays valid through the element read.
+    let mut b = object.borrow_mut();
+    let state = b.array_iterator_mut().filter(|state| state.kind == 0)?;
+    let index = u32::try_from(state.index).ok()?;
+    let value = own_array_step(state.target.as_obj()?, index)??;
+    state.index += 1;
     #[cfg(test)]
     SUCCESSES.with(|n| n.set(n.get() + 1));
     Some(value)
@@ -363,29 +327,29 @@ mod tests {
                 if(fail)throw 'original';break;
             }}
             iter=[1,2].values();source={ [Symbol.iterator]:function(){return iter;} };
-            scan(false);assert(closed===1&&seen===iter&&iter.__ai_index===1);
+            scan(false);assert(closed===1&&seen===iter&&iter.next().value===2);
             iter=[3,4].values();var error='';try{scan(true);}catch(e){error=e;}
-            assert(error==='original'&&closed===2&&seen===iter&&iter.__ai_index===1);
+            assert(error==='original'&&closed===2&&seen===iter&&iter.next().value===4);
         "#,
             2,
         );
     }
 
     #[test]
-    fn readonly_state_and_length_getter_fallback_do_not_replay_steps() {
+    fn frozen_iterator_and_length_getter_fallback_do_not_replay_steps() {
         check(
             r#"
             var iter=[1,2,3].values(),source={ [Symbol.iterator]:function(){return iter;} };
             function scan(a){var sum=0,n=0;for(var x of a){
-                sum+=x;n++;if(n===1)Object.defineProperty(iter,'__ai_index',{writable:false});if(n===2)break;
+                sum+=x;n++;if(n===1)Object.freeze(iter);if(n===2)break;
             }return sum;}
-            assert(scan(source)===3&&iter.__ai_index===1);
+            assert(scan(source)===3&&iter.next().value===3);
             var lengths=0,target={0:7,get length(){lengths++;return 1;}};
             iter=Array.prototype.values.call(target);
             function drain(a){var sum=0;for(var x of a)sum+=x;return sum;}
             assert(drain(source)===7&&lengths===2);
         "#,
-            1,
+            2,
         );
     }
 
@@ -429,30 +393,9 @@ mod tests {
             var iterator=[3,4].values();iterator.next=foreignNext;
             var source={ [Symbol.iterator]:function(){return iterator;} };
             function scan(a){var sum=0;for(var x of a)sum+=x;return sum;}
-            assert(scan(source)===7&&iterator.__ai_index===2);
+            assert(scan(source)===7&&iterator.next().done);
         "#,
             0,
-        );
-    }
-
-    #[test]
-    fn configurable_index_setter_runs_once_then_data_state_resumes_fast() {
-        check(
-            r#"
-            var originalNext=Object.getPrototypeOf([].values()).next;
-            var iterator={__ai_kind:0,__ai_index:0,__ai_target:[1,2,3],next:originalNext};
-            var source={ [Symbol.iterator]:function(){return iterator;} },backing=1,sets=0,gets=0;
-            function scan(a){var sum=0;for(var x of a){
-                sum+=x;
-                if(x===1)Object.defineProperty(iterator,'__ai_index',{
-                    get:function(){gets++;return backing;},
-                    set:function(v){sets++;backing=v;},configurable:true
-                });
-                if(x===2)Object.defineProperty(iterator,'__ai_index',{value:backing,writable:true,configurable:true});
-            }return sum;}
-            assert(scan(source)===6&&sets===1&&gets===1&&iterator.__ai_index===3);
-        "#,
-            2,
         );
     }
 }

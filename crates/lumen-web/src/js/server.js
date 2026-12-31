@@ -3,8 +3,8 @@
 // WinterCG note: the Minimum Common API standardizes fetch/Request/Response/URL/AbortSignal but
 // NOT a server. This follows the cross-runtime `serve(handler)` convention shared by Deno.serve,
 // Bun.serve, and Cloudflare Workers: the handler is `(request, info) => Response | Promise<Response>`,
-// taking a standard `Request` and returning a standard `Response`. Compared with those runtimes,
-// this v1 does not do keep-alive (every connection is Connection: close), request/response body
+// taking a standard `Request` and returning a standard `Response`. HTTP/1.1 connections can be reused
+// unless either side opts out. There is no request/response body
 // streaming (bodies are buffered), HTTP/2, or TLS/https. See server.rs for the wire + concurrency
 // limits.
 //
@@ -19,74 +19,145 @@
 // NOT read from it, so a framework method (e.g. Hono's app.onError) can't be mistaken for a serve
 // option. To set onError with an app, pass it explicitly: Lumen.serve(app.fetch, { onError }).
 
+const headersWirePairs = Headers.prototype._wirePairs;
+const responseBytes = Response.prototype.bytes;
+const responseConsume = Response.prototype._consume;
 const __servers = new Map(); // serverId -> { handler, onError, resolveFinished }
 
-// Connection bookkeeping for WebSocket upgrades: each Request delivered by __dispatch carries its
-// connection id under this symbol so Lumen.upgradeWebSocket(request) can hand the socket over.
-const __conn = Symbol("lumen.serve.connection");
+// Response.error() has status 0 and cannot be written to an HTTP connection.
+function __isHttpResponse(response) {
+  return response instanceof Response && Number.isInteger(response.status)
+    && response.status >= 100 && response.status <= 999;
+}
+
+// Runs when request.signal is first read. The client can already be gone by then.
+function __watchDisconnect(conn) {
+  if (__http_server.watch(conn.connId, () => __abortRequest(conn))) __abortRequest(conn);
+}
+
+function __abortRequest(conn) {
+  const { request } = conn;
+  if (!request || conn.upgraded) return;
+  // Create an unread signal here, so that a later first read finds it aborted.
+  const signal = requestSignals.get(request) ?? createRequestSignal(request);
+  signal._doAbort(new DOMException("The connection was closed.", "AbortError"));
+}
 
 // The single native accept callback for every server. `connId < 0` signals the listener stopped.
 async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes, remoteHost, remotePort, head) {
   const entry = __servers.get(serverId);
+  if (connId === -2) return; // Socket was closed before JS dispatch.
   if (connId < 0) {
     if (entry) {
       __servers.delete(serverId);
-      entry.resolveFinished();
+      entry.stopped = true;
+      if (entry.active.size === 0) entry.resolveFinished();
     }
     return;
   }
   if (!entry) return; // server was closed but a connection slipped through — drop it
 
-  let response;
-  let conn;
+  const conn = { connId, remoteAddress: remoteHost, remotePort, upgraded: false, request: null };
+  entry.active.add(conn);
+  let writing = false;
   try {
-    const init = { method, headers: headerPairs };
-    // The Request constructor rejects a body on GET/HEAD; only attach one otherwise.
-    if (method !== "GET" && method !== "HEAD" && bodyBytes !== undefined) init.body = bodyBytes;
-    const request = new Request(url, init);
-    conn = { connId, upgraded: false, remoteAddress: remoteHost };
-    request[__conn] = conn;
-    const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
-    if (request.headers.has("upgrade")) {
-      info.takeUpgrade = () => {
-        if (conn.upgraded) throw new Error("Connection already upgraded");
-        conn.upgraded = true;
-        return { connId, head };
-      };
+    if (method === "") {
+      if (entry.onInvalidHeader?.(() => { __http_server.detach(connId); return connId; })) return;
+      await new Promise((resolve, reject) => {
+        __http_server.respond(connId, 400, "Bad Request", [], new Uint8Array(0), resolve, reject);
+      }).catch(() => {});
+      return;
     }
-    response = await entry.handler(request, info);
-    // An upgraded connection's socket now belongs to the WebSocket machinery; there is nothing
-    // to respond with (the 101 already went out in the upgrade op).
-    if (conn.upgraded) return;
-    if (!(response instanceof Response)) {
-      throw new TypeError("serve handler did not return a Response");
-    }
-  } catch (err) {
-    if (conn && conn.upgraded) return; // handler threw after handing the socket over
-    if (entry.onError) {
-      try {
-        response = await entry.onError(err);
-      } catch {
+    let response;
+    try {
+      const request = makeServerRequest(url, method, headerPairs, bodyBytes);
+      const fields = headerFields.get(request.headers);
+      conn.request = request;
+      conn.url = request.url;
+      conn.method = request.method;
+      conn.key = fields.get("sec-websocket-key")?.value ?? null;
+      serverConnections.set(request, conn);
+      const info = { remoteAddr: { transport: "tcp", hostname: remoteHost, port: remotePort } };
+      if (fields.has("upgrade")) {
+        info.takeUpgrade = () => {
+          if (conn.upgraded) throw new Error("Connection already upgraded");
+          conn.upgraded = true;
+          __http_server.detach(connId);
+          return { connId, head };
+        };
+      }
+      response = await entry.handler(request, info);
+      // An upgraded connection's socket now belongs to the WebSocket machinery; there is nothing
+      // to respond with (the 101 already went out in the upgrade op).
+      if (conn.upgraded) return;
+      if (!__isHttpResponse(response)) {
+        throw new TypeError("serve handler did not return a Response");
+      }
+    } catch (err) {
+      if (conn.upgraded) return; // handler threw after handing the socket over
+      response = undefined;
+      if (entry.onError) {
+        try {
+          const recovered = await entry.onError(err);
+          if (__isHttpResponse(recovered)) response = recovered;
+        } catch {
+          // User error handling failed; send the generic response below.
+        }
+      } else {
+        console.error(err);
+      }
+      if (response === undefined) {
         response = new Response("Internal Server Error", { status: 500 });
       }
-    } else {
-      console.error(err);
-      response = new Response("Internal Server Error", { status: 500 });
     }
-  }
 
-  let bodyOut;
-  try {
-    bodyOut = await response.bytes();
-  } catch {
-    bodyOut = new Uint8Array(0); // body already consumed, etc.
+    let bodyOut;
+    try {
+      const bytes = response.bytes;
+      if (bytes !== responseBytes) {
+        bodyOut = await Reflect.apply(bytes, response, []);
+      } else {
+        const consume = response._consume;
+        if (consume === responseConsume && !response[kConsumed] &&
+            response[kNetwork] === undefined && response[kSourceStream] === undefined) {
+          bodyOut = consumeBufferedBody(response);
+        } else {
+          bodyOut = await Reflect.apply(consume, response, []);
+        }
+      }
+    } catch {
+      bodyOut = new Uint8Array(0);
+    }
+
+    // Native completion owns cleanup once the write has been submitted. Keep
+    // the connection active until then so shutdown drains outstanding writes.
+    // respond copies the fields synchronously. Only public callers need a
+    // defensive snapshot of the pairs. Respect custom header serializers.
+    const fieldsOut = response.headers;
+    const wirePairs = fieldsOut._wirePairs;
+    const headers = wirePairs === headersWirePairs
+      ? rawHeaderFields.get(fieldsOut)
+      : Reflect.apply(wirePairs, fieldsOut, []);
+    try {
+      __http_server.respond(connId, response.status, response.statusText, headers, bodyOut,
+        () => __finishRequest(entry, conn),
+        () => {
+          try { __abortRequest(conn); }
+          finally { __finishRequest(entry, conn); }
+        });
+      writing = true;
+    } catch {
+      __abortRequest(conn);
+    }
+  } finally {
+    if (!writing) __finishRequest(entry, conn);
   }
-  const headerPairsOut = response.headers._pairs();
-  // Resolve/reject settle when the socket write finishes; a write failure means the client hung
-  // up, which is not actionable here.
-  await new Promise((resolve, reject) => {
-    __http_server.respond(connId, response.status, response.statusText, headerPairsOut, bodyOut, resolve, reject);
-  }).catch(() => {});
+}
+
+function __finishRequest(entry, conn) {
+  conn.request = null;
+  entry.active.delete(conn);
+  if (entry.active.size === 0 && entry.stopped) entry.resolveFinished();
 }
 
 // Lumen.upgradeWebSocket(request[, { protocol, headers }]) — hand a Lumen.serve connection over
@@ -100,14 +171,15 @@ async function __dispatch(serverId, connId, method, url, headerPairs, bodyBytes,
 // After a successful upgrade the serve handler's return value is ignored (the 101 already went
 // out); the request cannot be responded to or upgraded twice.
 function upgradeWebSocket(request, options = {}) {
-  const conn = request ? request[__conn] : undefined;
+  const conn = serverConnections.get(request);
   if (!conn) {
     throw new TypeError("upgradeWebSocket: the request was not delivered by Lumen.serve");
   }
   if (conn.upgraded) throw new Error("upgradeWebSocket: connection already upgraded");
   const upgrade = request.headers.get("upgrade");
   const key = request.headers.get("sec-websocket-key");
-  if (!upgrade || upgrade.toLowerCase() !== "websocket" || !key) return null;
+  if (!upgrade || upgrade.toLowerCase() !== "websocket" || !key || key !== conn.key ||
+      request.url !== conn.url || request.method !== conn.method) return null;
 
   // Extra response headers: Headers | plain object | [name, value] pairs.
   const pairs = [];
@@ -141,7 +213,9 @@ function upgradeWebSocket(request, options = {}) {
     }
   });
   conn.upgraded = true;
+  __http_server.detach(conn.connId);
   handle.send = (data) => (closed ? false : __ws.send(id, data));
+  handle.terminate = () => { if (!closed) __ws.terminate(id); };
   handle.close = (code, reason) => {
     __ws.close(id, code === undefined ? 1000 : code, reason === undefined ? "" : reason);
   };
@@ -172,13 +246,15 @@ function serve(a, b) {
   // See the header comment: skip onError when the handler was pulled off the object itself.
   const onError = !handlerFromObject && typeof options.onError === "function" ? options.onError : null;
 
-  const [serverId, boundPort] = __http_server.listen(hostname, port, __dispatch);
+  const [serverId, boundPort] = __http_server.listen(hostname, port, __dispatch, handler);
 
   let resolveFinished;
   const finished = new Promise((resolve) => {
     resolveFinished = resolve;
   });
-  __servers.set(serverId, { handler, onError, resolveFinished });
+  const entry = { handler, onError, resolveFinished, active: new Set(), stopped: false,
+    onInvalidHeader: options[Symbol.for("lumen.http.invalidHeader")] };
+  __servers.set(serverId, entry);
 
   const shutdown = () => {
     __http_server.close(serverId);
@@ -197,10 +273,28 @@ function serve(a, b) {
   return {
     hostname,
     port: boundPort,
+    get pendingRequests() { return entry.active.size; },
+    [Symbol.for("lumen.http.requestPeer")](request) {
+      const conn = serverConnections.get(request);
+      // Upgrade-capable clones share conn, but only the original live request has a peer.
+      if (!conn || conn.request !== request) return null;
+      const address = conn.remoteAddress;
+      return { address, port: conn.remotePort, family: address.includes(":") ? "IPv6" : "IPv4" };
+    },
     finished,
     shutdown,
-    ref() {},
-    unref() {},
+    closeAllConnections() {
+      __http_server.closeConnections(serverId);
+      const closed = [...entry.active];
+      entry.active.clear();
+      for (const conn of closed) {
+        __abortRequest(conn);
+        conn.request = null;
+      }
+      if (entry.stopped) entry.resolveFinished();
+    },
+    ref() { __http_server.setRef(serverId, true); },
+    unref() { __http_server.setRef(serverId, false); },
   };
 }
 

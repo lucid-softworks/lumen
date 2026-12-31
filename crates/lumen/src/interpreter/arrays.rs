@@ -25,14 +25,19 @@ impl Interp {
     pub fn make_array(&self, items: Vec<Value>) -> Value {
         let len = items.len();
         let numeric = len > 32 && items.iter().all(|v| matches!(v, Value::Num(_)));
-        // Large nonnumeric arrays already use packed storage. Build them in bulk
-        // while preserving the dense numeric mirror for larger number arrays.
-        if len > 0 && !numeric && Self::compact_builtin_arrays() {
-            let props = Props::packed_builtin_array(items.into_iter());
-            let obj = Object::new_with_parts(Some(self.array_proto.clone()), props, Exotic::Array);
-            #[cfg(test)]
-            COMPACT_ARRAYS.with(|n| n.set(n.get() + 1));
-            return Value::Obj(obj);
+        if Self::compact_builtin_arrays() {
+            let props = if len == 0 || numeric {
+                Props::dense_numeric_array(items)
+            } else {
+                #[cfg(test)]
+                COMPACT_ARRAYS.with(|n| n.set(n.get() + 1));
+                Props::packed_builtin_array(items.into_iter())
+            };
+            return Value::Obj(Object::new_with_parts(
+                Some(self.array_proto.clone()),
+                props,
+                Exotic::Array,
+            ));
         }
         let obj = Object::new(Some(self.array_proto.clone()));
         {
@@ -151,6 +156,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn numeric_arrays_are_fresh_in_the_active_realm_across_the_packed_boundary() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        let i = &mut engine.interp;
+        let child = i.create_realm();
+        let parent = i.snapshot_realm();
+        let realm = i.realms[&i.object_addr(&child).unwrap()].snapshot_clone();
+        i.restore_realm(&realm);
+        for len in [32, 33, 64] {
+            for name in ["a", "b"] {
+                let mut values = vec![Value::Num(1.0); len];
+                values[0] = Value::Num(-0.0);
+                values[1] = Value::Num(f64::NAN);
+                let array = i.make_array(values);
+                assert!(i.member_set(&child, name, array).is_ok());
+            }
+            let result = i.eval_in_realm(
+                &child,
+                r#"
+                (function(){
+                    if(a===b || Object.getPrototypeOf(a)!==Array.prototype) return false;
+                    if(!Object.is(a[0],-0) || !Number.isNaN(a[1])) return false;
+                    function sum(x){let s=0; for(let k=2;k<x.length;k++)s+=x[k];return s}
+                    for(let j=0;j<100;j++) if(sum(a)!==a.length-2) return false;
+                    a[2]=7;
+                    if(sum(a)!==a.length+4 || b[2]!==1) return false;
+                    delete a[2];
+                    if(2 in a || !Number.isNaN(sum(a))) return false;
+                    a[2]={value:42};
+                    a.length=3;
+                    return a[2].value===42 && !(3 in a) && b.length>3
+                })()
+            "#,
+            );
+            assert!(matches!(result, Ok(Value::Bool(true))));
+        }
+        i.restore_realm(&parent);
     }
 
     #[test]

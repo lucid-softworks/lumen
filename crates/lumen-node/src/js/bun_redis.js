@@ -67,6 +67,14 @@
     return output;
   }
 
+  // Only classify these arrays after a subscription acknowledgement. Ordinary commands
+  // such as LRANGE can legitimately return an array beginning with "pmessage".
+  const pubSubCommands = new Map([
+    ["SUBSCRIBE", "message"], ["UNSUBSCRIBE", "message"],
+    ["PSUBSCRIBE", "pmessage"], ["PUNSUBSCRIBE", "pmessage"],
+    ["SSUBSCRIBE", "smessage"], ["SUNSUBSCRIBE", "smessage"],
+  ]);
+
   class RedisClient {
     constructor(url, options = {}) {
       this.url = String(url || process.env.REDIS_URL || process.env.VALKEY_URL || "redis://localhost:6379");
@@ -78,6 +86,7 @@
       this._connecting = null;
       this._buffer = Buffer.alloc(0);
       this._pending = [];
+      this._subscriptions = new Map();
     }
 
     get bufferedAmount() {
@@ -129,6 +138,8 @@
       this.connected = false;
       this._connecting = null;
       this._socket = null;
+      this._buffer = Buffer.alloc(0);
+      this._subscriptions.clear();
       const error = new Error("Redis connection closed");
       error.code = "ERR_REDIS_CONNECTION_CLOSED";
       for (const pending of this._pending.splice(0)) pending.reject(error);
@@ -136,18 +147,53 @@
     }
 
     _drainResponses() {
-      while (this._pending.length) {
-        const result = parseResp(this._buffer, 0, this._pending[0].binary);
+      while (this._buffer.length) {
+        const pending = this._pending[0];
+        const subscribed = this._subscriptions.size !== 0;
+        const result = parseResp(this._buffer, 0, !subscribed && pending && pending.binary);
         if (result === INCOMPLETE) return;
         this._buffer = this._buffer.subarray(result[1]);
-        const pending = this._pending.shift();
-        if (result[2]) pending.reject(result[0]); else pending.resolve(result[0]);
+        const value = result[0];
+        if (subscribed && Array.isArray(value)) {
+          const [kind, name] = value;
+          const subscriptions = this._subscriptions.get(kind);
+          if (subscriptions && value.length === (kind === "pmessage" ? 4 : 3)) {
+            const listeners = subscriptions.get(name);
+            if (listeners) {
+              const args = kind === "pmessage" ? [value[3], value[2], name] : [value[2], name];
+              for (const listener of listeners) queueMicrotask(() => listener(...args));
+            }
+            continue;
+          }
+        }
+        if (!pending) continue;
+        if (pending.kind && Array.isArray(value) && value[0] === pending.command.toLowerCase()) {
+          // Redis acknowledges each name separately, even when a single command named several.
+          let subscriptions = this._subscriptions.get(pending.kind);
+          if (pending.command.includes("UNSUBSCRIBE")) {
+            if (subscriptions) {
+              subscriptions.delete(value[1]);
+              if (!subscriptions.size) this._subscriptions.delete(pending.kind);
+            }
+          } else {
+            if (!subscriptions) this._subscriptions.set(pending.kind, subscriptions = new Map());
+            if (!subscriptions.has(value[1])) subscriptions.set(value[1], new Set());
+            if (pending.listener) subscriptions.get(value[1]).add(pending.listener);
+          }
+          if (pending.remaining ? --pending.remaining > 0 : subscriptions && subscriptions.size) continue;
+        }
+        if (pending.command === "RESET" && !result[2]) this._subscriptions.clear();
+        this._pending.shift();
+        if (result[2]) pending.reject(value); else pending.resolve(value);
       }
     }
 
-    _write(command, args, binary = false) {
+    _write(command, args, binary = false, listener = null) {
       return new Promise((resolve, reject) => {
-        this._pending.push({ resolve, reject, binary });
+        const upper = String(command).toUpperCase();
+        const kind = pubSubCommands.get(upper);
+        const remaining = kind ? args.flat(Infinity).length : 0;
+        this._pending.push({ resolve, reject, binary, command: upper, kind, remaining, listener });
         this._socket.write(encodeCommand(command, args));
       });
     }
@@ -156,6 +202,15 @@
       if (!Array.isArray(args)) throw new TypeError("RedisClient.send arguments must be an array");
       await this.connect();
       return this._write(command, args);
+    }
+
+    async psubscribe(...patterns) {
+      const listener = patterns[patterns.length - 1];
+      if (typeof listener !== "function") return this.send("PSUBSCRIBE", patterns);
+      patterns.pop();
+      await this.connect();
+      const ack = await this._write("PSUBSCRIBE", patterns, false, listener);
+      return ack[2];
     }
 
     async getBuffer(key) {

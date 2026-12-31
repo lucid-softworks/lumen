@@ -1,9 +1,11 @@
 //! Live Map and Set iteration across mutation.
 
 use crate::builtins::collection_data::CollectionKind;
-use crate::builtins::{ab, arg, coll_ptr, coll_ptr_kind, iter_result, map_ptr, set_internal};
+use crate::builtins::{
+    ab, arg, coll_ptr, coll_ptr_kind, helper_slot, iter_result, map_ptr, set_helper_slot,
+};
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, Gc, Object, Value};
+use crate::value::{Object, Value};
 
 /// Build a live iterator over a Map/Set. `kind`: 0 = values, 1 = keys, 2 = [key,value].
 /// Like [`collection_iter`] but brand-checks the exact collection kind ("Set" / "Map").
@@ -57,17 +59,26 @@ fn collection_iter(i: &mut Interp, this: &Value, kind: u8) -> Result<Value, Valu
         .get(key)
         .cloned()
         .or_else(|| i.extra_protos.get("%IteratorPrototype%").cloned());
-    let obj = Object::new(proto);
-    set_builtin(&obj, "__ci_coll", this.clone());
-    set_builtin(&obj, "__ci_index", Value::Num(0.0));
-    set_builtin(&obj, "__ci_kind", Value::Num(kind as f64));
+    let obj = Object::iterator_helper(proto);
+    set_helper_slot(&obj, "ci_coll", this.clone());
+    set_helper_slot(&obj, "ci_index", Value::Num(0.0));
+    set_helper_slot(&obj, "ci_kind", Value::Num(kind as f64));
     Ok(Value::Obj(obj))
 }
 
 /// `next()` for a Map/Set iterator: reads the live backing entries at the current index (so entries
-/// appended during iteration are observed). The `__ci_coll` slot is the brand.
-pub(super) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    let result = collection_step(i, &this)?;
+/// appended during iteration are observed). The `ci_coll` slot is the brand, and the collection it
+/// holds must be the kind this `next` belongs to.
+pub(super) fn map_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    iter_next(i, &this, CollectionKind::Map)
+}
+
+pub(super) fn set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+    iter_next(i, &this, CollectionKind::Set)
+}
+
+fn iter_next(i: &mut Interp, this: &Value, want: CollectionKind) -> Result<Value, Value> {
+    let result = collection_step(i, this, want)?;
     Ok(match result {
         Some((first, second)) => {
             let value = match second {
@@ -83,60 +94,63 @@ pub(super) fn map_set_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Re
 impl Interp {
     /// Only a captured intrinsic from this realm can skip the intermediate
     /// result object. The real cursor still drives mutation and IteratorClose.
-    pub(crate) fn collection_next_intrinsic(&self, next: &Value) -> bool {
+    /// Returns the kind of iterator that `next` accepts.
+    pub(crate) fn collection_next_intrinsic(&self, next: &Value) -> Option<CollectionKind> {
         let Value::Obj(next) = next else {
-            return false;
+            return None;
         };
-        ["%MapIteratorNext%", "%SetIteratorNext%"]
-            .iter()
-            .any(|key| {
-                self.extra_protos
-                    .get(*key)
-                    .is_some_and(|f| std::rc::Rc::ptr_eq(next, f))
-            })
+        [
+            ("%MapIteratorNext%", CollectionKind::Map),
+            ("%SetIteratorNext%", CollectionKind::Set),
+        ]
+        .into_iter()
+        .find(|(key, _)| {
+            self.extra_protos
+                .get(*key)
+                .is_some_and(|f| std::rc::Rc::ptr_eq(next, f))
+        })
+        .map(|(_, kind)| kind)
     }
 
     /// A second value denotes a fresh entries() pair, still unobserved by JS.
     pub(crate) fn collection_step(
         &mut self,
         iter: &Value,
+        want: CollectionKind,
     ) -> Result<Option<(Value, Option<Value>)>, Value> {
-        collection_step(self, iter)
+        collection_step(self, iter, want)
     }
 }
 
-fn collection_step(i: &mut Interp, this: &Value) -> Result<Option<(Value, Option<Value>)>, Value> {
-    let coll = this
-        .as_obj()
-        .and_then(|o| o.borrow().props.get("__ci_coll").map(|p| p.value()));
-    let coll = match coll {
-        Some(c) => c,
-        None => return Err(i.make_error("TypeError", "not a Map/Set Iterator")),
+fn collection_step(
+    i: &mut Interp,
+    this: &Value,
+    want: CollectionKind,
+) -> Result<Option<(Value, Option<Value>)>, Value> {
+    let coll_ptr = map_ptr(&helper_slot(this, "ci_coll"))
+        .filter(|p| i.map_data.get(p).is_some_and(|e| e.kind() == want));
+    let Some(coll_ptr) = coll_ptr else {
+        return Err(i.make_error("TypeError", format!("not a {} Iterator", want.name())));
     };
     let obj = this.as_obj().unwrap();
-    let num = |o: &Gc, k: &str| -> f64 {
-        match o.borrow().props.get(k).map(|p| p.value()) {
-            Some(Value::Num(n)) => n,
-            _ => 0.0,
-        }
+    let num = |key| match helper_slot(this, key) {
+        Value::Num(n) => n,
+        _ => 0.0,
     };
     // A once-exhausted iterator stays done, even if the collection later grows.
-    if matches!(
-        obj.borrow().props.get("__ci_done").map(|p| p.value()),
-        Some(Value::Bool(true))
-    ) {
+    if matches!(helper_slot(this, "ci_done"), Value::Bool(true)) {
         return Ok(None);
     }
-    let mut idx = num(obj, "__ci_index") as usize;
-    let kind = num(obj, "__ci_kind") as u8;
-    let coll_ptr = map_ptr(&coll);
+    let mut idx = num("ci_index") as usize;
+    let kind = num("ci_kind") as u8;
     // Skip tombstoned (deleted) slots so the iterator observes a live view.
-    let entry = coll_ptr
-        .and_then(|p| i.map_data.get(&p))
+    let entry = i
+        .map_data
+        .get(&coll_ptr)
         .and_then(|e| e.next(&mut idx).cloned());
     match entry {
         Some((k, v)) => {
-            set_internal(obj, "__ci_index", Value::Num(idx as f64));
+            set_helper_slot(obj, "ci_index", Value::Num(idx as f64));
             let val = match kind {
                 1 => (k, None),
                 2 => (k, Some(v)),
@@ -145,8 +159,8 @@ fn collection_step(i: &mut Interp, this: &Value) -> Result<Option<(Value, Option
             Ok(Some(val))
         }
         None => {
-            set_internal(obj, "__ci_index", Value::Num(idx as f64));
-            set_internal(obj, "__ci_done", Value::Bool(true));
+            set_helper_slot(obj, "ci_index", Value::Num(idx as f64));
+            set_helper_slot(obj, "ci_done", Value::Bool(true));
             Ok(None)
         }
     }

@@ -170,17 +170,34 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "hypot", 2, |i, _t, a| {
         // Coerce every argument (in order), then: any infinite operand yields +Infinity (even
         // alongside a NaN), otherwise any NaN yields NaN, otherwise the Euclidean norm.
-        let mut sum = 0.0;
+        // Accumulate normalized squares. A power-of-two scale keeps changes of units
+        // exact for normal values, including when rescaling the compensation.
+        let mut scale = f64::MIN_POSITIVE;
+        let mut sum = 0.0_f64;
+        let mut error = 0.0;
         let mut any_inf = false;
         let mut any_nan = false;
         for v in a {
-            let n = ab(i.to_number(v))?;
+            let n = ab(i.to_number(v))?.abs();
             if n.is_infinite() {
                 any_inf = true;
             } else if n.is_nan() {
                 any_nan = true;
-            } else {
-                sum += n * n;
+            } else if n != 0.0 {
+                if n >= 2.0 * scale {
+                    // Clear the fraction bits to get the power of two at or below n.
+                    let next_scale = f64::from_bits(n.to_bits() & (0x7ff << 52));
+                    let shift = scale / next_scale;
+                    sum = sum * shift * shift;
+                    error = error * shift * shift;
+                    scale = next_scale;
+                }
+                let ratio = n / scale;
+                // Kahan summation carries each addition's rounding error to the next.
+                let term = ratio * ratio - error;
+                let next = sum + term;
+                error = (next - sum) - term;
+                sum = next;
             }
         }
         Ok(Value::Num(if any_inf {
@@ -188,7 +205,7 @@ pub(super) fn install_math(it: &mut Interp) {
         } else if any_nan {
             f64::NAN
         } else {
-            sum.sqrt()
+            scale * sum.sqrt()
         }))
     });
     it.def_method(&math, "imul", 2, nf_math_imul);
@@ -204,11 +221,7 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "asin", 1, nf_math_asin);
     it.def_method(&math, "acos", 1, nf_math_acos);
     it.def_method(&math, "pow", 2, nf_math_pow);
-    it.def_method(&math, "atan2", 2, |i, _t, a| {
-        Ok(Value::Num(
-            ab(i.to_number(&arg(a, 0)))?.atan2(ab(i.to_number(&arg(a, 1)))?),
-        ))
-    });
+    it.def_method(&math, "atan2", 2, nf_math_atan2);
     it.def_method(&math, "max", 2, nf_math_max);
     it.def_method(&math, "min", 2, |i, _t, a| {
         let mut nums = Vec::with_capacity(a.len());
@@ -281,6 +294,12 @@ fn fsum_exact(values: &[f64]) -> f64 {
     hi
 }
 
+pub(crate) fn nf_math_atan2(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(
+        ab(i.to_number(&arg(a, 0)))?.atan2(ab(i.to_number(&arg(a, 1)))?),
+    ))
+}
+
 pub(crate) fn nf_math_pow(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let base = ab(i.to_number(&arg(a, 0)))?;
     let exp = ab(i.to_number(&arg(a, 1)))?;
@@ -295,18 +314,14 @@ pub(crate) fn nf_math_pow(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Valu
 }
 
 pub(crate) fn nf_math_max(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    // ToNumber every argument first (side effects in order), then reduce. +0 is larger than -0.
-    let mut nums = Vec::with_capacity(a.len());
-    for v in a {
-        nums.push(ab(i.to_number(v))?);
-    }
     let mut m = f64::NEG_INFINITY;
-    for &n in &nums {
-        if n.is_nan() {
-            return Ok(Value::Num(f64::NAN));
-        }
+    for v in a {
+        // Keep coercing left to right after NaN: a later conversion can throw.
+        let n = ab(i.to_number(v))?;
         if n > m || (n == 0.0 && m == 0.0 && n.is_sign_positive() && m.is_sign_negative()) {
             m = n;
+        } else if n.is_nan() {
+            m = f64::NAN;
         }
     }
     Ok(Value::Num(m))
@@ -398,8 +413,8 @@ scalar_methods! {
     pub(crate) nf_math_abs => abs,
     nf_math_ceil => ceil,
     nf_math_trunc => trunc,
-    nf_math_sin => sin,
-    nf_math_cos => cos,
+    pub(crate) nf_math_sin => sin,
+    pub(crate) nf_math_cos => cos,
     nf_math_tan => tan,
     nf_math_atan => atan,
     nf_math_asin => asin,

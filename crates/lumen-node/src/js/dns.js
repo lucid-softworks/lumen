@@ -1,4 +1,4 @@
-// node:dns — real name resolution over the `__dns` ops (system resolver for lookup/A/AAAA,
+// node:dns — real name resolution over the `__dns` ops (system resolver for lookup,
 // DNS-over-UDP for the record-type queries). Record types the UDP resolver backs (A/AAAA/CNAME/
 // NS/MX/TXT/PTR) resolve for real; the ones it can't answer (SRV/SOA/NAPTR/CAA/TLSA/ANY,
 // lookupService) fail at *call* time with a Node-shaped `ENOTIMP` error rather than throwing on
@@ -38,11 +38,36 @@
     return err;
   }
 
+  function invalidArg(code, message) {
+    const err = new TypeError(message);
+    err.code = code;
+    return err;
+  }
+
+  function validateCallback(callback) {
+    if (typeof callback === "function") return;
+    throw invalidArg(
+      "ERR_INVALID_ARG_TYPE",
+      `The "callback" argument must be of type function. Received ${callback == null ? callback : `type ${typeof callback}`}`,
+    );
+  }
+
   // The c-ares-style syscall name for a record type ("SRV" → "querySrv").
   const syscallFor = (rrtype) => "query" + rrtype[0] + rrtype.slice(1).toLowerCase();
 
+  // Add the fields Node attaches to a failed query.
+  function describeError(err, syscall, hostname) {
+    err.syscall = syscall;
+    if (hostname !== "") err.hostname = String(hostname);
+    if (err.code === "ENODATA" || err.code === "ENOTFOUND") {
+      err.message = `${syscall} ${err.code} ${hostname}`.trimEnd();
+    }
+    return err;
+  }
+
   // Dispatch a record-type query: real for the backed types, deferred ENOTIMP for the rest.
-  function rawResolve(hostname, rrtype, callback) {
+  function rawResolve(hostname, rrtype, callback, resolver) {
+    validateCallback(callback);
     const type = String(rrtype).toUpperCase();
     if (!BACKED.has(type)) {
       queueMicrotask(() => callback(notImplError(syscallFor(type), hostname)));
@@ -52,7 +77,8 @@
       String(hostname),
       type,
       (records) => callback(null, records),
-      (err) => callback(err),
+      (err) => callback(describeError(err, syscallFor(type), hostname)),
+      resolver._timeout, resolver._tries, ...resolver._servers,
     );
   }
 
@@ -67,6 +93,13 @@
     if (typeof options === "function") {
       callback = options;
       options = {};
+    }
+    validateCallback(callback);
+    if (!hostname) {
+      throw invalidArg(
+        "ERR_INVALID_ARG_VALUE",
+        `The argument 'hostname' must be a non-empty string. Received ${hostname === "" ? "''" : String(hostname)}`,
+      );
     }
     options = normalizeLookupOptions(options);
     const family = options.family === 6 ? 6 : options.family === 4 ? 4 : 0;
@@ -89,7 +122,7 @@
 
   // ---- reverse (PTR over in-addr.arpa / ip6.arpa) ----
 
-  function reverseImpl(ip, callback) {
+  function reverseImpl(ip, callback, resolver) {
     let name;
     if (String(ip).includes(":")) {
       const full = expandIPv6(ip); // IPv6 → nibble-reversed ip6.arpa.
@@ -97,7 +130,13 @@
     } else {
       name = String(ip).split(".").reverse().join(".") + ".in-addr.arpa";
     }
-    __dns.resolve(name, "PTR", (records) => callback(null, records), (err) => callback(err));
+    __dns.resolve(
+      name,
+      "PTR",
+      (records) => callback(null, records),
+      (err) => callback(describeError(err, "getHostByAddr", ip)),
+      resolver._timeout, resolver._tries, ...resolver._servers,
+    );
   }
 
   // Expand an IPv6 address to its 32 hex nibbles (no colons), for the reverse-PTR name.
@@ -119,13 +158,15 @@
   const getDefaultResultOrder = () => resultOrder;
 
   // ---- Resolver (an independent server list + the resolve* methods) ----
-  // The record-type ops resolve against the system's /etc/resolv.conf, so `setServers` stores the
-  // list (and `getServers` reflects it) as a real container even though the native query path is
-  // shared; behaviour of the resolve* methods matches the top-level functions exactly.
   class Resolver {
     constructor(options) {
       this._servers = __dns.getServers();
-      this._options = options || {};
+      this._timeout = options?.timeout ?? -1;
+      this._tries = options?.tries ?? 1;
+      if (!Number.isInteger(this._timeout) || this._timeout < -1 || this._timeout > 2147483647)
+        throw new RangeError("Invalid DNS timeout");
+      if (!Number.isInteger(this._tries) || this._tries < 1 || this._tries > 2147483647)
+        throw new RangeError("Invalid DNS tries");
     }
     getServers() {
       return this._servers.slice();
@@ -134,7 +175,12 @@
       if (!Array.isArray(servers)) {
         throw new TypeError('The "servers" argument must be an instance of Array');
       }
-      this._servers = servers.slice();
+      const copy = servers.slice();
+      for (const server of copy) {
+        if (typeof server !== "string" || !__dns.validServer(server))
+          throw invalidArg("ERR_INVALID_IP_ADDRESS", "Invalid DNS server address: " + String(server));
+      }
+      this._servers = copy;
     }
     setLocalAddress() {}
     cancel() {}
@@ -143,16 +189,17 @@
         callback = rrtype;
         rrtype = "A";
       }
-      rawResolve(hostname, rrtype, callback);
+      rawResolve(hostname, rrtype, callback, this);
     }
     reverse(ip, callback) {
-      reverseImpl(ip, callback);
+      validateCallback(callback);
+      reverseImpl(ip, callback, this);
     }
   }
   for (const [method, rrtype] of Object.entries(RESOLVERS)) {
     Resolver.prototype[method] = function (hostname, options, callback) {
-      if (typeof options === "function") callback = options;
-      rawResolve(hostname, rrtype, callback);
+      if (arguments.length < 3) callback = options;
+      rawResolve(hostname, rrtype, callback, this);
     };
   }
 

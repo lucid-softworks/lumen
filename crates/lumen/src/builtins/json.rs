@@ -65,16 +65,22 @@ pub(super) fn install_json(it: &mut Interp) {
                 let n = if n.is_nan() { 0.0 } else { n.trunc() };
                 " ".repeat(n.clamp(0.0, 10.0) as usize)
             }
-            Value::Str(s) => s.chars().take(10).collect(),
+            Value::Str(s) => crate::jstr::from_units(
+                &crate::jstr::UnitIter::new(&s).take(10).collect::<Vec<_>>(),
+            ),
             _ => String::new(),
         };
-        let mut out = String::new();
+        let mut out = if matches!(value, Value::Obj(_)) {
+            String::with_capacity(64)
+        } else {
+            String::new()
+        };
         if opts.func.is_none()
             && opts.keys.is_none()
             && gap.is_empty()
             && matches!(value, Value::Obj(_))
         {
-            if write_json_data(i, &value, &mut out, &mut Vec::new()).is_some() {
+            if write_json_data(i, &value, &mut out, &mut DataWalk::default()).is_some() {
                 return Ok(Value::from_string(out));
             }
             out.clear();
@@ -82,63 +88,55 @@ pub(super) fn install_json(it: &mut Interp) {
         // SerializeJSONProperty starts from a wrapper holder `{ "": value }`.
         let wrapper = i.new_object();
         set_data(&wrapper, "", value);
-        let mut seen = Vec::new();
-        if json_str(
-            i,
-            &Value::Obj(wrapper),
-            "",
-            &opts,
-            &gap,
-            "",
-            &mut seen,
-            &mut out,
-        )? {
-            Ok(Value::from_string(out))
+        if json_stringify_iter(i, &Value::Obj(wrapper), &opts, &gap, &mut out)? {
+            // Repeated gaps can join a high surrogate with the low one that starts the next copy.
+            Ok(Value::from_string(
+                crate::jstr::canonicalize(&out).unwrap_or(out),
+            ))
         } else {
             Ok(Value::Undefined)
         }
     });
     it.def_method(&j, "parse", 2, |i, _t, args| {
         let text = ab(i.to_string(&arg(args, 0)))?;
-        let chars: Vec<char> = text.chars().collect();
         let mut pos = 0;
         let reviver = arg(args, 1);
         // A callable reviver walks the result via InternalizeJSONProperty from a `{ "": v }` root,
         // recording primitive source spans for its `context` argument.
         if reviver.is_callable() {
-            let (v, record) = json_parse_recorded(i, &chars, &mut pos)?;
-            json_skip_ws(&chars, &mut pos);
-            if pos != chars.len() {
+            let (v, record) = json_parse_recorded(i, &text, &mut pos)?;
+            json_skip_ws(text.as_bytes(), &mut pos);
+            if pos != text.len() {
                 return Err(i.make_error("SyntaxError", "Unexpected non-whitespace after JSON"));
             }
             let root = i.new_object();
             set_data(&root, "", v);
             return internalize_json_property(i, &Value::Obj(root), "", &reviver, Some(&record));
         }
-        let v = json_parse_value(i, &chars, &mut pos)?;
-        json_skip_ws(&chars, &mut pos);
-        if pos != chars.len() {
+        let v = json_parse_value(i, &text, &mut pos)?;
+        json_skip_ws(text.as_bytes(), &mut pos);
+        if pos != text.len() {
             return Err(i.make_error("SyntaxError", "Unexpected non-whitespace after JSON"));
         }
         Ok(v)
     });
     it.def_method(&j, "rawJSON", 1, |i, _t, args| {
         let text = ab(i.to_string(&arg(args, 0)))?.to_string();
-        let bytes: Vec<char> = text.chars().collect();
+        let bytes = text.as_bytes();
         if bytes.is_empty() {
             return Err(i.make_error("SyntaxError", "JSON.rawJSON: empty string"));
         }
-        let is_ws = |c: char| matches!(c, '\t' | '\n' | '\r' | ' ');
+        let is_ws = |c: u8| matches!(c, b'\t' | b'\n' | b'\r' | b' ');
         if is_ws(bytes[0]) || is_ws(*bytes.last().unwrap()) {
             return Err(i.make_error("SyntaxError", "JSON.rawJSON: leading/trailing whitespace"));
         }
-        if bytes[0] == '{' || bytes[0] == '[' {
+        if bytes[0] == b'{' || bytes[0] == b'[' {
             return Err(i.make_error("SyntaxError", "JSON.rawJSON value must be a primitive"));
         }
         // Validate it is exactly one JSON value.
         let mut pos = 0;
-        json_parse_value(i, &bytes, &mut pos)?;
-        json_skip_ws(&bytes, &mut pos);
+        json_parse_value(i, &text, &mut pos)?;
+        json_skip_ws(bytes, &mut pos);
         if pos != bytes.len() {
             return Err(i.make_error("SyntaxError", "JSON.rawJSON: invalid JSON text"));
         }
@@ -158,16 +156,40 @@ pub(super) fn install_json(it: &mut Interp) {
     set_builtin(&it.global, "JSON", Value::Obj(j));
 }
 
+fn push_unicode_escape(out: &mut String, u: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\');
+    out.push('u');
+    out.push(HEX[((u >> 12) & 0x0f) as usize] as char);
+    out.push(HEX[((u >> 8) & 0x0f) as usize] as char);
+    out.push(HEX[((u >> 4) & 0x0f) as usize] as char);
+    out.push(HEX[(u & 0x0f) as usize] as char);
+}
+
 fn write_json_quote(out: &mut String, s: &str) {
     out.push('"');
-    if s.bytes()
-        .all(|b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
-    {
-        out.push_str(s);
-        out.push('"');
-        return;
+    // Copy ordinary spans together. The first non-ASCII byte starts a
+    // character, so the Unicode path still sees both halves of a pair.
+    let mut rest = s;
+    loop {
+        let Some(index) = rest
+            .bytes()
+            .position(|b| !(0x20..0x80).contains(&b) || matches!(b, b'"' | b'\\'))
+        else {
+            out.push_str(rest);
+            out.push('"');
+            return;
+        };
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        match rest.as_bytes()[0] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            _ => break,
+        }
+        rest = &rest[1..];
     }
-    let mut chars = s.chars().peekable();
+    let mut chars = rest.chars().peekable();
     while let Some(mut c) = chars.next() {
         // A smuggled pair round-trips as its real character. If that character itself falls in
         // the smuggle range (a real plane-16 PUA code point), keep the smuggled representation so
@@ -189,10 +211,10 @@ fn write_json_quote(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             '\u{0008}' => out.push_str("\\b"),
             '\u{000C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => push_unicode_escape(out, c as u16),
             c => match crate::jstr::smuggled(c) {
                 // Well-formed JSON.stringify: a lone surrogate is written as its \u escape.
-                Some(u) => out.push_str(&format!("\\u{u:04x}")),
+                Some(u) => push_unicode_escape(out, u),
                 None => out.push(c),
             },
         }
@@ -200,51 +222,66 @@ fn write_json_quote(out: &mut String, s: &str) {
     out.push('"');
 }
 
+#[derive(Default)]
+struct DataWalk {
+    seen: Vec<usize>,
+    // No JavaScript runs on this path. A checked prototype chain remains
+    // valid for siblings until this walk ends or restarts on the general path.
+    checked_proto: Option<Gc>,
+}
+
 /// Compact JSON for data trees. No user code may run here: if any read could
 /// be observable, discard the partial output and start SerializeJSONProperty
 /// from the root. In particular, never resume with a borrowed parent after a
 /// getter, proxy trap or toJSON call could have changed it.
-fn write_json_data(
-    i: &Interp,
-    value: &Value,
-    out: &mut String,
-    seen: &mut Vec<usize>,
-) -> Option<()> {
+fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataWalk) -> Option<()> {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Num(n) if !n.is_finite() => out.push_str("null"),
-        Value::Num(n) => out.push_str(&i.num_to_str(*n)),
+        Value::Num(n) => Interp::write_finite_number(out, *n),
         Value::Str(s) => write_json_quote(out, s),
         Value::Obj(o) => {
             let obj = o.borrow();
             let ptr = Rc::as_ptr(o) as usize;
             if !matches!(obj.call, Callable::None)
-                || obj.props.contains("\0raw_json")
-                || seen.len() >= 128
-                || seen.contains(&ptr)
+                || walk.seen.len() >= 128
+                || walk.seen.contains(&ptr)
+                || !obj.ic_plain.get()
+                || !matches!(obj.exotic, Exotic::None | Exotic::Array)
             {
                 return None;
             }
-            // Prove absence on the whole chain, including custom prototypes.
-            // Bound the walk independently of the data tree's depth.
-            let mut current = Some(o.clone());
-            for _ in 0..32 {
-                let Some(node) = current.take() else { break };
-                let b = node.borrow();
-                if !b.ic_plain.get()
-                    || !matches!(b.exotic, Exotic::None | Exotic::Array)
-                    || b.props.contains("toJSON")
+            if let Some(proto) = &obj.proto {
+                if !walk
+                    .checked_proto
+                    .as_ref()
+                    .is_some_and(|prior| Rc::ptr_eq(prior, proto))
                 {
+                    let mut current = Some(proto.clone());
+                    for _ in 1..32 {
+                        let Some(node) = current.take() else { break };
+                        let b = node.borrow();
+                        if !b.ic_plain.get()
+                            || !matches!(b.exotic, Exotic::None | Exotic::Array)
+                            || b.props.contains("toJSON")
+                        {
+                            return None;
+                        }
+                        current = b.proto.clone();
+                    }
+                    if current.is_some() {
+                        return None;
+                    }
+                    walk.checked_proto = Some(proto.clone());
+                }
+            }
+            walk.seen.push(ptr);
+            if matches!(obj.exotic, Exotic::Array) {
+                // Arrays only visit indices below, so check named hooks here.
+                if obj.props.contains("toJSON") || obj.props.contains("\0raw_json") {
                     return None;
                 }
-                current = b.proto.clone();
-            }
-            if current.is_some() {
-                return None;
-            }
-            seen.push(ptr);
-            if matches!(obj.exotic, Exotic::Array) {
                 out.push('[');
                 for k in 0..i.array_length(o) {
                     // A hole can read an inherited property.
@@ -257,7 +294,7 @@ fn write_json_data(
                     }
                     match prop.value() {
                         Value::Undefined | Value::Empty | Value::Sym(_) => out.push_str("null"),
-                        v => write_json_data(i, &v, out, seen)?,
+                        v => write_json_data(i, &v, out, walk)?,
                     }
                 }
                 out.push(']');
@@ -265,6 +302,11 @@ fn write_json_data(
                 out.push('{');
                 let mut first = true;
                 for (key, prop) in obj.props.iter() {
+                    // Fold the own hook checks into the data walk. Even a
+                    // non-enumerable hook must restart the whole operation.
+                    if matches!(&**key, "toJSON" | "\0raw_json") {
+                        return None;
+                    }
                     if !prop.enumerable() || Interp::is_sym_key(key) || Interp::is_private_key(key)
                     {
                         continue;
@@ -283,11 +325,11 @@ fn write_json_data(
                     first = false;
                     write_json_quote(out, key);
                     out.push(':');
-                    write_json_data(i, &v, out, seen)?;
+                    write_json_data(i, &v, out, walk)?;
                 }
                 out.push('}');
             }
-            seen.pop();
+            walk.seen.pop();
         }
         _ => return None,
     }
@@ -411,17 +453,42 @@ fn internalize_json_property(
     ))
 }
 
-/// Append a property value, returning false when the caller must omit it.
-fn json_str(
+enum StringifyFrame {
+    Array {
+        holder: Value,
+        ptr: usize,
+        len: usize,
+        next_idx: usize,
+    },
+    Object {
+        holder: Value,
+        ptr: usize,
+        keys: Vec<String>,
+        next_idx: usize,
+        start: usize,
+    },
+}
+
+enum PropOutcome {
+    Wrote,
+    Omitted,
+    Pushed,
+}
+
+/// Serialize one property (`SerializeJSONProperty`). Primitives and `JSON.rawJSON` write directly
+/// into `out`; nested arrays/objects push a frame onto `stack` so arbitrarily deep acyclic graphs
+/// serialize iteratively without consuming native call-stack frames.
+fn serialize_json_prop(
     i: &mut Interp,
     holder: &Value,
     key: &str,
     opts: &JsonOpts,
     gap: &str,
-    indent: &str,
-    seen: &mut Vec<usize>,
+    indent: &mut String,
+    seen: &mut crate::fasthash::FastSet<usize>,
+    stack: &mut Vec<StringifyFrame>,
     out: &mut String,
-) -> Result<bool, Value> {
+) -> Result<PropOutcome, Value> {
     // SerializeJSONProperty: fetch the value, then apply toJSON, then the function replacer.
     let mut value = ab(i.get_member(holder, key))?;
     if matches!(value, Value::Obj(_) | Value::BigInt(_)) {
@@ -445,7 +512,7 @@ fn json_str(
     if let Value::Obj(o) = &value {
         if let Some(Value::Str(raw)) = o.borrow().props.get("\u{0}raw_json").map(|p| p.value()) {
             out.push_str(&raw);
-            return Ok(true);
+            return Ok(PropOutcome::Wrote);
         }
     }
     // A primitive-wrapper object re-coerces through ToNumber/ToString (so an overridden
@@ -463,25 +530,36 @@ fn json_str(
         }
     }
     match &value {
-        Value::Undefined | Value::Empty | Value::Sym(_) => return Ok(false),
-        Value::BigInt(_) => {
-            return Err(i.make_error("TypeError", "Do not know how to serialize a BigInt"))
+        Value::Undefined | Value::Empty | Value::Sym(_) => Ok(PropOutcome::Omitted),
+        Value::BigInt(_) => Err(i.make_error("TypeError", "Do not know how to serialize a BigInt")),
+        Value::Null => {
+            out.push_str("null");
+            Ok(PropOutcome::Wrote)
         }
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Num(n) if !n.is_finite() => out.push_str("null"),
-        Value::Num(n) => out.push_str(&i.num_to_str(*n)),
-        Value::Str(s) => write_json_quote(out, s),
+        Value::Bool(b) => {
+            out.push_str(if *b { "true" } else { "false" });
+            Ok(PropOutcome::Wrote)
+        }
+        Value::Num(n) if !n.is_finite() => {
+            out.push_str("null");
+            Ok(PropOutcome::Wrote)
+        }
+        Value::Num(n) => {
+            Interp::write_finite_number(out, *n);
+            Ok(PropOutcome::Wrote)
+        }
+        Value::Str(s) => {
+            write_json_quote(out, s);
+            Ok(PropOutcome::Wrote)
+        }
         Value::Obj(o) => {
             if !matches!(o.borrow().call, Callable::None) {
-                return Ok(false); // functions are omitted
+                return Ok(PropOutcome::Omitted); // functions are omitted
             }
             let ptr = Rc::as_ptr(o) as usize;
-            if seen.contains(&ptr) {
+            if !seen.insert(ptr) {
                 return Err(i.make_error("TypeError", "Converting circular structure to JSON"));
             }
-            seen.push(ptr);
-            let new_indent = format!("{indent}{gap}");
             // IsArray sees through proxies; key enumeration / length use proxy-aware operations.
             let is_array = json_is_array(i, &value)?;
             let is_proxy = proxy_pair(i, &value).is_some();
@@ -492,23 +570,13 @@ fn json_str(
                     i.array_length(o)
                 };
                 out.push('[');
-                for k in 0..len {
-                    if k != 0 {
-                        out.push(',');
-                    }
-                    if !gap.is_empty() {
-                        out.push('\n');
-                        out.push_str(&new_indent);
-                    }
-                    if !json_str(i, &value, &k.to_string(), opts, gap, &new_indent, seen, out)? {
-                        out.push_str("null");
-                    }
-                }
-                if len != 0 && !gap.is_empty() {
-                    out.push('\n');
-                    out.push_str(indent);
-                }
-                out.push(']');
+                indent.push_str(gap);
+                stack.push(StringifyFrame::Array {
+                    holder: value,
+                    ptr,
+                    len,
+                    next_idx: 0,
+                });
             } else {
                 // An array replacer restricts the keys (in its order); else all enumerable keys.
                 let keys: Vec<String> = match &opts.keys {
@@ -520,11 +588,117 @@ fn json_str(
                             _ => None,
                         })
                         .collect(),
-                    None => ordered_enum_keys(o).iter().map(|k| k.to_string()).collect(),
+                    None => {
+                        // A TypedArray's elements are not in its property map.
+                        let elements = ta_info(i, o).and_then(|info| i.ta_len(&info));
+                        (0..elements.unwrap_or(0))
+                            .map(|k| k.to_string())
+                            .chain(ordered_enum_keys(o).iter().map(|k| k.to_string()))
+                            .collect()
+                    }
                 };
                 out.push('{');
                 let start = out.len();
-                for k in &keys {
+                indent.push_str(gap);
+                stack.push(StringifyFrame::Object {
+                    holder: value,
+                    ptr,
+                    keys,
+                    next_idx: 0,
+                    start,
+                });
+            }
+            Ok(PropOutcome::Pushed)
+        }
+    }
+}
+
+/// Iterative `SerializeJSONProperty` driver starting from the `{ "": value }` wrapper.
+/// Returns `false` when the top-level value is omitted (`JSON.stringify` returns `undefined`).
+fn json_stringify_iter(
+    i: &mut Interp,
+    wrapper: &Value,
+    opts: &JsonOpts,
+    gap: &str,
+    out: &mut String,
+) -> Result<bool, Value> {
+    let mut seen = crate::fasthash::FastSet::default();
+    let mut stack = Vec::new();
+    let mut indent = String::new();
+
+    match serialize_json_prop(
+        i,
+        wrapper,
+        "",
+        opts,
+        gap,
+        &mut indent,
+        &mut seen,
+        &mut stack,
+        out,
+    )? {
+        PropOutcome::Omitted => return Ok(false),
+        PropOutcome::Wrote => return Ok(true),
+        PropOutcome::Pushed => {}
+    }
+
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            StringifyFrame::Array {
+                holder,
+                len,
+                next_idx,
+                ..
+            } => {
+                if *next_idx < *len {
+                    let k = *next_idx;
+                    *next_idx += 1;
+                    if k != 0 {
+                        out.push(',');
+                    }
+                    if !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&indent);
+                    }
+                    let holder = holder.clone();
+                    let key = k.to_string();
+                    if matches!(
+                        serialize_json_prop(
+                            i,
+                            &holder,
+                            &key,
+                            opts,
+                            gap,
+                            &mut indent,
+                            &mut seen,
+                            &mut stack,
+                            out,
+                        )?,
+                        PropOutcome::Omitted
+                    ) {
+                        out.push_str("null");
+                    }
+                } else if let Some(StringifyFrame::Array { ptr, len, .. }) = stack.pop() {
+                    seen.remove(&ptr);
+                    indent.truncate(indent.len() - gap.len());
+                    if len != 0 && !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&indent);
+                    }
+                    out.push(']');
+                }
+            }
+            StringifyFrame::Object {
+                holder,
+                keys,
+                next_idx,
+                start,
+                ..
+            } => {
+                if *next_idx < keys.len() {
+                    let idx = *next_idx;
+                    *next_idx += 1;
+                    let start = *start;
                     // An omitted property takes its comma, indentation and key with it.
                     let checkpoint = out.len();
                     if checkpoint != start {
@@ -532,68 +706,86 @@ fn json_str(
                     }
                     if !gap.is_empty() {
                         out.push('\n');
-                        out.push_str(&new_indent);
+                        out.push_str(&indent);
                     }
-                    write_json_quote(out, k);
+                    let key = keys[idx].clone();
+                    write_json_quote(out, &key);
                     out.push(':');
                     if !gap.is_empty() {
                         out.push(' ');
                     }
-                    if !json_str(i, &value, k, opts, gap, &new_indent, seen, out)? {
+                    let holder = holder.clone();
+                    if matches!(
+                        serialize_json_prop(
+                            i,
+                            &holder,
+                            &key,
+                            opts,
+                            gap,
+                            &mut indent,
+                            &mut seen,
+                            &mut stack,
+                            out,
+                        )?,
+                        PropOutcome::Omitted
+                    ) {
                         out.truncate(checkpoint);
                     }
+                } else if let Some(StringifyFrame::Object { ptr, start, .. }) = stack.pop() {
+                    seen.remove(&ptr);
+                    indent.truncate(indent.len() - gap.len());
+                    if out.len() != start && !gap.is_empty() {
+                        out.push('\n');
+                        out.push_str(&indent);
+                    }
+                    out.push('}');
                 }
-                if out.len() != start && !gap.is_empty() {
-                    out.push('\n');
-                    out.push_str(indent);
-                }
-                out.push('}');
             }
-            seen.pop();
         }
     }
     Ok(true)
 }
 
-fn json_skip_ws(chars: &[char], pos: &mut usize) {
-    while *pos < chars.len() && matches!(chars[*pos], ' ' | '\t' | '\n' | '\r') {
+fn json_skip_ws(chars: &[u8], pos: &mut usize) {
+    while *pos < chars.len() && matches!(chars[*pos], b' ' | b'\t' | b'\n' | b'\r') {
         *pos += 1;
     }
 }
 
-fn json_parse_value(i: &mut Interp, chars: &[char], pos: &mut usize) -> Result<Value, Value> {
+fn json_parse_value(i: &mut Interp, source: &str, pos: &mut usize) -> Result<Value, Value> {
+    let chars = source.as_bytes();
     json_skip_ws(chars, pos);
     let c = *chars
         .get(*pos)
         .ok_or_else(|| i.make_error("SyntaxError", "Unexpected end of JSON input"))?;
     match c {
-        '{' => {
+        b'{' => {
             *pos += 1;
             let obj = i.new_object();
             json_skip_ws(chars, pos);
-            if chars.get(*pos) == Some(&'}') {
+            if chars.get(*pos) == Some(&b'}') {
                 *pos += 1;
                 return Ok(Value::Obj(obj));
             }
             loop {
                 json_skip_ws(chars, pos);
-                if chars.get(*pos) != Some(&'"') {
+                if chars.get(*pos) != Some(&b'"') {
                     return Err(i.make_error("SyntaxError", "Expected string key in JSON object"));
                 }
-                let key = json_parse_string(i, chars, pos)?;
+                let key = json_parse_string(i, source, pos)?;
                 json_skip_ws(chars, pos);
-                if chars.get(*pos) != Some(&':') {
+                if chars.get(*pos) != Some(&b':') {
                     return Err(i.make_error("SyntaxError", "Expected ':' in JSON object"));
                 }
                 *pos += 1;
-                let v = json_parse_value(i, chars, pos)?;
+                let v = json_parse_value(i, source, pos)?;
                 set_data(&obj, &key, v);
                 json_skip_ws(chars, pos);
                 match chars.get(*pos) {
-                    Some(',') => {
+                    Some(b',') => {
                         *pos += 1;
                     }
-                    Some('}') => {
+                    Some(b'}') => {
                         *pos += 1;
                         break;
                     }
@@ -606,22 +798,22 @@ fn json_parse_value(i: &mut Interp, chars: &[char], pos: &mut usize) -> Result<V
             }
             Ok(Value::Obj(obj))
         }
-        '[' => {
+        b'[' => {
             *pos += 1;
             let mut items = Vec::new();
             json_skip_ws(chars, pos);
-            if chars.get(*pos) == Some(&']') {
+            if chars.get(*pos) == Some(&b']') {
                 *pos += 1;
                 return Ok(i.make_array(items));
             }
             loop {
-                items.push(json_parse_value(i, chars, pos)?);
+                items.push(json_parse_value(i, source, pos)?);
                 json_skip_ws(chars, pos);
                 match chars.get(*pos) {
-                    Some(',') => {
+                    Some(b',') => {
                         *pos += 1;
                     }
-                    Some(']') => {
+                    Some(b']') => {
                         *pos += 1;
                         break;
                     }
@@ -634,50 +826,58 @@ fn json_parse_value(i: &mut Interp, chars: &[char], pos: &mut usize) -> Result<V
             }
             Ok(i.make_array(items))
         }
-        '"' => Ok(Value::from_string(json_parse_string(i, chars, pos)?)),
-        't' => json_parse_lit(i, chars, pos, "true", Value::Bool(true)),
-        'f' => json_parse_lit(i, chars, pos, "false", Value::Bool(false)),
-        'n' => json_parse_lit(i, chars, pos, "null", Value::Null),
-        '-' | '0'..='9' => {
+        b'"' => Ok(Value::str(json_parse_string(i, source, pos)?.as_ref())),
+        b't' => json_parse_lit(i, source, pos, "true", Value::Bool(true)),
+        b'f' => json_parse_lit(i, source, pos, "false", Value::Bool(false)),
+        b'n' => json_parse_lit(i, source, pos, "null", Value::Null),
+        b'-' | b'0'..=b'9' => {
             let start = *pos;
             // Strict JSON number grammar: -?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)? — no leading
             // zeros, a mandatory integer part, and at least one digit after `.` / exponent.
             let err = || i.make_error("SyntaxError", "Invalid number in JSON");
             let at = |p: usize| chars.get(p).copied();
-            if at(*pos) == Some('-') {
-                *pos += 1;
-            }
+            let negative = c == b'-';
+            *pos += usize::from(negative);
+            // Up to 15 digits always fit exactly in a JS Number. Accumulate
+            // while checking the grammar, preserving the sign of -0.
+            let digits = *pos;
+            let mut integer = 0u64;
             match at(*pos) {
-                Some('0') => *pos += 1,
-                Some('1'..='9') => {
-                    while matches!(at(*pos), Some('0'..='9')) {
+                Some(b'0') => *pos += 1,
+                Some(b'1'..=b'9') => {
+                    while let Some(d @ b'0'..=b'9') = at(*pos) {
+                        integer = integer.wrapping_mul(10).wrapping_add(u64::from(d - b'0'));
                         *pos += 1;
                     }
                 }
                 _ => return Err(err()),
             }
-            if at(*pos) == Some('.') {
+            if *pos - digits <= 15 && !matches!(at(*pos), Some(b'.' | b'e' | b'E')) {
+                let value = integer as f64;
+                return Ok(Value::Num(if negative { -value } else { value }));
+            }
+            if at(*pos) == Some(b'.') {
                 *pos += 1;
-                if !matches!(at(*pos), Some('0'..='9')) {
+                if !matches!(at(*pos), Some(b'0'..=b'9')) {
                     return Err(err());
                 }
-                while matches!(at(*pos), Some('0'..='9')) {
+                while matches!(at(*pos), Some(b'0'..=b'9')) {
                     *pos += 1;
                 }
             }
-            if matches!(at(*pos), Some('e' | 'E')) {
+            if matches!(at(*pos), Some(b'e' | b'E')) {
                 *pos += 1;
-                if matches!(at(*pos), Some('+' | '-')) {
+                if matches!(at(*pos), Some(b'+' | b'-')) {
                     *pos += 1;
                 }
-                if !matches!(at(*pos), Some('0'..='9')) {
+                if !matches!(at(*pos), Some(b'0'..=b'9')) {
                     return Err(err());
                 }
-                while matches!(at(*pos), Some('0'..='9')) {
+                while matches!(at(*pos), Some(b'0'..=b'9')) {
                     *pos += 1;
                 }
             }
-            let s: String = chars[start..*pos].iter().collect();
+            let s = &source[start..*pos];
             s.parse::<f64>().map(Value::Num).map_err(|_| err())
         }
         _ => Err(i.make_error("SyntaxError", "Unexpected token in JSON")),
@@ -696,42 +896,44 @@ enum JsonRecord {
 /// primitive leaves delegate to `json_parse_value` and capture their exact source span.
 fn json_parse_recorded(
     i: &mut Interp,
-    chars: &[char],
+    source: &str,
     pos: &mut usize,
 ) -> Result<(Value, JsonRecord), Value> {
+    let chars = source.as_bytes();
     json_skip_ws(chars, pos);
     let c = *chars
         .get(*pos)
         .ok_or_else(|| i.make_error("SyntaxError", "Unexpected end of JSON input"))?;
     match c {
-        '{' => {
+        b'{' => {
             *pos += 1;
             let obj = i.new_object();
             let mut rec: Vec<(String, JsonRecord)> = Vec::new();
             json_skip_ws(chars, pos);
-            if chars.get(*pos) == Some(&'}') {
+            if chars.get(*pos) == Some(&b'}') {
                 *pos += 1;
                 return Ok((Value::Obj(obj), JsonRecord::Obj(rec)));
             }
             loop {
                 json_skip_ws(chars, pos);
-                if chars.get(*pos) != Some(&'"') {
+                if chars.get(*pos) != Some(&b'"') {
                     return Err(i.make_error("SyntaxError", "Expected string key in JSON object"));
                 }
-                let key = json_parse_string(i, chars, pos)?;
+                let key = json_parse_string(i, source, pos)?;
                 json_skip_ws(chars, pos);
-                if chars.get(*pos) != Some(&':') {
+                if chars.get(*pos) != Some(&b':') {
                     return Err(i.make_error("SyntaxError", "Expected ':' in JSON object"));
                 }
                 *pos += 1;
-                let (v, vr) = json_parse_recorded(i, chars, pos)?;
+                let (v, vr) = json_parse_recorded(i, source, pos)?;
+                let key = key.into_owned();
                 set_data(&obj, &key, v);
                 rec.retain(|(k, _)| k != &key);
                 rec.push((key, vr));
                 json_skip_ws(chars, pos);
                 match chars.get(*pos) {
-                    Some(',') => *pos += 1,
-                    Some('}') => {
+                    Some(b',') => *pos += 1,
+                    Some(b'}') => {
                         *pos += 1;
                         break;
                     }
@@ -744,23 +946,23 @@ fn json_parse_recorded(
             }
             Ok((Value::Obj(obj), JsonRecord::Obj(rec)))
         }
-        '[' => {
+        b'[' => {
             *pos += 1;
             let mut items = Vec::new();
             let mut rec = Vec::new();
             json_skip_ws(chars, pos);
-            if chars.get(*pos) == Some(&']') {
+            if chars.get(*pos) == Some(&b']') {
                 *pos += 1;
                 return Ok((i.make_array(items), JsonRecord::Arr(rec)));
             }
             loop {
-                let (v, vr) = json_parse_recorded(i, chars, pos)?;
+                let (v, vr) = json_parse_recorded(i, source, pos)?;
                 items.push(v);
                 rec.push(vr);
                 json_skip_ws(chars, pos);
                 match chars.get(*pos) {
-                    Some(',') => *pos += 1,
-                    Some(']') => {
+                    Some(b',') => *pos += 1,
+                    Some(b']') => {
                         *pos += 1;
                         break;
                     }
@@ -775,8 +977,8 @@ fn json_parse_recorded(
         }
         _ => {
             let start = *pos;
-            let v = json_parse_value(i, chars, pos)?;
-            let src: String = chars[start..*pos].iter().collect();
+            let v = json_parse_value(i, source, pos)?;
+            let src = source[start..*pos].to_owned();
             Ok((v.clone(), JsonRecord::Prim(src, v)))
         }
     }
@@ -784,12 +986,13 @@ fn json_parse_recorded(
 
 fn json_parse_lit(
     i: &mut Interp,
-    chars: &[char],
+    source: &str,
     pos: &mut usize,
     lit: &str,
     val: Value,
 ) -> Result<Value, Value> {
-    for expect in lit.chars() {
+    let chars = source.as_bytes();
+    for expect in lit.bytes() {
         if chars.get(*pos) != Some(&expect) {
             return Err(i.make_error("SyntaxError", "Invalid literal in JSON"));
         }
@@ -798,69 +1001,77 @@ fn json_parse_lit(
     Ok(val)
 }
 
-fn json_parse_string(i: &mut Interp, chars: &[char], pos: &mut usize) -> Result<String, Value> {
-    *pos += 1; // opening quote
-    let mut s = String::new();
-    loop {
-        let c = *chars
-            .get(*pos)
-            .ok_or_else(|| i.make_error("SyntaxError", "Unterminated JSON string"))?;
+/// All delimiters are ASCII. Scan the UTF-8 input in place and borrow the
+/// common unescaped case. Byte slicing only happens at ASCII boundaries.
+fn json_parse_string<'a>(
+    i: &mut Interp,
+    source: &'a str,
+    pos: &mut usize,
+) -> Result<std::borrow::Cow<'a, str>, Value> {
+    use std::borrow::Cow;
+    let bytes = source.as_bytes();
+    *pos += 1;
+    let mut start = *pos;
+    let mut out = String::new();
+    while let Some(&c) = bytes.get(*pos) {
         *pos += 1;
         match c {
-            '"' => return Ok(s),
-            '\\' => {
-                let e = *chars
+            b'"' => {
+                let tail = &source[start..*pos - 1];
+                if out.is_empty() {
+                    return Ok(Cow::Borrowed(tail));
+                }
+                out.push_str(tail);
+                return Ok(Cow::Owned(out));
+            }
+            b'\\' => {
+                out.push_str(&source[start..*pos - 1]);
+                let e = *bytes
                     .get(*pos)
                     .ok_or_else(|| i.make_error("SyntaxError", "Bad escape in JSON"))?;
                 *pos += 1;
                 match e {
-                    '"' => s.push('"'),
-                    '\\' => s.push('\\'),
-                    '/' => s.push('/'),
-                    'n' => s.push('\n'),
-                    't' => s.push('\t'),
-                    'r' => s.push('\r'),
-                    'b' => s.push('\u{0008}'),
-                    'f' => s.push('\u{000C}'),
-                    'u' => {
-                        let hex: String = chars[*pos..(*pos + 4).min(chars.len())].iter().collect();
+                    b'"' | b'\\' | b'/' => out.push(e as char),
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'u' => {
+                        let n = json_hex(bytes, *pos)
+                            .ok_or_else(|| i.make_error("SyntaxError", "Bad \\u escape in JSON"))?;
                         *pos += 4;
-                        let n = u32::from_str_radix(&hex, 16)
-                            .map_err(|_| i.make_error("SyntaxError", "Bad \\u escape in JSON"))?;
-                        if (0xD800..0xDC00).contains(&n)
-                            && chars.get(*pos) == Some(&'\\')
-                            && chars.get(*pos + 1) == Some(&'u')
-                        {
-                            // A high surrogate followed by \uDCxx forms a pair.
-                            let hex2: String = chars
-                                [(*pos + 2).min(chars.len())..(*pos + 6).min(chars.len())]
-                                .iter()
-                                .collect();
-                            if let Ok(n2) = u32::from_str_radix(&hex2, 16) {
-                                if (0xDC00..0xE000).contains(&n2) {
-                                    *pos += 6;
-                                    let c = 0x10000 + ((n - 0xD800) << 10) + (n2 - 0xDC00);
-                                    s.push(char::from_u32(c).unwrap());
-                                    continue;
-                                }
+                        if (0xD800..0xDC00).contains(&n) && bytes[*pos..].starts_with(b"\\u") {
+                            if let Some(low @ 0xDC00..=0xDFFF) = json_hex(bytes, *pos + 2) {
+                                *pos += 6;
+                                crate::jstr::append_units(&mut out, &[n, low]);
+                                start = *pos;
+                                continue;
                             }
                         }
-                        if (0xD800..0xE000).contains(&n) {
-                            s.push(crate::jstr::smuggle(n as u16));
-                        } else {
-                            s.push(char::from_u32(n).unwrap_or('\u{FFFD}'));
-                        }
+                        out.push(
+                            char::from_u32(n).unwrap_or_else(|| crate::jstr::smuggle(n as u16)),
+                        );
                     }
                     _ => return Err(i.make_error("SyntaxError", "Bad escape in JSON")),
                 }
+                start = *pos;
             }
-            // Unescaped control characters (U+0000–U+001F) are not allowed in JSON strings.
-            c if (c as u32) < 0x20 => {
+            0..=0x1f => {
                 return Err(
                     i.make_error("SyntaxError", "Unescaped control character in JSON string")
-                );
+                )
             }
-            c => s.push(c),
+            _ => {}
         }
     }
+    Err(i.make_error("SyntaxError", "Unterminated JSON string"))
+}
+
+fn json_hex(bytes: &[u8], start: usize) -> Option<u32> {
+    let mut value = 0;
+    for &byte in bytes.get(start..start + 4)? {
+        value = (value << 4) | (byte as char).to_digit(16)?;
+    }
+    Some(value)
 }

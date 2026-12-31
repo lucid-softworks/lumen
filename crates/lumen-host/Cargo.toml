@@ -18,3 +18,17 @@ lumen = { path = "../lumen", features = ["embed"] }
 
 [lints]
 workspace = true
+
+# The Linux workspace job excludes the core package. Run its embed-only
+# regressions here too, using the same sources and our embedded dependency.
+[[test]]
+name = "embed_coroutine_heap"
+path = "../lumen/tests/coroutine_heap.rs"
+
+[[test]]
+name = "embed_host_gc_graph"
+path = "../lumen/tests/host_gc_graph.rs"
+
+[[test]]
+name = "embed_weak_collection_gc"
+path = "../lumen/tests/weak_collection_gc.rs"

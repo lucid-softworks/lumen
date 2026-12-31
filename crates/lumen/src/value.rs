@@ -9,6 +9,48 @@ use std::rc::Rc;
 
 pub type Gc = Rc<RefCell<Object>>;
 
+/// A strong, pointer-sized reference to a branded host object. A pending
+/// native callback can retain its receiver without a full JS value slot.
+#[cfg(feature = "embed")]
+pub struct HostHandle(Gc);
+
+#[cfg(feature = "embed")]
+impl HostHandle {
+    #[inline]
+    pub fn new(proto: &Value, kind: u8, id: u64) -> Self {
+        Self(Object::host_handle(proto.as_obj().cloned(), kind, id))
+    }
+
+    #[inline]
+    pub fn value(&self) -> Value {
+        Value::Obj(self.0.clone())
+    }
+
+    #[inline]
+    pub fn into_value(self) -> Value {
+        Value::Obj(self.0)
+    }
+}
+
+#[cfg(feature = "embed")]
+/// An embedder's non-owning object handle. It does not keep an otherwise unreachable object alive.
+#[derive(Clone)]
+pub struct WeakObject(std::rc::Weak<RefCell<Object>>);
+
+#[cfg(feature = "embed")]
+impl WeakObject {
+    pub fn new(value: &Value) -> Option<Self> {
+        match value {
+            Value::Obj(object) => Some(Self(Rc::downgrade(object))),
+            _ => None,
+        }
+    }
+
+    pub fn upgrade(&self) -> Option<Value> {
+        self.0.upgrade().map(Value::Obj)
+    }
+}
+
 /// A native (Rust-implemented) function. It can only throw (via `Err`), never break/return/continue,
 /// so a plain `Result<Value, Value>` (Err = the thrown value) is the whole contract.
 pub type NativeFn = fn(&mut Interp, Value, &[Value]) -> Result<Value, Value>;
@@ -347,9 +389,11 @@ pub struct JitLayout {
     pub obj_props: usize,
     pub obj_exotic: usize,
     pub obj_is_constructor: usize,
+    #[cfg(lumen_arm64)]
     pub obj_extensible: usize,
     pub props_shape: usize,
     pub props_len_slot: usize,
+    #[cfg(lumen_arm64)]
     pub props_proto_flag: usize,
     /// Named entry storage (inline or heap on x64, a Vec elsewhere).
     pub props_entries: usize,
@@ -358,6 +402,7 @@ pub struct JitLayout {
     /// The length word within a `Vec` (probed like `vec_ptr_off`).
     pub vec_len_off: usize,
     /// The capacity word within a `Vec` (probed alongside pointer and length).
+    #[cfg(lumen_arm64)]
     pub vec_cap_off: usize,
     /// The nullable pointer to the shared boxed dense-buffer headers within `Props`.
     pub props_elems: usize,
@@ -386,6 +431,7 @@ pub struct JitLayout {
     pub property_value: usize,
     pub property_meta: usize,
     /// The `Option<Box<Vec<Property>>>` niche and Vec header words matched the live probes.
+    #[cfg(lumen_arm64)]
     pub packed_elems_valid: bool,
     /// `Exotic::None`'s discriminant byte (the inline path requires an ordinary object).
     pub exotic_none_tag: u8,
@@ -499,32 +545,34 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let dense_base = thin_expected.wrapping_sub(thin_word);
     let thin_vec_ok = dense_base == gc_data_off && thin_none_word == 0;
 
-    // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
-    // header words independently. The JIT follows the Box pointer, then uses the same located
-    // Vec word offsets as the classic entry/element vectors.
-    let mut pv = Vec::with_capacity(3);
-    pv.push(Property::plain(Value::Num(1.0)));
-    let pv_ptr = pv.as_ptr() as usize;
-    let pv_words = unsafe {
-        std::slice::from_raw_parts(
-            &pv as *const Vec<Property> as *const usize,
-            std::mem::size_of::<Vec<Property>>() / 8,
-        )
+    #[cfg(lumen_arm64)]
+    let packed_elems_valid = {
+        // Keyless packed-element sidecar: probe both Option<Box<_>>'s null niche and Vec<Property>'s
+        // header words independently. The JIT follows the Box pointer, then uses the same located
+        // Vec word offsets as the classic entry/element vectors.
+        let mut pv = Vec::with_capacity(3);
+        pv.push(Property::plain(Value::Num(1.0)));
+        let pv_ptr = pv.as_ptr() as usize;
+        let pv_words = unsafe {
+            std::slice::from_raw_parts(
+                &pv as *const Vec<Property> as *const usize,
+                std::mem::size_of::<Vec<Property>>() / 8,
+            )
+        };
+        let pv_header_ok = vec_ptr_off.is_some_and(|o| pv_words[o / 8] == pv_ptr)
+            && vec_len_off.is_some_and(|o| pv_words[o / 8] == 1)
+            && vec_cap_off.is_some_and(|o| pv_words[o / 8] == 3);
+        let packed_some: Option<Box<Vec<Property>>> = Some(Box::new(pv));
+        let packed_word =
+            unsafe { *(&packed_some as *const Option<Box<Vec<Property>>> as *const usize) };
+        let packed_expected = packed_some
+            .as_deref()
+            .map_or(0, |v| v as *const Vec<Property> as usize);
+        let packed_none: Option<Box<Vec<Property>>> = None;
+        let packed_none_word =
+            unsafe { *(&packed_none as *const Option<Box<Vec<Property>>> as *const usize) };
+        pv_header_ok && packed_word == packed_expected && packed_word != 0 && packed_none_word == 0
     };
-    let pv_header_ok = vec_ptr_off.is_some_and(|o| pv_words[o / 8] == pv_ptr)
-        && vec_len_off.is_some_and(|o| pv_words[o / 8] == 1)
-        && vec_cap_off.is_some_and(|o| pv_words[o / 8] == 3);
-    let packed_some: Option<Box<Vec<Property>>> = Some(Box::new(pv));
-    let packed_word =
-        unsafe { *(&packed_some as *const Option<Box<Vec<Property>>> as *const usize) };
-    let packed_expected = packed_some
-        .as_deref()
-        .map_or(0, |v| v as *const Vec<Property> as usize);
-    let packed_none: Option<Box<Vec<Property>>> = None;
-    let packed_none_word =
-        unsafe { *(&packed_none as *const Option<Box<Vec<Property>>> as *const usize) };
-    let packed_elems_valid =
-        pv_header_ok && packed_word == packed_expected && packed_word != 0 && packed_none_word == 0;
 
     // Exotic::None / Exotic::Array discriminants (Exotic is repr(Rust); probe to be certain).
     let none = Exotic::None;
@@ -573,13 +621,16 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         obj_props: offset_of!(Object, props),
         obj_exotic: offset_of!(Object, exotic),
         obj_is_constructor: offset_of!(Object, is_constructor),
+        #[cfg(lumen_arm64)]
         obj_extensible: offset_of!(Object, extensible),
         props_shape: offset_of!(Props, shape),
         props_len_slot: offset_of!(Props, len_slot),
+        #[cfg(lumen_arm64)]
         props_proto_flag: offset_of!(Props, proto_flag),
         props_entries: offset_of!(Props, entries),
         vec_ptr_off: vec_ptr_off.unwrap_or(0),
         vec_len_off: vec_len_off.unwrap_or(0),
+        #[cfg(lumen_arm64)]
         vec_cap_off: vec_cap_off.unwrap_or(0),
         props_elems: offset_of!(Props, elems),
         dense_elems: dense_base + offset_of!(DenseBuffers, elems),
@@ -600,6 +651,7 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         property_size: std::mem::size_of::<Property>(),
         property_value: offset_of!(Property, packed),
         property_meta: offset_of!(Property, meta),
+        #[cfg(lumen_arm64)]
         packed_elems_valid,
         exotic_none_tag,
         exotic_array_tag,
@@ -779,23 +831,69 @@ pub struct ProxySlots {
 #[allow(dead_code)]
 pub enum Exotic {
     None,
+    /// Opaque embedder token. Contains no JS references or addresses.
+    HostHandle {
+        kind: u8,
+        id: u64,
+    },
     Promise(Box<crate::interpreter::PromiseState>),
     Array,
     BoolWrap(bool),
     NumWrap(f64),
+    /// The [[DateValue]] slot, expressed in milliseconds since the Unix epoch.
+    Date(f64),
     StrWrap(Box<crate::lstr::LStr>),
     SymWrap(Rc<SymbolData>),
     BigIntWrap(Box<crate::bigint::JsBigInt>),
-    /// An error object. Carries the captured call-stack frames as a preformatted string (the
+    /// An error object. Carries the captured call-stack frames as a list of names (the
     /// `\n    at <fn>` lines, empty when thrown at top level), snapshotted at construction; the
     /// `Error.prototype.stack` getter prepends the live `name: message` head. name/message live as
     /// ordinary properties, and the tag lets `Error.prototype.toString` / the test262 runner
     /// recognise an error cheaply.
-    Error(Box<Rc<str>>),
+    /// `None` means capture was disabled, distinct from a captured stack with zero frames.
+    Error(Box<ErrorData>),
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
+    ArrayBuffer {
+        max_byte_length: usize,
+        resizable: bool,
+    },
+    SharedArrayBuffer {
+        max_byte_length: usize,
+        growable: bool,
+    },
+    DataView(Gc),
+    /// Named state of native built-ins, inaccessible to JavaScript property operations.
+    BuiltinSlots(Box<Props>),
     Proxy(Box<ProxySlots>),
+    /// Internal slots of an iterator helper, an `Iterator.from` wrapper, or a built-in iterator
+    /// other than an Array Iterator.
+    IteratorHelper(Box<Props>),
+    ArrayIterator(Box<ArrayIterator>),
+    // These slots deliberately contribute no strong heap edges to cycle collection.
+    WeakRefObject(std::rc::Weak<RefCell<Object>>),
+    WeakRefSymbol(std::rc::Weak<SymbolData>),
+}
+
+/// Internal slots of an Array Iterator.
+#[derive(Clone)]
+pub struct ArrayIterator {
+    /// Undefined once the iterator is exhausted.
+    pub(crate) target: Value,
+    pub(crate) index: usize,
+    /// 0 = values, 1 = keys, 2 = [key, value] entries.
+    pub(crate) kind: u8,
+}
+
+pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
+
+#[derive(Clone, Default)]
+pub(crate) struct ErrorData {
+    pub frames: Option<ErrorFrames>,
+    pub files: Vec<crate::diagnostics::FileFrame>,
+    pub continuation: Option<u32>,
+    pub syntax: Option<String>,
 }
 
 impl Exotic {
@@ -807,8 +905,11 @@ impl Exotic {
         Exotic::BigIntWrap(Box::new(value))
     }
 
-    pub(crate) fn error(stack: Rc<str>) -> Exotic {
-        Exotic::Error(Box::new(stack))
+    pub(crate) fn error(stack: Option<ErrorFrames>) -> Exotic {
+        Exotic::Error(Box::new(ErrorData {
+            frames: stack,
+            ..Default::default()
+        }))
     }
 }
 
@@ -849,12 +950,89 @@ pub struct Object {
 }
 
 impl Object {
+    pub(crate) fn iterator_helper(proto: Option<Gc>) -> Gc {
+        Self::new_with_parts(
+            proto,
+            Props::default(),
+            Exotic::IteratorHelper(Box::default()),
+        )
+    }
+
+    pub(crate) fn helper_slots(&self) -> Option<&Props> {
+        match &self.exotic {
+            Exotic::IteratorHelper(slots) => Some(slots),
+            _ => None,
+        }
+    }
+
+    /// Whether `key` is this function's own `arguments` or `caller` property.
+    pub(crate) fn has_activation_property(&self, key: &str) -> bool {
+        matches!(key, "arguments" | "caller")
+            && matches!(&self.call, Callable::User(user) if user.func.has_activation_properties())
+    }
+
+    pub(crate) fn array_iterator(&self) -> Option<&ArrayIterator> {
+        match &self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn array_iterator_mut(&mut self) -> Option<&mut ArrayIterator> {
+        match &mut self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn builtin_slot(&self, key: &str) -> Option<Value> {
+        match &self.exotic {
+            Exotic::BuiltinSlots(slots) => slots.get(key).map(|property| property.value()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_builtin_slot(&self, key: &str) -> bool {
+        matches!(&self.exotic, Exotic::BuiltinSlots(slots) if slots.contains(key))
+    }
+
+    pub(crate) fn set_builtin_slot(&mut self, key: &str, value: Value) {
+        if matches!(self.exotic, Exotic::None) {
+            self.exotic = Exotic::BuiltinSlots(Box::default());
+        }
+        let Exotic::BuiltinSlots(slots) = &mut self.exotic else {
+            unreachable!("built-in slot on an incompatible object");
+        };
+        slots.insert(key, Property::data(value, true, false, false));
+    }
+
+    pub(crate) fn buffer_limits(&self) -> Option<(usize, bool)> {
+        match self.exotic {
+            Exotic::ArrayBuffer {
+                max_byte_length,
+                resizable,
+            } => Some((max_byte_length, resizable)),
+            Exotic::SharedArrayBuffer {
+                max_byte_length,
+                growable,
+            } => Some((max_byte_length, growable)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn gc_marked(&self) -> bool {
         self.gc_mark.get() == GcMark::Marked
     }
 
     pub(crate) fn new(proto: Option<Gc>) -> Gc {
         Self::new_with_capacity(proto, 0)
+    }
+
+    /// Keep empty inline property storage out of the host call's arguments.
+    #[inline]
+    #[cfg(feature = "embed")]
+    pub(crate) fn host_handle(proto: Option<Gc>, kind: u8, id: u64) -> Gc {
+        Self::allocate(proto, Props::new(), Exotic::HostHandle { kind, id })
     }
 
     /// Allocate an ordinary object's named-property vector at its known final size. Constructor
@@ -882,6 +1060,13 @@ impl Object {
     #[inline(always)]
     fn allocate_in(state: &Rc<GcState>, proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
         state.live.set(state.live.get() + 1);
+        #[cfg(feature = "embed")]
+        state.allocated.set(
+            state
+                .allocated
+                .get()
+                .wrapping_add(std::mem::size_of::<Object>() as u64),
+        );
         let mut reg = state.registry.borrow_mut();
         let slot = match reg.free.pop() {
             Some(slot) => slot,
@@ -922,25 +1107,81 @@ impl Drop for Object {
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
-        // An abandoned pending chain can own its entire tail through reactions.
-        // Drain those owners iteratively, without holding a borrow across drop.
+        // Drain all recursive ownership edges through one shared queue without holding a borrow across drop.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
+            || matches!(&self.exotic, Exotic::Proxy(_) | Exotic::DataView(_))
+            // A property can hold the target as well, so its count doesn't tell who drops it last.
+            || matches!(&self.exotic, Exotic::ArrayIterator(state) if matches!(state.target, Value::Obj(_)))
         {
-            let promise = std::mem::replace(&mut self.exotic, Exotic::None);
-            if let Some(queue) = state.dropping_promises.borrow_mut().as_mut() {
-                queue.push(promise);
-                return;
+            drain(
+                &state.dropping,
+                DeferredDrop::Exotic(std::mem::replace(&mut self.exotic, Exotic::None)),
+            );
+        }
+        // Built-ins and iterator helpers can own other objects through their slots.
+        if let Exotic::IteratorHelper(slots) | Exotic::BuiltinSlots(slots) = &mut self.exotic {
+            drain(
+                &state.dropping,
+                DeferredDrop::Props(std::mem::take(&mut **slots)),
+            );
+        }
+        // A deeply nested acyclic object/array graph can own its entire chain through `props`.
+        // Drain those owners iteratively so dropping deep trees never overflows the native stack.
+        if self.props.has_drop_children() {
+            drain(
+                &state.dropping,
+                DeferredDrop::Props(std::mem::take(&mut self.props)),
+            );
+        }
+        // Bound functions, closures, wrapped callables, and native closures can form deep chains.
+        if matches!(&self.call, Callable::Bound(_) | Callable::WrappedCross(_))
+            || matches!(&self.call, Callable::User(u) if Rc::strong_count(u) == 1)
+            || matches!(&self.call, Callable::WrappedShadow(w) if Rc::strong_count(w) == 1)
+            || matches!(&self.call, Callable::NativeData(n) if Rc::strong_count(n) == 1)
+        {
+            drain(
+                &state.dropping,
+                DeferredDrop::Callable(std::mem::replace(&mut self.call, Callable::None)),
+            );
+        }
+        // The same for a long prototype chain. The properties and callable go first because they
+        // can hold the other reference to the prototype.
+        if self
+            .proto
+            .as_ref()
+            .is_some_and(|proto| Rc::strong_count(proto) == 1)
+        {
+            if let Some(proto) = self.proto.take() {
+                drain(&state.dropping, DeferredDrop::Object(proto));
             }
-            state.dropping_promises.replace(Some(Vec::new()));
-            drop(promise);
-            loop {
-                let next = state.dropping_promises.borrow_mut().as_mut().unwrap().pop();
-                let Some(next) = next else { break };
-                drop(next);
-            }
-            state.dropping_promises.take();
         }
     }
+}
+
+#[allow(dead_code, reason = "Variants are held only to defer their Drop")]
+enum DeferredDrop {
+    Exotic(Exotic),
+    Props(Props),
+    Callable(Callable),
+    Object(Gc),
+}
+
+/// Drop `owner`. What the drops inside it hand to the same `queue` is dropped here in a loop, so a
+/// chain of owners takes no native stack for its length.
+fn drain<T>(queue: &RefCell<Option<Vec<T>>>, owner: T) {
+    if let Some(queue) = queue.borrow_mut().as_mut() {
+        queue.push(owner);
+        return;
+    }
+    queue.replace(Some(Vec::new()));
+    drop(owner);
+    loop {
+        // No borrow is held across the drop.
+        let next = queue.borrow_mut().as_mut().unwrap().pop();
+        let Some(next) = next else { break };
+        drop(next);
+    }
+    queue.take();
 }
 
 // The GC is a refcount-based cycle collector (lumen has no tracing GC). Every heap object is
@@ -954,8 +1195,10 @@ struct GcRegistry {
 
 struct GcState {
     registry: RefCell<GcRegistry>,
-    dropping_promises: RefCell<Option<Vec<Exotic>>>,
+    dropping: RefCell<Option<Vec<DeferredDrop>>>,
     live: Cell<i64>,
+    #[cfg(feature = "embed")]
+    allocated: Cell<u64>,
     scopes: RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>,
     iterator_result: std::cell::OnceCell<Props>,
 }
@@ -967,7 +1210,9 @@ thread_local! {
             free: Vec::new(),
         }),
         live: Cell::new(0),
-        dropping_promises: RefCell::new(None),
+        #[cfg(feature = "embed")]
+        allocated: Cell::new(0),
+        dropping: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));
@@ -1006,6 +1251,12 @@ pub(crate) fn with_scope_registry<R>(
     f: impl FnOnce(&RefCell<Vec<std::rc::Weak<RefCell<crate::interpreter::Scope>>>>) -> R,
 ) -> R {
     GC_STATE.with(|current| f(&current.borrow().scopes))
+}
+
+/// Cumulative shallow object bytes, excluding external storage and backing arrays.
+#[cfg(feature = "embed")]
+pub(crate) fn allocated_object_bytes() -> u64 {
+    GC_STATE.with(|state| state.borrow().allocated.get())
 }
 
 /// Number of live heap objects right now.
@@ -1358,9 +1609,9 @@ impl Property {
         enumerable: bool,
         configurable: bool,
     ) -> Property {
-        let meta = (writable as usize) * PROP_WRITABLE
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+        let meta = ((writable as usize) * PROP_WRITABLE)
+            | ((enumerable as usize) * PROP_ENUMERABLE)
+            | ((configurable as usize) * PROP_CONFIGURABLE);
         Property {
             packed: PackedValue::pack(value),
             meta,
@@ -1374,13 +1625,22 @@ impl Property {
         configurable: bool,
     ) -> Property {
         let flags = PROP_ACCESSOR
-            | (enumerable as usize) * PROP_ENUMERABLE
-            | (configurable as usize) * PROP_CONFIGURABLE;
+            | ((enumerable as usize) * PROP_ENUMERABLE)
+            | ((configurable as usize) * PROP_CONFIGURABLE);
         let ptr = Box::into_raw(Box::new(Accessors { get, set })) as usize;
         debug_assert_eq!(ptr & PROP_FLAG_MASK, 0);
         Property {
             packed: PackedValue::pack(Value::Undefined),
             meta: ptr | flags,
+        }
+    }
+    /// Placeholder for a function's own `arguments` or `caller`, whose value depends on the call
+    /// stack. The accessor flag keeps inline caches and direct slot reads away without allocating
+    /// a pair. `Interp::own_property` reports it as a read-only data property.
+    pub(crate) fn activation() -> Property {
+        Property {
+            packed: PackedValue::pack(Value::Undefined),
+            meta: PROP_ACCESSOR,
         }
     }
     #[inline]

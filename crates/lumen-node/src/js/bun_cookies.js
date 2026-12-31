@@ -89,13 +89,17 @@
   class CookieMap {
     constructor(input) {
       this._values = new Map();
-      this._outgoing = new Map();
+      this._outgoing = null;
       if (input == null) return;
       if (typeof input === "string") {
-        for (const raw of input.split(";")) {
-          const i = raw.indexOf("=");
-          if (i < 0) continue;
-          this._values.set(raw.slice(0, i).trim(), decode(raw.slice(i + 1).trim()));
+        const fields = __node.cookieFields(input);
+        if (!input.includes("%")) {
+          for (let i = 0; i < fields.length; i += 2) this._values.set(fields[i], fields[i + 1]);
+          return;
+        }
+        for (let i = 0; i < fields.length; i += 2) {
+          const value = fields[i + 1];
+          this._values.set(fields[i], value.includes("%") ? decode(value) : value);
         }
       } else if (typeof input[Symbol.iterator] === "function") {
         for (const [name, value] of input) this._values.set(String(name), String(value));
@@ -109,19 +113,19 @@
     set(name, value, options) {
       const cookie = name && typeof name === "object" ? new Cookie(name) : new Cookie(name, value, options);
       this._values.set(cookie.name, cookie.value);
-      this._outgoing.set(cookie.name, cookie);
+      (this._outgoing ??= new Map()).set(cookie.name, cookie);
     }
     delete(name) {
       name = String(name);
       this._values.delete(name);
-      this._outgoing.delete(name);
+      this._outgoing?.delete(name);
     }
     entries() { return this._values.entries(); }
     keys() { return this._values.keys(); }
     values() { return this._values.values(); }
     [Symbol.iterator]() { return this.entries(); }
     forEach(callback, thisArg) { this._values.forEach((value, key) => callback.call(thisArg, value, key, this)); }
-    toSetCookieHeaders() { return [...this._outgoing.values()].map(cookie => cookie.toString()); }
+    toSetCookieHeaders() { return this._outgoing ? [...this._outgoing.values()].map(cookie => cookie.toString()) : []; }
     toJSON() { return Object.fromEntries(this._values); }
   }
   Object.defineProperty(CookieMap.prototype, Symbol.toStringTag, { value: "CookieMap" });

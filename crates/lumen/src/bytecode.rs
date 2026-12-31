@@ -17,6 +17,7 @@
 //! immediately). Selectable via the `LUMEN_TIER` / `LUMEN_TIER_THRESHOLD` env vars, the CLI's
 //! `--tier`, or `Engine::set_tier`.
 
+mod accessor;
 mod activation;
 mod affine_loop;
 pub(crate) mod aot;
@@ -36,6 +37,7 @@ pub(crate) mod closure_loop;
 pub(crate) mod closure_sum;
 pub(crate) mod local_class;
 pub(crate) mod promise_arrow;
+pub(crate) mod self_rec;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
@@ -45,6 +47,8 @@ mod for_in;
 mod initializer;
 #[cfg(lumen_jit)]
 pub(crate) mod region;
+#[cfg(lumen_x64)]
+pub(crate) mod string_fold;
 pub(crate) use initializer::InitializerPlan;
 pub(crate) mod inline_closure;
 mod inline_frames;
@@ -358,7 +362,8 @@ pub struct CallIc {
     // pointer slot available for a generation-guarded closure binding.
     #[cfg(target_arch = "x86_64")]
     pub(crate) binding: *const crate::interpreter::Binding,
-    /// Native-callee entry: the builtin's fn pointer (0 = a user-function entry). A hit
+    /// Native entry: 0 for user code, CHECKED_NATIVE for live dispatch, or a bare
+    /// builtin function pointer. A single-realm bare hit
     /// invokes it straight from the IC — no receiver borrow, no `Callable` dispatch, no
     /// re-probe. Identity/epoch/realm guards are exactly the user-entry ones; the callee
     /// object is pinned in `call_pins` like any cached callee, and a builtin's `call` field
@@ -403,9 +408,55 @@ pub const INTRINSIC_CHAR_AT: u8 = 12;
 pub const INTRINSIC_FROM_CHAR_CODE: u8 = 19;
 pub const INTRINSIC_STRING_CONCAT: u8 = 20;
 pub const INTRINSIC_MATH_RANDOM: u8 = 21;
+pub const INTRINSIC_STRING_SUBSTRING: u8 = 22;
 
 // IDs 13..=17 are collection operations. The JIT also reserves 18
 // for virtual arguments and 32 and above for scalar built-ins.
+fn native_intrinsic(native: usize) -> u8 {
+    match native {
+        CallIc::CHECKED_NATIVE => 0,
+        p if p == crate::builtins::nf_char_code_at as *const () as usize
+            || p == crate::builtins::nf_code_point_at as *const () as usize =>
+        {
+            INTRINSIC_ASCII_CODE_UNIT
+        }
+        p if p == crate::builtins::nf_from_char_code as *const () as usize => {
+            INTRINSIC_FROM_CHAR_CODE
+        }
+        p if p == crate::builtins::nf_char_at as *const () as usize => INTRINSIC_CHAR_AT,
+        p if p == crate::builtins::nf_string_slice as *const () as usize => INTRINSIC_STRING_SLICE,
+        p if p == crate::builtins::nf_object_has_own as *const () as usize => {
+            INTRINSIC_OBJECT_HAS_OWN
+        }
+        p if p == crate::builtins::nf_function_apply as *const () as usize => {
+            INTRINSIC_FUNCTION_APPLY
+        }
+        p if p == crate::builtins::nf_math_sqrt as *const () as usize => INTRINSIC_MATH_SQRT,
+        p if p == crate::builtins::nf_math_random as *const () as usize => INTRINSIC_MATH_RANDOM,
+        p if p == crate::builtins::nf_string_concat as *const () as usize => {
+            INTRINSIC_STRING_CONCAT
+        }
+        p if p == crate::builtins::nf_string_substring as *const () as usize => {
+            INTRINSIC_STRING_SUBSTRING
+        }
+        p if p == crate::builtins::nf_array_push as *const () as usize => INTRINSIC_ARRAY_PUSH,
+        p if p == crate::builtins::nf_array_pop as *const () as usize => INTRINSIC_ARRAY_POP,
+        p if p == crate::builtins::nf_function_call as *const () as usize => {
+            INTRINSIC_FUNCTION_CALL
+        }
+        p if p == crate::builtins::regexp_exec as *const () as usize => {
+            INTRINSIC_REGEXP_EXEC_DISCARD
+        }
+        p if p == crate::builtins::nf_string_replace as *const () as usize => {
+            INTRINSIC_STRING_REPLACE_DISCARD
+        }
+        p if p == crate::builtins::nf_string_split as *const () as usize => {
+            INTRINSIC_STRING_SPLIT_DISCARD
+        }
+        p => other_intrinsic(p),
+    }
+}
+
 fn other_intrinsic(native: usize) -> u8 {
     #[cfg(lumen_jit)]
     if let Some(tag) = crate::builtins::scalar::identify(native) {
@@ -418,6 +469,10 @@ fn other_intrinsic(native: usize) -> u8 {
 const _: () = assert!(std::mem::size_of::<CallIc>() == 104);
 
 impl CallIc {
+    /// Never a code address. The live function object owns the callback and its
+    /// captures. The cache stores only identity, with no new GC roots.
+    pub(crate) const CHECKED_NATIVE: usize = usize::MAX;
+
     /// Unlike the callee chunk's name site, each call-cache way identifies
     /// one closure. Two closures sharing code can keep distinct live bindings.
     #[cfg(target_arch = "x86_64")]
@@ -809,6 +864,8 @@ struct Handler {
 pub(crate) enum CapInit {
     /// A captured parameter: seed from argument `k`.
     Param(u16, Rc<str>),
+    /// A destructured parameter initialized by the function prologue, not a body lexical.
+    PatternParam(Rc<str>),
     /// A captured function-scoped `var`: undefined, unless already bound (a same-named param).
     Var(Rc<str>),
     /// A hoisted function declaration: a closure over the activation itself (self-recursion).
@@ -817,11 +874,30 @@ pub(crate) enum CapInit {
     Lexical(Rc<str>, bool),
 }
 
+struct StatementMap {
+    locations: crate::diagnostics::Locations,
+    starts: Vec<usize>,
+}
+
+impl StatementMap {
+    // Empty statements and nested expressions can start at the same instruction.
+    fn mark(&mut self, pc: usize, offset: u32) {
+        if self.starts.last() == Some(&pc) {
+            *self.locations.offsets.last_mut().unwrap() = offset;
+        } else if self.locations.offsets.last() != Some(&offset) {
+            self.starts.push(pc);
+            self.locations.offsets.push(offset);
+        }
+    }
+}
+
 pub struct Chunk {
+    statements: Option<Box<StatementMap>>,
     #[cfg(lumen_jit)]
     pub(crate) aot_native: Option<aot::Native>,
     affine_loops: Box<[affine_loop::Plan]>,
     text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
+    self_rec: std::cell::OnceCell<Option<Box<self_rec::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
@@ -836,11 +912,15 @@ pub struct Chunk {
     n_params: usize,
     /// The final parameter collects the remaining actual arguments into a fresh array.
     rest_slot: Option<u16>,
-    /// Slot holding the ordinary function's materialized `arguments` object. Only compiled for
-    /// parameterless synchronous functions for now, avoiding mapped-parameter aliasing while
-    /// covering common variadic helpers.
+    /// Unmapped arguments, after the positional parameter slots.
     arguments_slot: Option<u16>,
     uses_this: bool,
+    /// Ordinary sloppy function that exposes own `arguments` / `caller` activation properties.
+    has_activation_properties: bool,
+    /// Parameter list has no rest, default, or destructuring patterns.
+    simple_params: bool,
+    /// True when this chunk or any inlined sloppy callee inside it may be inspected via `fn.arguments`.
+    needs_compiled_frame: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
     /// per object and avoids retaining geometric-growth slack.
@@ -891,6 +971,8 @@ pub struct Chunk {
     initializer_plan: std::cell::OnceCell<Option<InitializerPlan>>,
     #[cfg(lumen_jit)]
     regions: std::cell::RefCell<Vec<region::Site>>,
+    #[cfg(lumen_x64)]
+    string_folds: std::cell::RefCell<Vec<string_fold::Site>>,
     /// Parsed `this.initialize.apply(this, arguments)` forwarding body.
     arguments_forwarder: std::cell::OnceCell<Option<ArgumentsForwarder>>,
     #[cfg(lumen_jit)]
@@ -974,6 +1056,23 @@ struct ForwarderRuntime {
 }
 
 impl Chunk {
+    #[inline(always)]
+    pub(crate) fn has_activation_properties(&self) -> bool {
+        self.has_activation_properties
+    }
+    #[inline(always)]
+    pub(crate) fn simple_params(&self) -> bool {
+        self.simple_params
+    }
+    #[inline(always)]
+    pub(crate) fn needs_compiled_frame(&self) -> bool {
+        self.needs_compiled_frame
+    }
+    #[inline(always)]
+    pub(crate) fn n_params(&self) -> usize {
+        self.n_params
+    }
+
     pub(crate) fn compiled_regexp_literal(
         &self,
         i: &mut Interp,
@@ -1780,20 +1879,26 @@ impl CaptureScan {
             } => {
                 self.block(block)?;
                 if let Some((param, body)) = handler.as_deref() {
-                    let mut names = FastSet::default();
+                    let mut param_names = FastSet::default();
                     if let Some(p) = param {
-                        pat_idents(p, &mut names);
+                        pat_idents(p, &mut param_names);
                     }
-                    self.declare_lexicals(body, &mut names);
-                    self.push_scope(names);
+                    self.push_scope(param_names);
                     let r = (|| {
                         if let Some(p) = param {
                             self.pat_decl_exprs(p)?;
                         }
-                        for s in body {
-                            self.stmt(s)?;
-                        }
-                        Some(())
+                        let mut body_names = FastSet::default();
+                        self.declare_lexicals(body, &mut body_names);
+                        self.push_scope(body_names);
+                        let br = (|| {
+                            for s in body {
+                                self.stmt(s)?;
+                            }
+                            Some(())
+                        })();
+                        self.scopes.pop();
+                        br
                     })();
                     self.scopes.pop();
                     r?;
@@ -1843,13 +1948,11 @@ impl CaptureScan {
     }
 
     fn class(&mut self, c: &Class) -> Option<()> {
-        // Heritage, decorators, and computed keys evaluate at definition time (current depth);
-        // method bodies / field initializers / static blocks run later (inner-function depth).
+        // Decorators evaluate in the enclosing scope; the class's own binding scope opens
+        // before evaluating heritage (`extends ...`) and computed keys (at current depth),
+        // while method bodies / field initializers / static blocks run at inner-function depth.
         for d in &c.decorators {
             self.expr(d)?;
-        }
-        if let Some(sc) = &c.superclass {
-            self.expr(sc)?;
         }
         let mut names = FastSet::default();
         if let Some(n) = &c.name {
@@ -1857,6 +1960,9 @@ impl CaptureScan {
         }
         self.push_scope(names);
         let r = (|| {
+            if let Some(sc) = &c.superclass {
+                self.expr(sc)?;
+            }
             for m in &c.members {
                 for d in &m.decorators {
                     self.expr(d)?;
@@ -2228,17 +2334,29 @@ fn compile_inner(
     }
     // Body facts the scanner already knows: `new.target` is an observation channel into the
     // activation that slots do not provide; `arguments` in an arrow is a free variable
-    // we do not model. Parameterless synchronous ordinary functions can materialize an unmapped
-    // arguments object into a dedicated slot when it is not captured (the common
-    // variadic-helper shape).
+    // we do not model. Strict functions never alias arguments to their formals.
+    // Keep non-simple lists on the interpreter since parameter initialization
+    // can observe arguments before the body runs, and rest normalizes the list.
     let scan = func.scan_flags();
     if scan & SCAN_NEW_TARGET != 0 {
         log_bail("fn", "new.target");
         return None;
     }
     let uses_arguments = scan & SCAN_ARGUMENTS != 0;
-    if uses_arguments && (func.is_arrow || func.is_async || !func.params.is_empty()) {
-        log_bail("fn", "arguments with arrow/async/parameters");
+    if uses_arguments
+        && (func.is_arrow
+            || func.is_async
+            || (!func.params.is_empty() && !func.is_strict)
+            || func.params.iter().any(|p| {
+                p.rest
+                    || p.default.is_some()
+                    || !matches!(&p.pattern, Pattern::Ident(n) if n != "arguments")
+            }))
+    {
+        log_bail(
+            "fn",
+            "arguments with arrow/async/mapped or complex parameters",
+        );
         return None;
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
@@ -2291,11 +2409,6 @@ fn compile_inner(
             .unwrap_or_default(),
         ..Compiler::default()
     };
-    if uses_arguments {
-        let slot = c.fresh_slot("arguments");
-        c.scope_bind("arguments", slot, false);
-        c.arguments_slot = Some(slot);
-    }
     // Captured once-per-call block lexicals home in the activation (TDZ from entry, initialized
     // by the declaring block's own StoreCapInit); CaptureScan proved no enclosing same-name
     // declaration and block-resolved references only, so the function-flat env map is
@@ -2349,6 +2462,11 @@ fn compile_inner(
             c.scope_bind(name, slot, false);
         }
     }
+    if uses_arguments {
+        let slot = c.fresh_slot("arguments");
+        c.scope_bind("arguments", slot, false);
+        c.arguments_slot = Some(slot);
+    }
     // All incoming values occupy the leading positional slots. Allocate
     // destructured names after them so a field cannot overwrite a later
     // argument. Read each property once in parameter and source order.
@@ -2360,7 +2478,7 @@ fn compile_inner(
                 };
                 if captured.contains(name) {
                     c.cap_inits
-                        .push(CapInit::Lexical(Rc::from(name.as_str()), false));
+                        .push(CapInit::PatternParam(Rc::from(name.as_str())));
                     c.env_bind(name, false);
                 } else {
                     let slot = c.fresh_slot(name);
@@ -2383,7 +2501,16 @@ fn compile_inner(
         let name = func.name.as_deref()?;
         let slot = c.fresh_slot(name);
         c.scope_bind(name, slot, true);
-        c.emit(Op::LoadCallee);
+        if GENERATOR_COMPILE.with(|g| g.get()) {
+            // A generator body starts on its first resume, when the call's frame
+            // is gone. Its activation scope already chains to the function's
+            // immutable self-name binding, which the scan found unshadowed.
+            let n = c.name_idx(name);
+            let cache = c.new_name_cache(n);
+            c.emit(Op::LoadName(n, cache));
+        } else {
+            c.emit(Op::LoadCallee);
+        }
         c.emit(Op::StoreLocal(slot));
     }
     // Parameter defaults fill missing/undefined arguments before anything else runs (spec
@@ -2445,7 +2572,14 @@ fn compile_inner(
         log_bail("body-lexicals", "unsupported declaration form");
         return None;
     }
-    for stmt in &func.body {
+    c.statements = func.body.locations.as_ref().map(|locations| {
+        Box::new(StatementMap {
+            locations: crate::diagnostics::Locations::nested(&locations.file),
+            starts: Vec::with_capacity(func.body.len()),
+        })
+    });
+    for (index, stmt) in func.body.iter().enumerate() {
+        c.record_statement(func.body.locations.as_deref(), index);
         if c.stmt(stmt).is_err() {
             log_bail_debug("stmt-in", stmt, 80);
             return None;
@@ -2498,12 +2632,21 @@ fn compile_inner(
     Some(Rc::new(finish_chunk(c, instance_capacity_hint, func)))
 }
 
-fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Chunk {
+fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chunk {
     let cap_cache_len = c.names.len();
     let op_count = c.ops.len();
     let activation_layout =
         activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names, &c.funcs);
+    let inline_frames = c.inline_frames.finish(&c.inline_targets);
+    let has_activation_properties = func.has_activation_properties();
+    let simple_params = func
+        .params
+        .iter()
+        .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
+    let needs_compiled_frame =
+        has_activation_properties || inline_frames.as_ref().is_some_and(|f| f.has_sloppy);
     Chunk {
+        statements: c.statements,
         #[cfg(lumen_jit)]
         aot_native: None,
         affine_loops: affine_loop::plans(&c.ops, &c.consts, &c.names),
@@ -2521,6 +2664,9 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         rest_slot: c.rest_slot,
         arguments_slot: c.arguments_slot,
         uses_this: c.uses_this,
+        has_activation_properties,
+        simple_params,
+        needs_compiled_frame,
         instance_capacity_hint,
         forwarded_capacity_hint: std::cell::Cell::new(0),
         funcs: c.funcs,
@@ -2543,6 +2689,8 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         initializer_plan: std::cell::OnceCell::new(),
         #[cfg(lumen_jit)]
         regions: Default::default(),
+        #[cfg(lumen_x64)]
+        string_folds: Default::default(),
         arguments_forwarder: std::cell::OnceCell::new(),
         #[cfg(lumen_jit)]
         virtual_arguments: std::cell::OnceCell::new(),
@@ -2550,9 +2698,10 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
         #[cfg(lumen_jit)]
-        array_fold: array_fold::Plan::build(_func).map(Box::new),
+        array_fold: array_fold::Plan::build(func).map(Box::new),
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
+        self_rec: std::cell::OnceCell::new(),
         #[cfg(lumen_arm64)]
         closure_sum: Default::default(),
         #[cfg(lumen_jit)]
@@ -2570,7 +2719,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         call_refresh_pins: Default::default(),
         construct_caches: c.construct_caches,
         call_pins: std::cell::RefCell::new(c.call_pins),
-        inline_frames: c.inline_frames.finish(&c.inline_targets),
+        inline_frames,
         inline_targets: c.inline_targets,
         #[cfg(lumen_x64)]
         field_warmup: Default::default(),
@@ -2610,6 +2759,17 @@ impl Chunk {
     pub(crate) fn should_inline(&self, threshold: u32) -> bool {
         let runs = self.jit_runs.get().wrapping_add(1);
         self.jit_runs.set(runs);
+        #[cfg(lumen_x64)]
+        if (runs == threshold || runs == 8)
+            && self
+                .string_folds
+                .borrow()
+                .iter()
+                .any(string_fold::Site::active)
+        {
+            // Keep the installed loop plan and its live dependencies.
+            return false;
+        }
         runs == threshold
             || (cfg!(lumen_x64)
                 && runs == 8
@@ -2690,6 +2850,7 @@ pub(crate) use inline_plan::plan_inlines;
 
 #[derive(Default)]
 struct Compiler {
+    statements: Option<Box<StatementMap>>,
     /// Root arrow bodies read this from the closure environment.
     lexical_this: bool,
     /// The compiled function's strictness (carried into ops whose runtime behavior forks on it).
@@ -2931,7 +3092,7 @@ impl Compiler {
             .and_then(|(sites, cursor)| {
                 let site = sites.get(*cursor);
                 *cursor += 1;
-                site.filter(|(hot_name, _)| &**hot_name == &*self.names[name as usize])
+                site.filter(|(hot_name, _)| **hot_name == *self.names[name as usize])
                     .map(|(_, states)| *states)
             });
         for way in 0..PROP_IC_WAYS {
@@ -2972,7 +3133,7 @@ impl Compiler {
         let seed = self.name_seed_stack.last_mut().and_then(|(sites, cursor)| {
             let site = sites.get(*cursor);
             *cursor += 1;
-            site.filter(|(hot_name, ..)| &**hot_name == &*self.names[name as usize])
+            site.filter(|(hot_name, ..)| **hot_name == *self.names[name as usize])
                 .cloned()
         });
         let (ic, pin, feedback, bits) = match seed {
@@ -3250,6 +3411,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let n = self.name_idx(prop);
@@ -3260,6 +3422,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.expr(obj)?;
                 self.expr(index)?;
@@ -3289,6 +3452,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.opt_chain(obj, shorts)?;
                 if *optional {
@@ -3303,6 +3467,7 @@ impl Compiler {
                 obj,
                 index,
                 optional,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.opt_chain(obj, shorts)?;
                 if *optional {
@@ -3338,6 +3503,7 @@ impl Compiler {
                     obj,
                     prop,
                     optional,
+                    ..
                 } = &**callee
                 else {
                     return Err(Bail);
@@ -4087,10 +4253,34 @@ impl Compiler {
         Ok(())
     }
 
-    fn block_body(&mut self, body: &[Stmt]) -> CResult {
+    fn record_statement(
+        &mut self,
+        locations: Option<&crate::diagnostics::Locations>,
+        index: usize,
+    ) {
+        if let (Some(map), Some(locations)) = (&mut self.statements, locations) {
+            if self.plan_stack.len() == 1 {
+                if let Some(&offset) = locations.offsets.get(index) {
+                    map.mark(self.ops.len(), offset);
+                }
+            }
+        }
+    }
+
+    fn block_body(&mut self, body: &Block) -> CResult {
         self.declare_block_lexicals(body)?;
-        for s in body {
+        let parent = self
+            .statements
+            .as_ref()
+            .and_then(|map| map.locations.offsets.last().copied());
+        for (index, s) in body.iter().enumerate() {
+            self.record_statement(body.locations.as_deref(), index);
             self.stmt(s)?;
+        }
+        if let (Some(map), Some(offset)) = (&mut self.statements, parent) {
+            if self.plan_stack.len() == 1 {
+                map.mark(self.ops.len(), offset);
+            }
         }
         Ok(())
     }
@@ -4310,6 +4500,7 @@ impl Compiler {
                 obj: mobj,
                 prop,
                 optional: false,
+                ..
             } if op == "="
                 && !prop.starts_with('#')
                 && match &**mobj {
@@ -4351,6 +4542,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -4383,6 +4575,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 if let Some(slot) = self.fused_elem_slot(obj, &[index.as_ref(), value]) {
                     self.expr(index)?;
@@ -4440,6 +4633,26 @@ impl Compiler {
     }
 
     fn expr(&mut self, e: &Expr) -> CResult {
+        let parent = if let Some(map) = &mut self.statements {
+            let offset = e.continuation();
+            if offset != 0 && self.plan_stack.len() == 1 {
+                let previous = map.locations.offsets.last().copied();
+                map.mark(self.ops.len(), offset);
+                previous
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.expr_inner(e)?;
+        if let (Some(map), Some(offset)) = (&mut self.statements, parent) {
+            map.mark(self.ops.len(), offset);
+        }
+        Ok(())
+    }
+
+    fn expr_inner(&mut self, e: &Expr) -> CResult {
         match e {
             Expr::Func(f) => {
                 self.emit_closure(f, None);
@@ -4509,6 +4722,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 // Receiver-direct forms: `this.x` and `slotlocal.x` skip the operand-stack
                 // round trip (push + refcount bump + drop) entirely.
@@ -4549,6 +4763,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 if let Some(slot) = self.fused_elem_slot(obj, &[index.as_ref()]) {
                     self.expr(index)?;
@@ -4725,6 +4940,7 @@ impl Compiler {
                         obj,
                         prop,
                         optional: false,
+                        ..
                     } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                         self.expr(obj)?;
                         let i = self.name_idx(prop);
@@ -4749,6 +4965,7 @@ impl Compiler {
                         obj,
                         index,
                         optional: false,
+                        ..
                     } if !matches!(**obj, Expr::Super) => {
                         self.expr(obj)?;
                         self.expr(index)?;
@@ -4863,6 +5080,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -4874,6 +5092,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.expr(obj)?;
                 self.expr(index)?;
@@ -4979,6 +5198,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -5000,6 +5220,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 if let Some(slot) = self.fused_elem_slot(obj, &[index.as_ref(), value]) {
                     self.expr(index)?;
@@ -5049,6 +5270,7 @@ impl Compiler {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 self.emit(Op::Dup);
@@ -5061,6 +5283,7 @@ impl Compiler {
                 obj,
                 index,
                 optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) => {
                 self.expr(obj)?;
                 self.expr(index)?;
@@ -5181,6 +5404,7 @@ pub fn run(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Abrupt> {
+    let orig_args = args;
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
     // Captured locals (and a lexically-read `this`) live in a per-call activation env; slots
@@ -5194,6 +5418,22 @@ pub fn run(
         slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
     }
     drop(params);
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: chunk as *const Chunk,
+        slots: slots.as_ptr(),
+        slots_packed: std::cell::Cell::new(std::ptr::null()),
+        n_slots: slots.len(),
+        raw_args: Some((orig_args.as_ptr(), orig_args.len())),
+        argc: orig_args.len(),
+        surplus: (std::ptr::null(), 0),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let mut pc = 0usize;
     let mut handlers: Vec<Handler> = Vec::new();
     let r = drive_vm(
@@ -5208,6 +5448,7 @@ pub fn run(
         false,
         None,
     );
+    drop(_cf_guard);
     slots.clear();
     stack.clear();
     if i.vm_pool.len() < 64 {
@@ -5249,11 +5490,15 @@ fn drive_vm(
             Ok(step) => return Ok(step),
             Err(Abrupt::Throw(e)) => match handlers.pop() {
                 Some(h) => {
+                    i.reset_primitive_trace(&e);
                     stack.truncate(h.stack_depth);
                     stack.push(e);
                     *pc = h.catch_pc;
                 }
-                None => return Err(Abrupt::Throw(e)),
+                None => {
+                    chunk.record_throw(i, pc.saturating_sub(1), &e);
+                    return Err(Abrupt::Throw(e));
+                }
             },
             // Return/Break/Continue never escape a compiled body as an Abrupt; propagate defensively.
             Err(other) => return Err(other),
@@ -5282,6 +5527,7 @@ fn run_vm(
         };
     }
     loop {
+        i.poll_execution()?;
         chunk.record_inline_location(i, *pc, slots);
         let op = chunk.ops[*pc];
         *pc += 1;
@@ -5394,7 +5640,7 @@ fn run_vm(
                 let name = &chunk.names[n as usize];
                 let old = {
                     let b = env.borrow();
-                    let bd = b.vars.get(&**name).expect("captured binding missing");
+                    let bd = b.vars.get(name).expect("captured binding missing");
                     if !bd.initialized {
                         let msg = format!("cannot access '{name}' before initialization");
                         drop(b);
@@ -5577,13 +5823,10 @@ fn run_vm(
             Op::DeleteElem(strict) => {
                 let idx = pop!();
                 let base = pop!();
-                let key = i.to_property_key(&idx)?;
                 if matches!(base, Value::Undefined | Value::Null) {
-                    return Err(i.throw(
-                        "TypeError",
-                        format!("cannot delete property '{key}' of null or undefined"),
-                    ));
+                    return Err(i.delete_nullish_elem_error(&idx));
                 }
+                let key = i.to_property_key(&idx)?;
                 let v = i.delete_prop_with(&base, &key, strict)?;
                 stack.push(v);
             }
@@ -5645,8 +5888,7 @@ fn run_vm(
                         }
                     }
                 }
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v.clone())?;
+                set_element_key(i, &obj, &key, v.clone())?;
                 stack.push(v);
             }
             Op::SetElemDrop => {
@@ -5663,8 +5905,7 @@ fn run_vm(
                         }
                     }
                 }
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v)?;
+                set_element_key(i, &obj, &key, v)?;
             }
             Op::GetElemLocal(s) => {
                 let key = pop!();
@@ -5691,8 +5932,7 @@ fn run_vm(
                     }
                 }
                 let obj = slots[s as usize].clone();
-                let k = i.to_property_key(&key)?;
-                i.set_member(&obj, &k, v)?;
+                set_element_key(i, &obj, &key, v)?;
             }
             Op::UpdateProp(n, c, kind) => {
                 let obj = pop!();
@@ -5883,6 +6123,11 @@ fn run_vm(
                 stack.push(Value::Undefined);
             }
             Op::Jump(t) => {
+                if (t as usize) < *pc {
+                    i.check_interrupt()?;
+                    // A loop that allocates cycles without a call has no other safe point.
+                    i.gc_check_amortized()?;
+                }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
                 {
                     *pc = t as usize;
@@ -6103,6 +6348,7 @@ fn run_vm(
             }
             Op::Throw => {
                 let v = pop!();
+                i.reset_primitive_trace(&v);
                 return Err(Abrupt::Throw(v));
             }
             Op::Return => return Ok(VmStep::Done(pop!())),
@@ -6136,21 +6382,27 @@ pub struct VmCoro {
     handlers: Vec<Handler>,
     pub done: bool,
     pub started: bool,
-    /// The body's strictness for generator coroutines, installed on every resume and restored on
-    /// suspension, completion or throw (a generator can be resumed from code of either mode).
-    strict: Option<bool>,
+    /// The body's strictness, installed on every resume and restored on suspension, completion or
+    /// throw (a coroutine can be resumed from code of either mode, or from the microtask queue).
+    strict: bool,
 }
 
 impl VmCoro {
-    /// Run every resume of this coroutine with `strict` as the ambient strictness.
-    pub(crate) fn with_strict(mut self, strict: bool) -> Self {
-        self.strict = Some(strict);
-        self
+    /// Fill a slot before the first resume.
+    pub(crate) fn set_slot(&mut self, slot: u16, value: Value) {
+        self.slots[slot as usize] = value;
     }
 
-    /// Build an async coroutine for `chunk` with params seeded from `args`, parked before its first
-    /// step (run on the first `resume`).
-    pub fn new(i: &Interp, chunk: Rc<Chunk>, env: Env, this_val: Value, args: &[Value]) -> VmCoro {
+    /// Build a coroutine for `chunk`, the compiled body of a function whose strictness is `strict`,
+    /// with params seeded from `args`, parked before its first step (run on the first `resume`).
+    pub fn new(
+        i: &Interp,
+        chunk: Rc<Chunk>,
+        strict: bool,
+        env: Env,
+        this_val: Value,
+        args: &[Value],
+    ) -> VmCoro {
         let params = chunk.prepare_parameters(i, args);
         let args = params.as_ref();
         let env = chunk.make_run_env(i, &env, &this_val, args);
@@ -6169,7 +6421,7 @@ impl VmCoro {
             handlers: Vec::new(),
             done: false,
             started: false,
-            strict: None,
+            strict,
         }
     }
 
@@ -6213,7 +6465,23 @@ impl VmCoro {
             }
         };
         self.started = true;
-        let saved_strict = self.strict.map(|s| std::mem::replace(&mut i.strict, s));
+        let saved_strict = std::mem::replace(&mut i.strict, self.strict);
+        let mut cf_node = crate::interpreter::CompiledFrame {
+            frame_index: i.fn_frames.len().saturating_sub(1),
+            chunk: Rc::as_ptr(&self.chunk),
+            slots: self.slots.as_ptr(),
+            slots_packed: std::cell::Cell::new(std::ptr::null()),
+            n_slots: self.slots.len(),
+            raw_args: None,
+            argc: 0,
+            surplus: (std::ptr::null(), 0),
+            prev: std::ptr::null(),
+        };
+        let _cf_guard = if self.chunk.needs_compiled_frame {
+            unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+        } else {
+            crate::interpreter::CompiledFrameGuard::inactive()
+        };
         let step = drive_vm(
             i,
             &self.chunk,
@@ -6226,9 +6494,8 @@ impl VmCoro {
             draining,
             pending_throw,
         );
-        if let Some(s) = saved_strict {
-            i.strict = s;
-        }
+        drop(_cf_guard);
+        i.strict = saved_strict;
         match step {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
             Ok(VmStep::Yield(v)) => Suspend::Yield(v),
@@ -6533,6 +6800,7 @@ impl Chunk {
     /// shape (for example, one arm of a virtual task dispatch). Returning `None` for duplicate
     /// ways is defensive: a stable cache should contain a receiver shape at most once, and a
     /// contradictory snapshot is not worth specializing.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_cache_for_shape(&self, idx: u32, recv_shape: u32) -> Option<IcState> {
         let mut found = None;
         for way in 0..PROP_IC_WAYS {
@@ -6578,6 +6846,7 @@ impl Chunk {
     /// only at compile time to discover a structurally recognized child transaction (for
     /// example one arm of a four-way task dispatcher); generated code must still guard the
     /// selected callee identity before consuming any child-chunk cache pointer.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_call_targets(&self, idx: u32) -> Vec<(CallIc, crate::value::Gc)> {
         let Some(site) = self.call_caches.get(idx as usize) else {
             return Vec::new();
@@ -6602,12 +6871,14 @@ impl Chunk {
             + idx as usize * std::mem::size_of::<std::cell::Cell<NameIc>>()
     }
     /// Stable address of the captured-binding cache for interned name `idx`.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_cap_cache_ptr(&self, idx: u32) -> usize {
         self.cap_caches.as_ptr() as usize
             + idx as usize * std::mem::size_of::<std::cell::Cell<NameIc>>()
     }
     /// Numeric value observed at this name site before second-stage compilation. Generated code
     /// compares the live binding/property bits before taking the specialized decode path.
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_name_number(&self, idx: u32) -> Option<u64> {
         matches!(self.name_feedback[idx as usize].get(), NameFeedback::Number)
             .then(|| self.name_num_bits[idx as usize].get())
@@ -6712,7 +6983,7 @@ impl Chunk {
             if b.with_obj.is_some() {
                 return None;
             }
-            if let Some(bd) = b.vars.get(&*self.names[n as usize]) {
+            if let Some(bd) = b.vars.get(&self.names[n as usize]) {
                 if !bd.initialized || bd.import_ref.is_some() {
                     return None;
                 }
@@ -6736,7 +7007,7 @@ impl Chunk {
                 if let Some(p) = &b.parent {
                     let pb = p.borrow();
                     if pb.with_obj.is_none() {
-                        if let Some(bd) = pb.vars.get(&*self.names[n as usize]) {
+                        if let Some(bd) = pb.vars.get(&self.names[n as usize]) {
                             if bd.initialized && bd.import_ref.is_none() {
                                 let v = bd.value.clone();
                                 self.record_name(i, c as usize, &v);
@@ -7108,6 +7379,7 @@ impl Chunk {
     }
     /// Byte offset of `inline_attempted` within `Chunk` (self-probed; every Chunk shares the
     /// monomorphized layout, so the caller's offset is the callee's too).
+    #[cfg(lumen_arm64)]
     pub(crate) fn jit_inline_attempted_off(&self) -> usize {
         &self.inline_attempted as *const _ as usize - self as *const Chunk as usize
     }
@@ -7117,12 +7389,21 @@ impl Chunk {
         if self.array_fold.is_some() {
             return 0;
         }
-        if self.rest_slot.is_some() {
+        if self.rest_slot.is_some() || (self.has_activation_properties && !self.simple_params) {
             return 0;
         }
         #[cfg(lumen_arm64)]
         if code.has_direct_array() {
+            // Direct array kernels take `&Interp` and run no JavaScript, so
+            // returning `CALL_IC_ARRAY_LOOP` (with bits 0 and 3 clear) keeps
+            // the kernel entry in `H_CALL_HIT` while skipping `emit_direct_call`.
+            // Any guard miss falls through to `run_moved`, which links a
+            // `CompiledFrameGuard` when `self.needs_compiled_frame` is true.
             return CALL_IC_ARRAY_LOOP;
+        }
+        #[cfg(lumen_arm64)]
+        if self.needs_compiled_frame {
+            return 0;
         }
         #[cfg(lumen_arm64)]
         if self.closure_loop().is_some()
@@ -7267,7 +7548,7 @@ impl Chunk {
         }
         let params = self.prepare_parameters(i, args);
         let activation = self.make_run_env(i, env, this_val, &params);
-        // Parameterized compiled functions do not materialize an arguments exotic, so only
+        // Rest and materialized arguments are mutually exclusive, so only
         // one slot needs replacing after the actual arguments move into the frame.
         let materialized = self
             .rest_slot
@@ -7406,6 +7687,30 @@ impl Chunk {
     }
 }
 
+impl Chunk {
+    fn record_throw(&self, i: &Interp, pc: usize, value: &Value) {
+        if let Some(map) = &self.statements {
+            let end = map.starts.partition_point(|start| *start <= pc);
+            if let Some(index) = end.checked_sub(1) {
+                i.add_file_frame(value, &map.locations, index, true);
+            }
+        }
+    }
+}
+
+/// Called only on a helper's error path with the active JIT context. A local
+/// catch handler consumes the throw without unwinding this activation.
+unsafe fn jit_error(ctx: &mut crate::jit::JitCtx, pc: u32, error: Abrupt) {
+    if let Abrupt::Throw(value) = &error {
+        if ctx.handlers.len() == ctx.handler_floor {
+            unsafe { (*ctx.chunk).record_throw(&*ctx.interp, pc as usize, value) };
+        } else {
+            unsafe { (*ctx.interp).reset_primitive_trace(value) };
+        }
+    }
+    ctx.error = Some(error);
+}
+
 /// Execute the single (non-control-flow) op at `pc` against the raw operand stack `sp`. Returns
 /// the updated stack top (reflecting any operands consumed *even on a throw* — the unwinder's
 /// cleanup must never re-drop moved-out slots) plus a flag: 1 = threw (stored in `ctx.error`).
@@ -7483,7 +7788,7 @@ pub(crate) unsafe extern "C" fn jit_exec(
     match result {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -7631,7 +7936,7 @@ pub(crate) unsafe extern "C" fn jit_make_regexp(
             }
         }
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -7915,7 +8220,7 @@ pub(crate) unsafe extern "C" fn jit_add_strings(
             unsafe { base.write(value) };
         }
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             return crate::jit::SpFlag { sp: base, flag: 1 };
         }
     }
@@ -7984,6 +8289,29 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             };
         }
     }
+    if intrinsic == INTRINSIC_STRING_SUBSTRING {
+        // The call probe established builtin identity, a string receiver and
+        // Number bounds. An ASCII slice cannot run JS or throw.
+        let tick = i.gc_tick.wrapping_add(1);
+        if let (Value::Str(s), Value::Num(start), Value::Num(end)) =
+            (&*base, &*base.add(2), &*base.add(3))
+        {
+            if tick & crate::interpreter::GC_CALL_POLL_MASK != 0
+                && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+                && s.ascii_hint()
+            {
+                if let Some(part) = crate::builtins::ascii_substring(s, *start, *end) {
+                    *base = Value::Str(part);
+                }
+                i.gc_tick = tick;
+                std::ptr::drop_in_place(base.add(1));
+                return crate::jit::SpFlag {
+                    sp: base.add(1),
+                    flag: 0,
+                };
+            }
+        }
+    }
     let mut this_moved = false;
     let mut push_arg_moved = false;
     let mut call_args_moved = 0usize;
@@ -8009,6 +8337,12 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                     )
                     .map_err(Abrupt::Throw)
                 }
+                INTRINSIC_STRING_SUBSTRING => crate::builtins::nf_string_substring(
+                    i,
+                    base.replace(Value::Undefined),
+                    std::slice::from_raw_parts(base.add(2), 2),
+                )
+                .map_err(Abrupt::Throw),
                 INTRINSIC_CHAR_AT => {
                     let Value::Str(s) = &*base else {
                         unreachable!("charAt intrinsic receiver guard")
@@ -8071,7 +8405,9 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                     let Value::Str(key) = &*base.add(3) else {
                         unreachable!("hasOwn intrinsic key guard")
                     };
-                    Ok(Value::Bool(o.borrow().props.contains(key.as_str())))
+                    crate::builtins::has_own_property(i, o, key.as_str())
+                        .map(Value::Bool)
+                        .map_err(Abrupt::Throw)
                 }
                 INTRINSIC_FUNCTION_CALL => {
                     // `target.call(thisArg, arg)`: transfer thisArg + the single forwarded argument
@@ -8278,7 +8614,7 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             }
         }
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, packed & 0xffff, ab);
             crate::jit::SpFlag { sp: base, flag: 1 }
         }
     }
@@ -8435,14 +8771,14 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_exec_discard(
     let re = match chunk.compiled_regexp_literal(i, pc, body, flags) {
         Ok(re) => re,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, literal_pc, abrupt);
             return 2;
         }
     };
     match crate::builtins::regexp_literal_exec_discard(i, &re, &subject) {
         Ok(()) => 1,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, literal_pc, abrupt);
             2
         }
     }
@@ -8531,14 +8867,14 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_replace_discard(
     let re = match chunk.compiled_regexp_literal(i, pc + 4, *body, *flags) {
         Ok(re) => re,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             return 2;
         }
     };
     match crate::builtins::regexp_literal_replace_discard(i, &re, &subject) {
         Ok(()) => 1,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             2
         }
     }
@@ -8622,14 +8958,14 @@ pub(crate) unsafe extern "C" fn jit_regexp_literal_match_discard(
     let re = match chunk.compiled_regexp_literal(i, pc + 4, *body, *flags) {
         Ok(re) => re,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             return 2;
         }
     };
     match crate::builtins::regexp_literal_match_discard(i, &re, &subject) {
         Ok(()) => 1,
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, start_pc, abrupt);
             2
         }
     }
@@ -8681,7 +9017,7 @@ pub(crate) unsafe fn finish_frame(
         if i.frame_pool.len() < crate::jit::FRAME_POOL_LIMIT {
             i.frame_pool.0.push(buf);
         } else {
-            drop(Box::from_raw(std::slice::from_raw_parts_mut(
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 ctx.slots as *mut std::mem::MaybeUninit<Value>,
                 crate::jit::FRAME_BUF,
             )));
@@ -8698,21 +9034,16 @@ pub(crate) unsafe fn finish_frame(
     }
     // Proper-tail-call trampoline, exactly like the layered paths.
     if !threw {
-        loop {
-            match i.pending_tail.take() {
-                Some(bx) => {
-                    let (f, t, a) = *bx;
-                    let r = i.gc_check_amortized().and_then(|()| i.call_inner(f, t, &a));
-                    match r {
-                        Ok(v) => ctx.ret = v,
-                        Err(e) => {
-                            ctx.error = Some(e);
-                            threw = true;
-                            break;
-                        }
-                    }
+        while let Some(bx) = i.pending_tail.take() {
+            let (f, t, a) = *bx;
+            let r = i.gc_check_amortized().and_then(|()| i.call_inner(f, t, &a));
+            match r {
+                Ok(v) => ctx.ret = v,
+                Err(e) => {
+                    ctx.error = Some(e);
+                    threw = true;
+                    break;
                 }
-                None => break,
             }
         }
     }
@@ -8831,8 +9162,13 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
         &raw mut *undef as *const Value
     };
     let r = if ic.native != 0 {
-        let nf: crate::value::NativeFn = std::mem::transmute(ic.native);
-        i.call_native_committed(nf, this_slot, args_ptr, argc)
+        let callee = &*args_ptr.sub(1);
+        let Some(call) = i.cached_native(ic.native, callee) else {
+            // A native's prototype can change without changing its identity.
+            // No operands have been consumed. Re-enter the ordinary call path.
+            return jit_call(ctx, pc, sp);
+        };
+        i.call_local_native(call, this_slot, args_ptr, argc)
     } else {
         i.call_jit_committed(ic, this_slot, args_ptr, argc)
     };
@@ -8861,7 +9197,7 @@ pub(crate) unsafe extern "C" fn jit_call_hit(
             }
         }
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -8984,8 +9320,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
                     }
                 }
             } else {
-                let property_key = i.to_property_key(&key)?;
-                i.set_member(&object, &property_key, value)?;
+                set_element_key(i, &object, &key, value)?;
             }
             if let Some(value) = retained {
                 unsafe { sp.write(value) };
@@ -9021,8 +9356,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
                 }
             } else {
                 let object = local.clone();
-                let property_key = i.to_property_key(&key)?;
-                i.set_member(&object, &property_key, value)?;
+                set_element_key(i, &object, &key, value)?;
             }
             Ok(())
         }
@@ -9032,7 +9366,7 @@ pub(crate) unsafe extern "C" fn jit_set_elem(
     match result {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9069,7 +9403,7 @@ pub(crate) unsafe extern "C" fn jit_new(
     } {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9103,7 +9437,7 @@ pub(crate) unsafe extern "C" fn jit_instanceof(
             }
         }
         Err(abrupt) => {
-            ctx.error = Some(abrupt);
+            jit_error(ctx, pc, abrupt);
             crate::jit::SpFlag { sp: base, flag: 1 }
         }
     }
@@ -9274,10 +9608,35 @@ pub(crate) unsafe extern "C" fn jit_set_prop(
     match r {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
+}
+
+/// Handle computed stores after the numeric probe. A string key needs
+/// no conversion, and an own writable data property wins OrdinarySet.
+#[inline]
+fn set_element_key(i: &mut Interp, obj: &Value, key: &Value, value: Value) -> Result<(), Abrupt> {
+    if let Value::Str(name) = key {
+        if let Value::Obj(o) = obj {
+            let mut b = o.borrow_mut();
+            if b.ic_plain.get()
+                && matches!(b.exotic, crate::value::Exotic::None)
+                && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                if let Some(p) = b.props.get_keyed_mut(name) {
+                    if !p.accessor() && p.writable() {
+                        p.set_value(value);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        return i.set_member(obj, name, value);
+    }
+    let name = i.to_property_key(key)?;
+    i.set_member(obj, &name, value)
 }
 
 /// Computed keys have no fixed name to associate with a property IC. Borrow string
@@ -9287,6 +9646,17 @@ pub(crate) fn get_element(i: &mut Interp, obj: &Value, key: &Value) -> Result<Va
     if let (Value::Obj(o), Value::Num(n)) = (obj, key) {
         if let Some(v) = i.fast_get_elem(o, *n) {
             return Ok(v);
+        }
+    }
+    // In-bounds string indices are own data properties. Avoid formatting
+    // the number and parsing it back when byte and UTF-16 offsets agree.
+    if let (Value::Str(s), Value::Num(n)) = (obj, key) {
+        let index = *n as usize;
+        if s.ascii_hint() && index < s.len() && index as f64 == *n {
+            i.poll_execution()?;
+            return Ok(Value::Str(crate::jstr::unit_lstr(
+                s.as_bytes()[index] as u16,
+            )));
         }
     }
     if matches!(obj, Value::Undefined | Value::Null) {
@@ -9365,7 +9735,7 @@ pub(crate) unsafe extern "C" fn jit_get_elem(
             }
         }
         Err(error) => {
-            ctx.error = Some(error);
+            jit_error(ctx, pc, error);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9427,7 +9797,7 @@ pub(crate) unsafe extern "C" fn jit_get_prop(
     match r {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9446,7 +9816,7 @@ pub(crate) unsafe extern "C" fn jit_call(
     match jit_call_inner(ctx, pc, &mut sp) {
         Ok(()) => crate::jit::SpFlag { sp, flag: 0 },
         Err(ab) => {
-            ctx.error = Some(ab);
+            jit_error(ctx, pc, ab);
             crate::jit::SpFlag { sp, flag: 1 }
         }
     }
@@ -9481,177 +9851,15 @@ unsafe fn jit_call_inner(
     };
     let mut r = i.call_jit_cached(chunk, c, &*sp.sub(argc + 1), this_slot, args_ptr, argc);
     if r.is_none() {
-        // Plain-native fast call: a bare `fn` callee in a single-realm engine skips the
-        // call/call_inner/call_dispatch layering. The callee is ALSO recorded as a native IC
-        // entry (identity-pinned like a user callee), so subsequent calls take the machine-code
-        // probe + `call_native_committed` — no receiver borrow, no `Callable` dispatch.
-        if !i.multi_realm() {
-            let callee = &*sp.sub(argc + 1);
-            if let Value::Obj(o) = callee {
-                // Callable proxies use a native placeholder. Creation and revocation
-                // both clear ic_plain, so their traps stay on the generic path.
-                let nf = {
-                    let b = o.borrow();
-                    match &b.call {
-                        crate::value::Callable::Native(nf) if b.ic_plain.get() => Some(*nf),
-                        _ => None,
-                    }
+        let callee = &*sp.sub(argc + 1);
+        if let Value::Obj(o) = callee {
+            if let Some(call) = i.local_native(o) {
+                let native = match call {
+                    crate::value::Callable::Native(nf) if !i.multi_realm() => nf as usize,
+                    _ => CallIc::CHECKED_NATIVE,
                 };
-                if let Some(nf) = nf {
-                    {
-                        let key = Rc::as_ptr(o) as usize;
-                        let mut p = chunk.call_pins.borrow_mut();
-                        if p.len() < 4096 || p.contains_key(&key) {
-                            p.entry(key).or_insert_with(|| Rc::downgrade(o));
-                            drop(p);
-                            if !i
-                                .global_env_pins
-                                .iter()
-                                .any(|g| Rc::ptr_eq(g, &i.global_env))
-                            {
-                                let g = i.global_env.clone();
-                                i.global_env_pins.push(g);
-                            }
-                            chunk.call_caches[c as usize].fill(CallIc {
-                                callee: key,
-                                env: std::ptr::null(),
-                                chunk: std::ptr::null(),
-                                code: std::ptr::null(),
-                                global_env: Rc::as_ptr(&i.global_env) as usize,
-                                strict: true,
-                                uses_this: true,
-                                n_params: 0,
-                                n_slots: 0,
-                                direct: 0, // bit 0 clear: the direct sequence's first gate bails
-                                func: std::ptr::null(),
-                                epoch: CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
-                                max_stack: 0,
-                                chunk_raw: std::ptr::null(),
-                                code_mem: std::ptr::null(),
-                                #[cfg(not(target_arch = "x86_64"))]
-                                pc_offs_ptr: std::ptr::null(),
-                                native: nf as usize,
-                                #[cfg(target_arch = "x86_64")]
-                                binding_gen: 0,
-                                #[cfg(target_arch = "x86_64")]
-                                binding: std::ptr::null(),
-                                intrinsic: match nf as *const () as usize {
-                                    p if p
-                                        == crate::builtins::nf_char_code_at as *const ()
-                                            as usize
-                                        || p == crate::builtins::nf_code_point_at as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_ASCII_CODE_UNIT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_from_char_code as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_FROM_CHAR_CODE
-                                    }
-                                    p if p == crate::builtins::nf_char_at as *const () as usize => {
-                                        INTRINSIC_CHAR_AT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_slice as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_SLICE
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_object_has_own as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_OBJECT_HAS_OWN
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_function_apply as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_FUNCTION_APPLY
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_math_sqrt as *const () as usize =>
-                                    {
-                                        INTRINSIC_MATH_SQRT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_math_random as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_MATH_RANDOM
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_concat as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_CONCAT
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_array_push as *const () as usize =>
-                                    {
-                                        INTRINSIC_ARRAY_PUSH
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_array_pop as *const () as usize =>
-                                    {
-                                        INTRINSIC_ARRAY_POP
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_function_call as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_FUNCTION_CALL
-                                    }
-                                    p if p
-                                        == crate::builtins::regexp_exec as *const () as usize =>
-                                    {
-                                        INTRINSIC_REGEXP_EXEC_DISCARD
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_replace as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_REPLACE_DISCARD
-                                    }
-                                    p if p
-                                        == crate::builtins::nf_string_split as *const ()
-                                            as usize =>
-                                    {
-                                        INTRINSIC_STRING_SPLIT_DISCARD
-                                    }
-                                    p => other_intrinsic(p),
-                                },
-                            });
-                        }
-                    }
-                    let mut undef2 = std::mem::ManuallyDrop::new(Value::Undefined);
-                    let this_slot2: *const Value = if with_this {
-                        sp.sub(argc + 2)
-                    } else {
-                        &raw mut *undef2 as *const Value
-                    };
-                    let r = i.call_native_committed(nf, this_slot2, args_ptr, argc);
-                    // Arguments and `this` were consumed; drop only the callee slot.
-                    *sp = args_ptr.sub(1);
-                    match sp.read() {
-                        Value::Obj(o) => {
-                            if Rc::strong_count(&o) > 1 {
-                                unsafe { Rc::decrement_strong_count(Rc::into_raw(o)) };
-                            } else {
-                                drop(o);
-                            }
-                        }
-                        other => drop(other),
-                    }
-                    if with_this {
-                        *sp = sp.sub(1);
-                    }
-                    let v = r?;
-                    push!(v);
-                    return Ok(());
-                }
+                chunk.cache_native(i, c, o, native);
+                r = Some(i.call_local_native(call, this_slot, args_ptr, argc));
             }
         }
     }
@@ -9739,7 +9947,7 @@ unsafe fn jit_callstat(
     impl Drop for NativeDump {
         fn drop(&mut self) {
             let mut v: Vec<_> = self.0.values().collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|entry| std::cmp::Reverse(entry.1));
             for (name, n) in v {
                 eprintln!("[jit-nativestat] {n:>12}  {name}");
             }
@@ -9755,9 +9963,14 @@ unsafe fn jit_callstat(
     {
         NATIVES.with(|counts| {
             let mut counts = counts.borrow_mut();
+            let target = if ic.native == CallIc::CHECKED_NATIVE {
+                ic.callee
+            } else {
+                ic.native
+            };
             let entry = counts
                 .0
-                .entry((ic.native, argc, with_this))
+                .entry((target, argc, with_this))
                 .or_insert_with(|| {
                     let name = match &*sp.sub(argc + 1) {
                         Value::Obj(o) => o
@@ -9968,7 +10181,7 @@ unsafe fn jit_exec_inner(
             let name = &chunk.names[n as usize];
             let old = {
                 let b = env.borrow();
-                let bd = b.vars.get(&**name).expect("captured binding missing");
+                let bd = b.vars.get(name).expect("captured binding missing");
                 if !bd.initialized {
                     let msg = format!("cannot access '{name}' before initialization");
                     drop(b);
@@ -10150,13 +10363,10 @@ unsafe fn jit_exec_inner(
         Op::DeleteElem(strict) => {
             let idx = pop!();
             let base = pop!();
-            let key = i.to_property_key(&idx)?;
             if matches!(base, Value::Undefined | Value::Null) {
-                return Err(i.throw(
-                    "TypeError",
-                    format!("cannot delete property '{key}' of null or undefined"),
-                ));
+                return Err(i.delete_nullish_elem_error(&idx));
             }
+            let key = i.to_property_key(&idx)?;
             let v = i.delete_prop_with(&base, &key, strict)?;
             push!(v);
         }
@@ -10223,8 +10433,7 @@ unsafe fn jit_exec_inner(
                     }
                 }
             }
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v.clone())?;
+            set_element_key(i, &obj, &key, v.clone())?;
             push!(v);
         }
         Op::SetElemDrop => {
@@ -10241,8 +10450,7 @@ unsafe fn jit_exec_inner(
                     }
                 }
             }
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v)?;
+            set_element_key(i, &obj, &key, v)?;
         }
         Op::GetElemLocal(s) => {
             let key = pop!();
@@ -10269,8 +10477,7 @@ unsafe fn jit_exec_inner(
                 }
             }
             let obj = slots[s as usize].clone();
-            let k = i.to_property_key(&key)?;
-            i.set_member(&obj, &k, v)?;
+            set_element_key(i, &obj, &key, v)?;
         }
         Op::UpdateProp(n, c, kind) => {
             let obj = pop!();
@@ -10649,6 +10856,7 @@ unsafe fn jit_exec_inner(
         }
         Op::Throw => {
             let v = pop!();
+            i.reset_primitive_trace(&v);
             return Err(Abrupt::Throw(v));
         }
         Op::ResetSlots(start, count) => {
@@ -10816,6 +11024,36 @@ pub(crate) unsafe extern "C" fn jit_pop_handler(
     sp
 }
 
+/// Called only at canonical bytecode boundaries. No slot expansion or stack mutation
+/// is needed: on interruption the normal throw epilogue owns all live operands.
+pub(crate) unsafe extern "C" fn jit_poll(
+    ctx: *mut crate::jit::JitCtx,
+    _pc: u32,
+    sp: *mut Value,
+) -> crate::jit::SpFlag {
+    let ctx = &mut *ctx;
+    let i = &mut *ctx.interp;
+    #[cfg(test)]
+    if let Some(control) = &i.execution_control {
+        control.record_native_poll();
+    }
+    if let Err(error) = i.gc_check_amortized() {
+        ctx.error = Some(error);
+        return crate::jit::SpFlag { sp, flag: 1 };
+    }
+    crate::jit::SpFlag { sp, flag: 0 }
+}
+
+/// Record an uncatchable termination abrupt completion on `ctx` (from a JIT loop safepoint).
+pub(crate) unsafe extern "C" fn jit_terminate(
+    ctx: *mut crate::jit::JitCtx,
+    _imm: u32,
+    sp: *mut Value,
+) -> *mut Value {
+    (*ctx).error = Some(Abrupt::Terminate);
+    sp
+}
+
 /// Throw routing: land on the innermost `try` handler (returning its code address and the
 /// unwound sp with the exception pushed), or (0, sp) to leave the function throwing.
 pub(crate) unsafe extern "C" fn jit_unwind(
@@ -10825,7 +11063,7 @@ pub(crate) unsafe extern "C" fn jit_unwind(
 ) -> crate::jit::SpFlag {
     let ctx = &mut *ctx;
     // Only thrown completions are catchable; anything else propagates out.
-    if !matches!(ctx.error, Some(Abrupt::Throw(_))) {
+    if (*ctx.interp).execution_cancelled() || !matches!(ctx.error, Some(Abrupt::Throw(_))) {
         return crate::jit::SpFlag {
             sp: std::ptr::null_mut(),
             flag: sp as u64,
@@ -10852,6 +11090,14 @@ pub(crate) unsafe extern "C" fn jit_unwind(
                 std::ptr::drop_in_place(p);
                 p = p.add(1);
             }
+            // A region may start with an operand it then consumes: `for (const [a] of xs)` pushes
+            // its handler over the yielded value and binds the pattern inside. Those slots hold
+            // moved-out bits, which must not be dropped again below the exception.
+            let mut p = sp;
+            while p < target {
+                p.write(Value::Undefined);
+                p = p.add(1);
+            }
             let Some(Abrupt::Throw(exc)) = ctx.error.take() else {
                 unreachable!()
             };
@@ -10875,6 +11121,20 @@ pub(crate) unsafe extern "C" fn jit_unwind(
             }
         }
     }
+}
+
+#[test]
+fn generator_self_reference_compiles_to_scope_lookup() {
+    let body = crate::parser::parse_script("(function* selfName() { yield selfName; });", false)
+        .unwrap_or_else(|e| panic!("{}", e.message));
+    let [Stmt::Expr(Expr::Func(func))] = body.as_slice() else {
+        panic!("expected generator")
+    };
+    let chunk = compile_generator(func).expect("generator should compile");
+    assert!(chunk.ops.iter().any(
+        |op| matches!(op, Op::LoadName(n, _) if chunk.names[*n as usize].as_ref() == "selfName")
+    ));
+    assert!(!chunk.ops.iter().any(|op| matches!(op, Op::LoadCallee)));
 }
 
 #[cfg(test)]

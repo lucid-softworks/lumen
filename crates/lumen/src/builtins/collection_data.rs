@@ -1,6 +1,8 @@
 //! Insertion-ordered collection storage. The index owns only slot numbers, never JS values.
 //! Deleted slots remain in place so live iterators and forEach can observe later appends.
 
+#[cfg(lumen_x64)]
+pub(crate) mod columns;
 mod dense;
 use dense::DenseIndex;
 
@@ -48,6 +50,8 @@ pub(crate) struct CollectionData {
     index: FastMap<u64, usize>,
     dense: DenseIndex,
     live_len: usize,
+    #[cfg(lumen_x64)]
+    columns: std::cell::RefCell<Option<Box<columns::Columns>>>,
 }
 
 impl CollectionData {
@@ -67,6 +71,8 @@ impl CollectionData {
     }
 
     pub(crate) fn next(&self, cursor: &mut usize) -> Option<&(Value, Value)> {
+        #[cfg(lumen_x64)]
+        self.materialize();
         *cursor = (*cursor).max(self.base);
         while let Some(entry) = self.entries.get(*cursor - self.base) {
             *cursor += 1;
@@ -78,6 +84,8 @@ impl CollectionData {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &(Value, Value)> {
+        #[cfg(lumen_x64)]
+        self.materialize();
         self.entries.iter().filter_map(|entry| entry.pair.as_ref())
     }
 
@@ -129,9 +137,26 @@ impl CollectionData {
         None
     }
 
+    /// Borrow a direct-addressed entry for a checked numeric loop. A miss
+    /// can still be a sparse key and must fall back to ordinary lookup.
+    #[cfg(lumen_x64)]
+    #[inline]
+    pub(crate) fn dense_value(&self, index: usize) -> Option<&Value> {
+        self.expose(index);
+        self.raw_dense_value(index)
+    }
+
+    #[cfg(lumen_x64)]
+    fn raw_dense_value(&self, index: usize) -> Option<&Value> {
+        let slot = self.dense.get(index)?;
+        Some(&self.entries[slot].pair.as_ref()?.1)
+    }
+
     pub(crate) fn lookup(&self, key: &Value) -> Option<&Value> {
-        if matches!(key, Value::Num(_)) {
+        if let Value::Num(_index) = key {
             if let Some(slot) = self.dense.lookup(key) {
+                #[cfg(lumen_x64)]
+                self.expose(*_index as usize);
                 return Some(&self.entries[slot].pair.as_ref().unwrap().1);
             }
             if self.index.is_empty() {
@@ -147,6 +172,8 @@ impl CollectionData {
     }
 
     pub(crate) fn insert(&mut self, key: Value, value: Value) {
+        #[cfg(lumen_x64)]
+        self.materialize();
         let key = match key {
             Value::Num(n) if n == 0.0 && n.is_sign_negative() => Value::Num(0.0),
             other => other,
@@ -167,7 +194,7 @@ impl CollectionData {
                     pair: Some((key, value)),
                     next: NO_SLOT,
                 });
-                self.live_len += 1;
+                self.record_append();
             }
             return;
         }
@@ -195,20 +222,29 @@ impl CollectionData {
             pair: Some((key, value)),
             next,
         });
+        self.record_append();
+    }
+
+    fn record_append(&mut self) {
         self.live_len += 1;
+        if self.entries.len() == self.entries.capacity() && self.entries.len() >= 64 {
+            self.trim_deleted_prefix();
+        }
     }
 
     pub(crate) fn remove(&mut self, key: &Value) -> bool {
+        #[cfg(lumen_x64)]
+        self.materialize();
         if let Some(slot) = self.dense.remove(key) {
             self.entries[slot].pair = None;
             self.live_len -= 1;
             return true;
         }
         let hash = key_hash(key);
-        let Some(&head) = self.index.get(&hash) else {
+        let std::collections::hash_map::Entry::Occupied(mut head) = self.index.entry(hash) else {
             return false;
         };
-        let mut slot = head;
+        let mut slot = *head.get();
         let mut previous = NO_SLOT;
         while slot != NO_SLOT {
             let entry = &self.entries[slot];
@@ -217,9 +253,9 @@ impl CollectionData {
                 if previous != NO_SLOT {
                     self.entries[previous].next = next;
                 } else if next == NO_SLOT {
-                    self.index.remove(&hash);
+                    head.remove();
                 } else {
-                    self.index.insert(hash, next);
+                    head.insert(next);
                 }
                 self.entries[slot].pair = None;
                 self.live_len -= 1;
@@ -236,22 +272,46 @@ impl CollectionData {
         let removed = self.remove(key);
         if removed && self.entries.len() > self.live_len.saturating_mul(2) {
             self.entries.retain(|entry| entry.pair.is_some());
-            self.index.clear();
-            self.dense.clear();
-            for (slot, entry) in self.entries.iter_mut().enumerate() {
-                let key = &entry.pair.as_ref().unwrap().0;
-                if let Some(index) = self.dense.candidate(key, slot) {
-                    self.dense.insert(index, slot);
-                    entry.next = NO_SLOT;
-                } else {
-                    entry.next = self.index.insert(key_hash(key), slot).unwrap_or(NO_SLOT);
-                }
-            }
+            self.rebuild_index();
         }
         removed
     }
 
+    // FIFO eviction leaves a growing prefix of tombstones. Only move entries
+    // when we can avoid a resize and reclaim at least half of the slots.
+    // Advancing base preserves logical positions even for suspended iterators.
+    #[cold]
+    fn trim_deleted_prefix(&mut self) {
+        if self.live_len > self.entries.len() / 2 {
+            return;
+        }
+        let count = self.entries.iter().take_while(|e| e.pair.is_none()).count();
+        if count >= self.entries.len() / 2 {
+            self.entries.drain(..count);
+            self.base += count;
+            self.rebuild_index();
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        self.dense.clear();
+        for (slot, entry) in self.entries.iter_mut().enumerate() {
+            let Some((key, _)) = &entry.pair else {
+                continue;
+            };
+            if let Some(index) = self.dense.candidate(key, slot) {
+                self.dense.insert(index, slot);
+                entry.next = NO_SLOT;
+            } else {
+                entry.next = self.index.insert(key_hash(key), slot).unwrap_or(NO_SLOT);
+            }
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
+        #[cfg(lumen_x64)]
+        self.materialize();
         // Older cursors jump to this base, so clear can release every key/value and slot.
         self.base += self.entries.len();
         self.entries.clear();
@@ -307,6 +367,43 @@ mod tests {
     use crate::value::{Object, Value};
     use std::hash::{Hash, Hasher};
     use std::rc::Rc;
+
+    #[test]
+    fn rotating_string_cache_keeps_latest_values() {
+        let mut data = CollectionData::default();
+        for n in 0..1024 {
+            let key = Value::str(&format!("item{}", n % 64));
+            assert_eq!(data.remove(&key), n >= 64);
+            assert!(!data.remove(&key));
+            data.insert(key, Value::Num(n as f64));
+        }
+        assert_eq!(data.live_len, 64);
+        let mut cursor = 0;
+        for n in 960..1024 {
+            assert!(matches!(data.next(&mut cursor), Some((_, Value::Num(v))) if *v == n as f64));
+        }
+    }
+
+    #[test]
+    fn fifo_eviction_preserves_cursors_and_interior_holes() {
+        let mut data = CollectionData::default();
+        for n in 0..63 {
+            data.insert(Value::Num(n as f64), Value::Null);
+        }
+        let mut cursor = 40;
+        for n in (0..32).chain([42]) {
+            assert!(data.remove(&Value::Num(n as f64)));
+        }
+        data.insert(Value::str("tail"), Value::Null);
+        assert_eq!(data.base, 32);
+        assert!(matches!(data.next(&mut 0), Some((Value::Num(32.0), _))));
+        for n in [40.0, 41.0, 43.0] {
+            assert!(matches!(data.next(&mut cursor), Some((Value::Num(k), _)) if *k == n));
+        }
+        assert!(!data.contains(&Value::Num(42.0)));
+        assert!(data.contains(&Value::Num(43.0)));
+        assert!(data.contains(&Value::str("tail")));
+    }
 
     #[test]
     fn colliding_keys_remain_distinct_through_updates_and_deletes() {

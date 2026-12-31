@@ -420,6 +420,7 @@ pub(super) fn emit(
     pcs: &[usize],
     head: usize,
     jump: usize,
+    interruptible: bool,
     name_probe: Option<usize>,
     borrow: Option<usize>,
     reads: &mut Option<(usize, usize)>,
@@ -429,6 +430,8 @@ pub(super) fn emit(
         return false;
     }
     if chunk.site(jump).affine_loop {
+        // Safe with execution controls too: Affine::repeat halves its u32
+        // trip count each step, so even the largest loop takes at most 32 steps.
         // The bytecode plan is owned by the active chunk. Only the PC
         // crosses the background compiler boundary.
         #[cfg(not(windows))]
@@ -448,6 +451,12 @@ pub(super) fn emit(
     let Some(plan) = Plan::build(chunk, head, jump) else {
         return false;
     };
+    // Only local arithmetic has no heap dependencies, helper calls or
+    // internal range loops. Its double templates leave r10 free throughout.
+    let local_only = !plan.views.active() && plan.inputs.is_empty() && plan.call.is_none();
+    if interruptible && !local_only {
+        return false;
+    }
     if !guards::emit(a, chunk, layout, &plan, pcs[head], name_probe) {
         return false;
     }
@@ -468,8 +477,23 @@ pub(super) fn emit(
     if plan.views.active() {
         plan.views.range(a, chunk, &plan, head, jump, start, exit);
     }
-    if !plan.views.active() && plan.inputs.is_empty() && plan.call.is_none() {
-        integer::emit(a, chunk, &plan, &chunk.jit_ops()[head..jump], start, exit);
+    let interrupted = a.label();
+    if interruptible {
+        // One ordinary iteration has already run since the last header poll.
+        // Use a separate budget, independent of the JS induction variable
+        // (which can be fractional, infinite or make no progress).
+        a.bytes(&[0x41, 0xba]); // mov r10d, 63
+        a.bytes(&63u32.to_le_bytes());
+    } else if local_only {
+        integer::emit(
+            a,
+            chunk,
+            &plan,
+            &chunk.jit_ops()[head..jump],
+            start,
+            exit,
+            interrupted,
+        );
     }
     let retry = a.label();
     a.bind(start);
@@ -657,7 +681,21 @@ pub(super) fn emit(
             _ => unreachable!(),
         }
     }
-    a.jmp(start);
+    a.bytes(&[0x49, 0x8b, 0x84, 0x24]);
+    a.bytes(&(crate::jit::JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
+    a.bytes(&[0x80, 0x38, 0x00]);
+    a.jcc(0x85, interrupted);
+    if interruptible {
+        a.bytes(&[0x41, 0xff, 0xca]); // dec r10d
+        a.jcc(0x85, start);
+    } else {
+        a.jmp(start);
+    }
+    a.bind(interrupted);
+    plan.flush(a);
+    // Re-enter through the normal poll with canonical slots and stack.
+    // Jumping to the latch instead would reset the budget without polling.
+    a.jmp(pcs[if interruptible { head } else { jump }]);
     a.bind(exit);
     plan.flush(a);
     a.jmp(pcs[jump + 1]);

@@ -4,6 +4,7 @@ enum Bound {
     Constant(f64),
     Local(u16),
     Name(u32),
+    Product(u32, u32),
     Length(u16),
     Field(Option<u16>, u32),
 }
@@ -19,6 +20,7 @@ struct Index {
 #[derive(Clone, Copy, PartialEq)]
 enum Base {
     Local(u16),
+    Name(u32),
     Field(Option<u16>, u32),
 }
 
@@ -39,6 +41,8 @@ pub(in crate::jit) struct Affine {
     scratch: Vec<u16>,
     streams: Vec<Stream>,
     memo: Option<Box<memo::Memo>>,
+    #[cfg(lumen_x64)]
+    contiguous: Option<Box<contiguous::Kernel>>,
 }
 
 impl Affine {
@@ -114,14 +118,27 @@ struct Plan {
 
 impl Plan {
     fn build(source: &Source<'_>, head: usize, jump: usize) -> Option<Self> {
-        Self::plan(source, head, jump, false)
+        Self::build_with_stride(source, head, jump, false)
     }
 
     // Outer loop transforms currently require unit-stride streams.
-    fn plan(source: &Source<'_>, head: usize, jump: usize, strided: bool) -> Option<Self> {
+    fn build_with_stride(
+        source: &Source<'_>,
+        head: usize,
+        jump: usize,
+        strided: bool,
+    ) -> Option<Self> {
         let ops = source.jit_ops();
-        let [init, bound, cmp, Op::JumpIfFalse(exit), body @ ..] = ops.get(head..jump)? else {
-            return None;
+        let (init, bound, product, cmp, exit, body) = match ops.get(head..jump)? {
+            [init, bound @ Op::LoadName(_, a), Op::LoadName(_, b), Op::Mul, cmp, Op::JumpIfFalse(exit), body @ ..]
+                if strided =>
+            {
+                (init, bound, Some((*a, *b)), cmp, exit, body)
+            }
+            [init, bound, cmp, Op::JumpIfFalse(exit), body @ ..] => {
+                (init, bound, None, cmp, exit, body)
+            }
+            _ => return None,
         };
         if *exit as usize != jump + 1 || body.len() > 96 {
             return None;
@@ -145,14 +162,15 @@ impl Plan {
             let mut stack: Vec<usize> = Vec::new();
             let mut edits: Vec<_> = body.iter().copied().map(Some).collect();
             for (pc, op) in body.iter().enumerate() {
-                let (pop, push) = chunk.jit_stack_effect(head + 4 + pc)?;
+                let (pop, push) = chunk.jit_stack_effect(jump - body.len() + pc)?;
                 let base = stack.len().checked_sub(pop)?;
                 if matches!(op, Op::GetElem | Op::SetElem | Op::SetElemDrop) {
                     let root = *stack.get(base)?;
                     // A field receiver stays on the operand stack. The
                     // affine parser and entry guards validate its owner.
-                    if matches!(op, Op::GetElem)
-                        && matches!(body[root], Op::GetPropThis(..) | Op::GetPropLocal(..))
+                    if (matches!(op, Op::GetElem)
+                        && matches!(body[root], Op::GetPropThis(..) | Op::GetPropLocal(..)))
+                        || (strided && matches!(body[root], Op::LoadName(..)))
                     {
                         stack.truncate(base);
                         stack.extend(std::iter::repeat_n(pc, push));
@@ -184,7 +202,12 @@ impl Plan {
         if !body.iter().any(|op| {
             matches!(
                 op,
-                Op::GetElem | Op::GetElemLocal(_) | Op::SetElemLocalDrop(_) | Op::SetElemLocal(_)
+                Op::GetElem
+                    | Op::GetElemLocal(_)
+                    | Op::SetElemLocalDrop(_)
+                    | Op::SetElemLocal(_)
+                    | Op::SetElemDrop
+                    | Op::SetElem
             )
         }) {
             return None;
@@ -200,7 +223,10 @@ impl Plan {
                 match *bound {
                     Op::LoadLocal(s) => Bound::Local(s),
                     Op::Const(k) => Bound::Constant(f64::from_bits(source.jit_const_num(k)?)),
-                    Op::LoadName(_, c) => Bound::Name(c),
+                    Op::LoadName(_, c) => match product {
+                        Some((a, b)) => Bound::Product(a, b),
+                        None => Bound::Name(c),
+                    },
                     Op::GetPropLocal(s, ..) if source.site(head + 1).length => Bound::Length(s),
                     Op::GetPropLocal(s, key, _) => Bound::Field(Some(s), key),
                     Op::GetPropThis(key, _) => Bound::Field(None, key),
@@ -232,6 +258,8 @@ impl Plan {
             scratch: vec![],
             streams: vec![],
             memo: None,
+            #[cfg(lumen_x64)]
+            contiguous: None,
         };
         let mut advanced = Vec::new();
         let mut code = Vec::new();
@@ -239,6 +267,18 @@ impl Plan {
         let mut depth = 0;
         let mut peak = 0;
         let mut assigned = Vec::new();
+        // Preserve the dedicated fresh-array fill kernel for local bounds.
+        // Nested loads and chained assignments need symbolic indices even
+        // above another index, e.g. dst[i] = src[i + 1] or a[i] = b[i] = v.
+        let counter_value = strided
+            && !matches!(guards.bound, Bound::Local(_))
+            && guards.increments == [*counter]
+            && !body.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::GetElem | Op::GetElemLocal(_) | Op::SetElem | Op::SetElemLocal(_)
+                )
+            });
         for op in body {
             match *op {
                 Op::LoadLocal(s) if s == *counter && matches!(guards.bound, Bound::Countdown) => {
@@ -253,7 +293,15 @@ impl Plan {
                         scale: None,
                     }));
                 }
-                Op::LoadLocal(s) if guards.increments.contains(&s) => {
+                // A second use of the counter above an index can supply the
+                // numeric RHS of a store. Keep its exact value (including -0)
+                // in a scalar register and advance it once per iteration.
+                Op::LoadLocal(s)
+                    if guards.increments.contains(&s)
+                        && !(counter_value
+                            && matches!(stack.last(), Some(Operand::Index(_)))
+                            && !advanced.contains(&s)) =>
+                {
                     stack.push(Operand::Index(Index {
                         slot: s,
                         offset: None,
@@ -374,6 +422,7 @@ impl Plan {
                     }
                     depth -= 1;
                 }
+                Op::LoadName(_, cache) if strided => stack.push(Operand::Array(Base::Name(cache))),
                 Op::GetPropThis(key, _) => stack.push(Operand::Array(Base::Field(None, key))),
                 Op::GetPropLocal(s, key, _) => {
                     stack.push(Operand::Array(Base::Field(Some(s), key)))
@@ -394,18 +443,24 @@ impl Plan {
                     stack.push(Operand::Num(depth));
                     depth += 1;
                 }
-                Op::SetElemLocal(array) | Op::SetElemLocalDrop(array) => {
+                Op::SetElemLocal(_) | Op::SetElemLocalDrop(_) | Op::SetElem | Op::SetElemDrop => {
                     let Operand::Num(src) = stack.pop()? else {
                         return None;
                     };
                     let Operand::Index(index) = stack.pop()? else {
                         return None;
                     };
-                    code.push(Inst::Write(
-                        src,
-                        guards.stream(Base::Local(array), index, true),
-                    ));
-                    if matches!(op, Op::SetElemLocal(_)) {
+                    let array = match *op {
+                        Op::SetElemLocal(s) | Op::SetElemLocalDrop(s) => Base::Local(s),
+                        _ => {
+                            let Operand::Array(base @ Base::Name(_)) = stack.pop()? else {
+                                return None;
+                            };
+                            base
+                        }
+                    };
+                    code.push(Inst::Write(src, guards.stream(array, index, true)));
+                    if matches!(op, Op::SetElemLocal(_) | Op::SetElem) {
                         stack.push(Operand::Num(src));
                     } else {
                         depth -= 1;
@@ -443,7 +498,15 @@ impl Plan {
                 return None;
             }
         }
-        if matches!(guards.bound, Bound::Countdown) && guards.scalars.contains(counter) {
+        if guards.scalars.contains(counter)
+            && (matches!(guards.bound, Bound::Countdown)
+                || guards.scalars.len() + peak as usize > 8
+                || code.iter().any(|op| matches!(op, Inst::Bitwise(..)))
+                || guards.streams.iter().any(|s| {
+                    s.index.offset.is_some_and(|(k, _)| k == *counter)
+                        || s.index.scale == Some(*counter)
+                }))
+        {
             return None;
         }
         // Prefer loop-carried and scratch locals to read-only inputs. A
@@ -485,7 +548,13 @@ unsafe extern "sysv64" fn prepare(
         | Guards::Pair(_)
         | Guards::Rect(_) => return 0,
     };
-    prepare_affine(ctx, g, views)
+    let count = prepare_affine(ctx, g, views);
+    if let Some(kernel) = &g.contiguous {
+        if count > 0 && kernel.run(ctx, g.counter, *views, count) {
+            return usize::MAX;
+        }
+    }
+    count
 }
 
 unsafe fn prepare_affine(ctx: &JitCtx, g: &Affine, views: *mut View) -> usize {
@@ -518,20 +587,23 @@ unsafe fn prepare_affine(ctx: &JitCtx, g: &Affine, views: *mut View) -> usize {
         Some(p.value())
     };
     let run = || -> Option<usize> {
+        let name = |cache| {
+            if ctx.env_raw.is_null() {
+                return None;
+            }
+            let env = ManuallyDrop::new(Rc::from_raw(ctx.env_raw.cast()));
+            (*ctx.chunk).name_ic_hit(&*ctx.interp, &env, cache)
+        };
+        let numeric_name = |cache| match name(cache)? {
+            Value::Num(n) => Some(n),
+            _ => None,
+        };
         let limit = match g.bound {
             Bound::Countdown => number(g.counter)?,
             Bound::Constant(n) => n,
             Bound::Local(s) => number(s)?,
-            Bound::Name(cache) => {
-                if ctx.env_raw.is_null() {
-                    return None;
-                }
-                let env = ManuallyDrop::new(Rc::from_raw(ctx.env_raw.cast()));
-                let Value::Num(n) = (*ctx.chunk).name_ic_hit(&*ctx.interp, &env, cache)? else {
-                    return None;
-                };
-                n
-            }
+            Bound::Name(cache) => numeric_name(cache)?,
+            Bound::Product(a, b) => numeric_name(a)? * numeric_name(b)?,
             Bound::Field(slot, key) => {
                 let Value::Num(n) = field(slot, key)? else {
                     return None;
@@ -594,6 +666,13 @@ unsafe fn prepare_affine(ctx: &JitCtx, g: &Affine, views: *mut View) -> usize {
                         return None;
                     };
                     o
+                }
+                Base::Name(cache) => {
+                    let Value::Obj(o) = name(cache)? else {
+                        return None;
+                    };
+                    owner = o;
+                    &owner
                 }
                 Base::Field(slot, key) => {
                     let Value::Obj(o) = field(slot, key)? else {
@@ -696,7 +775,7 @@ unsafe fn prepare_affine(ctx: &JitCtx, g: &Affine, views: *mut View) -> usize {
                                 && match s.array {
                                     Base::Local(slot) => aliases(slot),
                                     // A field can alias the output through another owner.
-                                    Base::Field(..) => true,
+                                    Base::Field(..) | Base::Name(_) => true,
                                 }
                         })
                     {

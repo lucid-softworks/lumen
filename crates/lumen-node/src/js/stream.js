@@ -6,18 +6,24 @@
 
 const EventEmitter = __builtins.get("events");
 
-class Stream extends EventEmitter {}
+function Stream(opts) {
+  EventEmitter.init.call(this, opts);
+}
+defineMethods(Stream, class extends EventEmitter {});
 
-class Readable extends Stream {
-  constructor(opts = {}) {
-    super();
-    const objectMode = !!(opts.objectMode || opts.readableObjectMode);
-    this._readableState = { flowing: null, ended: false, endEmitted: false, buffer: [], length: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), encoding: null, destroyed: false, reading: false, errored: null };
-    this.readable = true;
-    if (opts.encoding) this.setEncoding(opts.encoding);
-    if (typeof opts.read === "function") this._read = opts.read;
-  }
+function Readable(opts) {
+  if (!(this instanceof Readable)) return new Readable(opts);
+  if (opts === undefined) opts = {};
+  Stream.call(this);
+  const objectMode = !!(opts.objectMode || opts.readableObjectMode);
+  this._readableState = { flowing: null, ended: false, endEmitted: false, buffer: [], length: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), encoding: null, destroyed: false, reading: false, errored: null };
+  this.readable = true;
+  if (opts.encoding) this.setEncoding(opts.encoding);
+  if (typeof opts.read === "function") this._read = opts.read;
+}
+defineMethods(Readable, class extends Stream {
   _read() {}
+  get readableDidRead() { return !!this._readableState.dataEmitted; }
   get readableLength() { return this._readableState.length; }
   get readableHighWaterMark() { return this._readableState.highWaterMark; }
   get readableObjectMode() { return this._readableState.objectMode; }
@@ -31,7 +37,10 @@ class Readable extends Stream {
     }
     if (state.destroyed) return false;
     if (state.encoding && chunk instanceof Uint8Array) chunk = Buffer.from(chunk).toString(state.encoding);
-    if (state.flowing) this.emit("data", chunk);
+    if (state.flowing) {
+      state.dataEmitted = true;
+      this.emit("data", chunk);
+    }
     else { state.buffer.push(chunk); state.length += state.objectMode ? 1 : chunk.length; this.emit("readable"); }
     return state.length < state.highWaterMark;
   }
@@ -40,6 +49,7 @@ class Readable extends Stream {
     const state = this._readableState;
     if (state.objectMode) {
       if (state.buffer.length === 0) return null;
+      state.dataEmitted = true;
       state.length--;
       const value = state.buffer.shift();
       maybeEmitEnd(this);
@@ -60,6 +70,7 @@ class Readable extends Stream {
       if (chunk.length <= remaining) { chunks.push(state.buffer.shift()); remaining -= chunk.length; }
       else { chunks.push(chunk.slice(0, remaining)); state.buffer[0] = chunk.slice(remaining); remaining = 0; }
     }
+    state.dataEmitted = true;
     state.length -= wanted;
     const chunk = state.encoding ? chunks.join("") : Buffer.concat(chunks.map(value => Buffer.from(value)), wanted);
     maybeEmitEnd(this);
@@ -110,7 +121,12 @@ class Readable extends Stream {
       }
     });
     if (opts.end !== false) this.on("end", () => dest.end());
-    this.on("error", (err) => { if (dest.destroy) dest.destroy(err); });
+    this.on("error", (err) => {
+      // Once a compatibility response genuinely finished, stopping its
+      // upstream must not reset the already completed HTTP/2 response.
+      if (dest.destroy && !(http2CompatibilityDestinations.has(dest) && dest._writableState.finished))
+        dest.destroy(err);
+    });
     if (dest.emit) dest.emit("pipe", this);
     return dest;
   }
@@ -155,50 +171,89 @@ class Readable extends Stream {
       [Symbol.asyncIterator]() { return this; },
     };
   }
-}
+});
 
 function flow(stream) {
   const state = stream._readableState;
   while (state.flowing && state.buffer.length) {
     const chunk = state.buffer.shift();
     state.length -= state.objectMode ? 1 : chunk.length;
+    state.dataEmitted = true;
     stream.emit("data", chunk);
   }
   maybeEmitEnd(stream);
 }
 
+// endEmitted is set before queueing the event. The actual delivery boundary
+// matters to compatibility HTTP/2 pipeline teardown with a queued EOF.
+const deliveredReadableEnds = new WeakSet();
 function maybeEmitEnd(stream) {
   const state = stream._readableState;
   if (state.ended && !state.endEmitted && state.buffer.length === 0 && state.flowing !== false) {
     state.endEmitted = true;
     state.flowing = false;
     stream.readable = false;
-    queueMicrotask(() => stream.emit("end"));
+    queueMicrotask(() => {
+      deliveredReadableEnds.add(state);
+      stream.emit("end");
+    });
   }
 }
 
-class Writable extends Stream {
-  constructor(opts = {}) {
-    super();
-    this._writableState = writableState(this, opts);
-    this.writable = true;
-    if (typeof opts.write === "function") this._write = opts.write;
-    if (typeof opts.writev === "function") this._writev = opts.writev;
-    if (typeof opts.final === "function") this._final = opts.final;
-  }
+function Writable(opts) {
+  if (!(this instanceof Writable)) return new Writable(opts);
+  if (opts === undefined) opts = {};
+  Stream.call(this);
+  this._writableState = writableState(this, opts);
+  this.writable = true;
+  if (typeof opts.write === "function") this._write = opts.write;
+  if (typeof opts.writev === "function") this._writev = opts.writev;
+  if (typeof opts.final === "function") this._final = opts.final;
+}
+defineMethods(Writable, class extends Stream {
   _write(chunk, encoding, cb) { cb(); }
+
+  _destroyedWriteError() { return destroyedWriteError(this._writableState); }
 
   write(chunk, encoding, cb) {
     if (typeof encoding === "function") { cb = encoding; encoding = null; }
     const state = this._writableState;
-    if (state.ended) {
-      const err = new Error("write after end");
-      if (cb) queueMicrotask(() => cb(err)); else this.emit("error", err);
+    // Validate the chunk before checking terminal state or mutating the queue.
+    // Null is reserved for end-of-stream even for object-mode writers.
+    if (chunk === null) {
+      throw Object.assign(new TypeError("May not write null values to stream"), { code: "ERR_STREAM_NULL_VALUES" });
+    }
+    if (!state.objectMode && typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
+      throw Object.assign(new TypeError(`The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(chunk)}`), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    if (state.cancelFileWrites && state.destroyed) {
+      if (cb) queueMicrotask(() => cb(destroyedWriteError(state)));
       return false;
+    }
+    if (state.ended) {
+      writeAfterEnd(this, cb);
+      return false;
+    }
+    if (state.cancelDestroyedWrites) {
+      if (cb) queueMicrotask(() => cb(destroyedOperationError("write")));
+      return false;
+    }
+    if (!state.objectMode) {
+      const decode = typeof chunk === "string" && state.decodeStrings;
+      if (!encoding) encoding = state.defaultEncoding;
+      else if (decode || encoding !== "buffer") checkedEncoding(encoding);
+      if (decode) {
+        chunk = Buffer.from(chunk, encoding);
+      } else if (ArrayBuffer.isView(chunk) && !Buffer.isBuffer(chunk)) {
+        chunk = _uint8ArrayToBuffer(chunk);
+      }
+      if (Buffer.isBuffer(chunk)) encoding = "buffer";
     }
     const length = state.objectMode ? 1 : (chunk && chunk.length !== undefined ? chunk.length : Buffer.byteLength(String(chunk), encoding || "utf8"));
     state.length += length;
     const entry = { kind: "write", chunk, encoding, cb, length };
+    const admission = http2WriteAdmissions.get(state);
+    if (admission) entry.admission = admission.next++;
     if (state.corked) state.corkBuffer.push(entry); else queueWrite(this, entry);
     if (state.length >= state.highWaterMark) state.needDrain = true;
     return !state.needDrain;
@@ -214,15 +269,58 @@ class Writable extends Stream {
     if (typeof chunk === "function") { cb = chunk; chunk = null; }
     else if (typeof encoding === "function") { cb = encoding; encoding = null; }
     const state = this._writableState;
+    if (state.cancelFileWrites && state.destroyed) {
+      if (cb) queueMicrotask(() => cb(destroyedWriteError(state)));
+      return this;
+    }
+    if (state.ended && chunk != null) {
+      // Node rejects the chunk and hands the same error to this callback.
+      const error = writeAfterEnd(this);
+      if (cb) queueMicrotask(() => cb(error));
+      return this;
+    }
+    if (state.cancelDestroyedWrites && !state.finished) {
+      if (cb) queueMicrotask(() => cb(destroyedOperationError("end")));
+      if (chunk == null) state.ended = true;
+      return this;
+    }
     if (chunk != null) this.write(chunk, encoding);
-    if (state.ended) return this;
+    if (state.ended) {
+      if (cb && state.finished) {
+        const error = Object.assign(new Error("Cannot call end after a stream was finished"), {
+          code: "ERR_STREAM_ALREADY_FINISHED",
+        });
+        queueMicrotask(() => cb(error));
+      } else if (cb) {
+        state.endCallbacks.push(cb);
+      }
+      return this;
+    }
     state.ended = true;
+    if (cb) state.endCallbacks.push(cb);
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
-    queueWrite(this, { kind: "finish", finish: () => {
-      if (state.finished) return;
-      const done = () => { state.finished = true; if (cb) cb(); this.emit("finish"); };
-      if (this._final) this._final((err) => { if (err) this.emit("error", err); else done(); });
+    // Every end() callback settles together, before 'finish'.
+    const settle = error => settleEndCallbacks(state, error);
+    queueWrite(this, { kind: "finish", cb: settle, finish: () => {
+      if (state.finished || finishCanceled(state)) return;
+      const done = () => {
+        if (state.finished || finishCanceled(state)) return;
+        state.finished = true;
+        settle(null);
+        this.emit("finish");
+      };
+      if (this._final) this._final((err) => {
+        if (finishCanceled(state)) return;
+        if (!err) done();
+        else if (state.cancelFileWrites) { this.destroy(err); settle(err); }
+        else {
+          state.errored = err;
+          settle(err);
+          if (state.autoDestroy && usesGenericDestroy(this)) this.destroy(err);
+          else this.emit("error", err);
+        }
+      });
       else done();
     } });
     return this;
@@ -234,29 +332,183 @@ class Writable extends Stream {
     if (state.corked) state.corked--;
     if (!state.corked && state.corkBuffer.length) this._queueBatch(state.corkBuffer.splice(0));
   }
-  setDefaultEncoding() { return this; }
+  setDefaultEncoding(encoding) {
+    this._writableState.defaultEncoding = checkedEncoding(encoding).toLowerCase();
+    return this;
+  }
+  get writableCorked() { return this._writableState.corked; }
+  get writable() {
+    const state = this._writableState;
+    return !!state && state.writable && !state.ended && !state.finished && !state.destroyed && !state.errored;
+  }
+  set writable(value) { this._writableState.writable = !!value; }
+  get writableEnded() { return this._writableState.ended; }
+  get writableFinished() { return this._writableState.finished; }
   get writableLength() { return this._writableState.length; }
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
   get writableObjectMode() { return this._writableState.objectMode; }
+  get destroyed() { return this._writableState?.destroyed ?? false; }
+  set destroyed(value) {
+    if (this._writableState) this._writableState.destroyed = !!value;
+    if (this._readableState) this._readableState.destroyed = !!value;
+  }
+  get closed() { return this._writableState?.closed ?? false; }
+  get errored() { return this._writableState?.errored ?? null; }
 
   destroy(err) {
-    const state = this._writableState;
-    if (state.destroyed) return this;
-    state.destroyed = true;
-    if (err) { state.errored = err; if (this._readableState) this._readableState.errored = err; }
-    this.writable = false;
-    queueMicrotask(() => { if (err) this.emit("error", err); this.emit("close"); });
-    return this;
+    return destroyWritable(this, err);
   }
+});
+
+function settleEndCallbacks(state, error) {
+  for (const callback of state.endCallbacks.splice(0)) callback(error);
+}
+
+function finishCanceled(state) {
+  return state.destroyed && (state.cancelDestroyedWrites || state.cancelFileWrites || state.cancelHttp2Writes);
+}
+
+function usesGenericDestroy(stream) {
+  return !stream._served &&
+    (stream.destroy === Writable.prototype.destroy || stream.destroy === Duplex.prototype.destroy);
+}
+
+function destroyWritable(stream, error) {
+  const state = stream._writableState;
+  if (state.destroyed) return stream;
+  state.destroyed = true;
+  if (error) state.errored = error;
+  const readable = stream._readableState;
+  if (readable) {
+    readable.destroyed = true;
+    if (error) readable.errored = error;
+    stream.readable = false;
+  }
+  stream.writable = false;
+  if (state.cancelFileWrites) {
+    queueMicrotask(() => finishFileDestroy(stream, state, error));
+    return stream;
+  }
+  state.closed = true;
+  // The buffered HTTP/1 server bridge still needs its finalizer to produce a response.
+  if (!stream._served) {
+    state.cancelDestroyedWrites = true;
+    // A write handed to the implementation owns its callback until it completes.
+    if (!state.active?.dispatched || state.active.kind === "finish") cancelPendingWrites(state);
+  }
+  state.destroyResource?.();
+  queueMicrotask(() => {
+    if (error) stream.emit("error", error);
+    stream.emit("close");
+  });
+  return stream;
+}
+
+function writeAfterEnd(stream, cb) {
+  const state = stream._writableState;
+  const readable = stream._readableState;
+  const error = Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" });
+  if (cb) queueMicrotask(() => cb(error));
+  // Node emits 'error' once and never on a destroyed stream. Its autoDestroy also
+  // destroys a finished stream, unless the readable side has not ended.
+  const destroyed = state.destroyed || readable?.destroyed ||
+    (state.autoDestroy && state.finished && (!readable || readable.endEmitted));
+  if (!destroyed && !state.writeAfterEndEmitted) {
+    state.writeAfterEndEmitted = true;
+    state.errored = error;
+    if (state.autoDestroy && usesGenericDestroy(stream)) {
+      stream.destroy(error);
+    } else queueMicrotask(() => stream.emit("error", error));
+  }
+  return error;
+}
+
+function destroyedOperationError(operation) {
+  return Object.assign(new Error(`Cannot call ${operation} after a stream was destroyed`), {
+    code: "ERR_STREAM_DESTROYED",
+  });
+}
+
+function destroyedWriteError(state) {
+  return state.errored || destroyedOperationError("write");
+}
+
+function takePendingWrites(state) {
+  const entries = (state.active ? [state.active] : [])
+    .concat(state.pending.slice(state.pendingIndex), state.corkBuffer);
+  state.active = null;
+  state.pending = [];
+  state.pendingIndex = 0;
+  state.corkBuffer = [];
+  state.corked = 0;
+  state.length = 0;
+  state.needDrain = false;
+  return entries;
+}
+
+function cancelPendingWrites(state) {
+  const entries = takePendingWrites(state);
+  const writeError = destroyedWriteError(state);
+  const endError = state.errored || destroyedOperationError("end");
+  for (const entry of entries) {
+    if (entry.kind === "finish") continue; // End callbacks can outlive the finish entry.
+    for (const write of entry.kind === "batch" ? entry.batch : [entry]) {
+      const cb = write.cb;
+      write.cb = null;
+      if (cb) queueMicrotask(() => cb(writeError));
+    }
+  }
+  for (const cb of state.endCallbacks.splice(0)) {
+    queueMicrotask(() => cb(endError));
+  }
+}
+
+// Only the synchronous filesystem writer opts in. A generic async writer would also
+// need to wait for its in-flight I/O. The active callback can still be on-stack at destroy().
+function finishFileDestroy(stream, state, originalError) {
+  const entries = takePendingWrites(state);
+
+  let terminalError = originalError;
+  try { stream._closeOwnedFd(); }
+  catch (closeError) { terminalError = terminalError || closeError; }
+  if (terminalError) state.errored = terminalError;
+  state.closed = true;
+  const canceled = destroyedWriteError(state);
+  const rejectCallback = (entry) => {
+    const cb = entry.cb;
+    entry.cb = null;
+    if (cb) queueMicrotask(() => cb(canceled));
+  };
+  for (const entry of entries) {
+    if (entry.kind === "batch") entry.batch.forEach(rejectCallback);
+    else rejectCallback(entry);
+  }
+  queueMicrotask(() => {
+    try { if (terminalError) stream.emit("error", terminalError); }
+    finally { stream.emit("close"); }
+  });
+}
+
+function checkedEncoding(encoding) {
+  if (!Buffer.isEncoding(encoding)) {
+    throw Object.assign(new TypeError(`Unknown encoding: ${encoding}`), { code: "ERR_UNKNOWN_ENCODING" });
+  }
+  return encoding;
 }
 
 function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
-  const state = { ended: false, finished: false, destroyed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false };
+  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false };
+  state.decodeStrings = opts.decodeStrings !== false;
+  state.defaultEncoding = opts.defaultEncoding ? checkedEncoding(opts.defaultEncoding) : "utf8";
   // Only the completion callback must be distinct for each write. A late
   // callback for an earlier write must not complete the current one.
-  state.dispatch = () => dispatchWrite(stream, state.active);
-  state.drain = () => stream.emit("drain");
+  state.dispatch = () => {
+    if (state.active && !finishCanceled(state)) dispatchWrite(stream, state.active);
+  };
+  state.drain = () => {
+    if (!state.destroyed) stream.emit("drain");
+  };
   return state;
 }
 // Only one write may run at a time. Defer dispatch even for synchronous
@@ -272,10 +524,23 @@ function queueWrite(stream, entry) {
 }
 function dispatchWrite(stream, entry) {
   const state = stream._writableState;
+  // A transport may dispatch the active entry early before resetting. Its
+  // already queued dispatch microtask must not submit that entry again.
+  if (entry.dispatched) return;
+  entry.dispatched = true;
   if (entry.kind === "finish") {
-    state.active = null;
-    // Let drain notifications queued by the last write run before finish.
-    queueMicrotask(entry.finish);
+    // Let drain notifications queued by the last write run before finish. File
+    // writers retain the entry until then so cancellation can settle its callback.
+    if (state.cancelFileWrites) {
+      queueMicrotask(() => {
+        if (state.destroyed) return;
+        state.active = null;
+        entry.finish();
+      });
+    } else {
+      state.active = null;
+      queueMicrotask(entry.finish);
+    }
     return;
   }
   const done = err => {
@@ -287,6 +552,10 @@ function dispatchWrite(stream, entry) {
       for (const item of current.batch) completeWrite(stream, item, err);
     } else completeWrite(stream, current, err);
     state.active = null;
+    if (state.cancelDestroyedWrites) {
+      cancelPendingWrites(state);
+      return;
+    }
     const pending = state.pending;
     if (pending.length) {
       const next = pending[state.pendingIndex];
@@ -313,35 +582,66 @@ function dispatchWrite(stream, entry) {
 function completeWrite(stream, entry, error) {
   const state = stream._writableState;
   state.length -= entry.length;
-  if (error) stream.emit("error", error);
-  if (entry.cb) entry.cb(error);
+  const cb = entry.cb;
+  entry.cb = null;
+  if (entry.admission !== undefined) entry.completed = true;
+  if (state.cancelFileWrites) {
+    if (error && !state.destroyed) stream.destroy(error);
+    if (cb) cb(error);
+    if (state.destroyed) return;
+  } else if (state.cancelDestroyedWrites) {
+    // A late failure is still the active write's result. Keep the first stream
+    // error for buffered callbacks without emitting another 'error' after close.
+    if (error && !state.errored) {
+      state.errored = error;
+      if (stream._readableState) stream._readableState.errored = error;
+    }
+    if (cb) cb(error);
+    return;
+  } else {
+    if (error) stream.emit("error", error);
+    if (cb) cb(error);
+  }
   if (state.needDrain && state.length < state.highWaterMark) { state.needDrain = false; queueMicrotask(state.drain); }
 }
 
 // Duplex: readable + writable. Compose by inheriting Readable and copying Writable's methods.
-class Duplex extends Readable {
-  constructor(opts = {}) {
-    super(opts);
-    this._writableState = writableState(this, opts);
-    this.writable = true;
-    if (typeof opts.write === "function") this._write = opts.write;
-    if (typeof opts.writev === "function") this._writev = opts.writev;
-    if (typeof opts.final === "function") this._final = opts.final;
-  }
+function Duplex(opts) {
+  if (!(this instanceof Duplex)) return new Duplex(opts);
+  if (opts === undefined) opts = {};
+  Readable.call(this, opts);
+  this._writableState = writableState(this, opts);
+  this.writable = true;
+  if (typeof opts.write === "function") this._write = opts.write;
+  if (typeof opts.writev === "function") this._writev = opts.writev;
+  if (typeof opts.final === "function") this._final = opts.final;
 }
+defineMethods(Duplex, class extends Readable {
+  destroy(err) { return destroyWritable(this, err); }
+
+  _resetForReconnect() {
+    const {encoding, highWaterMark} = this._readableState;
+    this._readableState = new Readable({encoding, highWaterMark})._readableState;
+    if (this.listenerCount("data")) this._readableState.flowing = true;
+    this._writableState = writableState(this, {highWaterMark: this._writableState.highWaterMark});
+    this.readable = this.writable = true;
+  }
+});
 for (const m of ["_write", "write", "_queueBatch", "end", "cork", "uncork", "setDefaultEncoding"]) {
   Duplex.prototype[m] = Writable.prototype[m];
 }
-for (const name of ["writableLength", "writableHighWaterMark", "writableObjectMode"]) {
+for (const name of ["writable", "writableLength", "writableHighWaterMark", "writableObjectMode", "writableCorked", "writableEnded", "writableFinished", "destroyed", "closed", "errored"]) {
   Object.defineProperty(Duplex.prototype, name, Object.getOwnPropertyDescriptor(Writable.prototype, name));
 }
 
-class Transform extends Duplex {
-  constructor(opts = {}) {
-    super(opts);
-    if (typeof opts.transform === "function") this._transform = opts.transform;
-    if (typeof opts.flush === "function") this._flush = opts.flush;
-  }
+function Transform(opts) {
+  if (!(this instanceof Transform)) return new Transform(opts);
+  if (opts === undefined) opts = {};
+  Duplex.call(this, opts);
+  if (typeof opts.transform === "function") this._transform = opts.transform;
+  if (typeof opts.flush === "function") this._flush = opts.flush;
+}
+defineMethods(Transform, class extends Duplex {
   _transform(chunk, encoding, cb) { cb(null, chunk); }
   _write(chunk, encoding, cb) {
     this._transform(chunk, encoding, (err, data) => {
@@ -351,14 +651,28 @@ class Transform extends Duplex {
     });
   }
   _final(cb) {
-    if (this._flush) this._flush((err, data) => { if (data != null) this.push(data); this.push(null); cb(err); });
-    else { this.push(null); cb(); }
+    if (!this._flush) {
+      this.push(null);
+      cb();
+      return;
+    }
+    this._flush((err, data) => {
+      if (!this._readableState.destroyed) {
+        if (data != null) this.push(data);
+        this.push(null);
+      }
+      cb(err);
+    });
   }
-}
+});
 
-class PassThrough extends Transform {
-  _transform(chunk, encoding, cb) { cb(null, chunk); }
+function PassThrough(opts) {
+  if (!(this instanceof PassThrough)) return new PassThrough(opts);
+  Transform.call(this, opts);
 }
+defineMethods(PassThrough, class extends Transform {
+  _transform(chunk, encoding, cb) { cb(null, chunk); }
+});
 
 // Readable.from(iterable) — async or sync.
 Readable.from = function (iterable, opts) {
@@ -433,15 +747,36 @@ function isNodeStream(x) {
 // Readable.from, so `pipeline(asyncIterable, transform, writable, cb)` works like Node's.
 function pipeline(...args) {
   const cb = typeof args[args.length - 1] === "function" ? args.pop() : () => {};
+  return runPipeline(args, cb, false);
+}
+
+function runPipeline(args, cb, drainOutput) {
   const parts = args.flat();
   if (parts.length < 2) throw new Error("pipeline requires at least 2 streams");
 
+  // Validate every receiving stage before pipe() installs listeners or starts
+  // flowing. An empty source still needs a destination with end().
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (typeof part === "function") continue;
+    if (typeof part?.write !== "function" || typeof part.end !== "function") {
+      const err = new TypeError("The pipeline destination must be a writable stream");
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+  }
+
   const nodes = [];
+  let latestGeneratorOutput = 0;
   let done = false;
+  let cleanupDestination = () => {};
+  let completedCompatibilityDestination;
+  let observeCompatibilityCompletion;
   const finish = (err) => {
     if (done) return;
     done = true;
-    if (err) for (const n of nodes) if (isNodeStream(n) && !isDestroyed(n)) n.destroy(err);
+    cleanupDestination();
+    if (err) for (const n of nodes) if (isNodeStream(n) && !isDestroyed(n) && n !== completedCompatibilityDestination) n.destroy(err);
     queueMicrotask(() => cb(err || null));
   };
 
@@ -462,8 +797,47 @@ function pipeline(...args) {
         break;
       }
       current = Readable.from(result);
+      latestGeneratorOutput = nodes.length;
+      // Promise callers cannot consume the returned readable, so drain it for finished().
+      if (isLast && drainOutput) current.resume();
       nodes.push(current);
     } else {
+      const destination = isLast && http2CompatibilityDestinations.get(part);
+      if (destination) {
+        // The compatibility adapter emits finish even when a reset interrupts
+        // the response. Standalone finished(response) observes that event, but
+        // pipeline must also verify that every upstream readable completed.
+        // A generator may intentionally return early, closing its input
+        // without emitting end. Require actual EOF on the adapted output and
+        // downstream transforms, not the generator's consumed input.
+        const sources = nodes.slice(latestGeneratorOutput).filter(node => node._readableState);
+        const ended = new Set(sources.filter(node => deliveredReadableEnds.has(node._readableState)));
+        const listeners = sources.map(node => {
+          const listener = () => ended.add(node);
+          node.prependListener("end", listener);
+          return [node, listener];
+        });
+        let resetBeforeEnd = destination.reset;
+        let settingUp = true;
+        const allEnded = () => sources.every(node => ended.has(node));
+        const onReset = () => { if (settingUp || !allEnded()) resetBeforeEnd = true; };
+        destination.resetObservers.add(onReset);
+        cleanupDestination = () => {
+          destination.resetObservers.delete(onReset);
+          for (const [node, listener] of listeners) node.removeListener("end", listener);
+        };
+        observeCompatibilityCompletion = () => {
+          settingUp = false;
+          finished(part, err => {
+            if (!err && part._writableState.finished) completedCompatibilityDestination = part;
+            // finished() may report a previously recorded destination error
+            // before its synthetic finish; reset-first pipeline semantics
+            // still report premature close. Upstream error listeners invoke
+            // finish directly and preserve their original reason.
+            finish(resetBeforeEnd ? prematureClose() : err || (!allEnded() ? prematureClose() : null));
+          });
+        };
+      }
       current.pipe(part);
       nodes.push(part);
       current = part;
@@ -471,7 +845,10 @@ function pipeline(...args) {
   }
 
   for (const n of nodes) if (isNodeStream(n)) n.on("error", (e) => finish(e));
-  if (current) finished(current, (err) => finish(err));
+  if (current) {
+    if (observeCompatibilityCompletion) observeCompatibilityCompletion();
+    else finished(current, (err) => finish(err));
+  }
   return current || nodes[nodes.length - 1];
 }
 
@@ -480,7 +857,7 @@ const streamPromises = {
     return new Promise((resolve, reject) => finished(stream, opts || {}, (err) => (err ? reject(err) : resolve())));
   },
   pipeline(...args) {
-    return new Promise((resolve, reject) => pipeline(...args, (err) => (err ? reject(err) : resolve())));
+    return new Promise((resolve, reject) => runPipeline(args, (err) => (err ? reject(err) : resolve()), true));
   },
 };
 
@@ -490,11 +867,19 @@ function isDestroyed(stream) {
   const r = stream && stream._readableState, w = stream && stream._writableState;
   return !!((r && r.destroyed) || (w && w.destroyed));
 }
+// Kept from startup: scripts can delete or replace the global.
+const WebReadableStream = globalThis.ReadableStream;
+function isWebReadable(stream) { return stream instanceof WebReadableStream; }
 function isErrored(stream) {
+  if (isWebReadable(stream)) return stream._state === "errored";
   const r = stream && stream._readableState, w = stream && stream._writableState;
   return !!((r && r.errored) || (w && w.errored) || (stream && stream.errored));
 }
 function isReadable(stream) {
+  // A Web stream closed by its source stays readable until the queued chunks are read.
+  if (isWebReadable(stream)) {
+    return stream._state === "readable" || (stream._state === "closed" && stream._chunks.length > 0);
+  }
   const r = stream && stream._readableState;
   if (!r) return !!(stream && stream.readable === true);
   return !r.ended && !r.endEmitted && !r.destroyed && stream.readable !== false;
@@ -505,8 +890,9 @@ function isWritable(stream) {
   return !w.ended && !w.finished && !w.destroyed && stream.writable !== false;
 }
 function isDisturbed(stream) {
+  if (isWebReadable(stream)) return stream._disturbed;
   const r = stream && stream._readableState;
-  return !!(r && (r.flowing !== null || r.endEmitted || r.ended));
+  return !!(r && (r.dataEmitted || (r.destroyed && !r.endEmitted)));
 }
 
 let defaultHighWaterMark = 65536;
@@ -524,6 +910,8 @@ function _uint8ArrayToBuffer(chunk) { return Buffer.from(chunk.buffer, chunk.byt
 function addAbortSignal(signal, stream) {
   if (!signal || typeof signal.addEventListener !== "function") return stream;
   const abort = () => {
+    const onAbort = transportAbortHandlers.get(stream);
+    if (onAbort) return onAbort(signal.reason);
     let err = signal.reason;
     if (!err) { err = new Error("The operation was aborted"); err.code = "ABORT_ERR"; err.name = "AbortError"; }
     if (typeof stream.destroy === "function") stream.destroy(err);

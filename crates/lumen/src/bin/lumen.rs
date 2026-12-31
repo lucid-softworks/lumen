@@ -99,6 +99,7 @@ fn main() {
         }
         return;
     }
+    engine.enable_file_diagnostics();
     for path in &args {
         let src = match std::fs::read_to_string(path) {
             Ok(s) => s,
@@ -113,7 +114,7 @@ fn main() {
                 .into_owned();
             engine.eval_module(&src, &key, load_module)
         } else {
-            engine.eval(&src, false)
+            engine.eval_file(&src, path)
         };
         for line in engine.take_console() {
             println!("{line}");
@@ -125,7 +126,7 @@ fn main() {
                 std::process::exit(1);
             }
             Err(e) => {
-                eprintln!("SyntaxError in {path}: {}", e.message);
+                eprintln!("SyntaxError: {}", e.message);
                 std::process::exit(1);
             }
         }

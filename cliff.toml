@@ -21,9 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 body = """
 {% if version %}\
     {% if previous.version %}\
-        ## [{{ version | trim_start_matches(pat="v") }}](https://github.com/lucid-softworks/lumen/compare/{{ previous.version }}...{{ version }}) - {{ timestamp | date(format="%Y-%m-%d") }}
+        ## [{{ version | trim_start_matches(pat="v") }}](https://github.com/lucid-softworks/lumen/compare/v{{ previous.version | trim_start_matches(pat="v") }}...v{{ version | trim_start_matches(pat="v") }}) - {{ timestamp | date(format="%Y-%m-%d") }}
     {% else %}\
-        ## [{{ version | trim_start_matches(pat="v") }}](https://github.com/lucid-softworks/lumen/releases/tag/{{ version }}) - {{ timestamp | date(format="%Y-%m-%d") }}
+        ## [{{ version | trim_start_matches(pat="v") }}](https://github.com/lucid-softworks/lumen/releases/tag/v{{ version | trim_start_matches(pat="v") }}) - {{ timestamp | date(format="%Y-%m-%d") }}
     {% endif %}\
 {% else %}\
     ## [Unreleased]
@@ -31,9 +31,9 @@ body = """
 {% for group, commits in commits | group_by(attribute="group") %}
     ### {{ group | upper_first }}
     {% for commit in commits %}
-        - {% if commit.scope %}*({{ commit.scope }})* {% endif %}{{ commit.message | upper_first }}\
+        - {% if commit.scope %}*({{ commit.scope }})* {% endif %}{{ commit.message }}\
     {% endfor %}
-{% endfor %}\n
+{% endfor %}
 """
 trim = true
 
@@ -43,18 +43,22 @@ filter_unconventional = true
 # Only real release tags (v1.2.3) delimit versions — this is the key line: it makes `nightly` and
 # any other non-semver tag invisible to changelog range detection.
 tag_pattern = "v[0-9]+\\.[0-9]+\\.[0-9]+"
-protect_breaking_commits = false
+protect_breaking_commits = true
 filter_commits = false
 topo_order = false
-sort_commits = "oldest"
-# Match release-plz's established grouping in this repo: feat → Added, fix → Fixed, everything
-# else → Other (the existing CHANGELOG uses only those three headers). Release-chore and dependency
-# bumps are dropped so a release PR never lists its own "chore(release): …" commit.
+sort_commits = "newest"
+# Keep the release bump itself out of the notes. Breaking changes take priority.
 commit_parsers = [
+  { field = "breaking", pattern = "true", group = "Breaking changes" },
   { message = "^feat", group = "Added" },
   { message = "^fix", group = "Fixed" },
-  { message = "^chore\\(release\\)", skip = true },
-  { message = "^chore: release", skip = true },
-  { message = "^chore\\(deps\\)", skip = true },
-  { message = ".*", group = "Other" },
+  { message = "^perf", group = "Performance" },
+  { message = "^refactor", group = "Changed" },
+  { message = "^(docs|example)", group = "Documentation" },
+  { message = "^revert", group = "Reverted" },
+  { message = '^chore(\([^)]+\))?: release v[0-9]+\.[0-9]+\.[0-9]+', skip = true },
+  { message = "^(build|ci)", group = "Build & CI" },
+  { message = "^(chore|style)", group = "Maintenance" },
+  { message = "^(bench|test)", group = "Testing" },
+  { message = ".*", group = "Changed" },
 ]

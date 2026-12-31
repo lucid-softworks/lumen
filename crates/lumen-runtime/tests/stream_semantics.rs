@@ -82,6 +82,60 @@ fn streams_account_for_exact_reads_backpressure_and_corking() {
 }
 
 #[test]
+fn writable_normalizes_chunks_before_queuing_writes() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Writable, Duplex } = require("node:stream");
+        const assert = require("node:assert/strict");
+        globalThis.events = [];
+        function record(chunk, encoding) {
+            events.push([Buffer.isBuffer(chunk) ? chunk.toString("hex") : chunk, encoding]);
+        }
+        function write(chunk, encoding, done) {
+            record(chunk, encoding);
+            done();
+        }
+
+        const w = new Writable({ highWaterMark: 2, write });
+        w.cork();
+        assert.throws(() => w.write(Buffer.from("a"), "bogus"), { code: "ERR_UNKNOWN_ENCODING" });
+        assert.equal(w.write("é"), false);
+        assert.equal(w.writableLength, 2);
+        w.uncork();
+        new Writable({ write }).setDefaultEncoding("hex").end("ff");
+        new Writable({ decodeStrings: false, write }).end("text");
+        new Writable({ decodeStrings: false, write }).write("a", "buffer");
+        new Duplex({ writableObjectMode: true, write }).end("object", "hex");
+
+        const batch = new Writable({
+            defaultEncoding: "latin1",
+            writev(entries, done) {
+                for (const { chunk, encoding } of entries) record(chunk, encoding);
+                done();
+            }
+        });
+        batch.cork();
+        batch.write("é");
+        batch.write("4142", "hex");
+        batch.write("€", "utf-16le");
+        batch.write(Buffer.from("C"));
+        batch.end(new Uint8Array([0, 68, 69]).subarray(1));
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    let verify = r#"
+        assert.deepEqual(events, [
+            ["c3a9", "buffer"], ["ff", "buffer"], ["text", "utf8"], ["a", "buffer"], ["object", "hex"],
+            ["e9", "buffer"], ["4142", "buffer"], ["ac20", "buffer"], ["43", "buffer"], ["4445", "buffer"]
+        ]);
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(verify).unwrap() {
+        panic!("{name}: {message}");
+    }
+}
+
+#[test]
 fn writable_serializes_reentrant_writes_and_waits_for_final() {
     let mut runtime = Runtime::new();
     let source = r#"
@@ -126,6 +180,32 @@ fn writable_serializes_reentrant_writes_and_waits_for_final() {
 }
 
 #[test]
+fn writable_destroy_from_completion_callback_does_not_emit_drain() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Writable } = require("node:stream");
+        globalThis.events = [];
+        const w = new Writable({
+            highWaterMark: 1,
+            write(chunk, encoding, done) { done(); }
+        });
+        w.on("drain", () => events.push("drain"));
+        w.on("close", () => events.push("close"));
+        w.write("x", () => {
+            events.push("callback");
+            w.destroy();
+        });
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    match runtime.eval("events.join(',')").unwrap() {
+        Completion::Value(result) => assert_eq!(result, "callback,close"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}
+
+#[test]
 fn writable_reports_errors_and_drains_corked_batches_in_order() {
     let mut runtime = Runtime::new();
     let source = r#"
@@ -153,6 +233,77 @@ fn writable_reports_errors_and_drains_corked_batches_in_order() {
         Completion::Value(result) => {
             assert_eq!(result, "error first,callback first,a+b,a,b,end,finish")
         }
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}
+
+#[test]
+fn promise_pipeline_drains_terminal_async_generators() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Readable, promises, addAbortSignal } = require("node:stream");
+        const { pipeline } = require("node:stream/promises");
+        globalThis.events = [];
+        (async () => {
+            let bytes = 0, yielded = 0;
+            const input = Readable.from(Array.from({ length: 100 }, () => "x".repeat(1024)));
+            await pipeline(input, async function* (source) {
+                for await (const chunk of source) {
+                    bytes += chunk.length;
+                    yield chunk;
+                    yielded++;
+                }
+                yield "tail";
+                events.push("drained");
+            });
+            events.push(bytes, yielded);
+
+            const failure = Error("generator failed");
+            try {
+                await promises.pipeline(Readable.from(["x"]), async function* (source) {
+                    for await (const chunk of source) yield chunk;
+                    throw failure;
+                });
+            } catch (err) {
+                if (err === failure) events.push("rejected");
+            }
+
+            const controller = new AbortController();
+            const stream = addAbortSignal(controller.signal, new Readable());
+            const pending = pipeline(stream, async function* (source) {
+                for await (const chunk of source) yield chunk;
+            });
+            controller.abort();
+            try { await pending; } catch (err) {
+                if (err === controller.signal.reason) events.push("aborted");
+            }
+        })();
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    match runtime.eval("events.join(',')").unwrap() {
+        Completion::Value(result) => assert_eq!(result, "drained,102400,100,rejected,aborted"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}
+
+#[test]
+fn callback_pipeline_keeps_generator_output_for_the_caller() {
+    let mut runtime = Runtime::new();
+    let source = r#"
+        const { Readable, pipeline } = require("node:stream");
+        globalThis.events = [];
+        const output = pipeline(Readable.from(["a", "b"]), async function* (source) {
+            for await (const chunk of source) yield chunk.toUpperCase();
+        }, err => events.push(err ? "error" : "done"));
+        setImmediate(() => output.on("data", chunk => events.push(chunk)));
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+    match runtime.eval("events.join(',')").unwrap() {
+        Completion::Value(result) => assert_eq!(result, "A,B,done"),
         Completion::Throw { name, message } => panic!("{name}: {message}"),
     }
 }

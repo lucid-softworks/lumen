@@ -187,24 +187,30 @@ class TransformStream {
     const self = this;
     this.writable = new WritableStream(
       {
-        write(chunk) {
-          if (typeof transformer.transform === "function") {
-            return Promise.resolve(transformer.transform(chunk, self._controller));
-          }
-          self._readableController.enqueue(chunk); // identity transform
-        },
-        close() {
-          const flush =
-            typeof transformer.flush === "function"
-              ? Promise.resolve(transformer.flush(self._controller))
-              : Promise.resolve();
-          return flush.then(() => {
-            try {
-              self._readableController.close();
-            } catch {
-              /* already closed */
+        async write(chunk) {
+          try {
+            if (typeof transformer.transform === "function") {
+              await transformer.transform(chunk, self._controller);
+            } else {
+              self._readableController.enqueue(chunk);
             }
-          });
+          } catch (error) {
+            self._readableController.error(error);
+            throw error;
+          }
+        },
+        async close() {
+          try {
+            if (typeof transformer.flush === "function") await transformer.flush(self._controller);
+          } catch (error) {
+            self._readableController.error(error);
+            throw error;
+          }
+          try {
+            self._readableController.close();
+          } catch {
+            /* already closed */
+          }
         },
         abort(reason) {
           self._readableController.error(reason);

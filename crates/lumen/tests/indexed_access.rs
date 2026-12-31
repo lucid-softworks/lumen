@@ -422,7 +422,8 @@ fn cached_code_units_preserve_surrogates_and_overrides() {
 
 #[test]
 fn affine_streams_guard_length_growth_aliases_and_prototypes() {
-    check(r#"
+    check(
+        r#"
         function copy(a,b) {
             for(let i=0; i<a.length; ++i) b[i]=a[i];
             return b;
@@ -469,7 +470,8 @@ fn affine_streams_guard_length_growth_aliases_and_prototypes() {
         x.transfer();
         if(copy(t,[]).length!==0) throw Error("detach");
         "passed";
-    "#);
+    "#,
+    );
 }
 
 #[test]

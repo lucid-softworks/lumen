@@ -40,8 +40,9 @@ pub(super) fn install_globals(it: &mut Interp) {
     });
     // Annex B escape/unescape.
     global_fn(it, "escape", 1, |i, _t, a| {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let s = ab(i.to_string(&arg(a, 0)))?;
-        let mut out = String::new();
+        let mut out = String::with_capacity(s.len());
         for c in crate::jstr::units(&s) {
             let ch = c as u32;
             let keep = c < 128 && {
@@ -51,39 +52,47 @@ pub(super) fn install_globals(it: &mut Interp) {
             if keep {
                 out.push(ch as u8 as char);
             } else if ch < 256 {
-                out.push_str(&format!("%{ch:02X}"));
+                out.push('%');
+                out.push(HEX[(ch >> 4) as usize] as char);
+                out.push(HEX[(ch & 0x0f) as usize] as char);
             } else {
-                out.push_str(&format!("%u{ch:04X}"));
+                out.push('%');
+                out.push('u');
+                out.push(HEX[((ch >> 12) & 0x0f) as usize] as char);
+                out.push(HEX[((ch >> 8) & 0x0f) as usize] as char);
+                out.push(HEX[((ch >> 4) & 0x0f) as usize] as char);
+                out.push(HEX[(ch & 0x0f) as usize] as char);
             }
         }
         Ok(Value::from_string(out))
     });
     global_fn(it, "unescape", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
-        let chars: Vec<char> = s.chars().collect();
-        let mut units: Vec<u16> = Vec::new();
+        // Work on code units, so characters outside the BMP and lone surrogates pass through.
+        let input = crate::jstr::units(&s);
+        let hex = |digits: &[u16]| {
+            digits.iter().try_fold(0u16, |value, unit| {
+                let digit = char::from_u32(u32::from(*unit))?.to_digit(16)?;
+                Some(value << 4 | digit as u16)
+            })
+        };
+        let mut units: Vec<u16> = Vec::with_capacity(input.len());
         let mut k = 0;
-        while k < chars.len() {
-            if chars[k] == '%' {
-                if k + 5 < chars.len() + 1 && chars.get(k + 1) == Some(&'u') {
-                    if let Some(h) = chars
-                        .get(k + 2..k + 6)
-                        .and_then(|s| u16::from_str_radix(&s.iter().collect::<String>(), 16).ok())
-                    {
+        while k < input.len() {
+            if input[k] == u16::from(b'%') {
+                if input.get(k + 1) == Some(&u16::from(b'u')) {
+                    if let Some(h) = input.get(k + 2..k + 6).and_then(hex) {
                         units.push(h);
                         k += 6;
                         continue;
                     }
-                } else if let Some(h) = chars
-                    .get(k + 1..k + 3)
-                    .and_then(|s| u16::from_str_radix(&s.iter().collect::<String>(), 16).ok())
-                {
+                } else if let Some(h) = input.get(k + 1..k + 3).and_then(hex) {
                     units.push(h);
                     k += 3;
                     continue;
                 }
             }
-            units.push(chars[k] as u16);
+            units.push(input[k]);
             k += 1;
         }
         Ok(Value::from_string(crate::jstr::from_units(&units)))
@@ -145,6 +154,11 @@ pub(super) fn install_console(it: &mut Interp) {
 }
 
 fn parse_int(s: &str, mut radix: u32) -> f64 {
+    if matches!(radix, 0 | 10) {
+        if let Some(n) = crate::eval::short_decimal(s) {
+            return n;
+        }
+    }
     let t = s.trim_matches(is_js_ws);
     let (neg, mut body) = match t.strip_prefix('-') {
         Some(r) => (true, r),
@@ -172,6 +186,17 @@ fn parse_int(s: &str, mut radix: u32) -> f64 {
         let end = body.bytes().take_while(u8::is_ascii_digit).count();
         let value = body[..end].parse::<f64>().unwrap_or(f64::NAN);
         return if neg { -value } else { value };
+    }
+    // The same applies to a radix that is a power of two.
+    if radix.is_power_of_two() && body.len() > 10 {
+        let end = body
+            .bytes()
+            .take_while(|b| (*b as char).is_digit(radix))
+            .count();
+        if end > 0 {
+            let value = crate::eval::parse_power_of_two_radix(&body[..end], radix);
+            return if neg { -value } else { value };
+        }
     }
     let mut acc = 0.0;
     let mut any = false;

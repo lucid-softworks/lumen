@@ -2,6 +2,7 @@
 use super::{ab, arg, this_string};
 use crate::{
     interpreter::Interp,
+    lstr::LStr,
     value::{Gc, Value},
 };
 
@@ -9,18 +10,54 @@ pub(super) fn install(i: &mut Interp, prototype: &Gc) {
     // Select once per realm: no getenv or cache lookup in the substring hot path.
     let function: crate::value::NativeFn = if std::env::var_os("LUMEN_NO_ASCII_SUBSTRING").is_none()
     {
-        substring::<true>
+        nf_string_substring
     } else {
         substring::<false>
     };
     i.def_method(prototype, "substring", 2, function);
 }
 
+pub(crate) fn nf_string_substring(
+    i: &mut Interp,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, Value> {
+    substring::<true>(i, this, args)
+}
+
+/// Slice an ASCII string by Number bounds. None means the whole string.
+/// Saturating casts truncate fractions and map NaN and negatives to zero.
+pub(crate) fn ascii_substring(s: &LStr, start: f64, end: f64) -> Option<LStr> {
+    debug_assert!(s.ascii_hint());
+    #[cfg(test)]
+    ASCII_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let a = (start as usize).min(s.len());
+    let b = (end as usize).min(s.len());
+    let (lo, hi) = (a.min(b), a.max(b));
+    if lo == 0 && hi == s.len() {
+        return None;
+    }
+    if hi - lo == 1 {
+        return Some(crate::jstr::unit_lstr(s.as_bytes()[lo] as u16));
+    }
+    Some(s[lo..hi].into())
+}
+
+#[inline]
 fn substring<const ASCII: bool>(
     i: &mut Interp,
     this: Value,
     args: &[Value],
 ) -> Result<Value, Value> {
+    // Numeric bounds on a primitive ASCII string cannot invoke user code.
+    if let (Value::Str(s), [Value::Num(start), Value::Num(end), ..]) = (&this, args) {
+        if ASCII && s.ascii_hint() {
+            return Ok(match ascii_substring(s, *start, *end) {
+                Some(part) => Value::Str(part),
+                None => this,
+            });
+        }
+    }
     let s = this_string(i, &this)?;
     // A clear hint is inconclusive, so use the existing complete UTF-16 path then.
     // Determine length before argument coercion, retaining the original receiver string.
@@ -47,6 +84,11 @@ fn substring<const ASCII: bool>(
         Some(chars) => {
             #[cfg(test)]
             UTF16_CALLS.with(|calls| calls.set(calls.get() + 1));
+            if crate::jstr::byte_slice_pays(a as usize, b as usize) {
+                if let Some((x, y)) = crate::jstr::unit_range_bytes(&s, a as usize, b as usize) {
+                    return Ok(Value::str(&s[x..y]));
+                }
+            }
             Ok(Value::from_string(crate::jstr::from_units(
                 &chars[a as usize..b as usize],
             )))
@@ -109,6 +151,24 @@ mod tests {
             var long='abcdefghijklmnopqrstuvwxyz'.repeat(8);
             assert(sub(long,26,52)==='abcdefghijklmnopqrstuvwxyz');
         "#,
+            true,
+        );
+    }
+
+    #[test]
+    fn recursive_prefixes_preserve_the_original_strings() {
+        check(
+            r#"
+            function lcs(a,b) {
+                if (!a.length || !b.length) return 0;
+                if (a[a.length-1] === b[b.length-1])
+                    return 1+lcs(sub(a,0,a.length-1),sub(b,0,b.length-1));
+                return Math.max(lcs(sub(a,0,a.length-1),b),lcs(a,sub(b,0,b.length-1)));
+            }
+            var s='abcd';
+            assert(lcs(s,'acbd')===3 && s==='abcd');
+            assert(sub(s,2,1)==='b' && sub(s,0,Infinity)===s);
+            "#,
             true,
         );
     }

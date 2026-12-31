@@ -98,3 +98,13 @@ fn client_multiplexes_requests_against_node_server() {
     assert!(lines.contains(&"body HELLO"), "{lines:?}");
     assert!(lines.contains(&"ping true number 12345678"), "{lines:?}");
 }
+
+#[test]
+fn empty_data_frame_finishes_response_without_a_data_event() {
+    Runtime::new()
+        .eval_module(
+            include_str!("fixtures/http2_client_empty_data.mjs"),
+            "http2_client_empty_data.mjs",
+        )
+        .unwrap();
+}

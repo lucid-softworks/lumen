@@ -13,10 +13,20 @@ class StatementSync {
     this.#statement = statement;
   }
   get sourceSQL() { return this.#statement._sql; }
-  run(...params) { return this.#statement.run(...params); }
-  get(...params) { return row(this.#statement.get(...params)); }
-  all(...params) { return this.#statement.all(...params).map(row); }
+  #checkBindings(params) {
+    // Bun ignores extra bindings on parameterless statements. Node must reject
+    // them before stepping, even for statements that return no rows.
+    if (!params.length || this.#statement.paramsCount !== 0) return;
+    const arg = params[0];
+    if (params.length === 1 && arg !== null && typeof arg === "object" &&
+        !ArrayBuffer.isView(arg) && !(arg instanceof ArrayBuffer) && !Object.keys(arg).length) return;
+    throw new Error("column index out of range");
+  }
+  run(...params) { this.#checkBindings(params); return this.#statement.run(...params); }
+  get(...params) { this.#checkBindings(params); return row(this.#statement.get(...params)); }
+  all(...params) { this.#checkBindings(params); return this.#statement.all(...params).map(row); }
   *iterate(...params) {
+    this.#checkBindings(params);
     for (const value of this.#statement.iterate(...params)) yield row(value);
   }
   setReadBigInts(enabled) { this.#statement.safeIntegers(enabled); }
@@ -26,10 +36,12 @@ class DatabaseSync {
   #db;
   #path;
   #options;
+  #allowExtension;
   constructor(path, options = {}) {
     if (typeof path !== "string") throw new TypeError("Expected a SQLite path");
     this.#path = path;
     this.#options = options;
+    this.#allowExtension = Boolean(options.allowExtension);
     if (options.open !== false) this.open();
   }
   get isOpen() { return !!this.#db; }
@@ -46,6 +58,23 @@ class DatabaseSync {
   }
   exec(sql) { this.#connection().exec(sql); }
   prepare(sql) { return new StatementSync(token, this.#connection().prepare(sql)); }
+  enableLoadExtension(allow) {
+    this.#connection();
+    if (typeof allow !== "boolean") {
+      const err = new TypeError('The "allow" argument must be a boolean.');
+      err.code = "ERR_INVALID_ARG_TYPE";
+      throw err;
+    }
+    if (!allow) return;
+    if (!this.#allowExtension) {
+      const err = new Error(
+        "Cannot enable extension loading because it was disabled at database creation.",
+      );
+      err.code = "ERR_INVALID_STATE";
+      throw err;
+    }
+    throw new Error("Enabling extension loading is not supported on DatabaseSync.");
+  }
   close() {
     this.#connection().close();
     this.#db = undefined;

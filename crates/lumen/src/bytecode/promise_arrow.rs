@@ -83,13 +83,92 @@ impl Arithmetic {
     }
 }
 
+/// Every fused path here skips promises or jobs that promise hooks would observe.
 fn eligible(i: &Interp) -> bool {
     i.tier != Tier::Interp
+        && i.promise_hooks.is_none()
         && !i.multi_realm()
         && i.depth + 1 < MAX_EVAL_DEPTH
         && i.pending_tail.is_none()
         && !super::jit_opstat_enabled()
         && !super::jit_callstat_enabled()
+}
+
+impl Chunk {
+    /// Lower an immediate subscription to a primitive fulfillment into a
+    /// single reaction job. Only the intermediate promise is unobservable.
+    /// The result promise, job order, thrown errors and thenable assimilation
+    /// all use the ordinary machinery. Never evaluate getters on a miss.
+    pub(crate) fn try_resolved_then(
+        &self,
+        i: &mut Interp,
+        env: &crate::interpreter::Env,
+        args: &[Value],
+    ) -> Option<Value> {
+        let [Op::LoadName(name, cache), Op::GetMethod(resolve, _), rest @ ..] = &self.ops[..]
+        else {
+            return None;
+        };
+        if &*self.names[*resolve as usize] != "resolve"
+            || !eligible(i)
+            || i.execution_control.is_some()
+            || !self.jit_no_activation()
+            || self.rest_slot.is_some()
+            || self.arguments_slot.is_some()
+        {
+            return None;
+        }
+        let (input, rest) = match rest {
+            [Op::CallWithThis(0, _), rest @ ..] => (None, rest),
+            [op, Op::CallWithThis(1, _), rest @ ..] => (Some(op), rest),
+            _ => return None,
+        };
+        let [Op::GetMethod(then, _), handler, Op::CallWithThis(1, _), tail @ ..] = rest else {
+            return None;
+        };
+        if &*self.names[*then as usize] != "then" {
+            return None;
+        }
+        let returns = match tail {
+            [Op::Return, Op::ReturnUndef] => true,
+            [Op::Pop, Op::ReturnUndef] => false,
+            _ => return None,
+        };
+        let read = |op: &Op| match *op {
+            Op::Undef => Some(Value::Undefined),
+            Op::Const(k) => Some(self.consts[k as usize].clone()),
+            Op::LoadLocal(k) if (k as usize) < self.n_params => {
+                Some(args.get(k as usize).cloned().unwrap_or(Value::Undefined))
+            }
+            Op::LoadName(n, c) => self
+                .name_ic_hit(i, env, c)
+                .or_else(|| self.name_ic_fill(i, env, n, c)),
+            _ => None,
+        };
+        let ctor = read(&Op::LoadName(*name, *cache))?;
+        let proto = crate::builtins::promise::resolved_then_prototype(i, &ctor)?;
+        let value = match input {
+            Some(op) => read(op)?,
+            None => Value::Undefined,
+        };
+        if matches!(value, Value::Obj(_) | Value::Empty) {
+            return None;
+        }
+        let on_f = read(handler)?;
+        if !i.try_batch_calls(2) {
+            return None;
+        }
+        let result = Interp::promise_with_proto(Some(proto));
+        i.microtasks.push_back(
+            Reaction::Then {
+                on_f,
+                on_r: Value::Undefined,
+                result: result.clone(),
+            }
+            .job(value, true),
+        );
+        Some(if returns { result } else { Value::Undefined })
+    }
 }
 
 /// Fuse GetMethod, creation of an unexposed arrow, and the intrinsic then call.
@@ -225,12 +304,13 @@ pub(super) fn chain_loop(
         return None;
     }
     let result = i.new_promise();
-    i.microtasks.push_back(crate::interpreter::Job {
+    let job = crate::interpreter::Job {
         handler: crate::interpreter::JobHandler::NumericChain(len as u32),
         result: result.clone(),
         value: Value::Num(value),
         fulfilled: true,
-    });
+    };
+    i.microtasks.push_back(job.in_context(&i.async_context));
     slots[*chain as usize] = result;
     slots[*item as usize] = Value::Num(last);
     slots[iter as usize] = Value::Num(len as f64);
@@ -332,12 +412,13 @@ pub(super) fn map_all(i: &mut Interp, stack: &[Value]) -> Option<Value> {
     // These fulfillments occupy consecutive positions in the queue. Keep
     // just their numbers until the host steps them or drains the queue.
     let values: Vec<_> = values.collect();
-    i.microtasks.push_back(crate::interpreter::Job {
+    let job = crate::interpreter::Job {
         handler: crate::interpreter::JobHandler::CollectNumbers(Box::new(values.into_iter())),
         result: result.clone(),
         value: i.make_array(Vec::new()),
         fulfilled: true,
-    });
+    };
+    i.microtasks.push_back(job.in_context(&i.async_context));
     #[cfg(test)]
     FUSED.with(|hits| hits.set(hits.get() + 1));
     Some(result)
@@ -350,6 +431,49 @@ thread_local! { static FUSED: std::cell::Cell<usize> = const { std::cell::Cell::
 mod tests {
     use super::*;
     use crate::{interpreter::JobHandler, Completion, Engine};
+
+    #[test]
+    fn resolved_subscriptions_preserve_handlers_species_and_order() {
+        for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+            let mut e = Engine::new();
+            e.set_tier(tier);
+            e.set_tier_threshold(0);
+            let result = e
+                .eval(
+                    r#"
+                var log = [];
+                function subscribe(x, f) { return Promise.resolve(x).then(f); }
+                function record(x) { log.push(x); return x + 1; }
+                const a = subscribe(1, record);
+                const b = subscribe(2, record);
+                if (a === b) throw Error("reused dependent promise");
+                a.then(record);
+                subscribe(4, () => { throw "failure"; }).catch(record);
+                const old = Promise.resolve;
+                Object.defineProperty(Promise, "resolve", {
+                    configurable: true, get() { log.push("lookup"); return old; }
+                });
+                subscribe(5, record);
+                Object.defineProperty(Promise, "resolve", { value: old });
+                Object.defineProperty(Promise, Symbol.species, {
+                    configurable: true, get() { log.push("species"); return Promise; }
+                });
+                subscribe(6, record);
+                delete Promise[Symbol.species];
+                subscribe({then(resolve) { resolve(7); }}, record);
+                log.push("sync");
+            "#,
+                    false,
+                )
+                .unwrap();
+            assert!(matches!(result, Completion::Value(_)));
+            e.interp.drain_microtasks();
+            assert!(
+                matches!(e.eval("log.join()", false).unwrap(), Completion::Value(v)
+                if v == "lookup,species,sync,1,2,5,6,2,failure,7")
+            );
+        }
+    }
 
     #[cfg(lumen_jit)]
     #[test]

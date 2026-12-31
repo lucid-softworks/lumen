@@ -6,11 +6,13 @@
 
 const kDefaultMaxListeners = 10;
 
-class EventEmitter {
-  constructor(opts) {
-    EventEmitter.init.call(this, opts);
-  }
+// A function, not a class: older packages run it on their own instance with
+// `EventEmitter.call(this)`, which a class constructor rejects.
+function EventEmitter(opts) {
+  EventEmitter.init.call(this, opts);
+}
 
+EventEmitter.prototype = class {
   setMaxListeners(n) {
     if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
       throw new RangeError(`The value of "n" is out of range. Received ${n}`);
@@ -71,9 +73,6 @@ class EventEmitter {
     if (events.removeListener) this.emit("removeListener", type, removed.listener || removed);
     return this;
   }
-  off(type, listener) {
-    return this.removeListener(type, listener);
-  }
 
   removeAllListeners(type) {
     const events = this._events;
@@ -89,7 +88,7 @@ class EventEmitter {
       return this;
     }
     if (arguments.length === 0) {
-      for (const key of Object.keys(events)) {
+      for (const key of Reflect.ownKeys(events)) {
         if (key === "removeListener") continue;
         this.removeAllListeners(key);
       }
@@ -112,17 +111,25 @@ class EventEmitter {
   rawListeners(type) {
     return this._events === undefined ? [] : unwrapListeners(this._events[type], false);
   }
-  listenerCount(type) {
+  listenerCount(type, listener) {
     if (this._events === undefined) return 0;
     const ev = this._events[type];
-    if (typeof ev === "function") return 1;
-    if (ev !== undefined) return ev.length;
-    return 0;
+    if (ev === undefined) return 0;
+    if (typeof ev === "function") {
+      return listener == null || listener === ev || listener === ev.listener ? 1 : 0;
+    }
+    if (listener == null) return ev.length;
+    let matching = 0;
+    for (const registered of ev) {
+      if (listener === registered || listener === registered.listener) matching++;
+    }
+    return matching;
   }
   eventNames() {
     return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : [];
   }
-}
+}.prototype;
+Object.defineProperty(EventEmitter.prototype, "constructor", { value: EventEmitter });
 
 // Native dispatch forwards the original argument slice to each listener.
 function lookupEvent(type) { return this[type]; }
@@ -134,15 +141,22 @@ function unhandledError(err) {
 }
 Object.defineProperty(EventEmitter.prototype, "emit", {
   value: __node.makeEmit(lookupEvent, unhandledError, captureResult),
-  writable: true, configurable: true
+  enumerable: true, writable: true, configurable: true
 });
+EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
+// Node defines EventEmitter.prototype methods as enumerable data properties so
+// Object.assign({}, EventEmitter.prototype) copies them onto plain objects.
+for (const key of Object.getOwnPropertyNames(EventEmitter.prototype)) {
+  if (key === "constructor") continue;
+  Object.defineProperty(EventEmitter.prototype, key, { enumerable: true });
+}
 
 EventEmitter.defaultMaxListeners = kDefaultMaxListeners;
 EventEmitter.EventEmitter = EventEmitter;
 const kCapture = Symbol("kCapture");
 EventEmitter.captureRejectionSymbol = Symbol.for("nodejs.rejection");
 EventEmitter.errorMonitor = Symbol("events.errorMonitor");
-// Legacy domain support was removed from Node; the export survives as a `false` flag.
+// Domain support enables this flag when domains are first used.
 EventEmitter.usingDomains = false;
 
 // Module-level default for captureRejections (an instance uses it when its options omit the flag).
@@ -183,9 +197,11 @@ function addListener(target, type, listener, prepend) {
     target._eventsCount = 0;
   }
 
-  // 'newListener' fires before the add, with the raw (possibly onceWrapped) listener.
+  // 'newListener' fires before registration and receives the unwrapped listener.
   if (events.newListener !== undefined) {
     target.emit("newListener", type, listener.listener || listener);
+    // A handler can remove the remaining listeners and replace the table.
+    events = target._events;
   }
 
   let existing = events[type];
@@ -243,7 +259,7 @@ function once(emitter, name, options) {
     const signal = options && options.signal;
     if (signal && signal.aborted) return reject(abortErr(signal));
     const onEvent = (...args) => {
-      emitter.removeListener("error", onError);
+      if (typeof emitter.removeListener === "function") emitter.removeListener("error", onError);
       if (signal) signal.removeEventListener("abort", onAbort);
       resolve(args);
     };
@@ -372,6 +388,7 @@ function on(emitter, event, options = {}) {
     else error = err;
     cleanup();
     finished = true;
+    for (const p of pending.splice(0)) p.resolve({ value: undefined, done: true });
   };
   const onClose = () => iterator.return();
   const onAbort = () => onError(abortErr(signal));
@@ -392,24 +409,14 @@ function on(emitter, event, options = {}) {
 }
 EventEmitter.on = on;
 
-// EventEmitterAsyncResource — an EventEmitter that carries an AsyncResource so listeners run in the
-// emitter's async context. lumen has no async-context tracking, so the resource is inert, but the
-// documented surface (asyncResource/asyncId/triggerAsyncId/emitDestroy) is present and callbacks run.
-let earNextId = 1;
+// Run listeners in the context captured when the emitter was constructed.
 class EventEmitterAsyncResource extends EventEmitter {
   constructor(options = {}) {
     super(options);
     const type = (typeof options === "string" ? options : options.name) || "EventEmitterAsyncResource";
-    const id = earNextId++;
     const self = this;
-    this[kAsyncResource] = {
-      type,
-      runInAsyncScope(fn, thisArg, ...args) { return Reflect.apply(fn, thisArg, args); },
-      asyncId() { return id; },
-      triggerAsyncId() { return options.triggerAsyncId ?? 0; },
-      emitDestroy() { return this; },
-      bind(fn) { return fn; },
-    };
+    const resourceOptions = typeof options === "string" ? {} : options;
+    this[kAsyncResource] = new __asyncContext.AsyncResource(type, resourceOptions);
     this[kAsyncResource].eventEmitter = self;
   }
   emit(...args) {

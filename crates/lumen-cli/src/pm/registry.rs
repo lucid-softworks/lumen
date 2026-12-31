@@ -2,7 +2,7 @@
 //! including when different parents require different versions.
 use super::{
     dependencies,
-    document::Metadata,
+    document::{Metadata, Value},
     extras::{self, Extras},
     validate_name, version, Dependencies, Graph, Package, Result,
 };
@@ -34,6 +34,7 @@ fn limit(name: &str, default: usize) -> Result<usize> {
 }
 
 pub(super) struct Gate {
+    pub helpers: super::pool::Pool,
     slots: Mutex<Slots>,
     ready: Condvar,
     priority_ready: Condvar,
@@ -44,6 +45,8 @@ struct Slots {
     limit: usize,
     tuning: Option<Tuning>,
     priority_waiters: usize,
+    backlog: usize,
+    congested: bool,
 }
 
 // Compare full windows of completions, not individual slow requests. Only
@@ -81,14 +84,37 @@ impl Tuning {
     }
 }
 
+pub(super) struct Spare<'a>(&'a Gate);
+impl Drop for Spare<'_> {
+    fn drop(&mut self) {
+        let mut slots = self.0.slots.lock().unwrap();
+        slots.active -= 1;
+        self.0.ready.notify_one();
+    }
+}
+
 impl Gate {
+    // Never wait for a second disk slot while holding the first. When
+    // many archives are ready, let them use the whole budget instead.
+    pub fn spare(&self) -> Option<Spare<'_>> {
+        let mut slots = self.slots.lock().unwrap();
+        if slots.active >= slots.limit || slots.priority_waiters > 0 {
+            return None;
+        }
+        slots.active += 1;
+        Some(Spare(self))
+    }
+
     fn new(n: usize) -> Self {
         Self {
+            helpers: super::pool::Pool::new((n / 2).min(6)),
             slots: Mutex::new(Slots {
                 active: 0,
                 limit: n,
                 tuning: None,
                 priority_waiters: 0,
+                backlog: 0,
+                congested: false,
             }),
             ready: Condvar::new(),
             priority_ready: Condvar::new(),
@@ -104,6 +130,25 @@ impl Gate {
             samples: 0,
             previous: None,
         });
+    }
+    // Restrict new archive starts when an entire pool of extraction
+    // jobs is waiting. Priority metadata and in-flight bodies keep moving.
+    pub fn backlog(&self, queued: bool, files: usize) {
+        let mut s = self.slots.lock().unwrap();
+        if s.tuning.is_none() {
+            return;
+        }
+        if queued {
+            s.backlog += 1;
+        } else {
+            s.backlog -= 1;
+        }
+        if s.backlog >= files {
+            s.congested = true;
+        } else if s.congested && s.backlog <= files / 2 {
+            s.congested = false;
+            self.ready.notify_all();
+        }
     }
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         self.schedule(false, f)
@@ -123,7 +168,10 @@ impl Gate {
         };
         let mut slots = ready
             .wait_while(slots, |s| {
-                s.active >= s.limit || (!priority && s.priority_waiters != 0)
+                s.active >= s.limit
+                    || (!priority
+                        && (s.priority_waiters != 0
+                            || (s.congested && s.active >= s.limit.div_ceil(2))))
             })
             .unwrap();
         if priority {
@@ -133,6 +181,28 @@ impl Gate {
         let started = slots.tuning.as_ref().map(|_| std::time::Instant::now());
         drop(slots);
         let result = f();
+        self.release(started);
+        result
+    }
+
+    pub fn draining(&self) -> bool {
+        self.slots.lock().unwrap().active <= 6
+    }
+    pub fn archive(self: &Arc<Self>) -> Option<Transfer> {
+        let mut s = self.slots.lock().unwrap();
+        if s.priority_waiters != 0
+            || s.active >= s.limit
+            || (s.congested && s.active >= s.limit.div_ceil(2))
+        {
+            return None;
+        }
+        s.active += 1;
+        Some(Transfer(
+            self.clone(),
+            s.tuning.as_ref().map(|_| std::time::Instant::now()),
+        ))
+    }
+    fn release(&self, started: Option<std::time::Instant>) {
         let mut slots = self.slots.lock().unwrap();
         slots.active -= 1;
         let limit = slots.limit;
@@ -150,13 +220,20 @@ impl Gate {
                 self.ready.notify_one();
             }
         }
-        result
+    }
+}
+
+pub(super) struct Transfer(Arc<Gate>, Option<std::time::Instant>);
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.0.release(self.1);
     }
 }
 
 pub(super) struct Workers {
-    pub network: Gate,
+    pub network: Arc<Gate>,
     pub disk: Gate,
+    pub blobs: std::sync::OnceLock<Arc<super::store::Blobs>>,
     pub jobs: usize,
     automatic_jobs: bool,
     pub files: usize,
@@ -274,6 +351,59 @@ pub(super) fn id(name: &str, pin: &str) -> String {
     format!("{target}@{version}")
 }
 
+type Lookup = (String, String, Option<String>);
+#[derive(Default)]
+struct Lookups {
+    pending: Mutex<LookupState>,
+    wake: Condvar,
+}
+#[derive(Default)]
+struct LookupState {
+    queue: std::collections::BinaryHeap<(usize, std::cmp::Reverse<usize>, String)>,
+    jobs: BTreeMap<String, (usize, usize, String, Option<String>)>,
+    sequence: usize,
+    done: bool,
+}
+struct Close<'a>(&'a Lookups);
+impl Drop for Close<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().done = true;
+        self.0.wake.notify_all();
+    }
+}
+impl Lookups {
+    fn send(&self, target: String, url: String, range: Option<String>, score: usize) {
+        let mut s = self.pending.lock().unwrap();
+        s.sequence += 1;
+        let seq = s.sequence;
+        s.jobs.insert(target.clone(), (score, seq, url, range));
+        s.queue.push((score, std::cmp::Reverse(seq), target));
+        self.wake.notify_one();
+    }
+    fn promote(&self, target: &str, score: usize) {
+        let mut s = self.pending.lock().unwrap();
+        if let Some((old, seq, _, _)) = s.jobs.get_mut(target) {
+            *old = (*old).max(score) + 32;
+            let priority = (*old, std::cmp::Reverse(*seq), target.to_owned());
+            s.queue.push(priority);
+        }
+    }
+    fn next(&self) -> Option<Lookup> {
+        let mut s = self.pending.lock().unwrap();
+        while !s.done {
+            while let Some((_, seq, target)) = s.queue.pop() {
+                // Ignore entries superseded by a promotion or a retry.
+                if s.jobs.get(&target).is_some_and(|j| j.1 == seq.0) {
+                    let (_, _, url, range) = s.jobs.remove(&target).unwrap();
+                    return Some((target, url, range));
+                }
+            }
+            s = self.wake.wait(s).unwrap();
+        }
+        None
+    }
+}
+
 pub(super) struct Registry {
     pub base: String,
     pub jsr: String,
@@ -295,8 +425,9 @@ impl Registry {
                 jobs,
                 automatic_jobs: env::var_os("LUMEN_NETWORK_CONCURRENCY").is_none(),
                 files,
-                network: Gate::new(jobs),
+                network: Arc::new(Gate::new(jobs)),
                 disk: Gate::new(files),
+                blobs: Default::default(),
                 client: if env::var("LUMEN_HTTP2").as_deref() == Ok("0") {
                     Default::default()
                 } else {
@@ -318,13 +449,35 @@ impl Registry {
         }
     }
 
-    fn fetch(workers: &Workers, url: &str) -> Result<Metadata> {
+    fn fetch(
+        workers: &Workers,
+        url: &str,
+        mut range: Option<&str>,
+        mut hint: impl FnMut(Vec<String>),
+    ) -> Result<Metadata> {
         let mut index = super::document::Indexer::default();
         let bytes = workers.network.schedule(true, || {
             workers.client.get_progress(
                 url,
                 "application/vnd.npm.install-v1+json, application/json",
-                |prefix| index.progress(prefix),
+                |prefix| {
+                    index.progress(prefix);
+                    if let Some(record) = range.and_then(|r| index.hint(prefix, r)) {
+                        range = None;
+                        if let Ok(deps) = dependencies(&record, "dependencies") {
+                            let names = deps
+                                .into_iter()
+                                .filter(|(n, _)| record["optionalDependencies"].get(n).is_none())
+                                .filter_map(|(n, r)| request(&n, &r).ok().map(|(name, _)| name))
+                                .filter(|n| !n.starts_with("@jsr/"))
+                                .take(8)
+                                .collect::<Vec<_>>();
+                            if !names.is_empty() {
+                                hint(names);
+                            }
+                        }
+                    }
+                },
             )
         })?;
         index
@@ -344,7 +497,7 @@ impl Registry {
         }
         let docs = parallel(self.workers.jobs, missing.into_iter().collect(), |name| {
             let url = format!("{}{}", self.origin(&name), name.replace('/', "%2f"));
-            let doc = Self::fetch(&self.workers, &url)?;
+            let doc = Self::fetch(&self.workers, &url, None, |_| {})?;
             Ok((name, doc))
         })?;
         self.metadata.extend(docs);
@@ -379,7 +532,7 @@ impl Registry {
         })
     }
 
-    fn package(&self, name: &str, version: &str) -> Result<Package> {
+    fn package(&self, name: &str, version: &str) -> Result<(Package, usize)> {
         let doc = self
             .metadata
             .get(name)
@@ -388,13 +541,21 @@ impl Registry {
         let extras = Extras::read(record)?;
         let mut ranges = dependencies(record, "dependencies")?;
         ranges.retain(|name, _| !extras.optional.contains_key(name));
-        Ok(Package {
-            extras,
-            ranges,
-            tarball: record["dist"]["tarball"].text()?.into(),
-            integrity: record["dist"]["integrity"].text()?.into(),
-            deps: Dependencies::new(),
-        })
+        let number = |field: &str| match &record["dist"][field] {
+            Value::Literal(v) => v.parse::<usize>().unwrap_or_default(),
+            _ => 0,
+        };
+        let cost = number("unpackedSize").saturating_add(number("fileCount").saturating_mul(4096));
+        Ok((
+            Package {
+                extras,
+                ranges,
+                tarball: record["dist"]["tarball"].text()?.into(),
+                integrity: record["dist"]["integrity"].text()?.into(),
+                deps: Dependencies::new(),
+            },
+            cost,
+        ))
     }
 
     pub fn resolve(
@@ -402,7 +563,7 @@ impl Registry {
         mut graph: Graph,
         mut old: Graph,
         frozen: bool,
-        mut download: impl FnMut(&str, &Package, bool) -> Result<()>,
+        mut download: impl FnMut(&str, &Package, bool, usize) -> Result<()>,
     ) -> Result<Graph> {
         let mut requested = std::mem::take(&mut graph.pins);
         let mut unlocked = Dependencies::new();
@@ -493,12 +654,18 @@ impl Registry {
         let mut selections = BTreeMap::<(String, String), String>::new();
         let mut waiting = BTreeMap::<String, Vec<Edge>>::new();
         let workers = Arc::clone(&self.workers);
-        let (jobs, inputs) = mpsc::channel::<(String, String)>();
-        let inputs = Mutex::new(inputs);
+        enum Event {
+            Hint(Vec<String>),
+            Complete(String, Result<Metadata>),
+        }
+        let mut hints_left = 32usize;
+        let jobs = Lookups::default();
+        let mut depths = BTreeMap::<String, usize>::new();
+        let mut required_peers = BTreeSet::new();
         let (completed, responses) = mpsc::channel();
         thread::scope(|scope| -> Result<()> {
             // Drop the sender before scoped workers are joined, including on error.
-            let jobs = jobs;
+            let _close = Close(&jobs);
             let mut threads = 0;
             let mut first_batch = true;
             loop {
@@ -564,7 +731,24 @@ impl Registry {
                         }
                     }
                     first_batch = false;
-                    let (name, result): (String, Result<Metadata>) = responses.recv()?;
+                    let (name, result) = match responses.recv()? {
+                        Event::Complete(n, r) => (n, r),
+                        Event::Hint(names) => {
+                            for name in names {
+                                if hints_left == 0 {
+                                    break;
+                                }
+                                if !waiting.contains_key(&name)
+                                    && !self.metadata.contains_key(&name)
+                                    && probed.insert(name.clone())
+                                {
+                                    pending.push_back(Edge::Probe(name));
+                                    hints_left -= 1;
+                                }
+                            }
+                            continue;
+                        }
+                    };
                     let edges = waiting.remove(&name).unwrap();
                     if result.is_err()
                         && edges.iter().all(|edge| match edge {
@@ -593,26 +777,57 @@ impl Registry {
                     Edge::Range { name, range, .. } => Some(request(name, range)?.0),
                     Edge::Locked(..) => None,
                 };
+                let depth = match &edge {
+                    Edge::Range {
+                        parent: Some(p), ..
+                    } => depths.get(p).copied().unwrap_or_default() + 1,
+                    _ => 0,
+                };
                 if let Some(target) = target.as_ref().filter(|t| !self.metadata.contains_key(*t)) {
                     if self.offline {
                         return Err(format!("offline cache miss for {target}").into());
                     }
+                    // Favor roots, requests shared by parents, deep chains
+                    // and missing required peers. Speculative hints run last.
+                    let score = match &edge {
+                        Edge::Range { parent: None, .. } => 128,
+                        _ if required_peers.contains(target) => 96,
+                        Edge::Range { .. } => 32 + depth.min(48),
+                        _ => 0,
+                    };
                     let queue = waiting.entry(target.clone()).or_default();
                     queue.push(edge);
                     if queue.len() == 1 {
                         if threads < workers.jobs && threads < waiting.len() {
                             threads += 1;
-                            scope.spawn(|| loop {
-                                let next = inputs.lock().unwrap().recv();
-                                let Ok((target, url)) = next else { break };
-                                let result = Self::fetch(&workers, &url);
-                                if completed.send((target, result)).is_err() {
-                                    break;
+                            scope.spawn(|| {
+                                while let Some((target, url, range)) = jobs.next() {
+                                    let result =
+                                        Self::fetch(&workers, &url, range.as_deref(), |names| {
+                                            let _ = completed.send(Event::Hint(names));
+                                        });
+                                    if completed.send(Event::Complete(target, result)).is_err() {
+                                        break;
+                                    }
                                 }
                             });
                         }
                         let url = format!("{}{}", self.origin(target), target.replace('/', "%2f"));
-                        jobs.send((target.clone(), url))?;
+                        // Do not speculate recursively, on private registries,
+                        // or across registry boundaries.
+                        let preview = match &waiting[target][0] {
+                            Edge::Range { name, range, .. }
+                                if speculate
+                                    && hints_left > 0
+                                    && self.origin(target) == "https://registry.npmjs.org/" =>
+                            {
+                                Some(request(name, range)?.1.to_owned())
+                            }
+                            _ => None,
+                        };
+                        jobs.send(target.clone(), url, preview, score);
+                    } else {
+                        jobs.promote(target, score);
                     }
                     continue;
                 }
@@ -663,10 +878,11 @@ impl Registry {
                 if graph.packages.contains_key(&id) {
                     continue;
                 }
+                depths.insert(id.clone(), depth);
                 let locked = old.packages.remove(&id);
                 let new = locked.is_none();
-                let pkg = match locked {
-                    Some(pkg) => pkg,
+                let (pkg, cost) = match locked {
+                    Some(pkg) => (pkg, 0),
                     None if frozen => return Err(format!("incomplete lockfile for {id}").into()),
                     None => self.package(name, version)?,
                 };
@@ -675,7 +891,7 @@ impl Registry {
                 }
                 let rank = ranks.get(&id).copied().unwrap_or(usize::MAX);
                 if ranks.is_empty() || rank == 0 {
-                    download(&id, &pkg, new)?;
+                    download(&id, &pkg, new, cost)?;
                 } else {
                     deferred.push((rank, id.clone()));
                 }
@@ -694,6 +910,7 @@ impl Registry {
                                 && probed.insert(peer.clone())
                             {
                                 if let Ok((target, _)) = request(peer, range) {
+                                    required_peers.insert(target.clone());
                                     pending.push_back(Edge::Probe(target));
                                 }
                             }
@@ -726,7 +943,7 @@ impl Registry {
             )
         });
         for (_, key) in deferred {
-            download(&key, &graph.packages[&key], false)?;
+            download(&key, &graph.packages[&key], false, 0)?;
         }
         // Release registry documents while the last archives are in flight.
         self.metadata.clear();
@@ -737,6 +954,21 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::preconnect_count;
+
+    #[test]
+    fn shared_lookup_is_promoted_once_preserving_fifo_ties() {
+        let queue = super::Lookups::default();
+        for name in ["first", "second", "shared"] {
+            queue.send(name.into(), String::new(), None, 4);
+        }
+        queue.promote("shared", 8);
+        queue.promote("shared", 9);
+        for name in ["shared", "first", "second"] {
+            assert_eq!(queue.next().unwrap().0, name);
+        }
+        drop(super::Close(&queue));
+        assert!(queue.next().is_none());
+    }
 
     #[test]
     fn automatic_concurrency_backs_off_then_recovers_within_budget() {
@@ -792,4 +1024,21 @@ mod tests {
         assert_eq!(preconnect_count(3, 8), 5);
         assert_eq!(preconnect_count(3, 64), 28);
     }
+}
+
+#[test]
+fn saturation_releases_capacity_without_blocking_a_single_worker() {
+    let disk = Gate::new(1);
+    disk.run(|| assert!(disk.spare().is_none()));
+    assert!(disk.spare().is_some());
+    let net = Gate::new(12);
+    net.adapt(12);
+    for _ in 0..4 {
+        net.backlog(true, 4);
+    }
+    assert!(net.slots.lock().unwrap().congested);
+    net.backlog(false, 4);
+    assert!(net.slots.lock().unwrap().congested);
+    net.backlog(false, 4);
+    assert!(!net.slots.lock().unwrap().congested);
 }

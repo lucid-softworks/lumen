@@ -9,6 +9,14 @@
 // fires, which is the honest behavior for a runtime that emits no such entries.
 {
   const perf = globalThis.performance;
+  const readMetrics = process[Symbol.for("lumen.loopMetrics")];
+  delete process[Symbol.for("lumen.loopMetrics")];
+  Object.defineProperty(perf, "nodeTiming", { value: {
+    get uvMetricsInfo() {
+      const [loopCount, events, eventsWaiting] = readMetrics();
+      return { loopCount, events, eventsWaiting };
+    },
+  }});
   const now = () => perf.now();
 
   const buffer = []; // all recorded PerformanceEntry objects
@@ -43,13 +51,25 @@
     }
   }
 
+  function missingArgument(name) {
+    const error = new TypeError(`The "${name}" argument must be specified`);
+    error.code = "ERR_MISSING_ARGS";
+    return error;
+  }
+
   class PerformanceObserverEntryList {
     constructor(entries) { this._entries = entries; }
     getEntries() { return this._entries.slice(); }
-    getEntriesByName(name, type) {
-      return this._entries.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      return this._entries.filter((e) => e.name === name && (type == null || e.entryType === type));
     }
-    getEntriesByType(type) { return this._entries.filter((e) => e.entryType === type); }
+    getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return this._entries.filter((e) => e.entryType === type);
+    }
   }
 
   class PerformanceObserver {
@@ -131,9 +151,17 @@
       }
     };
     perf.getEntries = () => buffer.slice();
-    perf.getEntriesByName = (name, type) =>
-      buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
-    perf.getEntriesByType = (type) => buffer.filter((e) => e.entryType === type);
+    perf.getEntriesByName = function getEntriesByName(name, type = undefined) {
+      if (arguments.length === 0) throw missingArgument("name");
+      name = `${name}`;
+      if (type !== undefined) type = `${type}`;
+      return buffer.filter((e) => e.name === name && (type === undefined || e.entryType === type));
+    };
+    perf.getEntriesByType = function getEntriesByType(type) {
+      if (arguments.length === 0) throw missingArgument("type");
+      type = `${type}`;
+      return buffer.filter((e) => e.entryType === type);
+    };
     perf.clearResourceTimings = () => {
       for (let i = buffer.length - 1; i >= 0; i--) if (buffer[i].entryType === "resource") buffer.splice(i, 1);
     };
@@ -148,23 +176,36 @@
   }
 
   // A simple, real recordable histogram (used by monitorEventLoopDelay and createHistogram).
-  function makeHistogram() {
+  function makeHistogram(capacity = Infinity) {
     let samples = [];
+    let count = 0, min = Infinity, max = -Infinity, mean = 0, m2 = 0;
     return {
-      record(value) { samples.push(Number(value)); },
+      // Keep lifetime statistics online. For continuous monitoring only,
+      // bound the sample window used for percentile queries.
+      record(value) {
+        const n = Number(value);
+        samples[count % capacity] = n;
+        count++;
+        min = Math.min(min, n);
+        max = Math.max(max, n);
+        const delta = n - mean;
+        mean += delta / count;
+        m2 += delta * (n - mean);
+      },
       recordDelta() {},
       enable() { return true; },
       disable() { return true; },
-      reset() { samples = []; },
-      get count() { return samples.length; },
-      get min() { return samples.length ? Math.min(...samples) : 0; },
-      get max() { return samples.length ? Math.max(...samples) : 0; },
-      get mean() { return samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : 0; },
-      get stddev() {
-        if (samples.length < 2) return 0;
-        const m = samples.reduce((a, b) => a + b, 0) / samples.length;
-        return Math.sqrt(samples.reduce((a, b) => a + (b - m) ** 2, 0) / samples.length);
+      reset() {
+        samples = [];
+        count = mean = m2 = 0;
+        min = Infinity;
+        max = -Infinity;
       },
+      get count() { return count; },
+      get min() { return count ? min : 0; },
+      get max() { return count ? max : 0; },
+      get mean() { return mean; },
+      get stddev() { return count ? Math.sqrt(m2 / count) : 0; },
       get exceeds() { return 0; },
       percentile(p) {
         if (samples.length === 0) return 0;
@@ -203,10 +244,35 @@
     PerformanceObserverEntryList,
     constants,
     createHistogram: () => makeHistogram(),
-    monitorEventLoopDelay: () => {
-      // lumen exposes no loop-lag signal, so this histogram stays empty; enable/disable/reset are
-      // real, the recorded delay is honestly zero.
-      const h = makeHistogram();
+    monitorEventLoopDelay: ({ resolution = 10 } = {}) => {
+      if (typeof resolution !== "number") throw new TypeError("resolution must be a number");
+      if (!Number.isSafeInteger(resolution) || resolution < 1 || resolution > 2147483647) {
+        throw new RangeError("resolution must be a positive timer delay");
+      }
+      const h = makeHistogram(4096);
+      let timer = null;
+      let previous;
+      const sample = () => {
+        if (timer === null) return;
+        const current = now();
+        h.record(Math.round((current - previous) * 1e6));
+        previous = current;
+        // Schedule from the actual firing time so a stall does not produce
+        // a burst of catch-up samples. Monitoring alone must not keep JS alive.
+        timer = setTimeout(sample, resolution).unref();
+      };
+      h.enable = () => {
+        if (timer !== null) return false;
+        previous = now();
+        timer = setTimeout(sample, resolution).unref();
+        return true;
+      };
+      h.disable = () => {
+        if (timer === null) return false;
+        clearTimeout(timer);
+        timer = null;
+        return true;
+      };
       return h;
     },
   });
@@ -216,18 +282,53 @@
 // Classic (non-percent-strict) parse/stringify. `qs`/body-parser can use `querystring` for simple
 // bodies; Express's default query parser is `qs` (its own package), so this is the fallback path.
 {
-  const qsUnescape = (s) => { try { return decodeURIComponent(s.replace(/\+/g, " ")); } catch { return s; } };
+  function qsUnescape(s, decodeSpaces) {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return unescapeBuffer(s, decodeSpaces).toString();
+    }
+  }
+  function decodeFormComponent(s, isValue = false) {
+    const text = s.replace(/\+/g, " ");
+    // Node's form parser skips '+' while detecting an encoded byte in values, but not in keys.
+    const encoded = isValue ? /%\+*[0-9a-f]\+*[0-9a-f]/i : /%[0-9a-f]{2}/i;
+    return encoded.test(s) ? qsUnescape(text) : text;
+  }
   const qsEscape = (s) => encodeURIComponent(s);
 
-  function parse(str, sep = "&", eq = "=") {
+  // A custom decoder sees every key and value that isn't empty, with '+' already turned into %20.
+  function customDecoder(decode) {
+    return (s) => {
+      if (s === "") return s;
+      s = s.replace(/\+/g, "%20");
+      try {
+        return decode(s);
+      } catch {
+        return querystring.unescape(s, true);
+      }
+    };
+  }
+
+  function parse(str, sep, eq, options) {
     const obj = Object.create(null);
     if (typeof str !== "string" || str.length === 0) return obj;
-    for (const part of str.split(sep)) {
+    sep = sep ? String(sep) : "&";
+    eq = eq ? String(eq) : "=";
+    const custom = options?.decodeURIComponent;
+    const unescape = typeof custom === "function" ? custom : querystring.unescape;
+    const decode = unescape === qsUnescape ? decodeFormComponent : customDecoder(unescape);
+    // Empty parts count towards the limit, and a value that isn't a positive integer lifts it.
+    const maxKeys = typeof options?.maxKeys === "number" ? options.maxKeys : 1000;
+    const limit = maxKeys > 0 && Number.isInteger(maxKeys) ? maxKeys : Infinity;
+    const parts = str.split(sep);
+    if (parts.length > limit) parts.length = limit;
+    for (const part of parts) {
       if (part === "") continue;
       const idx = part.indexOf(eq);
       let k, v;
-      if (idx < 0) { k = qsUnescape(part); v = ""; }
-      else { k = qsUnescape(part.slice(0, idx)); v = qsUnescape(part.slice(idx + eq.length)); }
+      if (idx < 0) { k = decode(part); v = ""; }
+      else { k = decode(part.slice(0, idx)); v = decode(part.slice(idx + eq.length), true); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
@@ -236,14 +337,32 @@
     return obj;
   }
 
-  function stringify(obj, sep = "&", eq = "=") {
+  const numberIsFinite = Number.isFinite;
+  function stringifyPrimitive(value) {
+    switch (typeof value) {
+      case "string": return value;
+      case "number": return numberIsFinite(value) ? "" + value : "";
+      case "boolean":
+      case "bigint": return "" + value;
+      default: return "";
+    }
+  }
+
+  function stringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== "object") return "";
+    sep = sep || "&";
+    eq = eq || "=";
+    const custom = options?.encodeURIComponent;
+    const encode = typeof custom === "function" ? custom : querystring.escape;
     const pairs = [];
     for (const k of Object.keys(obj)) {
-      const ek = qsEscape(k);
+      const ek = encode(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(String(item))}`);
-      else pairs.push(`${ek}${eq}${qsEscape(v == null ? "" : String(v))}`);
+      if (Array.isArray(v)) {
+        // A custom encoder can change the array while we read it.
+        const length = v.length;
+        for (let i = 0; i < length; i++) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v[i]))}`);
+      } else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
@@ -269,7 +388,8 @@
     return out.slice(0, n);
   }
 
-  __builtins.set("querystring", { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer });
+  const querystring = { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer };
+  __builtins.set("querystring", querystring);
 }
 
 // ---- node:url ---------------------------------------------------------------------------------
@@ -277,10 +397,43 @@
 // (parseurl, serve-static) calls on request targets like "/path?query" (origin-form, no host).
 {
   const querystring = __builtins.get("querystring");
+  // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
+  // mapping step that matters in practice.
+  const punycode = __builtins.get("punycode");
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
-    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
-    let rest = String(urlStr);
+    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: "" };
+    let rest = String(urlStr).trim();
+    // Backslashes are path separators only before the query or fragment.
+    const boundary = rest.search(/[?#]/);
+    const end = boundary < 0 ? rest.length : boundary;
+    rest = rest.slice(0, end).replace(/\\/g, "/") + rest.slice(end);
+    if (!/^javascript:/i.test(rest)) {
+      // A character that cannot belong to the authority starts the path. Preserve it there so
+      // escaping does not accidentally turn it into a valid hostname character.
+      const protocol = /^([a-z0-9.+-]+:)/i.exec(rest);
+      const authorityStart = protocol && rest.startsWith("//", protocol[1].length)
+        ? protocol[1].length + 2
+        : -1;
+      if (authorityStart >= 0) {
+        const authoritySuffix = rest.slice(authorityStart);
+        const authorityBoundary = authoritySuffix.search(/[/?#]/);
+        const authorityEnd = authorityBoundary < 0 ? rest.length : authorityStart + authorityBoundary;
+        // Node discards ASCII tabs and newlines in the authority instead of treating them as a
+        // path boundary. Remove them before looking for characters that really end the host.
+        const authority = rest.slice(authorityStart, authorityEnd).replace(/[\t\n\r]/g, "");
+        rest = rest.slice(0, authorityStart) + authority + rest.slice(authorityEnd);
+        const at = authority.lastIndexOf("@");
+        const hostStart = at >= 0 ? at + 1 : 0;
+        const unsafe = authority.slice(hostStart).search(/[ "'<>`^{}|]/);
+        if (unsafe >= 0) {
+          const pathStart = authorityStart + hostStart + unsafe;
+          rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
+        }
+      }
+      // Escape only the unsafe legacy URL characters, preserving existing escapes.
+      rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
+    }
 
     const hashIdx = rest.indexOf("#");
     if (hashIdx >= 0) { url.hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
@@ -296,11 +449,22 @@
       let host = rest.slice(0, hostEnd);
       rest = rest.slice(hostEnd);
       const at = host.lastIndexOf("@");
-      if (at >= 0) { url.auth = host.slice(0, at); host = host.slice(at + 1); }
-      url.host = host;
-      const colon = host.lastIndexOf(":");
-      if (colon >= 0) { url.hostname = host.slice(0, colon); url.port = host.slice(colon + 1); }
-      else url.hostname = host;
+      if (at >= 0) { url.auth = decodeURIComponent(host.slice(0, at)); host = host.slice(at + 1); }
+      // A colon in a bracketed IPv6 hostname is not a port separator.
+      const bracketed = host.startsWith("[");
+      const endBracket = bracketed ? host.indexOf("]") : -1;
+      const colon = bracketed ? endBracket + 1 : host.indexOf(":");
+      const name = (colon < 0 ? host : host.slice(0, colon)).toLowerCase();
+      const suffix = colon < 0 ? "" : host.slice(colon);
+      if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
+        const error = new TypeError("Invalid port in url");
+        error.code = "ERR_INVALID_ARG_VALUE";
+        throw error;
+      }
+      url.port = suffix.length > 1 ? suffix.slice(1) : null;
+      url.hostname = bracketed ? name.slice(1, -1) : name;
+      if (!bracketed) url.hostname = punycode.toASCII(url.hostname);
+      url.host = (bracketed ? name : url.hostname) + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
@@ -308,23 +472,58 @@
     else url.pathname = rest;
     if (url.search) url.query = parseQueryString ? querystring.parse(url.search.slice(1)) : url.search.slice(1);
     else url.query = parseQueryString ? Object.create(null) : null;
-    if (url.pathname === "" && url.host) url.pathname = "/";
+    if (url.pathname === "" && url.host && slashedProtocol.test(url.protocol)) url.pathname = "/";
     url.path = url.pathname + (url.search || "");
+    url.href = format(url);
     return url;
   }
 
-  function format(urlObj) {
-    if (typeof urlObj === "string") return urlObj;
-    if (urlObj instanceof URL) return urlObj.href;
-    let out = "";
-    if (urlObj.protocol) out += urlObj.protocol + (urlObj.slashes || urlObj.host ? "//" : "");
-    if (urlObj.auth) out += urlObj.auth + "@";
-    if (urlObj.host) out += urlObj.host;
-    else if (urlObj.hostname) out += urlObj.hostname + (urlObj.port ? ":" + urlObj.port : "");
-    out += urlObj.pathname || "";
-    out += urlObj.search || (urlObj.query && typeof urlObj.query === "object" ? "?" + querystring.stringify(urlObj.query) : "") || "";
-    out += urlObj.hash || "";
-    return out;
+  const invalidArgType = (message) => Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+  const slashedProtocol = /^(?:https?|ftp|gopher|file|wss?):$/;
+
+  function formatURL(urlObj, options) {
+    if (!options) return urlObj.href;
+    if (typeof options !== "object" || Array.isArray(options)) throw invalidArgType('The "options" argument must be of type object.');
+    const { fragment, search, auth, unicode } = options;
+    const url = new URL(urlObj.href);
+    if (fragment != null && !fragment) url.hash = "";
+    if (search != null && !search) url.search = "";
+    const { href, hostname } = url;
+    if (!hostname) return href;
+    const start = url.protocol.length + 2;
+    const hostStart = url.username || url.password ? href.indexOf("@") + 1 : start;
+    return href.slice(0, auth != null && !auth ? start : hostStart)
+      + (unicode ? punycode.toUnicode(hostname) : hostname)
+      + href.slice(hostStart + hostname.length);
+  }
+
+  function format(urlObj, options) {
+    if (typeof urlObj === "string") urlObj = legacyParse(urlObj);
+    if (typeof urlObj !== "object" || urlObj === null) throw invalidArgType('The "urlObject" argument must be one of type object or string.');
+    if (urlObj instanceof URL) return formatURL(urlObj, options);
+    let protocol = String(urlObj.protocol || "");
+    if (protocol && !protocol.endsWith(":")) protocol += ":";
+    let host = "";
+    if (urlObj.host) host = String(urlObj.host);
+    else if (urlObj.hostname) {
+      host = String(urlObj.hostname);
+      if (host.includes(":") && !host.startsWith("[")) host = `[${host}]`;
+      if (urlObj.port) host += ":" + urlObj.port;
+    }
+    if (host && urlObj.auth) host = encodeURIComponent(urlObj.auth).replace(/%3A/g, ":") + "@" + host;
+    let pathname = String(urlObj.pathname || "").replace(/[?#]/g, encodeURIComponent);
+    if (urlObj.slashes || slashedProtocol.test(protocol)) {
+      if (urlObj.slashes || host) {
+        if (pathname && !pathname.startsWith("/")) pathname = "/" + pathname;
+        host = "//" + host;
+      } else if (protocol === "file:") host = "//";
+    }
+    const query = urlObj.query !== null && typeof urlObj.query === "object" ? querystring.stringify(urlObj.query) : "";
+    let search = String(urlObj.search || (query && "?" + query)).replace(/#/g, "%23");
+    if (search && !search.startsWith("?")) search = "?" + search;
+    let hash = String(urlObj.hash || "");
+    if (hash && !hash.startsWith("#")) hash = "#" + hash;
+    return protocol + host + pathname + search + hash;
   }
 
   const resolve = (from, to) => new URL(to, new URL(from, "http://localhost")).href;
@@ -352,9 +551,8 @@
     return options;
   }
 
-  // Punycode-backed domain converters. Node's use full IDNA/UTS46; lowercasing first covers the
-  // mapping step that matters in practice.
-  const punycode = __builtins.get("punycode");
+  // Read at call time: the process data properties are installed after this shim runs.
+  const isWinPlatform = () => typeof process !== "undefined" && process !== null && process.platform === "win32";
 
   __builtins.set("url", {
     parse: legacyParse,
@@ -367,8 +565,45 @@
     Url: function Url() {},
     domainToASCII: (d) => punycode.toASCII(String(d).toLowerCase()),
     domainToUnicode: (d) => punycode.toUnicode(String(d).toLowerCase()),
-    fileURLToPath: (u) => (typeof u === "string" ? u : u.pathname).replace(/^file:\/\//, ""),
-    pathToFileURL: (p) => new URL("file://" + p),
+    // The URL parser reads "#", "?", and trailing spaces as URL syntax and drops ASCII tab, CR and LF,
+    // so those are escaped before parsing. fileURLToPath reads only the pathname and decodes it once.
+    fileURLToPath: (u) => {
+      const url = typeof u === "string" ? new URL(u) : u;
+      if (url.protocol !== "file:") {
+        const e = new TypeError("The URL must be of scheme file");
+        e.code = "ERR_INVALID_URL_SCHEME";
+        throw e;
+      }
+      if (url.hostname !== "") {
+        // The WHATWG parser already maps file://localhost/ to an empty host, so any host left here is nonlocal.
+        const e = new TypeError('File URL host must be "localhost" or empty on linux');
+        e.code = "ERR_INVALID_FILE_URL_HOST";
+        throw e;
+      }
+      if (/%2f/i.test(url.pathname) || (isWinPlatform() && /%5c/i.test(url.pathname))) {
+        const e = new TypeError("File URL path must not include encoded / characters");
+        e.code = "ERR_INVALID_FILE_URL_PATH";
+        throw e;
+      }
+      const decoded = decodeURIComponent(url.pathname);
+      if (!isWinPlatform()) return decoded;
+      // Windows: "/C:/dir/x" becomes "C:\dir\x"; the leading slash goes only before a drive letter.
+      const drive = /^\/[A-Za-z]:/.test(decoded) ? decoded.slice(1) : decoded;
+      return drive.replace(/\//g, "\\");
+    },
+    pathToFileURL: (p) => {
+      let s = String(p);
+      // Like Node, a relative path is resolved against process.cwd() first, so the URL names the absolute location.
+      const pathMod = __builtins.get("path");
+      if (!pathMod.isAbsolute(s)) s = pathMod.resolve(s);
+      if (isWinPlatform()) {
+        // Native separators become "/" before escaping, and a drive prefix gets the leading "/" a file URL needs.
+        s = s.replace(/\\/g, "/");
+        if (/^[A-Za-z]:\//.test(s)) s = "/" + s;
+      }
+      const escape = isWinPlatform() ? /[%#?\t\n\r ]/g : /[%#?\\\t\n\r ]/g;
+      return new URL("file://" + s.replace(escape, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")));
+    },
   });
 }
 
@@ -395,38 +630,103 @@
     throw new AssertionError({ message: typeof message === "string" ? message : "Failed", operator: "fail" });
   };
 
+  function enumerableKeys(value, strict) {
+    if (!strict) return Object.keys(value);
+    return Reflect.ownKeys(value).filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
+  }
+
+  function collectionEqual(a, b, isMap, strict, seen) {
+    if (a.size !== b.size) return false;
+    let remaining;
+    for (const key of a.keys()) {
+      // Primitive keys retain the collection's native SameValueZero lookup.
+      if (key === null || typeof key !== "object") {
+        if (!b.has(key) || (isMap && !deepEq(a.get(key), b.get(key), strict, seen))) return false;
+        continue;
+      }
+      // Equal-looking keys can have different values. Match the entire entry
+      // and consume each candidate once, even when the key identity is shared.
+      remaining ??= new Set(b.keys());
+      let matched = false;
+      for (const candidate of remaining) {
+        if (candidate === null || typeof candidate !== "object") continue;
+        if (!deepEq(key, candidate, strict, seen)) continue;
+        if (isMap && !deepEq(a.get(key), b.get(candidate), strict, seen)) continue;
+        remaining.delete(candidate);
+        matched = true;
+        break;
+      }
+      if (!matched) return false;
+    }
+    return true;
+  }
+
+  // Buffers, DataViews and boxed primitives hold their value outside their enumerable keys.
+  const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
+  const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer"]);
+  const BOXED_TAGS = new Set(["Number", "String", "Boolean", "Symbol", "BigInt"]);
+  function sameHiddenValue(a, b) {
+    const tag = tagOf(a), other = tagOf(b);
+    const left = dataViewBytes(a), right = dataViewBytes(b);
+    if (left || right || BYTE_TAGS.has(tag) || BYTE_TAGS.has(other)) {
+      if ((left === undefined) !== (right === undefined)) return false;
+      if (tag !== other || a.byteLength !== b.byteLength) return false;
+      const x = left || new Uint8Array(a), y = right || new Uint8Array(b);
+      // An own `byteLength` can hide a difference in the real lengths.
+      return bytesEqual(x, y);
+    }
+    if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
+    // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+    return (tag === "Object" && other === "Object") || Object.is(boxedValue(a), boxedValue(b));
+  }
+
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
+  const { getTime: dateGetTime } = Date.prototype;
   function deepEq(a, b, strict, seen) {
     if (strict ? Object.is(a, b) : a === b) return true;
     if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
       return strict ? Object.is(a, b) : a == b;
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date && b instanceof Date) return a.getTime() === b.getTime();
-    if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
-    seen = seen || new Map();
-    if (seen.get(a) === b) return true;
-    seen.set(a, b);
+    if (a instanceof Date || b instanceof Date) {
+      if (!(a instanceof Date && b instanceof Date)) return false;
+      if (!Object.is(dateGetTime.call(a), dateGetTime.call(b))) return false;
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+      if (!(a instanceof RegExp && b instanceof RegExp)) return false;
+      if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
+    }
+    // Track only active pairs. A rejected candidate must leave no matches
+    // behind, and a cycle must return to the same pair on both sides.
+    seen ??= { left: new Map(), right: new Map() };
+    if (seen.left.has(a) || seen.right.has(b)) return seen.left.get(a) === b;
+    seen.left.set(a, b);
+    seen.right.set(b, a);
+    const equal = deepObjectEq(a, b, strict, seen);
+    seen.left.delete(a);
+    seen.right.delete(b);
+    return equal;
+  }
+
+  function deepObjectEq(a, b, strict, seen) {
+    if (isNativeError(a) || isNativeError(b)) {
+      if (!sameErrorFields(a, b, (x, y) => deepEq(x, y, strict, seen))) return false;
+    }
+    if (!sameHiddenValue(a, b)) return false;
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     }
-    if (a instanceof Map && b instanceof Map) {
-      if (a.size !== b.size) return false;
-      for (const [k, v] of a) { if (!b.has(k) || !deepEq(v, b.get(k), strict, seen)) return false; }
-    }
-    if (a instanceof Set && b instanceof Set) {
-      if (a.size !== b.size) return false;
-      for (const v of a) { if (!b.has(v)) return false; }
-    }
+    if (a instanceof Map && b instanceof Map && !collectionEqual(a, b, true, strict, seen)) return false;
+    if (a instanceof Set && b instanceof Set && !collectionEqual(a, b, false, strict, seen)) return false;
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView)) {
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
     }
-    const ka = Object.keys(a), kb = Object.keys(b);
+    const ka = enumerableKeys(a, strict), kb = enumerableKeys(b, strict);
     if (ka.length !== kb.length) return false;
     for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!Object.prototype.propertyIsEnumerable.call(b, k)) return false;
       if (!deepEq(a[k], b[k], strict, seen)) return false;
     }
     return true;
@@ -440,6 +740,17 @@
     seen = seen || new Map();
     if (seen.get(expected) === actual) return true;
     seen.set(expected, actual);
+    const actualIsError = actual instanceof Error;
+    const expectedIsError = expected instanceof Error;
+    if (actualIsError !== expectedIsError) return false;
+    if (actualIsError) {
+      if (!Object.is(actual.name, expected.name)) return false;
+      if (expected.message !== "" && !Object.is(actual.message, expected.message)) return false;
+      if (Object.prototype.hasOwnProperty.call(expected, "cause")) {
+        if (!Object.prototype.hasOwnProperty.call(actual, "cause")) return false;
+        if (!partialMatch(actual.cause, expected.cause, seen)) return false;
+      }
+    }
     for (const k of Object.keys(expected)) {
       if (!(k in actual)) return false;
       if (!partialMatch(actual[k], expected[k], seen)) return false;
@@ -453,12 +764,43 @@
   const notEqual = (a, b, m) => { if (a == b) throw new AssertionError({ message: m, actual: a, expected: b, operator: "!=" }); };
   const deepEqual = (a, b, m) => { if (!deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepEqual" }); };
   const notDeepEqual = (a, b, m) => { if (deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepEqual" }); };
-  const deepStrictEqual = (a, b, m) => { if (!deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" }); };
+  function prototypeLabel(proto) {
+    if (proto === null) return "null";
+    // Inspect data descriptors only. Formatting a failure must not run
+    // application getters on the compared objects or their constructors.
+    const ctor = Object.getOwnPropertyDescriptor(proto, "constructor")?.value;
+    const name = typeof ctor === "function" && Object.getOwnPropertyDescriptor(ctor, "name")?.value;
+    return typeof name === "string" && name ? name + ".prototype" : "anonymous prototype";
+  }
+  const deepStrictEqual = (a, b, m) => {
+    if (deepEq(a, b, true)) return;
+    if (m === undefined && a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+      try {
+        const actual = Object.getPrototypeOf(a), expected = Object.getPrototypeOf(b);
+        if (actual !== expected) {
+          m = "Different prototypes (actual " + prototypeLabel(actual) + ", expected " + prototypeLabel(expected) + ")";
+        }
+      } catch { /* A proxy can refuse inspection. Keep the original assertion failure. */ }
+    }
+    throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepStrictEqual" });
+  };
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
-  const match = (str, re, m) => { if (!re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "match" }); };
-  const doesNotMatch = (str, re, m) => { if (re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "doesNotMatch" }); };
+  const regexpTest = Function.prototype.call.bind(RegExp.prototype.test);
+  function checkMatch(str, re, message, operator) {
+    if (!(re instanceof RegExp)) {
+      throw Object.assign(new TypeError('The "regexp" argument must be an instance of RegExp'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    if (typeof str === "string" && regexpTest(re, str) === (operator === "match")) return;
+    if (message instanceof Error) throw message;
+    if (message === undefined && typeof str !== "string") message = 'The "string" argument must be of type string';
+    throw new AssertionError({ message, actual: str, expected: re, operator });
+  }
+  const match = (str, re, m) => checkMatch(str, re, m, "match");
+  const doesNotMatch = (str, re, m) => checkMatch(str, re, m, "doesNotMatch");
 
   // Does a caught error satisfy `expected` (a constructor, RegExp, validation fn, or object of
   // properties to deep-match)?
@@ -469,12 +811,34 @@
       if (expected === Error || Error.isPrototypeOf(expected)) return err instanceof expected;
       return expected(err) === true; // validation function
     }
-    if (expected instanceof RegExp) return expected.test(String(err && err.message !== undefined ? err.message : err));
+    if (expected instanceof RegExp) return expected.test(String(err));
     if (typeof expected === "object") {
-      for (const k of Object.keys(expected)) { if (!deepEq(err[k], expected[k], true)) return false; }
+      if (err === null || (typeof err !== "object" && typeof err !== "function")) return false;
+      if (expected instanceof Error) {
+        if (!matchErrorField(err.name, expected.name) || !matchErrorField(err.message, expected.message)) return false;
+      }
+      for (const k of Object.keys(expected)) { if (!matchErrorField(err[k], expected[k])) return false; }
       return true;
     }
     return false;
+  }
+  // A RegExp in a validation object also matches a string property it tests true against.
+  function matchErrorField(actual, expected) {
+    if (typeof actual === "string" && expected instanceof RegExp && expected.test(actual)) return true;
+    return deepEq(actual, expected, true);
+  }
+
+  // doesNotThrow/doesNotReject accept only a constructor, a validation function or a RegExp.
+  function matchUnwantedError(err, expected) {
+    if (!expected) return true;
+    if (typeof expected === "function" || expected instanceof RegExp) return matchError(err, expected);
+    const received = typeof expected === "bigint" ? `type bigint (${expected}n)`
+      : typeof expected !== "object" ? `type ${typeof expected} (${String(expected)})`
+      : expected.constructor?.name ? `an instance of ${expected.constructor.name}`
+      : __builtins.get("util").inspect(expected, { depth: -1 });
+    const error = new TypeError(`The "expected" argument must be of type function or an instance of RegExp. Received ${received}`);
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
   }
 
   function throws(fn, expected, message) {
@@ -489,7 +853,7 @@
   function doesNotThrow(fn, expected, message) {
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { fn(); } catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted exception.${message ? " " + message : ""}`, actual: e, operator: "doesNotThrow" }));
       }
       throw e;
@@ -509,7 +873,7 @@
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn); }
     catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted rejection.${message ? " " + message : ""}`, actual: e, operator: "doesNotReject" }));
       }
       throw e;
@@ -568,26 +932,57 @@
 }
 
 // ---- node:string_decoder ----------------------------------------------------------------------
-// Streaming multibyte-safe decode (a chunk can split a UTF-8 sequence). Backed by TextDecoder's
-// own streaming mode for utf-8; other encodings fall back to Buffer.toString per-chunk.
+// Streaming multibyte-safe decode (a chunk can split a character). Backed by TextDecoder's own
+// streaming mode for utf-8. UTF-16LE and base64 hold incomplete units back for the next chunk;
+// the remaining encodings map every byte on its own, so Buffer.toString per-chunk is enough.
 {
   // A function constructor, NOT a class: iconv-lite inherits via `StringDecoder.call(this, enc)`
   // + `Child.prototype = StringDecoder.prototype`, which a class constructor rejects ("cannot be
   // invoked without new").
+  const encodingNames = new Map([
+    ["utf8", "utf8"], ["utf-8", "utf8"],
+    ["utf16le", "utf16le"], ["utf-16le", "utf16le"], ["ucs2", "utf16le"], ["ucs-2", "utf16le"],
+    ["latin1", "latin1"], ["binary", "latin1"], ["ascii", "ascii"],
+    ["hex", "hex"], ["base64", "base64"], ["base64url", "base64url"],
+  ]);
   function StringDecoder(encoding) {
-    this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
+    // Only a missing or empty encoding means UTF-8. Other falsy values are unknown encodings.
+    const name = encoding == null || encoding === "" ? "utf8" : String(encoding);
+    this.encoding = encodingNames.get(name.toLowerCase());
+    if (this.encoding === undefined) {
+      throw Object.assign(new TypeError(`Unknown encoding: ${name}`), { code: "ERR_UNKNOWN_ENCODING" });
+    }
     this._utf8 = this.encoding === "utf8";
-    if (this._utf8) this._dec = new TextDecoder("utf-8");
+    if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
+    this._utf16 = this.encoding === "utf16le";
+    this._unit = this._utf16 ? 2 : this.encoding.startsWith("base64") ? 3 : 1;
+    this._pending = Buffer.alloc(0);
   }
   StringDecoder.prototype.write = function (buffer) {
+    // A string is already decoded.
+    if (typeof buffer === "string") return buffer;
+    if (!ArrayBuffer.isView(buffer)) {
+      throw Object.assign(new TypeError(
+        `The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(buffer)}`
+      ), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
-    return Buffer.from(buffer).toString(this.encoding);
+    const bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    if (this._unit === 1) return bytes.toString(this.encoding);
+    const data = this._pending.length ? Buffer.concat([this._pending, bytes]) : bytes;
+    let end = data.length - (data.length % this._unit);
+    // A high surrogate waits for its low half.
+    if (this._utf16 && end > 0 && (data[end - 1] & 0xfc) === 0xd8) end -= 2;
+    this._pending = Buffer.from(data.subarray(end));
+    return data.toString(this.encoding, 0, end);
   };
   StringDecoder.prototype.end = function (buffer) {
-    let out = "";
-    if (buffer && buffer.length) out += this.write(buffer);
-    if (this._utf8) out += this._dec.decode();
-    return out;
+    const out = buffer === undefined ? "" : this.write(buffer);
+    if (this._utf8) return out + this._dec.decode();
+    // Base64 pads what is left; half of a UTF-16 code unit can't be decoded and is dropped.
+    const left = this._pending;
+    this._pending = Buffer.alloc(0);
+    return out + left.toString(this.encoding, 0, this._utf16 ? left.length & ~1 : left.length);
   };
   __builtins.set("string_decoder", { StringDecoder });
 }
@@ -600,53 +995,6 @@ __builtins.set("tty", {
   WriteStream: function () { throw new Error("node:tty streams are not supported"); },
 });
 
-// ---- node:async_hooks -------------------------------------------------------------------------
-// A no-op AsyncResource / hook surface. lumen has no async-context tracking; on-finished/raw-body
-// use `AsyncResource.bind` only to preserve context we don't model, so binding is identity.
-{
-  let nextId = 1;
-  class AsyncResource {
-    constructor(type) { this.type = type; this._id = nextId++; }
-    runInAsyncScope(fn, thisArg, ...args) { return Reflect.apply(fn, thisArg, args); }
-    bind(fn) { return fn; }
-    emitDestroy() { return this; }
-    asyncId() { return this._id; }
-    triggerAsyncId() { return 0; }
-    static bind(fn) { return fn; }
-  }
-  __builtins.set("async_hooks", {
-    AsyncResource,
-    // Node's async_wrap provider table (v22). The ids are static names, not live counters, so
-    // exposing the real list keeps feature-detecting consumers working.
-    asyncWrapProviders: Object.freeze({
-      NONE: 0, DIRHANDLE: 1, DNSCHANNEL: 2, ELDHISTOGRAM: 3, FILEHANDLE: 4, FILEHANDLECLOSEREQ: 5,
-      BLOBREADER: 6, FSEVENTWRAP: 7, FSREQCALLBACK: 8, FSREQPROMISE: 9, GETADDRINFOREQWRAP: 10,
-      GETNAMEINFOREQWRAP: 11, HEAPSNAPSHOT: 12, HTTP2SESSION: 13, HTTP2STREAM: 14, HTTP2PING: 15,
-      HTTP2SETTINGS: 16, HTTPINCOMINGMESSAGE: 17, HTTPCLIENTREQUEST: 18, JSSTREAM: 19, JSUDPWRAP: 20,
-      MESSAGEPORT: 21, PIPECONNECTWRAP: 22, PIPESERVERWRAP: 23, PIPEWRAP: 24, PROCESSWRAP: 25,
-      PROMISE: 26, QUERYWRAP: 27, QUIC_ENDPOINT: 28, QUIC_LOGSTREAM: 29, QUIC_PACKET: 30,
-      QUIC_SESSION: 31, QUIC_STREAM: 32, QUIC_UDP: 33, SHUTDOWNWRAP: 34, SIGNALWRAP: 35,
-      STATWATCHER: 36, STREAMPIPE: 37, TCPCONNECTWRAP: 38, TCPSERVERWRAP: 39, TCPWRAP: 40,
-      TTYWRAP: 41, UDPSENDWRAP: 42, UDPWRAP: 43, SIGINTWATCHDOG: 44, WORKER: 45,
-      WORKERHEAPSNAPSHOT: 46, WORKERHEAPSTATISTICS: 47, WRITEWRAP: 48, ZLIB: 49,
-      CHECKPRIMEREQUEST: 50, PBKDF2REQUEST: 51, KEYPAIRGENREQUEST: 52, KEYGENREQUEST: 53,
-      KEYEXPORTREQUEST: 54, CIPHERREQUEST: 55, DERIVEBITSREQUEST: 56, HASHREQUEST: 57,
-      RANDOMBYTESREQUEST: 58, RANDOMPRIMEREQUEST: 59, SCRYPTREQUEST: 60, SIGNREQUEST: 61,
-      TLSWRAP: 62, VERIFYREQUEST: 63,
-    }),
-    executionAsyncId: () => 0,
-    triggerAsyncId: () => 0,
-    executionAsyncResource: () => ({}),
-    createHook: () => ({ enable() { return this; }, disable() { return this; } }),
-    AsyncLocalStorage: class AsyncLocalStorage {
-      run(store, cb, ...args) { const prev = this._store; this._store = store; try { return cb(...args); } finally { this._store = prev; } }
-      getStore() { return this._store; }
-      enterWith(store) { this._store = store; }
-      exit(cb, ...args) { const prev = this._store; this._store = undefined; try { return cb(...args); } finally { this._store = prev; } }
-      disable() { this._store = undefined; }
-    },
-  });
-}
 
 // ---- node:zlib --------------------------------------------------------------------------------
 // Real gzip/deflate/Brotli/Zstd/crc32 over shared native codec ops: sync, async-callback, and
@@ -660,12 +1008,19 @@ __builtins.set("tty", {
   };
 
   const toBuf = (input, enc) => (input instanceof Uint8Array ? input : Buffer.from(input, enc));
+  const dictionaryBytes = (options) => {
+    const dict = options?.dictionary;
+    if (dict === undefined) return;
+    if (dict instanceof ArrayBuffer) return new Uint8Array(dict);
+    if (ArrayBuffer.isView(dict)) return new Uint8Array(dict.buffer, dict.byteOffset, dict.byteLength);
+    throw new TypeError("dictionary must be an ArrayBuffer or view");
+  };
   const sync = (fn) => (input) => Buffer.from(fn(toBuf(input)));
   const asyncOf = (syncFn) => (input, opts, cb) => {
     if (typeof opts === "function") cb = opts;
     queueMicrotask(() => {
       try {
-        cb(null, syncFn(input));
+        cb(null, syncFn(input, opts));
       } catch (e) {
         cb(e);
       }
@@ -683,10 +1038,34 @@ __builtins.set("tty", {
       configurable: true,
       get() {
         const Transform = __builtins.get("stream").Transform;
-        const cls = class extends Transform {
-          constructor(options) {
-            super(options);
-            this._chunks = [];
+        // minizlib temporarily replaces Buffer.concat while processing a chunk.
+        const concat = Buffer.concat;
+        function Codec(options) {
+          if (!(this instanceof Codec)) return new Codec(options);
+          Transform.call(this, options);
+          this._chunks = [];
+          this._codecOptions = options;
+          this._handle = { close: () => { this._chunks.length = 0; } };
+        }
+        defineMethods(Codec, class extends Transform {
+          close() {
+            this._handle?.close();
+            this._handle = null;
+          }
+          // The native codecs are one-shot. Keep owned input until the final
+          // chunk so tar writers produce one complete gzip member.
+          _processChunk(chunk, flushFlag) {
+            if (!this._handle) throw new Error("zlib binding closed");
+            if (flushFlag !== zlib.constants.Z_NO_FLUSH && flushFlag !== zlib.constants.Z_FINISH) {
+              throw new Error("Intermediate synchronous zlib flushes are not supported");
+            }
+            if (chunk.length) this._chunks.push(Buffer.from(chunk));
+            if (flushFlag === zlib.constants.Z_NO_FLUSH) return Buffer.alloc(0);
+            try {
+              return syncFn(concat(this._chunks), this._codecOptions);
+            } finally {
+              this.close();
+            }
           }
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
@@ -694,13 +1073,16 @@ __builtins.set("tty", {
           }
           _flush(done) {
             try {
-              this.push(syncFn(Buffer.concat(this._chunks)));
+              this.push(syncFn(Buffer.concat(this._chunks), this._codecOptions));
               done();
             } catch (e) {
               done(e);
             }
           }
-        };
+        });
+        // Node's Zstd streams are classes, which reject a call without `new`.
+        const cls = className.startsWith("Zstd") ? class extends Codec {} : Codec;
+        Object.defineProperty(cls, "name", { value: className });
         Object.defineProperty(zlib, className, {
           value: cls,
           enumerable: true,
@@ -714,7 +1096,7 @@ __builtins.set("tty", {
 
   for (const [name, fn] of Object.entries(codecs)) {
     const cap = name[0].toUpperCase() + name.slice(1);
-    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf);
+    const syncFn = fn ? sync(fn) : __zlib.bindSync(name, Buffer.prototype, toBuf, dictionaryBytes);
     zlib[`${name}Sync`] = syncFn;
     zlib[name] = asyncOf(syncFn);
     // Gzip / Gunzip / Deflate / Inflate / DeflateRaw / InflateRaw (+ their create* factories).

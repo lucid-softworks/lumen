@@ -134,3 +134,38 @@ fn mysql_adapter_authenticates_escapes_queries_and_decodes_rows() {
         "mysql {\"id\":42,\"name\":\"Alice\"} SELECT 1\nchanged 1"
     );
 }
+
+#[test]
+fn mysql_text_rows_preserve_binary_string_and_blob_fields() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const connection = new globalThis.__lumenMySQL.MySqlConnection({});
+            const eof = [0xfe, 0, 0, 2, 0];
+            const field = (type, charset, flags) =>
+                [3, 100, 101, 102, 0, 0, 0, 1, 118, 1, 118, 12,
+                 charset, 0, 255, 0, 0, 0, type, flags, 0, 0, 0, 0];
+            async function read(type, charset, flags, bytes, mode) {
+                const packets = [[1], field(type, charset, flags), eof, [bytes.length, ...bytes], [251], eof];
+                connection._write = async () => {};
+                connection._next = async () => ({payload: Buffer.from(packets.shift())});
+                const rows = await connection._query("SELECT v", mode);
+                if ((mode === "values" ? rows[1][0] : rows[1].v) !== null)
+                    throw Error("NULL field was changed");
+                return mode === "values" ? rows[0][0] : rows[0].v;
+            }
+            for (const type of [15, 249, 250, 251, 252, 253, 254]) {
+                const binary = await read(type, 63, 0, [255, 0, 97]);
+                if (!Buffer.isBuffer(binary) || binary.toString("hex") !== "ff0061")
+                    throw Error("binary bytes lost for type " + type);
+            }
+            const empty = await read(252, 63, 128, [], "values");
+            if (!Buffer.isBuffer(empty) || empty.length !== 0) throw Error("empty binary field");
+            if (await read(252, 45, 128, [195, 169]) !== "é") throw Error("text became binary");
+            if (await read(246, 63, 128, [49, 46, 53]) !== 1.5) throw Error("decimal became binary");
+            if ((await read(245, 63, 0, [91, 50, 93]))[0] !== 2) throw Error("JSON became binary");
+            "#,
+            "mysql-binary-fields.mjs",
+        )
+        .unwrap();
+}

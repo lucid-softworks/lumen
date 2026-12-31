@@ -61,24 +61,38 @@ engine as its JS backend (`backend-lumen`), with full git history.
 
 ## The runtime
 
+See [async context support](async-context.md) for context propagation, promise hooks, and Node.js
+async resource APIs.
+
 A curated `embed` API on the engine exposes just enough — native-function registration, a
 typed host-state slot, and event-loop hooks — for a runtime layer to be assembled from
 independent op crates, without leaking the interpreter's internals into the published API.
 On top of that:
 
-- **Event loop** (`lumen-runtime`) — a single loop thread owns the (`!Send`) engine; blocking
-  work runs on a std thread pool and completes back over `mpsc`. No epoll/kqueue reactor
-  (that would need raw syscalls); the thread-pool-plus-completion model is libuv's own fs
-  strategy. Each turn drains microtasks, queued callbacks, due timers, and I/O completions,
-  then blocks until the next event.
-- **Timers** (`lumen-timers`) — `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`/
-  `setImmediate`, plus `queueMicrotask`.
+- **Event loop** (`lumen-runtime`) — the main realm and each worker run the same scheduler
+  on the thread that owns their engine. Blocking work runs on a std thread pool and returns
+  over `mpsc`. Each turn runs queued callbacks, one batch of immediates, due timers and up
+  to 64 completions. A continuously busy channel therefore yields to timers and callbacks.
+  The loop also checks due timers before the first immediate batch and runs a microtask
+  checkpoint after each callback. When no work is ready, it waits on the channel until
+  the next deadline, with shorter waits for signal listeners and worker termination.
+- **Timers** (`lumen-timers`) — the loop compares the front of a zero-delay FIFO with the
+  earliest heap deadline, breaking ties by timer ID. A stalled interval fires once
+  instead of replaying every missed tick. Immediates scheduled during a batch run on the next
+  turn. Both queues claim callbacks just before dispatch so an earlier callback can still
+  cancel a later one. Unreferenced handles can fire while other work keeps the loop alive.
+  Immediate handles query both native queues for `hasRef()`. Clearing or claiming the callback
+  removes its reference. Node invokes the callback with the original handle as `this`, so
+  `this.hasRef()` is already false inside a regular function.
+  Run the standard-library driver in `scripts/bench-event-loop.rs` to
+  compare release builds. Set `LUMEN_TIER=interp` for a separate interpreter-only run.
 - **`console` and `process`** — streaming `console.*`; `process.argv`/`env`/`platform`/
   `cwd()`/`exit()`/`nextTick()`.
 - **Filesystem** (`lumen-fs`) — synchronous ops (`readFileSync`, `writeFileSync`,
   `existsSync`, `mkdirSync`, `readdirSync`, …), file handles via a resource table
   (`openSync`/`readSync`/`writeSync`/`closeSync`), and async `fs.promises.readFile`/
-  `writeFile` on the thread pool.
+  `writeFile` on the thread pool. Plain `fs.readFile(path, callback)` binary reads also run
+  on the pool. The owning realm constructs the Buffer and invokes the callback.
 - **Web platform** (`lumen-web`) — a growing slice of the WinterTC Minimum Common API:
   `Event`/`EventTarget`/`CustomEvent`/`AbortController`/`AbortSignal`/`DOMException`,
   `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `structuredClone`, `URL`/`URLSearchParams`,
@@ -156,14 +170,31 @@ the system SQLite library with `bun:sqlite`. On Linux, make sure the dynamic
 loader can find `libsqlite3.so.0`. On NixOS, include the SQLite library directory
 in `LD_LIBRARY_PATH` when running the CLI or SQLite tests.
 
-Windows x86_64 builds publish the standalone engine only, as
-`lumen-x86_64-pc-windows-msvc.exe` in nightly and tagged releases. Download it from the
-[release assets](https://github.com/lucid-softworks/lumen/releases) and run it with
-`.\lumen-x86_64-pc-windows-msvc.exe file.js` in PowerShell. The engine has no runtime/host
-APIs. For embedding, build `lumen-runtime` from source with the Windows x64 MSVC toolchain.
+SQLite 3.54.0 can recompile a cached statement after each parameter change.
+For example, with a unique index on `t(g, pos)`, SQLite recompiled
+`SELECT id FROM t WHERE g=? ORDER BY pos` on all 100 executions in a direct
+SQLite test. The same test on 3.53.3 recorded zero recompilations. Omitting
+`ORDER BY pos` also recorded zero on both versions. This can increase query
+latency even when `db.query()` returns the same statement.
 
-Windows TLS uses 64-bit OpenSSL 3.2 or newer in the 3.x series. Install it under
-`C:\Program Files\OpenSSL-Win64` or set `OPENSSL_DIR` to the absolute installation
+When comparing results, check the library loaded by the running process with
+`db.query("SELECT sqlite_version() AS version").get().version`. Run each library
+in a separate process with the same Lumen binary. The
+[reproduction in #231](https://github.com/lucid-softworks/lumen/issues/231)
+includes the schema and control queries. To isolate SQLite's own work, read
+`SQLITE_STMTSTATUS_REPREPARE` with `sqlite3_stmt_status` after repeatedly
+resetting, binding and stepping the same prepared statement.
+
+Windows x64 [releases](https://github.com/lucid-softworks/lumen/releases) include
+`lumen-cli-x86_64-pc-windows-msvc.zip`. Extract the whole archive and run
+`.\lumen-cli-x86_64-pc-windows-msvc.exe file.js` in PowerShell. Keep the bundled
+DLLs and `openssl` directory beside the CLI. The standalone engine
+(`lumen-x86_64-pc-windows-msvc.exe`) omits runtime APIs.
+
+Windows TLS uses 64-bit OpenSSL 3.2 or newer in the 3.x series. The loader checks
+`OPENSSL_DIR` first, then the executable’s adjacent `openssl` directory, then
+`C:\Program Files\OpenSSL-Win64`. For source builds or the unbundled CLI, set
+`OPENSSL_DIR` to the absolute installation
 directory containing `bin\libssl-3-x64.dll` and `bin\libcrypto-3-x64.dll`. The DLLs
 are loaded on demand. Verified clients use OpenSSL's [Windows ROOT store loader](https://docs.openssl.org/3.4/man7/OSSL_STORE-winstore/).
 The PowerShell build and test commands are
@@ -216,6 +247,27 @@ The allowlist controls module resolution in this runtime. Host globals (includin
 `console`, `process`, and `fetch`), internal dependencies, and separate worker runtimes
 remain available. Use it for trusted scripts only.
 
+### Precompiling an embedder's startup scripts
+
+Hosts using the `lumen` crate with the `embed` feature can keep a JavaScript
+function returned by a startup script, such as an HTTP dispatcher. In `build.rs`,
+call `lumen::compile_snapshot` on the script and `lumen::embedded_index` on the
+resulting bytes. Save both outputs under `OUT_DIR` and emit a
+`cargo:rerun-if-changed` line for each source file.
+
+```rust
+let result = engine.eval_embedded_snapshot_value(
+    include_bytes!(concat!(env!("OUT_DIR"), "/serve.snap")),
+    include!(concat!(env!("OUT_DIR"), "/serve.index.rs")),
+);
+```
+
+Use only trusted bytes paired with their own index from the same build.
+The outer result reports snapshot errors. The inner result contains the raw
+JavaScript value or thrown exception. As with `eval_value`, the host decides
+when to drain microtasks. See [the runtime bootstrap](../crates/lumen-runtime/src/bootstrap.rs)
+for an example of embedding multiple scripts.
+
 ## Usage
 
 For a local release on Linux x86-64 with glibc, install Node and the LLVM
@@ -241,6 +293,77 @@ cargo build --release -p lumen-cli
 ./target/release/lumen-cli file.js [args]  # run a script to loop quiescence
 ./target/release/lumen-cli -e 'code'       # evaluate a string
 ```
+
+### Application bundles
+
+```sh
+lumen build ./a.ts ./b.jsx > app.js
+lumen build ./a.ts ./b.jsx --outfile bundle.js
+lumen compile ./cli.ts -o my-cli
+./my-cli --help
+```
+
+Use either form of `build`. By default the JavaScript goes to stdout.
+`-o` and `--outfile` create a new file and refuse to replace one. When the
+bundle runs, it starts entries in command-line order, shares a module cache,
+and evaluates shared dependencies once. Repeating a failed dynamic ES module
+import rejects with the original error. If two `export *` sources provide different
+bindings under one name, the namespace omits that name and a named import
+throws `SyntaxError`. An explicit export resolves the conflict. Building does not run application code.
+
+Experimental `compile` is shorthand for `build --compile --native`.
+Both use the same module preparation, native compiler and target linker.
+They require Rust, Cargo and matching Lumen runtime sources at build time.
+Use `--target <triple>` with the appropriate target libraries and linker.
+The resulting executable runs without Cargo. The default name is the
+entry stem in the current directory with the target's executable suffix.
+For a host executable that embeds an image without invoking Cargo, use
+`build --compile` without `--native` or `--target`.
+
+The native compiler uses the JS bundler to lower TSX and unscoped TypeScript
+entries that cannot be prepared as CommonJS. Those inputs share the bundle
+limitations below. For ES modules requiring live bindings and cycles, use
+explicit `.mjs` entries with the native module loader.
+
+To build the CLI itself with only the
+workspace crates and Rust standard library, use
+`cargo build --locked --release -p lumen-cli --no-default-features`.
+This disables the existing optional Linux allocator and fiber dependencies.
+
+- The bundler recognizes static imports and re-exports, literal dynamic
+  imports in normal module expressions, literal CommonJS requires, and JSON.
+  Relative imports can omit extensions. Use `.mjs` or `.mts` for explicit
+  ES modules and `.cjs` or `.cts` for explicit CommonJS.
+- TypeScript uses erasable syntax without type checking. For JSX and TSX,
+  supply the classic `React.createElement` factory in the module.
+- Output is an application script. Builtins use the host's `require`.
+  Named imports capture values at module initialization. For mutable bindings
+  use namespace imports. For full ESM cycle semantics use the module loader
+  or `build --compile`. Computed loads, imports inside template substitutions,
+  mixed ESM and CommonJS within one file, and files read via filesystem APIs
+  can require external files. Bundles can contain absolute build paths.
+- Neither command minifies or tree-shakes the application.
+
+#### Reproduce the benchmarks
+
+```sh
+cargo bench --locked -p lumen --features bench --bench internals
+cargo build --locked --release -p lumen-cli
+rustc --edition 2021 -O scripts/bench-build.rs -o target/bench-build
+target/bench-build target/release/lumen-cli "$(bun -p process.execPath)"
+```
+
+The parser benchmark uses the engine's existing best-of-25 harness. For a
+baseline, use the same `internals.rs` and enable `snapshot::decode` for
+`feature = "bench"` on the base commit. The command benchmark compares native
+binaries, including process startup and output writes. It checks warmup
+outputs, alternates tool order and reports median time over 11 samples.
+Lumen `compile` times include Cargo with a warm runtime cache. Bun
+`build --compile` packages its runtime. Bun
+is needed only to run the comparison. The fixtures cover a small typed CLI,
+a TSX entry importing a typed function, the runtime's JavaScript type eraser,
+a graph of 100 imported TypeScript modules and a flat file with 4,096 typed
+declarations. They measure build time, excluding application startup.
 
 ### Standalone executables and ahead-of-time compilation
 
@@ -415,6 +538,17 @@ for measured build times, memory costs, validation limits, and reproduction comm
 scripts/test262-clone.sh    # one-time: clone the suite into ./test262
 scripts/run-test262.sh      # run it (see crates/test262-runner for env knobs)
 LUMEN_TIER=jit scripts/run-test262.sh    # same suite against the compiled tiers
+```
+
+On native Windows, use PowerShell and a Windows Rust toolchain. The runner starts
+worker executables directly, retaining its counting allocator and per-test timeout
+(the Unix shell's address-space limit is unavailable on Windows):
+
+```powershell
+git clone --depth 1 https://github.com/tc39/test262.git test262
+$env:TEST262 = (Resolve-Path test262).Path
+cargo build --release -p test262-runner
+.\target\release\test262-runner.exe built-ins/Math/abs
 ```
 
 The execution tiers are also held together by a differential fuzzer: every generated program

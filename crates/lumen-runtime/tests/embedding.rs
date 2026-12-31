@@ -33,6 +33,26 @@ fn selected_modules_and_exports() {
 }
 
 #[test]
+fn bun_esm_imports_share_commonjs_exports() {
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import bun, { file } from "bun";
+            import Database, { Database as NamedDatabase } from "bun:sqlite";
+            if (typeof file !== "function" || file !== require("bun").file || bun !== Bun)
+                throw Error("bun");
+            if (typeof Database !== "function" || Database !== NamedDatabase ||
+                Database !== require("bun:sqlite").Database)
+                throw Error("bun:sqlite");
+            if ((await import("bun:sqlite")).Database !== Database) throw Error("dynamic import");
+            "#,
+            "bun.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
 fn disabled_modules_and_unknown_names() {
     assert!(Runtime::builder().with_builtins(["typo"]).build().is_err());
     let mut runtime = Runtime::builder().build().unwrap();
@@ -40,6 +60,8 @@ fn disabled_modules_and_unknown_names() {
         "import 'fs'",
         "import 'node:fs'",
         "import 'node:sqlite'",
+        "import 'bun'",
+        "import 'bun:sqlite'",
         "await import('node:path')",
     ]
     .iter()
@@ -120,4 +142,69 @@ fn web_and_node_crypto_use_system_randomness() {
         )
         .unwrap();
     assert!(matches!(module.get("default").unwrap(), Value::Bool(true)));
+}
+
+#[test]
+fn copy_exclusive_long() {
+    let dir = std::env::temp_dir().join(format!("lumen-exclusive_long-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = r#"
+        import fs from "node:fs";
+        const root = "BASE", src = root + "/file", dst = root + "/copy";
+        const excl = fs.constants.COPYFILE_EXCL;
+        fs.writeFileSync(src,"data");
+        const deep = root + "/" + "a".repeat(150) + "/" + "b".repeat(150);
+        fs.mkdirSync(deep,{recursive:true});
+        const path = deep + "/copy";
+        fs.copyFileSync(src,path,excl);
+        await fs.promises.copyFile(path,dst,excl);
+        if (fs.readFileSync(dst,"utf8") !== "data") throw Error("missing data");
+        fs.writeFileSync(src,"changed");
+        let code;
+        try { fs.copyFileSync(src,path,excl); } catch(e) { code = e.code; }
+        if (code !== "EEXIST" || fs.readFileSync(path,"utf8") !== "data") throw Error("overwrite");
+    "#
+    .replace(
+        "BASE",
+        &dir.to_string_lossy()
+            .replace('\\', "/")
+            .replace('"', "\\\""),
+    );
+    let mut runtime = Runtime::new();
+    let result = runtime.eval_module(&source, "copy_exclusive_long.mjs");
+    std::fs::remove_dir_all(dir).unwrap();
+    result.unwrap();
+}
+
+#[test]
+fn copy_file_preserves_same_file_and_hard_links() {
+    let dir = std::env::temp_dir().join(format!("lumen-copy-same-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = r#"
+        import fs from "node:fs";
+        const root = "BASE", src = root + "/file", dst = root + "/link";
+        fs.writeFileSync(src, "data");
+        fs.copyFileSync(src, src);
+        fs.linkSync(src, dst);
+        await fs.promises.copyFile(src, dst);
+        let code;
+        try { fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL); }
+        catch (e) { code = e.code; }
+        if (code !== "EEXIST") throw Error("exclusive copy: " + code);
+        if (fs.readFileSync(src, "utf8") !== "data") throw Error("source changed");
+        const other = root + "/other";
+        fs.writeFileSync(other, "other");
+        fs.copyFileSync(src, other);
+        if (fs.readFileSync(other, "utf8") !== "data") throw Error("different files");
+    "#
+    .replace(
+        "BASE",
+        &dir.to_string_lossy()
+            .replace('\\', "/")
+            .replace('"', "\\\""),
+    );
+    let mut runtime = Runtime::new();
+    let result = runtime.eval_module(&source, "copy_same.mjs");
+    std::fs::remove_dir_all(dir).unwrap();
+    result.unwrap();
 }

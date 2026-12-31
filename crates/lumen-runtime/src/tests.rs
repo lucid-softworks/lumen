@@ -1,3 +1,5 @@
+mod async_context;
+
 use super::*;
 use std::cell::RefCell;
 use std::io::Write;
@@ -44,6 +46,52 @@ fn eval_ok(rt: &mut Runtime, src: &str) {
         Completion::Value(_) => {}
         Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
     }
+}
+
+#[test]
+fn weakref_keeps_objects_only_through_the_current_turn() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        function temporary() {
+            const o = {};
+            o.self = o;
+            return new WeakRef(o);
+        }
+        async function asyncRef() {
+            let o = {};
+            const ref = new WeakRef(o);
+            await Promise.resolve();
+            o = null;
+            return ref;
+        }
+        let live = { n: 42 };
+        const reachable = new WeakRef(live), cycle = temporary();
+        asyncRef().then(ref => {
+            Bun.gc(true);
+            console.log("microtask", !!cycle.deref(), !!ref.deref());
+            setTimeout(() => {
+                Bun.gc(true);
+                console.log("later", cycle.deref(), ref.deref(), reachable.deref() === live);
+                live = null;
+                Bun.gc(true);
+                console.log("same turn", reachable.deref().n);
+                setTimeout(() => { Bun.gc(true); console.log("released", reachable.deref()); }, 0);
+            }, 0);
+        });
+    "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "microtask true true",
+            "later undefined undefined true",
+            "same turn 42",
+            "released undefined",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -164,7 +212,7 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
         const { EventEmitter } = require("node:events");
         const emit = EventEmitter.prototype.emit;
         const descriptor = Object.getOwnPropertyDescriptor(EventEmitter.prototype, "emit");
-        if (emit.name !== "emit" || emit.length !== 1 || descriptor.enumerable ||
+        if (emit.name !== "emit" || emit.length !== 1 || !descriptor.enumerable ||
             !descriptor.writable || !descriptor.configurable) throw Error("descriptor");
         const symbol = Symbol("data");
         const table = Object.create(null);
@@ -210,6 +258,90 @@ fn event_dispatch_forwards_payloads_and_preserves_lookup_order() {
 }
 
 #[test]
+fn event_emitter_prototype_methods_are_enumerable() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const EventEmitter = require("node:events");
+        const proto = EventEmitter.prototype;
+        const methods = [
+            "setMaxListeners",
+            "getMaxListeners",
+            "addListener",
+            "on",
+            "prependListener",
+            "once",
+            "prependOnceListener",
+            "removeListener",
+            "off",
+            "removeAllListeners",
+            "listeners",
+            "rawListeners",
+            "listenerCount",
+            "eventNames",
+            "emit",
+        ];
+        const ctorDesc = Object.getOwnPropertyDescriptor(proto, "constructor");
+        if (ctorDesc.enumerable) throw Error("constructor enumerable");
+        const target = Object.assign({}, proto);
+        if (Object.prototype.hasOwnProperty.call(target, "constructor")) {
+            throw Error("constructor copied");
+        }
+        for (const name of methods) {
+            const desc = Object.getOwnPropertyDescriptor(proto, name);
+            if (!desc || !desc.enumerable || !desc.writable || !desc.configurable) {
+                throw Error("bad descriptor: " + name);
+            }
+            if (typeof target[name] !== "function") {
+                throw Error("missing copied method: " + name);
+            }
+        }
+        const seen = [];
+        target.on("ping", (v) => seen.push(v));
+        target.emit("ping", 42);
+        console.log(typeof target.on, typeof target.emit, seen.join(","));
+        "#,
+    );
+    assert_eq!(out.lines(), ["function function 42"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_remove_all_notifies_for_symbol_listeners() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const bus = new EventEmitter();
+        const symbol = Symbol("data");
+        const removed = [];
+        function plain() {}
+        function first() {}
+        function last() {}
+        bus.on("plain", plain);
+        bus.on(symbol, first);
+        bus.once(symbol, last);
+        bus.on("removeListener", (event, listener) => {
+            if (event === "plain" && listener === plain) removed.push("plain");
+            else if (event === symbol && listener === last) removed.push("symbol last");
+            else if (event === symbol && listener === first) removed.push("symbol first");
+            else removed.push("unexpected");
+        });
+        console.log(bus.removeAllListeners() === bus);
+        console.log(removed.join(", "));
+        console.log(bus.eventNames().length);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true", "plain, symbol last, symbol first", "0"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
     let (mut rt, out, err) = test_runtime();
     eval_ok(
@@ -241,6 +373,51 @@ fn event_dispatch_once_removal_is_reentrant_and_snapshots_multiple_listeners() {
             "late 2"
         ]
     );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn event_listener_count_filters_by_listener_identity() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { EventEmitter } = require("node:events");
+        const bus = new EventEmitter();
+        const event = Symbol("data");
+        function match() {}
+        function other() {}
+        console.log(bus.listenerCount(event, match));
+        bus.once(event, match);
+        const wrapped = bus.rawListeners(event)[0];
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+        ].join(","));
+        bus.on(event, match);
+        bus.prependListener(event, match);
+        bus.on(event, other);
+        console.log([
+            bus.listenerCount(event),
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            bus.listenerCount(event, other),
+            bus.listenerCount(event, undefined),
+            bus.listenerCount(event, null),
+        ].join(","));
+        bus.removeListener(event, wrapped);
+        console.log([
+            bus.listenerCount(event, match),
+            bus.listenerCount(event, wrapped),
+            EventEmitter.listenerCount(bus, event),
+        ].join(","));
+        bus.on("text", other);
+        console.log(bus.listenerCount("text", match));
+        "#,
+    );
+    assert_eq!(out.lines(), ["0", "1,1,1,0", "4,3,1,1,4,4", "2,0,3", "0"]);
     assert!(err.lines().is_empty());
 }
 
@@ -451,17 +628,94 @@ fn timer_promises_ref_false_does_not_keep_the_loop_alive() {
 }
 
 #[test]
-fn next_tick_and_set_immediate_run_before_timers() {
+fn node_timers_immediate_dispose_cancels_callback() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { setImmediate } = require("node:timers");
+        const canceled = setImmediate(() => console.log("unexpected"));
+        console.log("dispose", canceled[Symbol.dispose]() === undefined);
+        canceled[Symbol.dispose]();
+        setImmediate((tag) => console.log(tag), "kept");
+        "#,
+    );
+    assert_eq!(out.lines(), ["dispose true", "kept",]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn next_tick_and_set_immediate_run_before_a_future_timer() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
         &mut rt,
         r#"
-        setTimeout(() => console.log("timer"), 0);
-        setImmediate(() => console.log("immediate"));
+        const timer = setTimeout(() => console.log("unexpected timer"), 60_000);
+        setImmediate(() => {
+            console.log("immediate");
+            clearTimeout(timer);
+        });
         process.nextTick((tag) => console.log("tick", tag), 42);
         "#,
     );
-    assert_eq!(out.lines(), ["immediate", "tick 42", "timer"]);
+    assert_eq!(out.lines(), ["tick 42", "immediate"]);
+}
+
+fn wait_for_scheduled_timer_without_pumping_loop(rt: &mut Runtime, source: &str) {
+    assert!(matches!(
+        rt.engine.eval(source, false),
+        Ok(Completion::Value(_))
+    ));
+    let deadline = rt.next_timer_deadline().expect("timer scheduled");
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+}
+
+#[test]
+fn already_due_timer_runs_before_startup_immediate() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        setTimeout(() => console.log("timer"), 1);
+        setImmediate(() => console.log("immediate"));
+        process.nextTick(() => console.log("tick"));
+        "#,
+    );
+    rt.run_to_completion();
+    assert_eq!(out.lines(), ["tick", "timer", "immediate"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn live_immediate_keeps_due_unref_timer_alive() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        require("node:timers").setImmediate(() => console.log("immediate"));
+        setTimeout(() => console.log("timer"), 1).unref();
+        "#,
+    );
+    rt.run_to_completion();
+    assert_eq!(out.lines(), ["timer", "immediate"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn cleared_immediate_does_not_keep_due_unref_timer_alive() {
+    let (mut rt, out, err) = test_runtime();
+    wait_for_scheduled_timer_without_pumping_loop(
+        &mut rt,
+        r#"
+        const { setImmediate, clearImmediate } = require("node:timers");
+        const handle = setImmediate(() => console.log("unexpected immediate"));
+        clearImmediate(handle);
+        setTimeout(() => console.log("unexpected timer"), 1).unref();
+        "#,
+    );
+    rt.run_to_completion();
+    assert!(out.lines().is_empty());
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -517,10 +771,38 @@ fn spawn_blocking_completion_settles_on_the_loop() {
             let n = *payload.downcast::<u64>().expect("u64 payload");
             Ok(vec![Value::Num((n * 2) as f64)])
         },
-    );
+    )
+    .unwrap_or_else(|_| panic!("task registration failed"));
+
     // The in-flight task must hold the loop open until its completion arrives.
     rt.run_to_completion();
     assert_eq!(out.lines(), ["got 42"]);
+}
+
+#[test]
+fn console_renders_empty_array_metadata() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const rows = [];
+        rows.command = "INSERT";
+        rows.count = 1;
+        Object.defineProperty(rows, "hidden", { value: 7 });
+        console.log("result", rows);
+        Object.defineProperty(rows, "extra", { enumerable: true, get() { throw Error("getter"); } });
+        console.log(rows);
+        console.log("ordinary", [1, 2]);
+    "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "result [ command: 'INSERT', count: 1 ]",
+            "[ command: 'INSERT', count: 1, extra: [Getter] ]",
+            "ordinary [ 1, 2 ]"
+        ]
+    );
 }
 
 #[test]
@@ -536,9 +818,75 @@ fn console_streams_and_renders_common_values() {
     );
     assert_eq!(
         out.lines(),
-        ["s 1.5 true null undefined Symbol(sym) 1,2 [object Object]"]
+        ["s 1.5 true null undefined Symbol(sym) [ 1, 2 ] { a: 1 }"]
     );
     assert_eq!(err.lines(), ["careful", "bad"]);
+}
+
+#[test]
+fn global_console_formats_its_arguments() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        console.log({ PROBE: "hello" });
+        console.log("value=%s count=%d", "ok", 3);
+        console.info("%cred %cgreen", "color:red", "color:green");
+        console.log("100%", -0, 1n);
+        console.group("outer");
+        console.log("in\nside", { a: 1 });
+        console.warn("%s!", "careful");
+        console.groupEnd();
+        const { log } = console;
+        log("out", [1]);
+        console.log([], ["[  ]"]);
+        console.log({ get constructor() { throw Error("ran"); } });
+        const array = [];
+        Object.defineProperty(array, 0, { enumerable: true, get() { throw Error("ran"); } });
+        console.log(array);
+        console.log(new Proxy({ a: 1 }, { get() { throw Error("ran"); } }));
+        const { inspect } = require("node:util");
+        console.log({ [inspect.custom](depth, options, inspect) { return `<${options.stylize(inspect([depth]))}>`; } });
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "{ PROBE: 'hello' }",
+            "value=ok count=3",
+            "red green",
+            "100% -0 1n",
+            "outer",
+            "  in",
+            "  side { a: 1 }",
+            "out [ 1 ]",
+            "[] [ '[  ]' ]",
+            "{ constructor: [Getter] }",
+            "[ [Getter] ]",
+            "{ a: 1 }",
+            "<[ 2 ]>",
+        ]
+    );
+    assert_eq!(err.lines(), ["  careful!"]);
+}
+
+#[test]
+fn process_streams_count_bytes_independently() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { stdout, stderr } = process;
+        if (stdout.bytesWritten !== 0 || stderr.bytesWritten !== 0) throw Error("initial");
+        stdout.write("é");
+        stdout.end(Buffer.from("ab"));
+        stderr.write("xyz");
+        console.log(stdout.bytesWritten, stderr.bytesWritten);
+        console.error(stdout.bytesWritten, stderr.bytesWritten);
+    "#,
+    );
+    assert_eq!(out.lines(), ["éab4 3"]);
+    assert_eq!(err.lines(), ["xyz8 3"]);
 }
 
 #[test]
@@ -682,6 +1030,42 @@ fn node_crypto_argon2_sync_and_async_match_rfc9106() {
 }
 
 #[test]
+fn node_util_parse_args_supports_negative_booleans() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { parseArgs } = require("node:util");
+        const options = { color: { type: "boolean", default: true } };
+        const opts = { allowNegative: true, options };
+        console.log(parseArgs({ ...opts, args: ["--no-color"] }).values.color);
+        console.log(parseArgs({ ...opts, args: ["--no-color", "--color"] }).values.color);
+        const token = parseArgs({ ...opts, args: ["--no-color"], tokens: true }).tokens[0];
+        console.log(token.name, token.rawName, token.value === undefined);
+        console.log(parseArgs({ allowNegative: true, strict: false, args: ["--no-other"] }).values.other);
+        console.log(parseArgs({ allowNegative: true, options: { "no-color": { type: "string" } }, args: ["--no-color=red"] }).values["no-color"]);
+        for (const config of [{ options, args: ["--no-color"] }, { ...opts, args: ["--no-color=false"] }]) {
+            try { parseArgs(config); console.log("unexpected"); }
+            catch (error) { console.log(error.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "false",
+            "true",
+            "color --no-color true",
+            "false",
+            "red",
+            "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+            "ERR_PARSE_ARGS_INVALID_OPTION_VALUE",
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
 fn node_util_types_detects_proxies_and_key_objects() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
@@ -719,7 +1103,7 @@ fn bun_jsc_uses_live_heap_gc_and_microtask_instrumentation() {
         const v8Snapshot = Bun.generateHeapSnapshot("v8");
         const parsed = JSON.parse(v8Snapshot);
         const jscSnapshot = Bun.generateHeapSnapshot();
-        console.log(parsed.snapshot.node_count === 1, parsed.snapshot.lumen_object_count > 0, jscSnapshot.objectCount > 0);
+        console.log(parsed.snapshot.node_count > 1, parsed.snapshot.lumen_object_count > 0, jscSnapshot.objectCount > 0);
         console.log(Bun.gc() >= 0, Bun.shrink() >= 0);
         "#,
     );
@@ -788,6 +1172,329 @@ fn bun_mmap_tracks_file_reads_and_shared_writes() {
         ),
     );
     assert_eq!(out.lines(), ["true 4 2", "8", "42"]);
+}
+
+#[test]
+fn bun_sqlite_attach_honors_readonly_uri() {
+    let dir = TempDir::new("sqlite-attach");
+    let path = dir.path("fixture.db");
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &format!(
+            r#"
+        const {{ Database }} = require("bun:sqlite");
+        const fixture = new Database({path:?}, {{create: true}});
+        fixture.exec("CREATE TABLE t(v); INSERT INTO t VALUES(42)");
+        fixture.close();
+        const db = new Database(":memory:");
+        const uri = require("node:url").pathToFileURL({path:?}).href + "?mode=ro";
+        db.run("ATTACH DATABASE ? AS aux", [uri]);
+        console.log(db.query("SELECT v FROM aux.t").get().v);
+        try {{ db.exec("INSERT INTO aux.t VALUES(43)"); }}
+        catch (e) {{ console.log(e.message.includes("readonly")); }}
+        db.close();
+    "#
+        ),
+    );
+    assert_eq!(out.lines(), ["42", "true"]);
+}
+
+// POSIX expectations: `%5C` decodes to a backslash here, and Windows refuses it. The Windows
+// side is covered by `node_url_file_path_round_trips_windows_drive_paths` below.
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_round_trips_special_characters() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["/tmp/a b", "/tmp/a#b", "/tmp/a?b", "/tmp/a%20b", "/tmp/a\tb", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a ", "/tmp/a\\b"]) {
+            const url = pathToFileURL(p);
+            console.log(fileURLToPath(url) === p && fileURLToPath(url.href) === p);
+        }
+        console.log(pathToFileURL("/tmp/a#b").href);
+        console.log(pathToFileURL("/tmp/a ").href);
+        console.log(pathToFileURL("/tmp/a\\b").href);
+        console.log(fileURLToPath("file:///tmp/a%5Cb"));
+        console.log(fileURLToPath("file:///tmp/a%20b"));
+        console.log(fileURLToPath("file:///tmp/a%252Fb"));
+        console.log(fileURLToPath("file:///tmp/a?q#f"));
+        for (const bad of ["file:///tmp/a%2Fb", "file:///tmp/a%2fb"]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
+        console.log(fileURLToPath("file://localhost/tmp/a"));
+        console.log(fileURLToPath(new URL("file://localhost/tmp/a")));
+        for (const bad of ["file://server/tmp/a", new URL("file://server/tmp/a")]) {
+            try { fileURLToPath(bad); console.log("no throw"); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true", "true", "true", "true", "true", "true", "true", "true", "true",
+            "file:///tmp/a%23b", "file:///tmp/a%20", "file:///tmp/a%5Cb", "/tmp/a\\b",
+            "/tmp/a b", "/tmp/a%2Fb", "/tmp/a",
+            "ERR_INVALID_FILE_URL_PATH", "ERR_INVALID_FILE_URL_PATH",
+            "/tmp/a", "/tmp/a",
+            "ERR_INVALID_FILE_URL_HOST", "ERR_INVALID_FILE_URL_HOST",
+        ]
+    );
+}
+
+/// A relative path must map to the same absolute file that `path.resolve` names, not to a URL
+/// whose first segment becomes the host (`dir/a b.mjs` used to give host `dir`).
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_resolves_relative_paths() {
+    let (mut rt, out, _) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const path = require("node:path");
+        const { pathToFileURL, fileURLToPath } = require("node:url");
+        for (const p of ["dir/a b.mjs", "./dir/a b.mjs", "a#b?c%20d"]) {
+            console.log(fileURLToPath(pathToFileURL(p)) === path.resolve(p));
+            console.log(fileURLToPath(pathToFileURL(p).href) === path.resolve(p));
+        }
+        "#,
+    );
+    assert_eq!(out.lines(), ["true"; 6]);
+}
+
+/// A `file://` URL from `pathToFileURL` must import the file it names, even when the name
+/// has a space and a literal `%20` side by side (`b.mjs` and `a%20b.mjs` are different files).
+#[test]
+fn node_url_file_path_imports_escaped_module_names() {
+    use std::fs;
+    let dir = TempDir::new("escaped-import");
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(
+        root.join("a%20b.mjs"),
+        "export default 'literal'; export const url = import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL }} from "node:url";
+            const space = await import(pathToFileURL({space:?}).href);
+            const literal = await import(pathToFileURL({literal:?}).href);
+            const again = await import(literal.url);
+            console.log(space.default, literal.default, literal.url.endsWith("/a%2520b.mjs"), again === literal);
+            "#,
+            space = root.join("a b.mjs").to_string_lossy(),
+            literal = root.join("a%20b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["space literal true true"]);
+}
+
+#[test]
+fn node_url_file_path_worker_round_trip() {
+    let dir = TempDir::new("url-worker-drive");
+    let file = dir.0.join("with space.cjs");
+    std::fs::write(&file, "require('node:worker_threads').parentPort.postMessage('ok');").unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.eval(&format!(r#"
+        const {{ Worker }} = require("node:worker_threads");
+        const url = require("node:url").pathToFileURL({:?});
+        new Worker(url).on("message", msg => console.log(msg));
+    "#, file.to_string_lossy())).unwrap();
+    assert_eq!(out.lines(), ["ok"]);
+}
+
+/// On Windows, `pathToFileURL` must turn `C:\\dir\\a b.mjs` into `file:///C:/dir/a%20b.mjs`,
+/// `fileURLToPath` must invert it, and the generated URL must import the real file.
+#[cfg(windows)]
+#[test]
+fn node_url_file_path_round_trips_windows_drive_paths() {
+    use std::fs;
+    let dir = TempDir::new("windows-drive-url");
+    let root = dir.0.clone();
+    fs::write(root.join("a b.mjs"), "export default 'space';").unwrap();
+    fs::write(
+        root.join("w.mjs"),
+        "import { parentPort } from \"node:worker_threads\"; parentPort.postMessage('worker ok');",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL, fileURLToPath }} from "node:url";
+            import {{ Worker }} from "node:worker_threads";
+            const p = {path:?};
+            const url = pathToFileURL(p);
+            console.log(url.href.startsWith("file:///"), fileURLToPath(url) === p, fileURLToPath(url.href) === p);
+            const m = await import(url.href);
+            console.log(m.default);
+            // The worker_threads Worker must decode the same drive-letter URL and load the real file.
+            const w = new Worker(pathToFileURL({worker:?}).href);
+            w.on("message", (msg) => console.log(msg));
+            "#,
+            path = root.join("a b.mjs").to_string_lossy(),
+            worker = root.join("w.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["true true true", "space", "worker ok"]);
+}
+
+/// `%2F`/`%2f` in a file URL must never load `a/b.mjs`, while `%252F` names the literal
+/// file `a%2Fb.mjs` and must still load it.
+// Windows rejects the tab-named fixture at `fs::write`, so this test is Unix-only.
+#[cfg(unix)]
+#[test]
+fn node_url_file_path_refuses_encoded_separator_modules() {
+    use std::fs;
+    let dir = TempDir::new("encoded-slash-import");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export default 'slash';").unwrap();
+    fs::write(root.join("a%2Fb.mjs"), "export default 'literal';").unwrap();
+    fs::write(root.join("a%ZZ.mjs"), "export default 'zz';").unwrap();
+    // A file whose name contains a tab: `%+9` must not select it (from_str_radix takes a leading `+`).
+    fs::write(root.join("a\tb.mjs"), "export default 'tab';").unwrap();
+    // A literal backslash-escape name: `%255C` must name `a%5Cb.mjs`, not a backslash.
+    fs::write(root.join("a%5Cb.mjs"), "export default 'bs';").unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            const base = "file://" + {root:?};
+            const outcomes = [];
+            for (const s of ["/a%2Fb.mjs", "/a%2fb.mjs", "/a%ZZ.mjs", "/a%+9b.mjs"]) {{
+                try {{ await import(base + s); outcomes.push("loaded"); }}
+                catch (e) {{ outcomes.push("refused"); }}
+            }}
+            const literal = await import(base + "/a%252Fb.mjs");
+            const zz = await import(base + "/a%25ZZ.mjs");
+            const tab = await import(base + "/a%09b.mjs");
+            const bs = await import(base + "/a%255Cb.mjs");
+            console.log(outcomes.join(" "), literal.default, zz.default, tab.default, bs.default);
+            "#,
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["refused refused refused refused literal zz tab bs"]);
+}
+
+#[test]
+fn worker_entry_url_with_space_and_literal_percent_loads_own_file() {
+    // `file://…/w%20b.mjs` is the space file; `%2520` is the literal `w%20b.mjs` file.
+    let mut lines = worker_drive(
+        &[
+            ("w b.mjs", "postMessage('space'); close();"),
+            ("w%20b.mjs", "postMessage('literal'); close();"),
+        ],
+        r#"
+        const a = new Worker("file://{DIR}/w%20b.mjs", { type: "module" });
+        const b = new Worker("file://{DIR}/w%2520b.mjs", { type: "module" });
+        a.onmessage = (e) => console.log("a", e.data);
+        b.onmessage = (e) => console.log("b", e.data);
+        "#,
+    );
+    lines.sort();
+    assert_eq!(lines, ["a space", "b literal"]);
+}
+
+/// The global `new Worker(...)` must refuse `%2F`/`%2f` before decoding, so it never loads
+/// `a/b.mjs` for `a%2Fb.mjs`; `%252F` names the literal file and still loads.
+#[test]
+fn global_worker_refuses_encoded_separator_paths() {
+    use std::fs;
+    let dir = TempDir::new("worker-encoded-slash");
+    fs::create_dir_all(dir.0.join("a")).unwrap();
+    fs::write(dir.0.join("a").join("b.mjs"), "postMessage('slash'); close();").unwrap();
+    fs::write(dir.0.join("a%2Fb.mjs"), "postMessage('literal'); close();").unwrap();
+    // On Windows a backslash is a separator, so an encoded %5C is refused like %2F.
+    // %255C decodes once to a literal %5C and stays a file name on every platform.
+    let mut refused = vec!["/a%2Fb.mjs", "/a%2fb.mjs"];
+    // Each literal success is (path, message) so a control that loads the wrong file is visible.
+    let mut literal = vec![("/a%252Fb.mjs", "literal")];
+    if cfg!(windows) {
+        fs::write(dir.0.join("a%5Cb.mjs"), "postMessage('percent-5c'); close();").unwrap();
+        refused.extend(["/a%5Cb.mjs", "/a%5cb.mjs"]);
+        literal.push(("/a%255Cb.mjs", "percent-5c"));
+    }
+    let (mut rt, out, _err) = test_runtime();
+    let list = refused.iter().map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let literal_list = literal.iter().map(|(p, _)| format!("\"{p}\"")).collect::<Vec<_>>().join(",");
+    let src = r#"
+        const base = require("node:url").pathToFileURL({ROOT}).href;
+        for (const s of [{LIST}]) {
+            try { new Worker(base + s, { type: "module" }); console.log("loaded"); }
+            catch (e) { console.log(e.code); }
+        }
+        // Start the literal controls one after another so the output order is fixed.
+        let chain = Promise.resolve();
+        for (const s of [{LITERAL}]) {
+            chain = chain.then(() => new Promise((done) => {
+                const w = new Worker(base + s, { type: "module" });
+                w.onmessage = (e) => { console.log("literal", e.data); done(); };
+            }));
+        }
+    "#
+    .replace("{ROOT}", &format!("{:?}", dir.0.to_string_lossy()))
+    .replace("{LIST}", &list)
+    .replace("{LITERAL}", &literal_list);
+    rt.eval(&src).expect("worker main parses and runs to quiescence");
+    let mut expected: Vec<String> = refused.iter().map(|_| "ERR_INVALID_FILE_URL_PATH".to_string()).collect();
+    expected.extend(literal.iter().map(|(_, msg)| format!("literal {msg}")));
+    assert_eq!(out.lines(), expected);
+}
+
+/// On POSIX `a\\b.mjs` is one file name next to `a/b.mjs`. Its module URL must escape the
+/// backslash as `%5C` so that `new URL(import.meta.url)` resolves back to the same module.
+#[cfg(unix)]
+#[test]
+fn module_url_round_trips_posix_backslash_names() {
+    use std::fs;
+    let dir = TempDir::new("posix-backslash-module");
+    let root = dir.0.clone();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a").join("b.mjs"), "export const kind = 'slash';").unwrap();
+    fs::write(
+        root.join("a\\b.mjs"),
+        "export const kind = 'backslash'; export const url = import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        root.join("app.mjs"),
+        format!(
+            r#"
+            import {{ pathToFileURL }} from "node:url";
+            const backslash = await import(pathToFileURL({backslash:?}).href);
+            const again = await import(new URL(backslash.url).href);
+            const slash = await import(pathToFileURL({slash:?}).href);
+            console.log(backslash.kind, again === backslash, backslash.url.endsWith("/a%5Cb.mjs"), slash.kind);
+            "#,
+            backslash = root.join("a\\b.mjs").to_string_lossy(),
+            slash = root.join("a").join("b.mjs").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let (mut rt, out, _err) = test_runtime();
+    rt.run_module(&root.join("app.mjs").to_string_lossy())
+        .expect("module runs");
+    assert_eq!(out.lines(), ["backslash true true slash"]);
 }
 
 #[test]
@@ -985,6 +1692,21 @@ fn web_encoding_and_base64() {
 }
 
 #[test]
+fn web_text_decoder_accepts_dataview() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const bytes = new Uint8Array([0xff, 0x68, 0x69, 0xff]);
+        const decoder = new TextDecoder("utf-8", { fatal: true });
+        console.log(decoder.decode(new DataView(bytes.buffer, 1, 2)));
+        console.log(decoder.decode(new DataView(bytes.buffer, 4, 0)) === "");
+        "#,
+    );
+    assert_eq!(out.lines(), ["hi", "true"]);
+}
+
+#[test]
 fn web_url_and_search_params() {
     let (mut rt, out, _err) = test_runtime();
     eval_ok(
@@ -1012,6 +1734,59 @@ fn web_url_and_search_params() {
             "a,a,b a=1&a=2&b=3",
         ]
     );
+}
+
+#[test]
+fn web_url_search_params_use_form_percent_encoding() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const chars = " !'()~*-._+";
+        const params = new URLSearchParams([[chars, chars]]);
+        console.log(params.toString(), new URLSearchParams(params.toString()).get(chars) === chars);
+        const url = new URL("https://example.test/?keep=1#part");
+        url.searchParams.append("mark", chars);
+        console.log(url.href);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "+%21%27%28%29%7E*-._%2B=+%21%27%28%29%7E*-._%2B true",
+            "https://example.test/?keep=1&mark=+%21%27%28%29%7E*-._%2B#part",
+        ]
+    );
+}
+
+#[test]
+fn web_url_search_params_value_overloads() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const url = new URL("https://example.test/?mode=fast&mode=slow&z=last&mode=fast&nil=null&nil=other");
+        const params = url.searchParams;
+        console.log("has", params.has("mode", "slow"), params.has("mode", "missing"), params.has("mode", undefined), params.has("nil", null));
+        params.delete("mode", "fast");
+        console.log("partial", url.search);
+        params.delete("nil", null);
+        console.log("null", url.search);
+        params.delete("mode", undefined);
+        params.delete("nil");
+        console.log("all", url.search, params.delete.length, params.has.length);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "has true false true true",
+            "partial ?mode=slow&z=last&nil=null&nil=other",
+            "null ?mode=slow&z=last&nil=other",
+            "all ?z=last 1 1",
+        ]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -1063,6 +1838,70 @@ fn web_readable_stream_body() {
         out.lines(),
         ["{\"x\":1}", "true null", "hello true", "abc", "strm"]
     );
+}
+
+#[test]
+fn web_event_redispatch_resets_propagation() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const target = new EventTarget();
+        const event = new Event("ping", { cancelable: true });
+        target.addEventListener("ping", (e) => {
+            console.log("first");
+            e.preventDefault();
+            e.stopImmediatePropagation();
+        }, { once: true });
+        target.addEventListener("ping", () => console.log("second"));
+        console.log("first result", target.dispatchEvent(event));
+        console.log("second result", target.dispatchEvent(event), event.currentTarget === null);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "first",
+            "first result false",
+            "second",
+            "second result false true"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn web_event_reentrant_dispatch_rejects_the_active_event() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const outer = new EventTarget();
+        const inner = new EventTarget();
+        const event = new Event("ping");
+        inner.addEventListener("ping", () => console.log("inner"));
+        outer.addEventListener("ping", (e) => {
+            e.stopImmediatePropagation();
+            try {
+                inner.dispatchEvent(e);
+                console.log("unexpected redispatch");
+            } catch (error) {
+                console.log(error instanceof DOMException, error.name);
+            }
+            console.log(e.currentTarget === outer);
+            inner.dispatchEvent(new Event("ping"));
+        });
+        outer.addEventListener("ping", () => console.log("unexpected sibling"));
+        outer.dispatchEvent(event);
+        console.log(event.currentTarget === null);
+        inner.dispatchEvent(event);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true InvalidStateError", "true", "inner", "true", "inner"]
+    );
+    assert!(err.lines().is_empty());
 }
 
 #[test]
@@ -1671,6 +2510,24 @@ fn worker_drive(files: &[(&str, &str)], main_src: &str) -> Vec<String> {
 }
 
 #[test]
+fn web_worker_receives_cloned_options_before_evaluation() {
+    let lines = worker_drive(
+        &[(
+            "options.mjs",
+            "postMessage([name, Worker.data.message, Worker.data.self === Worker.data]); close();",
+        )],
+        r#"
+        const data = {message:"original"};
+        data.self = data;
+        const w = new Worker("{DIR}/options.mjs", {type:"module", name:"example", data});
+        data.message = "mutated";
+        w.onmessage = e => console.log(e.data.join(","));
+        "#,
+    );
+    assert_eq!(lines, ["example,original,true"]);
+}
+
+#[test]
 fn worker_message_round_trip_and_structured_clone() {
     // A structured payload (nested object, array, Date, Map) survives the cross-thread clone in
     // both directions; the worker computes a reply and then closes itself.
@@ -1731,6 +2588,21 @@ fn worker_bidirectional_conversation() {
 }
 
 #[test]
+fn worker_entry_error_includes_parent_realm_error() {
+    let lines = worker_drive(
+        &[("fail.js", r#"throw new Error("example");"#)],
+        r#"
+        const w = new Worker("{DIR}/fail.js");
+        w.onerror = e => {
+            console.log(e.message, e.error instanceof Error, e.error?.message);
+            w.terminate();
+        };
+        "#,
+    );
+    assert_eq!(lines, ["Error: example true example"]);
+}
+
+#[test]
 fn worker_error_propagates_to_onerror() {
     let lines = worker_drive(
         &[(
@@ -1739,11 +2611,14 @@ fn worker_error_propagates_to_onerror() {
         )],
         r#"
         const w = new Worker("{DIR}/boom.mjs", { type: "module" });
-        w.onerror = (e) => { console.log("onerror", e.message, e instanceof ErrorEvent); w.terminate(); };
+        w.onerror = (e) => { console.log("onerror", e.message, e instanceof ErrorEvent, e.error instanceof RangeError, e.error?.message); w.terminate(); };
         w.postMessage(42);
         "#,
     );
-    assert_eq!(lines, ["onerror Uncaught RangeError: bad: 42 true"]);
+    assert_eq!(
+        lines,
+        ["onerror Uncaught RangeError: bad: 42 true true bad: 42"]
+    );
 }
 
 #[test]
@@ -1818,6 +2693,25 @@ fn ws_drive(mode: WsMode, script: &str) -> Vec<String> {
 }
 
 #[test]
+fn websocket_backpressure_does_not_block_send_or_close() {
+    let lines = ws_drive(
+        WsMode::PauseReads,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => {
+            const data = new Uint8Array(8 * 1024 * 1024);
+            setTimeout(() => console.log("timer"), 50);
+            ws.send(data);
+            ws.close();
+            console.log("queued");
+        };
+        ws.onclose = () => console.log("closed");
+        "#,
+    );
+    assert_eq!(lines, ["queued", "timer", "closed"]);
+}
+
+#[test]
 fn websocket_text_and_binary_round_trip() {
     let lines = ws_drive(
         WsMode::Echo,
@@ -1852,6 +2746,43 @@ fn websocket_text_and_binary_round_trip() {
     assert_eq!(lines[2], "binary 1,2,254,255");
     assert_eq!(lines[3], "close 1000 done true 3");
     assert_eq!(lines.len(), 4);
+}
+
+#[test]
+fn websocket_sends_scalar_text_and_close_reasons() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\ud800-\ud83d\ude00-\udc00");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\ufffd-\ud83d\ude00-\ufffd");
+            // 41 replacement characters use exactly the 123 bytes allowed for a reason.
+            const reason = "\ud800".repeat(41);
+            try { ws.close(1000, reason + "x"); } catch (err) { console.log(err.name); }
+            ws.close(1000, reason);
+        };
+        ws.onclose = (e) => console.log(e.code, e.reason === "\ufffd".repeat(41), e.wasClean);
+        "#,
+    );
+    assert_eq!(lines, ["true", "SyntaxError", "1000 true true"]);
+}
+
+#[test]
+fn websocket_preserves_scalars_in_the_surrogate_escape_range() {
+    let lines = ws_drive(
+        WsMode::Echo,
+        r#"
+        const ws = new WebSocket("ws://127.0.0.1:{PORT}/");
+        ws.onopen = () => ws.send("\u{10f800}");
+        ws.onmessage = (e) => {
+            console.log(e.data === "\u{10f800}");
+            ws.close(1000, "\u{10ffff}");
+        };
+        ws.onclose = (e) => console.log(e.reason === "\u{10ffff}");
+        "#,
+    );
+    assert_eq!(lines, ["true", "true"]);
 }
 
 #[test]
@@ -1985,7 +2916,7 @@ fn perf_boot_breakdown() {
     println!("Engine::new (realm intrinsics)   {engine_us:8.1} us");
 
     // Per-extension install (state + ops + js_init parse+eval), in the real order.
-    let names = ["timers", "console", "process", "fs", "web", "node"];
+    let names = ["timers", "console", "process", "fs", "web", "node", "worker"];
     let mut totals = vec![Vec::new(); names.len()];
     for _ in 0..30 {
         let (tx, _rx) = std::sync::mpsc::channel();
@@ -2000,10 +2931,15 @@ fn perf_boot_breakdown() {
             lumen_fs::extension(),
             lumen_web::extension(),
             lumen_node::extension(),
+            worker::extension(),
         ];
         for (i, ext) in exts.into_iter().enumerate() {
             let t = Instant::now();
-            install(&mut engine, std::slice::from_ref(&ext));
+            install_indexed(
+                &mut engine,
+                std::slice::from_ref(&ext),
+                bootstrap::EXTENSIONS,
+            );
             totals[i].push(t.elapsed().as_secs_f64() * 1e6);
         }
     }
@@ -2134,11 +3070,36 @@ fn node_buffer() {
 }
 
 #[test]
+fn node_buffer_from_arraybuffer_shares_storage() {
+    let (mut rt, out, _err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        const buf = Buffer.from(bytes.buffer, 1, 2);
+        console.log(Buffer.isBuffer(buf), buf.buffer === bytes.buffer, buf.byteOffset, buf.length);
+        buf[0] = 9;
+        bytes[2] = 8;
+        console.log(bytes.join(), buf.join());
+        console.log(Buffer.from(bytes.buffer, 2).join(), Buffer.from(bytes.buffer, 2, 0).length);
+        const copy = Buffer.from(bytes.subarray(1, 3));
+        copy[0] = 7;
+        console.log(bytes[1], copy[0]);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["true true 1 2", "1,9,8,4 9,8", "8,4 0", "9 7"]
+    );
+}
+
+#[test]
 fn node_buffer_base64_matches_node() {
     let (mut rt, out, _err) = test_runtime();
     // Generated with Node 24.22.2: short tails, padding, junk, URL-safe alphabet,
     // non-ASCII UTF-16 units and deterministic randomized malformed strings.
-    let source = format!(r#"
+    let source = format!(
+        r#"
         const cases = {};
         for (const [input, expected] of cases) {{
             for (const encoding of ['base64', 'base64url']) {{
@@ -2152,7 +3113,9 @@ fn node_buffer_base64_matches_node() {
         const copy=Buffer.from(source.toString('base64'), 'base64');
         if (!copy.equals(source)) throw new Error('large base64 round trip');
         console.log('passed');
-    "#, include_str!("fixtures/buffer-base64.json"));
+    "#,
+        include_str!("fixtures/buffer-base64.json")
+    );
     eval_ok(&mut rt, &source);
     assert_eq!(out.lines(), ["passed"]);
 }
@@ -2510,9 +3473,10 @@ fn esm_resolves_node_modules_packages() {
     fs::create_dir_all(&cjs).unwrap();
     fs::write(
         cjs.join("package.json"),
-        r#"{ "name":"cjspkg", "main":"index.js" }"#,
+        r#"{ "name":"cjspkg", "main":"index.js", "module":"bundler.js" }"#,
     )
     .unwrap();
+    fs::write(cjs.join("bundler.js"), "export default 'bundler';").unwrap();
     fs::write(
         cjs.join("index.js"),
         "module.exports = { from: 'cjs-pkg' };",
@@ -2531,6 +3495,70 @@ fn esm_resolves_node_modules_packages() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("runs");
     assert_eq!(out.lines(), ["esm-pkg cjs-pkg"]);
+}
+
+#[test]
+fn esm_default_import_leaves_this_based_cjs_getters_lazy() {
+    let dir = TempDir::new("cjs-this-getters");
+    std::fs::write(
+        dir.0.join("lib.cjs"),
+        r#"
+        Object.defineProperty(exports, "sideEffect", {
+            get() { console.log("getter ran"); return 42; }
+        });
+        Object.defineProperty(exports, "unsafe", { get() { return this.sideEffect; } });
+        Object.defineProperty(exports, "bracket", { get() { return this["sideEffect"]; } });
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import lib from "./lib.cjs";
+        console.log("loaded");
+        console.log(lib.unsafe, lib.bracket);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["loaded", "getter ran", "getter ran", "42 42"]);
+}
+
+#[test]
+fn esm_import_skips_effectful_cjs_accessors_but_keeps_forwarding_getters() {
+    let dir = TempDir::new("cjs-getters");
+    std::fs::write(
+        dir.0.join("lib.cjs"),
+        r#"
+        const dep = { answer: 42 };
+        Object.defineProperty(exports, "unused", {
+            get() { console.log("read unused"); return 1; }
+        });
+        Object.defineProperty(module.exports, "throws", {
+            enumerable: true, get: function () { throw Error("unexpected read"); }
+        });
+        Object.defineProperty(exports, "value", { value: 2 });
+        Object.defineProperty(exports, "forward", {
+            enumerable: true, get: function () { return dep.answer; }
+        });
+        Object.defineProperty(exports, "alias", { get() { return dep["answer"]; } });
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import lib, { value, forward, alias } from "./lib.cjs";
+        import * as ns from "./lib.cjs";
+        console.log(value, forward, alias, "unused" in ns, "throws" in ns);
+        console.log(lib.unused);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["2 42 42 false false", "read unused", "1"]);
 }
 
 #[test]
@@ -2588,6 +3616,49 @@ fn esm_prefers_exports_import_over_cjs_main() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("runs");
     assert_eq!(out.lines(), ["esm named subpath-esm"]);
+}
+
+#[test]
+fn esm_null_export_blocks_fallback_but_unmatched_conditions_continue() {
+    use std::fs;
+    let dir = TempDir::new("esm-null-export");
+    let pkg = dir.0.join("node_modules/limited");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"node":{"require":"./unused.cjs"},"import":"./fallback.js"},
+            "./first":{"import":"./fallback.js","node":null}
+        }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("fallback.js"), "export default 'fallback'").unwrap();
+    let entry = dir.0.join("app.mjs");
+    fs::write(
+        &entry,
+        r#"
+        import inactive from "limited/inactive";
+        import first from "limited/first";
+        console.log(inactive, first);
+        for (const name of ["blocked", "nested"]) {
+            try { await import("limited/" + name); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&entry.to_string_lossy()).expect("runs");
+    assert_eq!(
+        out.lines(),
+        [
+            "fallback fallback",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        ]
+    );
 }
 
 #[test]
@@ -2793,8 +3864,12 @@ fn posix_normalize_and_join_match_node_vectors() {
 #[test]
 fn posix_resolve_and_dirname_match_node_vectors() {
     let (mut rt, out, _) = test_runtime();
-    eval_ok(&mut rt, concat!(
-        "const cases=", include_str!("fixtures/path-resolve-dirname.json"), r#";
+    eval_ok(
+        &mut rt,
+        concat!(
+            "const cases=",
+            include_str!("fixtures/path-resolve-dirname.json"),
+            r#";
         const p=require('node:path').posix, assert=require('node:assert').strict;
         const cwd=process.cwd;
         process.cwd=()=>cases.cwd;
@@ -2818,7 +3893,9 @@ fn posix_resolve_and_dirname_match_node_vectors() {
         assert.equal(thrown,'cwd');
         process.cwd=cwd;
         console.log('ok');
-    "#));
+    "#
+        ),
+    );
     assert_eq!(out.lines(), ["ok"]);
 }
 
@@ -2979,6 +4056,12 @@ fn node_sqlite_sync_statements() {
         if (process.getBuiltinModule("sqlite") !== undefined ||
             process.getBuiltinModule("node:sqlite").DatabaseSync !== DatabaseSync) throw Error("prefix");
         const db = new DatabaseSync(":memory:");
+        db.exec("CREATE TABLE blobs (c)");
+        const bytes = new Uint8Array([7,8,9]);
+        const put = db.prepare("INSERT INTO blobs VALUES (?)");
+        for (const value of [bytes, bytes.buffer, new ArrayBuffer(0), null]) put.run(value);
+        const rows = db.prepare("SELECT typeof(c) AS kind, hex(c) AS data FROM blobs ORDER BY rowid").all();
+        console.log(rows.map(r => r.kind + "/" + r.data).join(","));
         db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, price INTEGER)");
         const insert = db.prepare("INSERT INTO items VALUES (?, ?)");
         for (let i=0; i<16; ++i) insert.run(i, i+1);
@@ -2989,7 +4072,15 @@ fn node_sqlite_sync_statements() {
         console.log(db.isOpen, require("module").isBuiltin("sqlite"));
     "#,
     );
-    assert_eq!(out.lines(), ["true 5 true", "true 136", "false false"]);
+    assert_eq!(
+        out.lines(),
+        [
+            "blob/070809,blob/070809,blob/,null/",
+            "true 5 true",
+            "true 136",
+            "false false"
+        ]
+    );
 }
 
 #[test]
@@ -3046,4 +4137,440 @@ fn http_upgrade_transfers_live_sockets() {
     "#,
     );
     assert_eq!(out.lines(), ["101 echo hello"]);
+}
+
+#[test]
+fn immediate_batch_preserves_args_checkpoints_and_live_cancellation() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const log = tag => console.log(tag);
+        setImmediate((a, b) => {
+            console.log(a + b);
+            setImmediate(log, "next turn");
+            setTimeout(log, 0, "timer");
+            Promise.resolve().then(() => {
+                console.log("microtask");
+                clearImmediate(cancelled);
+            });
+        }, 19, 23);
+        const cancelled = setImmediate(log, "cancelled");
+        setImmediate(log, "same turn");
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["42", "microtask", "same turn", "timer", "next turn"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn cleared_and_dispatched_immediates_cannot_be_referenced_again() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const a = setImmediate(() => console.log("cancelled"));
+        clearImmediate(a);
+        console.log(a.hasRef());
+        a.ref();
+        console.log(a.hasRef());
+        const b = setImmediate(() => console.log(b.hasRef()));
+        "#,
+    );
+    assert_eq!(out.lines(), ["false", "false", "false"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn unreferenced_immediates_survive_until_other_work_keeps_the_loop_alive() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const handle = setImmediate(() => console.log("ran"));
+        console.log(handle.hasRef(), handle.unref().unref() === handle, handle.hasRef());
+        require("node:timers/promises").setImmediate("promise", {ref: false}).then(console.log);
+        console.log(process.getActiveResourcesInfo().includes("Immediate"));
+        "#,
+    );
+    assert_eq!(out.lines(), ["true true false", "false"]);
+    eval_ok(
+        &mut rt,
+        r#"
+        console.log(handle.ref().ref() === handle, handle.hasRef());
+        console.log(process.getActiveResourcesInfo().includes("Immediate"));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        [
+            "true true false",
+            "false",
+            "true true",
+            "true",
+            "ran",
+            "promise"
+        ]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn earlier_timer_can_cancel_another_already_due_timer() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        setTimeout(() => {
+            console.log("first");
+            clearTimeout(other);
+        }, 0);
+        const other = setTimeout(() => console.log("cancelled"), 0);
+        "#,
+    );
+    assert_eq!(out.lines(), ["first"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn completions_yield_to_the_next_immediate_batch_in_both_loops() {
+    for worker in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        rt.engine.define_global("count", 0, |ctx, _, _| {
+            Ok(Value::Num(*ctx.op_state().get::<usize>().unwrap() as f64))
+        });
+        rt.engine
+            .eval(
+                "setImmediate(() => setImmediate(() => console.log(count())))",
+                false,
+            )
+            .unwrap();
+        let task = TaskRegistry::register(
+            rt.engine.ctx(),
+            Value::Undefined,
+            None,
+            |_, _| unreachable!(),
+            "LUMENWORK",
+        )
+        .unwrap_or_else(|_| panic!("register completion test task"));
+        let state = rt.engine.ctx().op_state();
+        let sender = state.get::<CompletionSender>().unwrap();
+        for n in 0..=COMPLETIONS_PER_TURN {
+            assert!(sender.post(task, n == COMPLETIONS_PER_TURN, move |ctx, _| {
+                let queue = ctx.op_state();
+                let expected = queue.get_mut::<usize>().unwrap();
+                assert_eq!(*expected, n);
+                *expected += 1;
+                Ok(())
+            }));
+        }
+        state.put(0usize);
+        if worker {
+            rt.run_worker_loop(&AtomicBool::new(false));
+        } else {
+            rt.run_to_completion();
+        }
+        assert_eq!(out.lines(), [COMPLETIONS_PER_TURN.to_string()]);
+        assert_eq!(
+            *rt.engine.ctx().op_state().get::<usize>().unwrap(),
+            COMPLETIONS_PER_TURN + 1
+        );
+        assert!(err.lines().is_empty());
+    }
+}
+
+#[test]
+fn rejection_listener_jobs_run_before_the_loop_sleeps() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        // A fallback keeps this regression bounded if the loop sleeps too early.
+        const fallback = setTimeout(() => console.log("slept"), 100);
+        onunhandledrejection = event => {
+            event.preventDefault();
+            queueMicrotask(() => {
+                clearTimeout(fallback);
+                console.log("job");
+            });
+        };
+        Promise.reject("handled");
+        "#,
+    );
+    assert_eq!(out.lines(), ["job"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn timer_handles_are_branded_and_keep_independent_id_spaces() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const t = setTimeout(() => console.log("timeout"), 0);
+        const i = setImmediate(() => console.log("immediate"));
+        clearImmediate(t);
+        clearImmediate(Object.create(i));
+        clearImmediate(+t);
+        clearTimeout(i);
+        console.log(t.constructor.name, i.constructor.name, typeof +t);
+        const cancelled = setTimeout(() => console.log("cancelled"), 0);
+        clearTimeout(+cancelled);
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["Timeout Immediate number", "timeout", "immediate"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn timer_context_is_captured_at_registration_and_hooks_can_reenter() {
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        r#"
+        const { AsyncLocalStorage, createHook } = require("node:async_hooks");
+        const storage = new AsyncLocalStorage();
+        const hook = createHook({ init(id, kind, trigger, resource) {
+            if (kind === "Timeout") {
+                hook.disable();
+                console.log(kind, resource.hasRef());
+                setImmediate(() => console.log("nested", storage.getStore()));
+            }
+        }});
+        storage.run("A", () => {
+            hook.enable();
+            setTimeout(() => console.log("timeout", storage.getStore()), 0);
+        });
+        storage.run("B", () => setImmediate(() => console.log("immediate", storage.getStore())));
+        "#,
+    );
+    assert_eq!(
+        out.lines(),
+        ["Timeout true", "timeout A", "nested A", "immediate B"]
+    );
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn callback_reads_deliver_owned_buffers_and_errors_asynchronously() {
+    let dir = TempDir::new("loop-read-buffer");
+    let file = dir.0.join("data");
+    std::fs::write(&file, [0, 0xff, 42]).unwrap();
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &r#"
+        const fs = require("node:fs");
+        let sync = true;
+        const seen = [];
+        function record(item) {
+            if (sync) throw Error("synchronous read callback");
+            seen.push(item);
+            if (seen.length === 3) console.log(seen.sort().join(","));
+        }
+        for (let n = 0; n < 2; n++) fs.readFile("FILE", (err, buf) => {
+            if (err || !Buffer.isBuffer(buf)) throw err || Error("expected Buffer");
+            record(buf.toString("hex"));
+            buf[1] = 0;
+        });
+        fs.readFile("FILE.missing", (err, buf) => record(err.code + "-" + typeof buf));
+        sync = false;
+        "#
+        .replace("FILE", &file.to_string_lossy().replace('\\', "/")),
+    );
+    assert_eq!(out.lines(), ["00ff2a,00ff2a,ENOENT-undefined"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn pooled_reads_handle_empty_files_and_split_buffers() {
+    let dir = TempDir::new("loop-read-sizes");
+    for size in [0, 4095, 4096, 4097, 65537] {
+        std::fs::write(dir.0.join(size.to_string()), vec![0xdb; size]).unwrap();
+    }
+    let (mut rt, out, err) = test_runtime();
+    eval_ok(
+        &mut rt,
+        &r#"
+        const fs = require("node:fs");
+        let done = 0;
+        for (const size of [0, 4095, 4096, 4097, 65537]) {
+            fs.readFile("DIR/" + size, null, (err, buf) => {
+                if (err) throw err;
+                if (buf.length !== size || (size && buf[size - 1] !== 219)) throw Error("bad read");
+                if (++done === 5) console.log("complete");
+            });
+        }
+        "#
+        .replace("DIR", &dir.0.to_string_lossy().replace('\\', "/")),
+    );
+    assert_eq!(out.lines(), ["complete"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn hot_callbacks_keep_their_own_scope_receiver_and_error_handling() {
+    let (mut rt, out, err) = test_runtime();
+    rt.engine.set_tier(lumen_host::Tier::Jit);
+    rt.engine.set_tier_threshold(0);
+    eval_ok(
+        &mut rt,
+        r#"
+        const totals = [0, 0];
+        function make(i) {
+            return function add(x, y) {
+                "use strict";
+                if (this.hasRef()) throw Error("still referenced");
+                totals[i] += x + y;
+            };
+        }
+        const add = [make(0), make(1)];
+        for (let i = 0; i < 40; ++i) setImmediate(add[i % 2], i, 1);
+        const bound = (function() { console.log(this.label); }).bind({label: "bound"});
+        setImmediate(bound);
+        setImmediate(new Proxy(add[0], {
+            apply(target, receiver, args) {
+                console.log("proxy");
+                return Reflect.apply(target, receiver, args);
+            }
+        }), 2, 1);
+        setImmediate(() => console.log(totals.join(",")));
+        "#,
+    );
+    assert_eq!(out.lines(), ["bound", "proxy", "403,420"]);
+    assert!(err.lines().is_empty());
+}
+
+#[test]
+fn immediate_receiver_is_the_dispatched_handle_across_tiers() {
+    for tier in [
+        lumen_host::Tier::Interp,
+        lumen_host::Tier::Bytecode,
+        lumen_host::Tier::Jit,
+    ] {
+        let (mut rt, out, err) = test_runtime();
+        rt.engine.set_tier(tier);
+        rt.engine.set_tier_threshold(0);
+        eval_ok(
+            &mut rt,
+            r#"
+            const h = setImmediate(function () {
+                "use strict";
+                console.log(this === h, this.hasRef());
+            });
+            const handles = [];
+            let done = 0;
+            function check(a, b) {
+                "use strict";
+                if (this !== handles[done] || this.hasRef()) throw Error("wrong handle");
+                if ((done % 2 ? a + b : arguments.length) !== (done % 2 ? 42 : 0)) throw Error("wrong arguments");
+                if (++done === handles.length) console.log(done);
+            }
+            for (let i = 0; i < 80; i++) {
+                handles.push(i % 2 ? setImmediate(check, 40, 2) : setImmediate(check));
+            }
+            function reaction() {
+                "use strict";
+                if (this !== undefined) throw Error("wrong reaction receiver");
+            }
+            for (let i = 0; i < 40; i++) Promise.resolve(i).then(reaction);
+            "#,
+        );
+        assert_eq!(out.lines(), ["true false", "80"]);
+        assert!(err.lines().is_empty());
+    }
+}
+
+#[test]
+fn runtime_drop_releases_the_realm_and_codec_helpers() {
+    let global = {
+        let mut runtime = Runtime::new();
+        let value = runtime.engine().ctx().global_this();
+        Rc::downgrade(value.as_obj().unwrap())
+    };
+    assert!(global.upgrade().is_none(), "runtime kept its global alive");
+}
+
+#[test]
+fn nested_ticks_share_cli_priority() {
+    for cli in [false, true] {
+        let (mut rt, out, err) = test_runtime();
+        if cli {
+            rt.throw_unhandled_rejections();
+        }
+        eval_ok(
+            &mut rt,
+            r#"
+            process.nextTick(() => {
+                console.log("first");
+                Promise.resolve().then(() => console.log("promise"));
+                queueMicrotask(() => console.log("microtask"));
+                process.nextTick(() => console.log("nested"));
+            });
+            process.nextTick(() => console.log("second"));
+        "#,
+        );
+        assert_eq!(
+            out.lines(),
+            ["first", "second", "nested", "promise", "microtask"]
+        );
+        assert!(err.lines().is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn esm_symlink_and_target_share_identity_and_relative_imports() {
+    let root = TempDir::new("esm-symlink");
+    let dir = root.0.join("real");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("value.mjs"), "export default {};").unwrap();
+    std::fs::write(
+        dir.join("dep.mjs"),
+        "import v from './value.mjs'; export default {v};",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("real/dep.mjs", root.0.join("alias.mjs")).unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import a from './alias.mjs';
+            import b from './real/dep.mjs';
+            import c from './alias.mjs?new';
+            if (a !== b || a === c || a.v !== c.v) throw Error('module identity');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
+}
+
+#[test]
+fn static_import_cache_expires_before_module_evaluation() {
+    let root = TempDir::new("static-import-cache");
+    std::fs::write(root.path("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(root.path("dep.js"), "export default 'first';").unwrap();
+    let mut runtime = Runtime::new();
+    runtime
+        .eval_module(
+            r#"
+            import { writeFileSync } from 'node:fs';
+            import first from './dep.js';
+            import again from './dep.js?again';
+            if (first !== 'first' || again !== first) throw Error('static imports');
+            writeFileSync(import.meta.dirname + '/dep.js', "export default 'second';");
+            if ((await import('./dep.js?fresh')).default !== 'second') throw Error('stale source');
+            writeFileSync(import.meta.dirname + '/package.json', '{"type":"commonjs"}');
+            writeFileSync(import.meta.dirname + '/other.js', "module.exports = 'third';");
+            if ((await import('./other.js')).default !== 'third') throw Error('stale package type');
+            "#,
+            &root.path("main.mjs"),
+        )
+        .unwrap();
 }

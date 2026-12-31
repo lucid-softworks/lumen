@@ -319,6 +319,7 @@ impl Numbers {
                 obj,
                 prop,
                 optional: false,
+                ..
             } if self.inline_budget.is_some()
                 && matches!(&**obj, Expr::This)
                 && !prop.starts_with('#') =>

@@ -7,8 +7,9 @@
 // DataCloneError exactly where structuredClone does.
 //
 // Format: a tag byte then a type-specific payload. Multi-byte integers are little-endian; f64 uses
-// the platform DataView. Object/array/Map/Set/ArrayBuffer register in the memory before their
-// contents are written, so a self-reference emits a back-ref (tag REF + u32 index).
+// the platform DataView. Every object registers in the memory before its contents are written, so a
+// repeat or a self-reference emits a back-ref (tag REF + u32 index). The reader must number the
+// objects in the same order.
 
 const T_UNDEFINED = 0;
 const T_NULL = 1;
@@ -25,12 +26,13 @@ const T_REGEXP = 11;
 const T_MAP = 12;
 const T_SET = 13;
 const T_ARRAYBUFFER = 14;
+const T_SHARED_ARRAYBUFFER = 22; // index in the message’s native attachments
 const T_TYPEDARRAY = 15;
 const T_DATAVIEW = 16;
 const T_ERROR = 17;
-const T_BOOLOBJ = 18;
-const T_NUMOBJ = 19;
-const T_STROBJ = 20;
+const T_BOXED = 18; // a wrapper object; its primitive follows
+const T_SPARSE_ARRAY = 19; // an array with holes or named properties
+const T_HOLE = 20; // in place of an array property that a getter removed
 
 // TypedArray kinds by constructor name — index is the wire byte.
 const TA_KINDS = [
@@ -46,6 +48,7 @@ function serializeForClone(value) {
   let buf = new Uint8Array(64);
   let len = 0;
   let dv = new DataView(buf.buffer);
+  let sharedBuffers;
   const memory = new Map(); // object -> assigned ref index
   const utf8 = new TextEncoder();
 
@@ -84,10 +87,16 @@ function serializeForClone(value) {
     if (memory.has(v)) { u8(T_REF); return u32(memory.get(v)); }
     const ref = memory.size;
 
-    if (v instanceof Date) { u8(T_DATE); return f64(v.getTime()); }
-    if (v instanceof RegExp) { u8(T_REGEXP); str(v.source); return str(v.flags); }
+    if (v instanceof Date) { memory.set(v, ref); u8(T_DATE); return f64(v.getTime()); }
+    if (v instanceof RegExp) { memory.set(v, ref); u8(T_REGEXP); str(v.source); return str(v.flags); }
     if (v instanceof Promise) {
       throw new DOMException("a Promise cannot be cloned", "DataCloneError");
+    }
+    if (v instanceof SharedArrayBuffer) {
+      memory.set(v, ref);
+      u8(T_SHARED_ARRAYBUFFER);
+      sharedBuffers ??= [];
+      return u32(sharedBuffers.push(v) - 1);
     }
     if (v instanceof ArrayBuffer) {
       memory.set(v, ref);
@@ -132,20 +141,32 @@ function serializeForClone(value) {
       str(v.message);
       return str(v.stack ?? "");
     }
-    // Boxed primitives.
-    const tag = Object.prototype.toString.call(v);
-    if (tag === "[object Boolean]") { memory.set(v, ref); u8(T_BOOLOBJ); return u8(v.valueOf() ? 1 : 0); }
-    if (tag === "[object Number]") { memory.set(v, ref); u8(T_NUMOBJ); return f64(v.valueOf()); }
-    if (tag === "[object String]") { memory.set(v, ref); u8(T_STROBJ); return str(v.valueOf()); }
-
     if (Array.isArray(v)) {
       memory.set(v, ref);
-      u8(T_ARRAY);
-      u32(v.length);
-      // Own enumerable string keys beyond indices are cloned too (sparse arrays keep holes as
-      // undefined, matching structuredClone's behavior here).
-      for (let i = 0; i < v.length; i++) write(v[i]);
+      const keys = sparseKeys(v);
+      const n = v.length;
+      u8(keys ? T_SPARSE_ARRAY : T_ARRAY);
+      u32(n);
+      if (keys) {
+        u32(keys.length);
+        for (const k of keys) {
+          str(k);
+          if (Object.hasOwn(v, k)) write(v[k]);
+          else u8(T_HOLE);
+        }
+      } else {
+        for (let i = 0; i < n; i++) {
+          if (Object.hasOwn(v, i)) write(v[i]);
+          else u8(T_HOLE);
+        }
+      }
       return;
+    }
+    const primitive = unboxPrimitive(v);
+    if (primitive !== undefined) {
+      memory.set(v, ref);
+      u8(T_BOXED);
+      return write(primitive); // throws for a Symbol
     }
     // Plain object (its own enumerable string-keyed properties).
     memory.set(v, ref);
@@ -156,7 +177,9 @@ function serializeForClone(value) {
   };
 
   write(value);
-  return buf.subarray(0, len);
+  const bytes = buf.subarray(0, len);
+  if (sharedBuffers) Object.defineProperty(bytes, "__lumenSharedBuffers", { value: sharedBuffers });
+  return bytes;
 }
 
 function deserializeClone(buf) {
@@ -194,8 +217,16 @@ function deserializeClone(buf) {
       case T_STRING: return str();
       case T_BIGINT: return BigInt(str());
       case T_REF: return memory[u32()];
-      case T_DATE: return new Date(f64());
-      case T_REGEXP: { const source = str(); return new RegExp(source, str()); }
+      case T_DATE: { const d = new Date(f64()); memory.push(d); return d; }
+      case T_REGEXP: { const source = str(); const re = new RegExp(source, str()); memory.push(re); return re; }
+      case T_SHARED_ARRAYBUFFER: {
+        const shared = buf.__lumenSharedBuffers?.[u32()];
+        if (!(shared instanceof SharedArrayBuffer)) {
+          throw new DOMException("Missing shared buffer attachment", "DataCloneError");
+        }
+        memory.push(shared);
+        return shared;
+      }
       case T_ARRAYBUFFER: {
         const len = u32();
         const ab = new ArrayBuffer(len);
@@ -207,18 +238,17 @@ function deserializeClone(buf) {
       case T_DATAVIEW: {
         const byteOffset = u32();
         const byteLength = u32();
-        const dv = new DataView(read(), byteOffset, byteLength);
-        memory.push(dv);
-        return dv;
+        // The writer numbers a view before its buffer, so keep its place while reading the buffer.
+        const ref = memory.push(undefined) - 1;
+        return (memory[ref] = new DataView(read(), byteOffset, byteLength));
       }
       case T_TYPEDARRAY: {
         const kind = u8();
         const byteOffset = u32();
         const length = u32();
         const ctor = globalThis[TA_KINDS[kind]];
-        const ta = new ctor(read(), byteOffset, length);
-        memory.push(ta);
-        return ta;
+        const ref = memory.push(undefined) - 1; // as for a DataView
+        return (memory[ref] = new ctor(read(), byteOffset, length));
       }
       case T_MAP: {
         const m = new Map();
@@ -241,14 +271,22 @@ function deserializeClone(buf) {
         memory.push(e);
         return e;
       }
-      case T_BOOLOBJ: { const o = new Boolean(u8() === 1); memory.push(o); return o; }
-      case T_NUMOBJ: { const o = new Number(f64()); memory.push(o); return o; }
-      case T_STROBJ: { const o = new String(str()); memory.push(o); return o; }
+      case T_BOXED: { const o = Object(read()); memory.push(o); return o; }
       case T_ARRAY: {
-        const a = [];
-        memory.push(a);
         const len = u32();
-        for (let i = 0; i < len; i++) a[i] = read();
+        const a = new Array(len);
+        memory.push(a);
+        for (let i = 0; i < len; i++) if (buf[pos] === T_HOLE) pos++; else a[i] = read();
+        return a;
+      }
+      case T_SPARSE_ARRAY: {
+        const a = new Array(u32());
+        memory.push(a);
+        const n = u32();
+        for (let i = 0; i < n; i++) {
+          const k = str();
+          if (buf[pos] === T_HOLE) pos++; else setArrayProperty(a, k, read());
+        }
         return a;
       }
       case T_OBJECT: {

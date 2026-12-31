@@ -14,6 +14,8 @@ const MAX_CODE_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Cache {
     paths: Vec<Code>,
+    #[cfg(lumen_x64)]
+    pub(super) counted: counted::Cache,
     failures: u8,
 }
 
@@ -37,6 +39,26 @@ pub(crate) fn candidate(ops: &[Op]) -> Option<usize> {
             .enumerate()
             .any(|(k, o)| matches!(o,Op::Jump(t) if (*t as usize)<k+head)))
     .then_some(head)
+}
+
+pub(super) fn resolve(i: &Interp, scope: &RefCell<Scope>, key: &str) -> Option<Value> {
+    let b = scope.try_borrow().ok()?;
+    if b.under_with {
+        return None;
+    }
+    let mut parent = b.parent.clone();
+    if b.vars.contains_key(key) || parent.is_none() {
+        return captured(i, scope, key);
+    }
+    for _ in 0..16 {
+        let env = parent?;
+        let b = env.try_borrow().ok()?;
+        if b.vars.contains_key(key) || b.parent.is_none() {
+            return captured(i, &env, key);
+        }
+        parent = b.parent.clone();
+    }
+    None
 }
 
 pub(super) fn captured(i: &Interp, scope: &RefCell<Scope>, key: &str) -> Option<Value> {

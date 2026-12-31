@@ -112,10 +112,8 @@ impl Plan {
                         return None;
                     }
                 }
-                Some(Body::Factory) => {
-                    if factory.replace(j).is_some() {
-                        return None;
-                    }
+                Some(Body::Factory) if factory.replace(j).is_some() => {
+                    return None;
                 }
                 _ => {}
             }
@@ -368,7 +366,7 @@ impl Plan {
             let start = ((LOG - REF) / 4) as usize;
             let log = &a[start..start + 2 * added];
             let n = log[1];
-            if !log.chunks_exact(2).all(|r| r[1] == n) {
+            if !log.as_chunks::<2>().0.iter().all(|r| r[1] == n) {
                 return None;
             }
             let mut cache = self.recipe.borrow_mut();
@@ -377,7 +375,9 @@ impl Plan {
             }
             let recipe = &cache.as_ref()?.1;
             heap.saved.extend(
-                log.chunks_exact(2)
+                log.as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|r| Saved::Literal(recipe.clone(), r[0])),
             );
         }

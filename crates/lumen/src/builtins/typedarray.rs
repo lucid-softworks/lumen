@@ -3,7 +3,6 @@
 use super::*;
 
 pub(super) fn install_shared_array_buffer(it: &mut Interp) {
-    // Modeled as a plain ArrayBuffer (no real sharing) — enough for tests that just need the type.
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("SharedArrayBuffer", proto.clone());
     // byteLength/maxByteLength/growable accessor getters on the prototype.
@@ -27,23 +26,22 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
         require_shared_buffer(i, &this)?;
         let p = this
             .as_obj()
-            .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
             .map(|o| Rc::as_ptr(o) as usize)
             .ok_or_else(|| i.make_error("TypeError", "not a SharedArrayBuffer"))?;
-        Ok(Value::Num(
-            i.array_buffers.get(&p).map(|b| b.len()).unwrap_or(0) as f64,
-        ))
+        Ok(Value::Num(i.buffer_len(p).unwrap_or(0) as f64))
     });
     sab_getter(it, &proto, "maxByteLength", |i, this, _| {
         require_shared_buffer(i, &this)?;
         this.as_obj()
-            .and_then(|o| o.borrow().props.get("__abMaxByteLength").map(|p| p.value()))
+            .and_then(|o| o.borrow().buffer_limits())
+            .map(|(max, _)| Value::Num(max as f64))
             .ok_or_else(|| i.make_error("TypeError", "not a SharedArrayBuffer"))
     });
     sab_getter(it, &proto, "growable", |i, this, _| {
         require_shared_buffer(i, &this)?;
         this.as_obj()
-            .and_then(|o| o.borrow().props.get("__abResizable").map(|p| p.value()))
+            .and_then(|o| o.borrow().buffer_limits())
+            .map(|(_, growable)| Value::Bool(growable))
             .ok_or_else(|| i.make_error("TypeError", "not a SharedArrayBuffer"))
     });
     // grow(newLength): only allowed for a growable buffer and only to a larger size.
@@ -52,19 +50,21 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             .as_obj()
             .cloned()
             .ok_or_else(|| i.make_error("TypeError", "not a SharedArrayBuffer"))?;
-        let growable = ab(i.get_member(&this, "growable"))?;
-        if !i.to_boolean(&growable) {
+        require_shared_buffer(i, &this)?;
+        let (max, growable) = o.borrow().buffer_limits().unwrap();
+        if !growable {
             return Err(i.make_error("TypeError", "SharedArrayBuffer is not growable"));
         }
-        let mv = ab(i.get_member(&this, "maxByteLength"))?;
-        let max = ab(i.to_number(&mv))? as usize;
         let new_len = ab(i.to_number(&arg(a, 0)))?;
         let ptr = Rc::as_ptr(&o) as usize;
-        let cur = i.array_buffers.get(&ptr).map(|b| b.len()).unwrap_or(0);
-        if !new_len.is_finite() || new_len < cur as f64 || new_len as usize > max {
+        let block = crate::interpreter::shared_mem_get(i.shared_buffers[&ptr])
+            .expect("registered shared block");
+        let mut bytes = block.lock().unwrap();
+        if !new_len.is_finite() || new_len < bytes.len() as f64 || new_len as usize > max {
+            drop(bytes);
             return Err(i.make_error("RangeError", "SharedArrayBuffer grow out of range"));
         }
-        i.array_buffers.resize(ptr, new_len as usize);
+        bytes.resize(new_len as usize, 0);
         Ok(Value::Undefined)
     });
     if let Some(key) = well_known_key(it, "toStringTag") {
@@ -85,7 +85,7 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
                 )
             })?;
         let ptr = Rc::as_ptr(o) as usize;
-        let len = i.array_buffers.get(&ptr).map(|b| b.len()).unwrap_or(0) as i64;
+        let len = i.buffer_len(ptr).unwrap_or(0) as i64;
         let begin = norm_index(ab(i.to_number(&arg(a, 0)))?, len);
         let end = match arg(a, 1) {
             Value::Undefined => len,
@@ -121,26 +121,19 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
             ));
         }
         // The new buffer must be at least `new_len` bytes.
-        let dst_byte_len = i.array_buffers.get(&nptr).map(|b| b.len()).unwrap_or(0);
+        let dst_byte_len = i.buffer_len(nptr).unwrap_or(0);
         if dst_byte_len < new_len {
             return Err(i.make_error("TypeError", "slice species buffer is too small"));
         }
-        // A SharedArrayBuffer's bytes live in the process-global shared block keyed by `__sab_id`.
-        let src_id = match i.get_member(&this, "__sab_id") {
-            Ok(Value::Num(n)) => n as u64,
-            _ => return Err(i.make_error("TypeError", "not a SharedArrayBuffer")),
-        };
-        let src = crate::interpreter::shared_mem_get(src_id)
+        let src = crate::interpreter::shared_mem_get(i.shared_buffers[&ptr])
             .map(|m| m.lock().unwrap().clone())
             .unwrap_or_default();
         if begin < end && (end as usize) <= src.len() {
-            let slice = src[begin as usize..end as usize].to_vec();
-            if let Ok(Value::Num(dst_id)) = i.get_member(&new_buf, "__sab_id") {
-                if let Some(m) = crate::interpreter::shared_mem_get(dst_id as u64) {
-                    let mut buf = m.lock().unwrap();
-                    let n = slice.len().min(buf.len());
-                    buf[..n].copy_from_slice(&slice[..n]);
-                }
+            let slice = &src[begin as usize..end as usize];
+            if let Some(m) = crate::interpreter::shared_mem_get(i.shared_buffers[&nptr]) {
+                let mut buf = m.lock().unwrap();
+                let n = slice.len().min(buf.len());
+                buf[..n].copy_from_slice(&slice[..n]);
             }
         }
         Ok(new_buf)
@@ -179,12 +172,13 @@ pub(super) fn install_shared_array_buffer(it: &mut Interp) {
         }
         let bp = Rc::as_ptr(&obj) as usize;
         i.gc_pin(&obj);
-        i.array_buffers.insert(bp, vec![0u8; len]);
-        set_internal(&obj, "__abMaxByteLength", Value::Num(max.unwrap_or(n)));
-        set_internal(&obj, "__abResizable", Value::Bool(max.is_some()));
+        i.array_buffers.insert(bp, Vec::new());
+        obj.borrow_mut().exotic = Exotic::SharedArrayBuffer {
+            max_byte_length: max.unwrap_or(n) as usize,
+            growable: max.is_some(),
+        };
         let id = crate::interpreter::alloc_shared_mem(len);
         i.shared_buffers.insert(bp, id);
-        set_internal(&obj, "__sab_id", Value::Num(id as f64));
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -213,7 +207,10 @@ fn ab_transfer_fixed(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, 
 fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Result<Value, Value> {
     let o = this
         .as_obj()
-        .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+        .filter(|o| {
+            matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. })
+                || i.shared_buffers.contains_key(&(Rc::as_ptr(o) as usize))
+        })
         .cloned()
         .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
     let ptr = Rc::as_ptr(&o) as usize;
@@ -232,6 +229,9 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
             Some(n as usize)
         }
     };
+    if i.array_buffers.is_host_owned(ptr) {
+        return Err(i.make_error("TypeError", "cannot transfer a host ArrayBuffer"));
+    }
     if i.immutable_buffers.contains(&ptr) {
         return Err(i.make_error("TypeError", "an immutable ArrayBuffer is not detachable"));
     }
@@ -240,11 +240,10 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
     }
     let new_len = new_len.unwrap_or_else(|| i.array_buffers[&ptr].len());
     // transfer() preserves the source's resizability; transferToFixedLength() is always fixed.
-    let src_resizable = matches!(i.get_member(&this, "resizable"), Ok(Value::Bool(true)));
-    let src_max = match i.get_member(&this, "maxByteLength") {
-        Ok(Value::Num(n)) => n as usize,
-        _ => new_len,
-    };
+    let (src_max, src_resizable) = o.borrow().buffer_limits().unwrap();
+    if !fixed && src_resizable && new_len > src_max {
+        return Err(i.make_error("RangeError", "ArrayBuffer transfer exceeds maxByteLength"));
+    }
     let bytes = i.array_buffers[&ptr].clone();
     let (bv, bp) = make_array_buffer(i, new_len);
     if let Some(buf) = i.array_buffers.get_mut(&bp) {
@@ -253,8 +252,10 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
     }
     if !fixed && src_resizable {
         if let Value::Obj(nb) = &bv {
-            set_internal(nb, "__abMaxByteLength", Value::Num(src_max as f64));
-            set_internal(nb, "__abResizable", Value::Bool(true));
+            nb.borrow_mut().exotic = Exotic::ArrayBuffer {
+                max_byte_length: src_max,
+                resizable: true,
+            };
         }
     }
     // Detach the source (drop its backing store; detached/byteLength derive from the side table).
@@ -262,15 +263,47 @@ fn ab_transfer_impl(i: &mut Interp, this: Value, a: &[Value], fixed: bool) -> Re
     Ok(bv)
 }
 
+impl Interp {
+    /// Move a fixed host allocation into this realm without exposing a detachable
+    /// buffer. Reuse the old object when returning an unchanged allocation.
+    pub fn publish_host_buffer(&mut self, old: &Value, bytes: Vec<u8>, replace: bool) -> Value {
+        if let Some(obj) = old.as_obj() {
+            let key = Rc::as_ptr(obj) as usize;
+            if self.array_buffers.restore_host(key, bytes.len(), replace) {
+                self.array_buffers.insert(key, bytes);
+                return old.clone();
+            }
+        }
+        let (buffer, key) = make_array_buffer_with_bytes(self, bytes);
+        self.array_buffers.mark_host_owned(key);
+        buffer
+    }
+
+    /// Take exclusive ownership while executing native code. Republish before
+    /// entering JS. Removing the storage invalidates cached native view pointers.
+    pub fn take_host_buffer(&mut self, buffer: &Value) -> Option<Vec<u8>> {
+        let key = self.object_addr(buffer)?;
+        if !self.array_buffers.is_host_owned(key) {
+            return None;
+        }
+        self.array_buffers.take_storage(&key)
+    }
+}
+
 fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
+    make_array_buffer_with_bytes(i, vec![0u8; byte_len])
+}
+
+fn make_array_buffer_with_bytes(i: &mut Interp, bytes: Vec<u8>) -> (Value, usize) {
+    let byte_len = bytes.len();
     let obj = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
+    obj.borrow_mut().exotic = Exotic::ArrayBuffer {
+        max_byte_length: byte_len,
+        resizable: false,
+    };
     let p = Rc::as_ptr(&obj) as usize;
     i.gc_pin(&obj);
-    i.array_buffers.insert(p, vec![0u8; byte_len]);
-    // byteLength/detached derive from the side table; only max/resizable need stored slots, hidden
-    // behind the `__ab*` prefix and surfaced through prototype accessor getters.
-    set_internal(&obj, "__abMaxByteLength", Value::Num(byte_len as f64));
-    set_internal(&obj, "__abResizable", Value::Bool(false));
+    i.array_buffers.insert(p, bytes);
     (Value::Obj(obj), p)
 }
 
@@ -280,7 +313,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
     set_to_string_tag(it, &proto, "ArrayBuffer");
     // byteLength/maxByteLength/resizable/detached are accessor getters on the prototype.
     // ArrayBuffer.prototype accessors/methods require a non-shared buffer: reject a SharedArrayBuffer
-    // `this` with a TypeError (both buffer kinds carry `__abMaxByteLength`, so brand alone isn't enough).
+    // `this` with a TypeError.
     fn reject_shared_buffer(i: &Interp, this: &Value) -> Result<(), Value> {
         if let Value::Obj(o) = this {
             if i.shared_buffers.contains_key(&(Rc::as_ptr(o) as usize)) {
@@ -300,7 +333,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         reject_shared_buffer(i, &this)?;
         let p = this
             .as_obj()
-            .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
             .map(|o| Rc::as_ptr(o) as usize)
             .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
         // Detached (absent from the side table) → 0.
@@ -310,38 +343,35 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
     });
     ab_getter(it, &proto, "maxByteLength", |i, this, _| {
         reject_shared_buffer(i, &this)?;
-        match this.as_obj().and_then(|o| {
-            o.borrow()
-                .props
-                .get("__abMaxByteLength")
-                .map(|pr| pr.value())
-        }) {
-            Some(v) => {
-                // A detached buffer reports 0.
-                let detached = this
-                    .as_obj()
-                    .map(|o| !i.array_buffers.contains_key(&(Rc::as_ptr(o) as usize)))
-                    .unwrap_or(true);
-                Ok(if detached { Value::Num(0.0) } else { v })
-            }
-            None => Err(i.make_error("TypeError", "not an ArrayBuffer")),
+        let Some(o) = this
+            .as_obj()
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
+        else {
+            return Err(i.make_error("TypeError", "not an ArrayBuffer"));
+        };
+        let detached = !i.array_buffers.contains_key(&(Rc::as_ptr(o) as usize));
+        if detached {
+            return Ok(Value::Num(0.0));
         }
+        let (max, _) = o.borrow().buffer_limits().unwrap();
+        Ok(Value::Num(max as f64))
     });
     ab_getter(it, &proto, "resizable", |i, this, _| {
         reject_shared_buffer(i, &this)?;
-        match this
+        let Some(o) = this
             .as_obj()
-            .and_then(|o| o.borrow().props.get("__abResizable").map(|pr| pr.value()))
-        {
-            Some(v) => Ok(v),
-            None => Err(i.make_error("TypeError", "not an ArrayBuffer")),
-        }
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
+        else {
+            return Err(i.make_error("TypeError", "not an ArrayBuffer"));
+        };
+        let (_, resizable) = o.borrow().buffer_limits().unwrap();
+        Ok(Value::Bool(resizable))
     });
     ab_getter(it, &proto, "detached", |i, this, _| {
         reject_shared_buffer(i, &this)?;
         let o = this
             .as_obj()
-            .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
             .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
         Ok(Value::Bool(
             !i.array_buffers.contains_key(&(Rc::as_ptr(o) as usize)),
@@ -351,7 +381,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         reject_shared_buffer(i, &this)?;
         let o = this
             .as_obj()
-            .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
             .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
         Ok(Value::Bool(
             i.immutable_buffers.contains(&(Rc::as_ptr(o) as usize)),
@@ -362,7 +392,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         reject_shared_buffer(i, &this)?;
         let o = this
             .as_obj()
-            .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
             .ok_or_else(|| {
                 i.make_error(
                     "TypeError",
@@ -391,7 +421,10 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         let ctor = species_constructor(i, &this, &ab_ctor)?;
         let new_buf = ab(i.construct(ctor, &[Value::Num(new_len as f64)]))?;
         let nptr = match &new_buf {
-            Value::Obj(no) if no.borrow().props.contains("__abMaxByteLength") => {
+            Value::Obj(no)
+                if matches!(no.borrow().exotic, Exotic::ArrayBuffer { .. })
+                    || i.shared_buffers.contains_key(&(Rc::as_ptr(no) as usize)) =>
+            {
                 Rc::as_ptr(no) as usize
             }
             _ => {
@@ -430,14 +463,13 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
     it.def_method(&proto, "resize", 1, |i, this, a| {
         let o = this
             .as_obj()
-            .cloned()
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
             .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
-        let rv = ab(i.get_member(&this, "resizable"))?;
-        if !i.to_boolean(&rv) {
+        let (max, resizable) = o.borrow().buffer_limits().unwrap();
+        if !resizable {
             return Err(i.make_error("TypeError", "ArrayBuffer is not resizable"));
         }
-        let mv = ab(i.get_member(&this, "maxByteLength"))?;
-        let max = ab(i.to_number(&mv))? as usize;
+        let ptr = Rc::as_ptr(o) as usize;
         let new_len = ab(i.to_number(&arg(a, 0)))?;
         let new_len = if new_len.is_nan() {
             0.0
@@ -449,17 +481,17 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         }
         // The coercion may have detached the buffer — that is a TypeError, checked before the
         // max-length RangeError.
-        if !i.array_buffers.contains_key(&(Rc::as_ptr(&o) as usize)) {
+        if !i.array_buffers.contains_key(&ptr) {
             return Err(i.make_error("TypeError", "ArrayBuffer is detached"));
         }
         if new_len as usize > max {
             return Err(i.make_error("RangeError", "ArrayBuffer resize out of range"));
         }
         let n = new_len as usize;
-        if i.immutable_buffers.contains(&(Rc::as_ptr(&o) as usize)) {
+        if i.immutable_buffers.contains(&ptr) {
             return Err(i.make_error("TypeError", "ArrayBuffer is immutable"));
         }
-        i.array_buffers.resize(Rc::as_ptr(&o) as usize, n);
+        i.array_buffers.resize(ptr, n);
         // byteLength derives from the backing store length, which the resize above updated.
         Ok(Value::Undefined)
     });
@@ -478,7 +510,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         reject_shared_buffer(i, &this)?;
         let ptr = this
             .as_obj()
-            .filter(|o| o.borrow().props.contains("__abMaxByteLength"))
+            .filter(|o| matches!(o.borrow().exotic, Exotic::ArrayBuffer { .. }))
             .map(|o| Rc::as_ptr(o) as usize)
             .ok_or_else(|| i.make_error("TypeError", "not an ArrayBuffer"))?;
         if !i.array_buffers.contains_key(&ptr) {
@@ -555,9 +587,11 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         let len = n as usize;
         let p = Rc::as_ptr(&obj) as usize;
         i.gc_pin(&obj);
+        obj.borrow_mut().exotic = Exotic::ArrayBuffer {
+            max_byte_length: max.unwrap_or(n) as usize,
+            resizable: max.is_some(),
+        };
         i.array_buffers.insert(p, vec![0u8; len]);
-        set_internal(&obj, "__abMaxByteLength", Value::Num(max.unwrap_or(n)));
-        set_internal(&obj, "__abResizable", Value::Bool(max.is_some()));
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -569,11 +603,10 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
     it.def_method(&ctor, "isView", 1, |i, _t, a| {
-        // A view is a TypedArray or a DataView (identified by its `__dv_buffer` internal slot).
         let is_view = match arg(a, 0) {
             Value::Obj(o) => {
                 i.typed_arrays.contains_key(&(Rc::as_ptr(&o) as usize))
-                    || o.borrow().props.contains("__dv_buffer")
+                    || matches!(o.borrow().exotic, Exotic::DataView(_))
             }
             _ => false,
         };
@@ -808,8 +841,8 @@ fn byte_sum(i: &Interp, info: &TaInfo, len: usize, args: &[Value]) -> Option<Val
 /// matching block (or the short tail) needs a byte-by-byte position search.
 fn byte_position(bytes: &[u8], needle: u8) -> Option<usize> {
     const BLOCK: usize = 32;
-    let mut blocks = bytes.chunks_exact(BLOCK);
-    for (index, block) in blocks.by_ref().enumerate() {
+    let (blocks, tail) = bytes.as_chunks::<BLOCK>();
+    for (index, block) in blocks.iter().enumerate() {
         if block.iter().fold(false, |hit, &b| hit | (b == needle)) {
             return block
                 .iter()
@@ -817,7 +850,6 @@ fn byte_position(bytes: &[u8], needle: u8) -> Option<usize> {
                 .map(|p| index * BLOCK + p);
         }
     }
-    let tail = blocks.remainder();
     tail.iter()
         .position(|&b| b == needle)
         .map(|p| bytes.len() - tail.len() + p)
@@ -1114,6 +1146,20 @@ fn ta_native(
                 .ok_or_else(|| i.make_error("TypeError", "TypedArray is out of bounds"))?;
             let start = start.min(curlen);
             let end = end.min(curlen);
+            // Buffer and other byte views can repeat one converted byte.
+            // Keep shared memory on the synchronized element-store path.
+            if start < end
+                && info.kind.elsize() == 1
+                && !i.shared_buffers.contains_key(&info.buffer)
+            {
+                if let (Value::Num(n), Some(buf)) = (&value, i.array_buffers.get_mut(&info.buffer))
+                {
+                    let mut bytes = [0; 8];
+                    info.kind.write_into(*n, &mut bytes);
+                    buf[info.offset + start..info.offset + end].fill(bytes[0]);
+                    return Ok(this.clone());
+                }
+            }
             for k in start..end {
                 ab(i.ta_store(&info, k, &value))?;
             }
@@ -1140,6 +1186,18 @@ fn ta_native(
                 .min(curlen as i64 - to as i64)
                 .min(curlen as i64 - from as i64);
             if count > 0 {
+                // The revalidated view bounds both ranges. Moving the bytes
+                // directly also preserves NaN payloads across overlapping copies.
+                // Shared buffers use the synchronized element accessors below.
+                if !i.shared_buffers.contains_key(&info.buffer) {
+                    if let Some(buf) = i.array_buffers.get_mut(&info.buffer) {
+                        let size = info.kind.elsize();
+                        let src = info.offset + from * size;
+                        let dst = info.offset + to * size;
+                        buf.copy_within(src..src + count as usize * size, dst);
+                        return Ok(this.clone());
+                    }
+                }
                 let snap: Vec<Value> = (0..count as usize)
                     .map(|j| i.ta_read(&info, from + j))
                     .collect();
@@ -1317,7 +1375,32 @@ fn ta_species_create(
     if !chosen.is_callable() {
         return Err(i.make_error("TypeError", "TypedArray species is not a constructor"));
     }
-    let result = ab(i.construct(chosen, args))?;
+    // A fieldless subclass with an implicit constructor (e.g. Buffer)
+    // forwards the argument list directly. Preserve the selected species as
+    // new.target so the native constructor creates the right prototype and
+    // owns the view from the outset. Check the live parent after @@species.
+    let parent = chosen.as_obj().and_then(|ctor| {
+        let class = i.class_info.get(&(Rc::as_ptr(ctor) as usize))?;
+        if !class.implicit_super
+            || !class.fields.is_empty()
+            || !class.private_members.is_empty()
+            || !class.instance_initializers.is_empty()
+        {
+            return None;
+        }
+        let parent = ctor.borrow().proto.clone()?;
+        let Callable::Native(f) = parent.borrow().call else {
+            return None;
+        };
+        TYPED_ARRAY_CTORS
+            .iter()
+            .any(|(_, native)| std::ptr::fn_addr_eq(f, *native))
+            .then_some(parent)
+    });
+    let result = match parent {
+        Some(parent) => ab(i.construct_nt(Value::Obj(parent), args, chosen))?,
+        None => ab(i.construct(chosen, args))?,
+    };
     ta_validate_created(i, result, args, write)
 }
 
@@ -1415,13 +1498,8 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             let (bv, bp) = make_array_buffer(i, 0);
             (bv, bp, 0, 0, false)
         }
-        // An ArrayBuffer (or SharedArrayBuffer) backing store: identified by the live side table, or
-        // by the [[ArrayBufferData]] marker for a detached buffer (still an ArrayBuffer, so it can't
-        // fall through to the array-like path — using a detached buffer is a TypeError).
-        Some(Value::Obj(o))
-            if i.array_buffers.contains_key(&(Rc::as_ptr(o) as usize))
-                || o.borrow().props.contains("__abMaxByteLength") =>
-        {
+        // The buffer's brand survives detachment and must precede the array-like path.
+        Some(Value::Obj(o)) if o.borrow().buffer_limits().is_some() => {
             let bp = Rc::as_ptr(o) as usize;
             let bv = Value::Obj(o.clone());
             // byteOffset is a ToIndex value and must be a multiple of the element size — both
@@ -1442,16 +1520,12 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
                 _ => None,
             };
             // Coercing byteOffset/length above may have detached the buffer.
-            if !i.array_buffers.contains_key(&bp) {
+            let Some(buflen) = i.buffer_len(bp) else {
                 return Err(i.make_error("TypeError", "ArrayBuffer is detached"));
-            }
-            let buflen = i.array_buffers[&bp].len();
+            };
             // A resizable ArrayBuffer or a growable SharedArrayBuffer makes an auto-length view
             // length-tracking.
-            let resizable = matches!(
-                o.borrow().props.get("__abResizable").map(|p| p.value()),
-                Some(Value::Bool(true))
-            );
+            let (_, resizable) = o.borrow().buffer_limits().unwrap();
             let len = match len_arg {
                 Some(l) => {
                     if offset + l * es > buflen {
@@ -1495,9 +1569,9 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             // TypedArray inputs bypass @@iterator and array-like properties. Same-kind
             // copies preserve raw bits, including NaN payloads, in a fresh backing store.
             let source = i.typed_arrays[&(Rc::as_ptr(o) as usize)];
-            let len = i.ta_len(&source).ok_or_else(|| {
-                i.make_error("TypeError", "TypedArray source is out of bounds")
-            })?;
+            let len = i
+                .ta_len(&source)
+                .ok_or_else(|| i.make_error("TypeError", "TypedArray source is out of bounds"))?;
             if source.kind.is_bigint() != kind.is_bigint() {
                 return Err(i.make_error("TypeError", "TypedArray content types differ"));
             }
@@ -1505,7 +1579,13 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
                 return Err(i.make_error("RangeError", "Invalid typed array length"));
             }
             let (bv, bp) = make_array_buffer(i, len * es);
-            let target = TaInfo { buffer: bp, offset: 0, len, kind, track: false };
+            let target = TaInfo {
+                buffer: bp,
+                offset: 0,
+                len,
+                kind,
+                track: false,
+            };
             if source.kind == kind {
                 let bytes = i.ta_read_bytes(&source, 0, len).ok_or_else(|| {
                     i.make_error("TypeError", "TypedArray source is out of bounds")
@@ -1636,6 +1716,28 @@ impl Interp {
             self.track_host_buffer(key, len);
         }
         Ok(view)
+    }
+
+    /// Adopt an owned byte buffer as a fresh `Uint8Array` backed by the realm's intrinsic
+    /// `%Uint8Array.prototype%` without copying its contents or invoking the JS constructor.
+    pub fn make_owned_uint8array(&mut self, bytes: Vec<u8>) -> Result<Value, Value> {
+        let proto = self
+            .extra_protos
+            .get("Uint8Array")
+            .cloned()
+            .ok_or_else(|| self.make_error("TypeError", "Uint8Array intrinsic missing"))?;
+        self.make_owned_uint8array_with_proto(bytes, &Value::Obj(proto))
+    }
+
+    /// Create a fresh `Uint8Array` from a borrowed slice backed by `%Uint8Array.prototype%`
+    /// without invoking the JS constructor or zero-filling before copying.
+    pub fn make_uint8array_fast(&mut self, bytes: &[u8]) -> Result<Value, Value> {
+        let proto = self
+            .extra_protos
+            .get("Uint8Array")
+            .cloned()
+            .ok_or_else(|| self.make_error("TypeError", "Uint8Array intrinsic missing"))?;
+        self.make_uint8array_with_proto(bytes, &Value::Obj(proto))
     }
 
     fn byte_view_with_proto(
@@ -1815,6 +1917,21 @@ ta_ctor!(ta_ctor_f64, TaKind::F64);
 ta_ctor!(ta_ctor_i64, TaKind::I64);
 ta_ctor!(ta_ctor_u64, TaKind::U64);
 
+const TYPED_ARRAY_CTORS: [(TaKind, NativeFn); 12] = [
+    (TaKind::I8, ta_ctor_i8),
+    (TaKind::U8, ta_ctor_u8),
+    (TaKind::U8Clamped, ta_ctor_u8c),
+    (TaKind::I16, ta_ctor_i16),
+    (TaKind::U16, ta_ctor_u16),
+    (TaKind::I32, ta_ctor_i32),
+    (TaKind::U32, ta_ctor_u32),
+    (TaKind::F16, ta_ctor_f16),
+    (TaKind::F32, ta_ctor_f32),
+    (TaKind::F64, ta_ctor_f64),
+    (TaKind::I64, ta_ctor_i64),
+    (TaKind::U64, ta_ctor_u64),
+];
+
 pub(super) fn install_typed_arrays(it: &mut Interp) {
     install_array_buffer(it);
 
@@ -1931,21 +2048,7 @@ pub(super) fn install_typed_arrays(it: &mut Interp) {
     it.def_method(&ta_ctor, "from", 1, ta_from);
     install_species(it, &ta_ctor);
 
-    let kinds: [(TaKind, NativeFn); 12] = [
-        (TaKind::I8, ta_ctor_i8),
-        (TaKind::U8, ta_ctor_u8),
-        (TaKind::U8Clamped, ta_ctor_u8c),
-        (TaKind::I16, ta_ctor_i16),
-        (TaKind::U16, ta_ctor_u16),
-        (TaKind::I32, ta_ctor_i32),
-        (TaKind::U32, ta_ctor_u32),
-        (TaKind::F16, ta_ctor_f16),
-        (TaKind::F32, ta_ctor_f32),
-        (TaKind::F64, ta_ctor_f64),
-        (TaKind::I64, ta_ctor_i64),
-        (TaKind::U64, ta_ctor_u64),
-    ];
-    for (kind, ctor_fn) in kinds {
+    for (kind, ctor_fn) in TYPED_ARRAY_CTORS {
         let proto = Object::new(Some(ta_proto.clone()));
         it.extra_protos.insert(kind.name(), proto.clone());
         // BYTES_PER_ELEMENT is a non-writable, non-enumerable, non-configurable constant.
@@ -1980,7 +2083,7 @@ const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
 
 fn b64_encode(bytes: &[u8], url: bool, pad: bool) -> String {
     let alpha = if url { B64_URL } else { B64_STD };
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;
@@ -2124,8 +2227,34 @@ fn b64_decode_spec(s: &str, url: bool, handling: &str, max_len: usize) -> (usize
         }
     }
 }
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// FromHex: decode at most `max_len` bytes; `read` is the number of code units consumed.
 fn hex_decode_spec(s: &str, max_len: usize) -> (usize, Vec<u8>, bool) {
+    if s.is_ascii() {
+        let bytes = s.as_bytes();
+        if !bytes.len().is_multiple_of(2) {
+            return (0, Vec::new(), true);
+        }
+        let mut out = Vec::with_capacity((bytes.len() / 2).min(max_len));
+        let mut index = 0;
+        while index < bytes.len() && out.len() < max_len {
+            let (Some(hi), Some(lo)) = (hex_nibble(bytes[index]), hex_nibble(bytes[index + 1]))
+            else {
+                return (index, out, true);
+            };
+            out.push((hi << 4) | lo);
+            index += 2;
+        }
+        return (index, out, false);
+    }
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     if !chars.len().is_multiple_of(2) {
@@ -2153,20 +2282,15 @@ fn u8_bytes(i: &mut Interp, this: &Value) -> Result<Vec<u8>, Value> {
     if !matches!(info.kind, TaKind::U8) {
         return Err(i.make_error("TypeError", "method requires a Uint8Array"));
     }
-    let buf = i
-        .array_buffers
-        .get(&info.buffer)
-        .ok_or_else(|| i.make_error("TypeError", "detached buffer"))?;
-    Ok(buf[info.offset..info.offset + info.len].to_vec())
+    i.typed_array_bytes(this)
+        .ok_or_else(|| i.make_error("TypeError", "detached buffer"))
 }
 fn make_u8array(i: &mut Interp, bytes: Vec<u8>) -> Result<Value, Value> {
     let ctor = ab(i.get_member(&Value::Obj(i.global.clone()), "Uint8Array"))?;
     let ta = ab(i.construct(ctor, &[Value::Num(bytes.len() as f64)]))?;
     if let Some(ptr) = map_ptr(&ta) {
         if let Some(info) = i.typed_arrays.get(&ptr).copied() {
-            if let Some(buf) = i.array_buffers.get_mut(&info.buffer) {
-                buf[info.offset..info.offset + bytes.len()].copy_from_slice(&bytes);
-            }
+            i.ta_write_bytes(&info, 0, &bytes);
         }
     }
     Ok(ta)
@@ -2220,10 +2344,12 @@ pub(super) fn install_uint8_base64(it: &mut Interp) {
         _ => return,
     };
     it.def_method(&proto, "toHex", 0, |i, this, _| {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let bytes = u8_bytes(i, &this)?;
         let mut s = String::with_capacity(bytes.len() * 2);
         for b in bytes {
-            s.push_str(&format!("{b:02x}"));
+            s.push(HEX[(b >> 4) as usize] as char);
+            s.push(HEX[(b & 0x0f) as usize] as char);
         }
         Ok(Value::from_string(s))
     });
@@ -2334,9 +2460,7 @@ fn u8_set_bytes(i: &mut Interp, info: &TaInfo, read: usize, bytes: &[u8]) -> Res
             "cannot write into a view over an immutable ArrayBuffer",
         ));
     }
-    if let Some(buf) = i.array_buffers.get_mut(&info.buffer) {
-        buf[info.offset..info.offset + bytes.len()].copy_from_slice(bytes);
-    }
+    i.ta_write_bytes(info, 0, bytes);
     let result = i.new_object();
     set_data(&result, "read", Value::Num(read as f64));
     set_data(&result, "written", Value::Num(bytes.len() as f64));

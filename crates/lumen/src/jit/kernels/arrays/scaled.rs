@@ -32,7 +32,7 @@ pub(super) fn emit(
     end: usize,
     pins: &mut Pins,
 ) -> bool {
-    let Some(plan) = Plan::plan(s, head, end, true) else {
+    let Some(plan) = Plan::build_with_stride(s, head, end, true) else {
         return false;
     };
     // Memo::plan requires at most four read-only streams, one positive

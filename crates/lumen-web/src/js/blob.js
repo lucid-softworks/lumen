@@ -13,12 +13,13 @@ function clampSlice(value, size) {
   return value < 0 ? Math.max(size + value, 0) : Math.min(value, size);
 }
 
-function partToBytes(part) {
+const nativeEndings = __encoding.nativeEndings();
+function partToBytes(part, endings) {
   if (part instanceof Blob) return part[kBlobBytes];
-  if (typeof part === "string") return new TextEncoder().encode(part);
   if (part instanceof ArrayBuffer) return new Uint8Array(part.slice(0));
   if (ArrayBuffer.isView(part)) return new Uint8Array(part.buffer.slice(part.byteOffset, part.byteOffset + part.byteLength));
-  return new TextEncoder().encode(String(part));
+  const text = String(part);
+  return new TextEncoder().encode(endings === "native" ? text.replace(/\r\n|[\r\n]/g, nativeEndings) : text);
 }
 
 class Blob {
@@ -26,10 +27,13 @@ class Blob {
     if (parts != null && (typeof parts === "string" || typeof parts[Symbol.iterator] !== "function")) {
       throw new TypeError("Blob parts must be an iterable (e.g. an array)");
     }
+    const option = options?.endings;
+    const endings = option === undefined ? "transparent" : String(option);
+    if (endings !== "transparent" && endings !== "native") throw new TypeError("Invalid Blob endings");
     const chunks = [];
     let size = 0;
     for (const part of parts ?? []) {
-      const bytes = partToBytes(part);
+      const bytes = partToBytes(part, endings);
       chunks.push(bytes);
       size += bytes.length;
     }
@@ -71,6 +75,7 @@ class Blob {
   stream() {
     const bytes = this[kBlobBytes];
     return new ReadableStream({
+      type: "bytes",
       start(controller) {
         if (bytes.length) controller.enqueue(bytes.slice());
         controller.close();
@@ -105,6 +110,7 @@ class File extends Blob {
 }
 
 const kEntries = Symbol("formEntries");
+const formDataIteratorPrototype = Iterator.prototype;
 
 // A FormData entry value is either a string or a File (a Blob value is wrapped in a File).
 function toEntryValue(value, filename) {
@@ -119,14 +125,34 @@ function toEntryValue(value, filename) {
   return String(value);
 }
 
+// The entry list can be replaced by set() or delete() between iterator steps.
+function makeFormDataIterator(form, kind) {
+  let index = 0;
+  return {
+    __proto__: formDataIteratorPrototype,
+    next() {
+      const entries = form[kEntries];
+      if (index >= entries.length) return { value: undefined, done: true };
+      const [name, value] = entries[index++];
+      const result = kind === "key" ? name : kind === "value" ? value : [name, value];
+      return { value: result, done: false };
+    },
+  };
+}
+
 class FormData {
-  constructor() {
+  constructor(form = undefined) {
+    if (form !== undefined) {
+      throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+    }
     this[kEntries] = [];
   }
   append(name, value, filename) {
+    if (arguments.length < 2) throw new TypeError("FormData.append requires a name and value");
     this[kEntries].push([String(name), toEntryValue(value, filename)]);
   }
   set(name, value, filename) {
+    if (arguments.length < 2) throw new TypeError("FormData.set requires a name and value");
     name = String(name);
     const v = toEntryValue(value, filename);
     const out = [];
@@ -145,36 +171,43 @@ class FormData {
     this[kEntries] = out;
   }
   get(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.get requires a name");
     name = String(name);
     const e = this[kEntries].find(([n]) => n === name);
     return e ? e[1] : null;
   }
   getAll(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.getAll requires a name");
     name = String(name);
     return this[kEntries].filter(([n]) => n === name).map(([, v]) => v);
   }
   has(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.has requires a name");
     name = String(name);
     return this[kEntries].some(([n]) => n === name);
   }
   delete(name) {
+    if (arguments.length < 1) throw new TypeError("FormData.delete requires a name");
     name = String(name);
     this[kEntries] = this[kEntries].filter(([n]) => n !== name);
   }
-  *entries() {
-    for (const [n, v] of this[kEntries]) yield [n, v];
+  entries() {
+    return makeFormDataIterator(this, "entry");
   }
-  *keys() {
-    for (const [n] of this[kEntries]) yield n;
+  keys() {
+    return makeFormDataIterator(this, "key");
   }
-  *values() {
-    for (const [, v] of this[kEntries]) yield v;
+  values() {
+    return makeFormDataIterator(this, "value");
   }
   forEach(callback, thisArg) {
-    for (const [n, v] of this[kEntries]) callback.call(thisArg, v, n, this);
+    for (let index = 0; index < this[kEntries].length; index++) {
+      const [name, value] = this[kEntries][index];
+      callback.call(thisArg, value, name, this);
+    }
   }
   [Symbol.iterator]() {
-    return this.entries();
+    return makeFormDataIterator(this, "entry");
   }
   get [Symbol.toStringTag]() {
     return "FormData";
@@ -250,10 +283,16 @@ function decodeMultipart(bytes, boundary) {
     let ctype = "";
     for (const line of headerText.split("\r\n")) {
       if (/^content-disposition:/i.test(line)) {
-        const nm = /name="([^"]*)"/i.exec(line);
-        if (nm) name = nm[1].replace(/%22/g, '"').replace(/%0A/g, "\n");
-        const fn = /filename="([^"]*)"/i.exec(line);
-        if (fn) filename = fn[1].replace(/%22/g, '"');
+        // Consume complete parameters so a filename or quoted semicolon
+        // cannot be mistaken for the field name.
+        const params = /;\s*([\w-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s;"]+))/g;
+        let param;
+        while ((param = params.exec(line)) !== null) {
+          const key = param[1].toLowerCase();
+          const value = (param[2] ?? param[3]).replace(/\\(["\\])/g, "$1").replace(/%22/g, '"');
+          if (key === "name" && name === null) name = value.replace(/%0A/g, "\n");
+          if (key === "filename" && filename === null) filename = value;
+        }
       } else if (/^content-type:/i.test(line)) {
         ctype = line.slice(line.indexOf(":") + 1).trim();
       }
@@ -269,4 +308,6 @@ function decodeMultipart(bytes, boundary) {
 
 globalThis.Blob = Blob;
 globalThis.File = File;
-globalThis.FormData = FormData;
+Object.defineProperty(globalThis, "FormData", {
+  value: FormData, writable: true, enumerable: false, configurable: true,
+});

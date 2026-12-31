@@ -42,3 +42,23 @@ pub fn unit_pattern(loc: &str, unit: &str, style: &str, plural: &str) -> Option<
         &[loc, unit, style, plural].join("\0"),
     )
 }
+
+pub fn compact_pattern(loc: &str, style: &str, typ: &str, count: &str) -> Option<&'static str> {
+    lookup(
+        include_bytes!(concat!(env!("OUT_DIR"), "/compact")),
+        &[loc, style, typ, count].join("\0"),
+    )
+}
+
+pub fn relative_pattern(
+    loc: &str,
+    unit: &str,
+    style: &str,
+    kind: &str,
+    count: &str,
+) -> Option<&'static str> {
+    lookup(
+        include_bytes!(concat!(env!("OUT_DIR"), "/relative")),
+        &[loc, unit, style, kind, count].join("\0"),
+    )
+}

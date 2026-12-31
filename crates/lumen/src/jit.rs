@@ -493,7 +493,11 @@ pub struct JitCtx {
     pub stack_limit: *mut Value,
     #[cfg(lumen_jit)]
     pub(crate) arguments: Option<Box<kernels::arguments::Pending>>,
+    /// Points at `Interp::interrupt_ptr`'s target (`AtomicBool` byte): checked at loop back-edges.
+    pub interrupt_flag: *const u8,
 }
+
+pub(crate) const JIT_CTX_INTERRUPT_OFF: usize = std::mem::offset_of!(JitCtx, interrupt_flag);
 
 impl JitCtx {
     /// Enter a Rust helper that expects ordinary 16-byte `Value` slots. Packed slots expand
@@ -560,6 +564,8 @@ pub(crate) fn helper_table() -> [usize; N_HELPERS] {
         crate::bytecode::jit_get_elem as *const () as usize,
         crate::bytecode::jit_probe_outer as *const () as usize,
         crate::bytecode::array_iterator_step::jit_step as *const () as usize,
+        crate::bytecode::jit_terminate as *const () as usize,
+        crate::bytecode::jit_poll as *const () as usize,
     ]
 }
 
@@ -734,7 +740,56 @@ pub const H_GET_ELEM: usize = 31;
 pub const H_PROBE_OUTER: usize = 32;
 #[cfg(lumen_x64)]
 pub const H_ITER_STEP: usize = 33;
-pub const N_HELPERS: usize = 34;
+pub const H_TERMINATE: usize = 34;
+pub const H_POLL: usize = 35;
+pub const N_HELPERS: usize = 36;
+
+/// Mark destinations because comparison fusions can consume a conditional jump.
+/// Entry covers direct native calls, including recursion without a backwards branch.
+fn poll_sites(ops: &[crate::bytecode::Op], interruptible: bool) -> Vec<bool> {
+    use crate::bytecode::Op;
+    let mut sites = vec![false; ops.len()];
+    if interruptible && !ops.is_empty() {
+        // Entry is emitted separately before any whole-function optimization.
+        for (pc, op) in ops.iter().enumerate() {
+            match *op {
+                Op::Jump(t)
+                | Op::JumpIfFalse(t)
+                | Op::JumpIfFalsePeek(t)
+                | Op::JumpIfTruePeek(t)
+                | Op::JumpIfNotNullishPeek(t)
+                | Op::InlineGuard(_, t)
+                | Op::PushHandler(t)
+                    if t as usize <= pc =>
+                {
+                    sites[t as usize] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    sites
+}
+
+/// Whether the loop closed by `ops[jump]` creates objects itself. Calls ask the collector on their
+/// own, so only these loops need to ask on the way back.
+fn loop_creates_objects(ops: &[crate::bytecode::Op], head: usize, jump: usize) -> bool {
+    use crate::bytecode::Op;
+    ops.get(head..jump).is_some_and(|body| {
+        body.iter().any(|op| {
+            matches!(
+                op,
+                Op::MakeObject(..)
+                    | Op::MakeArray(_)
+                    | Op::MakeConstArray(_)
+                    | Op::MakeClosure(..)
+                    | Op::MakeLoopClosure(..)
+                    | Op::MakeRegExp(..)
+                    | Op::ObjectRest(_)
+            )
+        })
+    })
+}
 
 /// ARM64 condition codes used by the inline templates.
 #[cfg(all(
@@ -1655,6 +1710,13 @@ pub fn compile(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(u32::MAX);
+    // Loop-spanning regions have private backedges that bypass bytecode labels.
+    let polls = poll_sites(ops, ilayout.interruptible);
+    let template_fast = if ilayout.interruptible {
+        template_fast & !(1 << 15)
+    } else {
+        template_fast
+    };
     // Complex regions can consume inline call setup. Numeric-only regions preserve it.
     let fast = if chunk.has_inline_closures() {
         template_fast & !(1 << 15)
@@ -1711,6 +1773,7 @@ pub fn compile(
     // miss materializes its snapshot and enters ordinary bytecode here without repeating them.
     let scheduler_plain_dispatch = has_active_null_dispatch.then(|| a.new_label());
     let l_unwind = a.new_label();
+    let l_interrupt = a.new_label();
     let l_ret_ok = a.new_label();
     let l_ret_throw = a.new_label();
     // The direct-call teardown stub (one per chunk, `bl`-reached; emitted after the epilogues).
@@ -1838,6 +1901,9 @@ pub fn compile(
             a.bind(write_fallback_labels[pc]);
             continue;
         }
+        if ilayout.interruptible && (pc == 0 || polls[pc]) {
+            emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+        }
         if matches!(op, Op::LoadName(..)) && matches!(ops.get(pc + 1), Some(Op::GetMethod(..))) {
             if let Some(end) =
                 kernels::math_expr::emit(&mut a, &kernels::Source(chunk), pc, &pc_labels)
@@ -1882,7 +1948,13 @@ pub fn compile(
         }
         // Probe once on entry. A failed guard must resume the original loop
         // without retrying on each backedge after partial progress.
-        if let Some(jump) = latches[pc] {
+        if polls[pc] && latches[pc].is_some() {
+            // Keep retry_labels pointing at the poll for controlled searches.
+            if kernels::search::emit(&mut a, &kernels::Source(chunk), pc) {
+                emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+            }
+        }
+        if let Some(jump) = latches[pc].filter(|_| !ilayout.interruptible) {
             let source = kernels::Source(chunk);
             retry_labels[pc] = a.new_label();
             if !kernels::bigint_loop::emit(&mut a, &source, pc, jump)
@@ -1920,14 +1992,14 @@ pub fn compile(
             a.bind(miss);
         }
         let source = kernels::Source(chunk);
-        if matches!(op, Op::GetIter) {
+        if !ilayout.interruptible && matches!(op, Op::GetIter) {
             kernels::pair::emit(&mut a, &source, &pc_labels, pc, &mut pair_plans);
         }
         if matches!(op, Op::LoadLocal(s) if Some(*s) == chunk.virtual_arguments()) {
             kernels::arguments::emit(&mut a, &pc_labels, pc, l_unwind);
             targeted[pc + 2] = true;
         }
-        if !chunk.has_inline_closures() {
+        if !ilayout.interruptible && !chunk.has_inline_closures() {
             mixed_loop::try_emit(
                 &mut a,
                 chunk,
@@ -1954,7 +2026,7 @@ pub fn compile(
         // A declined guard falls through to the original templates.
         // This must precede numeric-chain selection, which otherwise consumes the loop's
         // LoadLocal/Const/Lt header.
-        if let Some(exit) = regexp_exec_loop_exit(ops, pc) {
+        if let Some(exit) = regexp_exec_loop_exit(ops, pc).filter(|_| !ilayout.interruptible) {
             if std::env::var_os("LUMEN_JIT_REGIONLOG").is_some() {
                 eprintln!("[jit-region] head {pc}: regexp exec loop -> {exit}");
             }
@@ -2331,7 +2403,9 @@ pub fn compile(
             ) = (op, ops.get(pc + 1))
             {
                 let cond_pc = *cond_pc as usize;
-                if let Some(Op::JumpIfFalse(false_pc)) = ops.get(cond_pc) {
+                if let Some(Op::JumpIfFalse(false_pc)) =
+                    ops.get(cond_pc).filter(|_| !polls[cond_pc])
+                {
                     emit_eq_inline(
                         &mut a,
                         layout,
@@ -2458,6 +2532,14 @@ pub fn compile(
         }
         match op {
             Op::Jump(t) => {
+                if (*t as usize) <= pc {
+                    a.ldr_imm(16, 19, JIT_CTX_INTERRUPT_OFF as u32);
+                    a.ldrb_imm(16, 16, 0);
+                    a.cbnz(16, false, l_interrupt);
+                    if !ilayout.interruptible && loop_creates_objects(ops, *t as usize, pc) {
+                        emit_op_helper(&mut a, H_POLL, pc as u32, l_unwind);
+                    }
+                }
                 if (*t as usize) < pc && chunk.has_affine_loop(pc) {
                     a.mov(0, 19);
                     a.movz(1, pc as u32, 0);
@@ -3096,14 +3178,18 @@ pub fn compile(
                     PropRecv::Slot(*s as u32 * 16),
                 );
             }
-            Op::UpdateProp(_, cache, kind)
+            Op::UpdateProp(_, cache, _) | Op::AppendProp(_, cache)
                 if fast & 65536 != 0 && rc_ok && set_prop_inlinable(layout) =>
             {
+                let update = match op {
+                    Op::UpdateProp(_, _, kind) => NumericWrite::Update(*kind),
+                    _ => NumericWrite::AddAssign,
+                };
                 emit_update_prop_inline(
                     &mut a,
                     layout,
                     chunk.jit_cache_ptr(*cache),
-                    *kind,
+                    update,
                     pc as u32,
                     l_unwind,
                 );
@@ -3725,8 +3811,8 @@ pub fn compile(
                             a.cbnz(1, false, l_unwind);
                             a.b(done);
 
-                            // Object.hasOwn(obj, string): the named intrinsic's implementation
-                            // is exactly an own-map lookup for this non-coercing argument shape.
+                            // Object.hasOwn(obj, string): this argument shape needs no coercion,
+                            // so the named intrinsic goes straight to the own-property lookup.
                             a.bind(has_own);
                             a.ldurb(9, 20, -32);
                             a.cmp_imm_w(9, 8);
@@ -3867,6 +3953,15 @@ pub fn compile(
     // safe about it).
     emit_helper(&mut a, H_RETURN, 0);
     a.b(l_ret_ok);
+
+    // ---- interrupt: record uncatchable termination and exit immediately ----
+    a.bind(l_interrupt);
+    a.mov(0, 19);
+    a.movz(1, 0, 0);
+    a.mov(2, 20);
+    a.ldr_imm(16, 21, (H_TERMINATE * 8) as u32);
+    a.blr(16);
+    a.b(l_ret_throw);
 
     // ---- unwind: route a throw to the innermost try handler, or out ----
     a.bind(l_unwind);
@@ -4030,7 +4125,7 @@ pub(crate) fn compile_hot(
 ) -> Option<Option<JitCode>> {
     // The tree walker has no bytecode ICs. On a hot transition give
     // field reads one chance to collect a shape before lowering. Do not
-    // delay forced compilation or a cold function entered for its loop.
+    // delay forced compilation or small cold functions entered for a loop.
     #[cfg(lumen_x64)]
     if _allow_background
         && !chunk.field_warmup.replace(true)
@@ -4166,6 +4261,46 @@ enum PropRecv {
     target_arch = "aarch64",
     any(target_os = "macos", target_os = "linux", target_os = "windows")
 ))]
+fn emit_live_slot(a: &mut asm::Asm, cache_ptr: usize, holder: Option<u32>, slow: usize) {
+    use crate::bytecode::{
+        IcState, IC_OFF_DEPTH, IC_OFF_HOLDER_SHAPE, IC_OFF_RECV_SHAPE, IC_OFF_SLOT, PROP_IC_WAYS,
+    };
+    // Input w14 = plain receiver shape. Only own data or the same
+    // immediate prototype shape as the caller's checked path can match.
+    // The slot and shape come from one live way. The caller still checks
+    // the actual holder, bounds and descriptor before accessing the value.
+    let probe = a.new_label();
+    let next = a.new_label();
+    let found = a.new_label();
+    a.mov_imm64(12, cache_ptr as u64);
+    a.movz(8, PROP_IC_WAYS as u32, 0);
+    a.bind(probe);
+    a.ldr_w_imm(9, 12, IC_OFF_RECV_SHAPE);
+    a.cmp_reg_w(9, 14);
+    a.b_cond(C_NE, next);
+    a.ldrb_imm(9, 12, IC_OFF_DEPTH);
+    a.cmp_imm_w(9, u32::from(holder.is_some()));
+    a.b_cond(C_NE, next);
+    if let Some(shape) = holder {
+        a.ldr_w_imm(9, 12, IC_OFF_HOLDER_SHAPE);
+        a.mov_imm64(16, shape as u64);
+        a.cmp_reg_w(9, 16);
+        a.b_cond(C_NE, next);
+    }
+    a.ldr_w_imm(13, 12, IC_OFF_SLOT);
+    a.b(found);
+    a.bind(next);
+    a.add_imm(12, 12, std::mem::size_of::<IcState>() as u32);
+    a.sub_imm(8, 8, 1);
+    a.cbnz(8, false, probe);
+    a.b(slow);
+    a.bind(found);
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 fn emit_prop_load_inline(
     a: &mut asm::Asm,
     layout: &crate::value::JitLayout,
@@ -4230,9 +4365,19 @@ fn emit_prop_load_inline(
         && name != "length"
         && name != "description"
         && !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
+    // A primitive string has an immutable own length. ASCII is the only
+    // case where the stored byte length proves the UTF-16 length directly.
+    let length = (!method && name == "length").then(|| a.new_label());
+    let check_string = |a: &mut asm::Asm| {
+        if let Some(label) = length {
+            a.cmp_imm_w(9, 6);
+            a.b_cond(C_EQ, label);
+        }
+    };
     match recv {
         PropRecv::Stack => {
             a.ldurb(9, 20, -16);
+            check_string(a);
             if str_ok {
                 let obj_recv = a.new_label();
                 let probe_go = a.new_label();
@@ -4261,12 +4406,14 @@ fn emit_prop_load_inline(
         PropRecv::This => {
             a.ldr_imm(14, 19, 48); // ctx.this_raw → the frame's `this` Value
             a.ldurb(9, 14, 0);
+            check_string(a);
             a.cmp_imm_w(9, 8);
             a.b_cond(C_NE, slow);
             a.ldur(10, 14, 8);
         }
         PropRecv::Slot(off) => {
             a.ldrb_imm(9, 22, off);
+            check_string(a);
             a.cmp_imm_w(9, 8);
             a.b_cond(C_NE, slow);
             a.ldr_imm(10, 22, off + 8);
@@ -4275,8 +4422,8 @@ fn emit_prop_load_inline(
     // After bytecode warmup, ordinary OO sites overwhelmingly have one stable depth/shape/slot.
     // Bake that state into a compact probe instead of embedding the full four-way/deep/exotic
     // state machine at every site. Every fact that made the cached slot authoritative is guarded
-    // live; a miss goes to the checked helper, which observes mutations and arbitrary alternate
-    // shapes exactly like the generic JIT miss path.
+    // live. Own and immediate-prototype sites can also use a matching live cache way
+    // before falling back to the checked helper.
     let compact = preferred.filter(|st| {
         st.depth <= 3
             && (st.depth < 2
@@ -4309,7 +4456,20 @@ fn emit_prop_load_inline(
         a.ldr_w_imm(14, 11, sh);
         a.mov_imm64(16, st.recv_shape as u64);
         a.cmp_reg_w(14, 16);
-        a.b_cond(C_NE, slow);
+        a.mov_imm64(13, st.slot as u64);
+        if st.depth <= 1 {
+            let accepted = a.new_label();
+            a.b_cond(C_EQ, accepted);
+            emit_live_slot(
+                a,
+                cache_ptr,
+                (st.depth == 1).then_some(st.holder_shape),
+                slow,
+            );
+            a.bind(accepted);
+        } else {
+            a.b_cond(C_NE, slow);
+        }
         if st.depth >= 1 {
             a.ldr_imm(17, 11, pr);
             a.cbz(17, true, slow);
@@ -4362,7 +4522,6 @@ fn emit_prop_load_inline(
             a.cmp_reg_w(14, 16);
             a.b_cond(C_NE, slow);
         }
-        a.mov_imm64(13, st.slot as u64);
         a.b(load);
     }
     // 2-5. probe every cache way (sites allocate PROP_IC_WAYS consecutive cells; the fill path
@@ -4766,6 +4925,34 @@ fn emit_prop_load_inline(
                 a.add_imm(20, 20, 16);
             }
         }
+        a.b(done);
+    }
+    if let Some(label) = length {
+        a.bind(label);
+        match recv {
+            PropRecv::Stack => a.ldur(10, 20, -8),
+            PropRecv::This => a.ldur(10, 14, 8),
+            PropRecv::Slot(off) => a.ldr_imm(10, 22, off + 8),
+        }
+        a.ldr_w_imm(9, 10, crate::lstr::CAP_OFF as u32);
+        a.lsr_imm(9, 9, 31);
+        a.cbz(9, false, slow);
+        a.ldr_w_imm(9, 10, crate::lstr::LEN_OFF as u32);
+        a.ucvtf_d_w(0, 9);
+        if matches!(recv, PropRecv::Stack) {
+            // Only a consumed stack operand needs a drop. Leave last-owner
+            // destruction and all non-ASCII strings to the checked helper.
+            a.ldur(9, 10, 0);
+            a.cmp_imm_x(9, 1);
+            a.b_cond(C_LS, slow);
+            a.sub_imm(9, 9, 1);
+            a.stur(9, 10, 0);
+        } else {
+            a.add_imm(20, 20, 16);
+        }
+        a.movz(9, 4, 0);
+        a.stur(9, 20, -16);
+        a.stur_d(0, 20, -8);
         a.b(done);
     }
     a.bind(slow);
@@ -5411,7 +5598,17 @@ fn set_prop_inlinable(layout: &crate::value::JitLayout) -> bool {
         && layout.entry_key + layout.str_len_word < 256
 }
 
-/// Inline `this.x++` / `--` (`UpdateProp`): the read and the write both target the cached own
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
+#[derive(Clone, Copy)]
+enum NumericWrite {
+    Update(UpdKind),
+    AddAssign,
+}
+
+/// Inline numeric updates and discarded `obj.x += rhs` writes to a cached own
 /// data slot — exactly what a depth-0 IC hit on the VM path does (`get_prop_ic` then
 /// `set_prop_ic`) — so a shape-validated receiver whose slot holds a Num updates in place with
 /// one FP add. Anything else (accessor, non-writable, non-Num old value, shape/depth miss,
@@ -5425,11 +5622,10 @@ fn emit_update_prop_inline(
     a: &mut asm::Asm,
     layout: &crate::value::JitLayout,
     cache_ptr: usize,
-    kind: UpdKind,
+    update: NumericWrite,
     pc: u32,
     l_unwind: usize,
 ) {
-    use crate::bytecode::{IC_OFF_DEPTH, IC_OFF_RECV_SHAPE, IC_OFF_SLOT};
     let strong = layout.rc_strong_off as i32;
     let rcv = layout.obj_from_rc as u32;
     let ex = layout.obj_exotic as u32;
@@ -5444,30 +5640,35 @@ fn emit_update_prop_inline(
     let plain = layout.obj_ic_plain as u32;
     let slow = a.new_label();
     let done = a.new_label();
-    // 1. stack: [obj @ -16] — receiver must be an Obj with refcount > 1
-    a.ldurb(9, 20, -16);
+    // Compound assignment leaves [receiver, original value, RHS] on
+    // the stack. Numeric inputs cannot invoke user code during addition.
+    let receiver = match update {
+        NumericWrite::Update(_) => -16,
+        NumericWrite::AddAssign => {
+            for offset in [-32, -16] {
+                a.ldurb(9, 20, offset);
+                a.cmp_imm_w(9, 4);
+                a.b_cond(C_NE, slow);
+            }
+            -48
+        }
+    };
+    a.ldurb(9, 20, receiver);
     a.cmp_imm_w(9, 8);
     a.b_cond(C_NE, slow);
-    a.ldur(10, 20, -8);
+    a.ldur(10, 20, receiver + 8);
     a.ldur(9, 10, strong);
     a.cmp_imm_x(9, 1);
     a.b_cond(C_LS, slow);
-    // 2. cache: depth 0, slot + shape
-    a.mov_imm64(12, cache_ptr as u64);
-    a.ldrb_imm(9, 12, IC_OFF_DEPTH);
-    a.cbnz(9, false, slow);
-    a.ldr_w_imm(13, 12, IC_OFF_SLOT);
-    a.ldr_w_imm(14, 12, IC_OFF_RECV_SHAPE);
-    // 3. ordinary receiver, shape match
+    // Require an ordinary receiver and a matching own-property cache way.
     a.add_imm(11, 10, rcv);
     a.ldrb_imm(9, 11, ex);
     a.cmp_imm_w(9, none_tag);
     a.b_cond(C_NE, slow);
     a.ldrb_imm(9, 11, plain);
     a.cbz(9, false, slow);
-    a.ldr_w_imm(9, 11, sh);
-    a.cmp_reg_w(9, 14);
-    a.b_cond(C_NE, slow);
+    a.ldr_w_imm(14, 11, sh);
+    emit_live_slot(a, cache_ptr, None, slow);
     // 4. bounds-check the cached slot, then entry: data property, writable, holding a Num
     a.ldr_imm(
         16,
@@ -5500,48 +5701,50 @@ fn emit_update_prop_inline(
         a.cmp_imm_w(9, 4);
         a.b_cond(C_NE, slow);
     }
-    // --- commit: d0 = old, d2 = old ± 1, written in place ---
-    a.ldur_d(
-        0,
-        15,
-        if layout.entry_accessor == layout.entry_value + 8 {
-            ev
-        } else {
-            ev + 8
-        },
-    );
-    a.fmov_one(1);
-    let dec = matches!(
-        kind,
-        UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard
-    );
-    a.f_arith(if dec { 1 } else { 0 }, 2, 0, 1);
-    a.stur_d(
-        2,
-        15,
-        if layout.entry_accessor == layout.entry_value + 8 {
-            ev
-        } else {
-            ev + 8
-        },
-    );
+    let payload = if layout.entry_accessor == layout.entry_value + 8 {
+        ev
+    } else {
+        ev + 8
+    };
+    match update {
+        NumericWrite::Update(kind) => {
+            a.ldur_d(0, 15, payload);
+            a.fmov_one(1);
+            let dec = matches!(
+                kind,
+                UpdKind::PreDec | UpdKind::PostDec | UpdKind::DecDiscard
+            );
+            a.f_arith(if dec { 1 } else { 0 }, 2, 0, 1);
+        }
+        NumericWrite::AddAssign => {
+            // The RHS may have overwritten the slot. Its current value is
+            // only checked for drop safety. Add the saved LHS exactly once.
+            a.ldur_d(0, 20, -24);
+            a.ldur_d(1, 20, -8);
+            a.f_arith(0, 2, 0, 1);
+            a.fcmp(2, 2);
+            a.b_cond(C_VS, slow); // leave NaN boxing to the checked path
+        }
+    }
+    a.stur_d(2, 15, payload);
     // drop the receiver (strong was > 1)
     a.ldur(9, 10, strong);
     a.sub_imm(9, 9, 1);
     a.stur(9, 10, strong);
     // result per kind: Pre* push the new value, Post* the old, *Discard nothing.
-    match kind {
-        UpdKind::PreInc | UpdKind::PreDec => {
+    match update {
+        NumericWrite::Update(UpdKind::PreInc | UpdKind::PreDec) => {
             a.movz(9, 4, 0);
             a.stur(9, 20, -16);
             a.stur_d(2, 20, -8);
         }
-        UpdKind::PostInc | UpdKind::PostDec => {
+        NumericWrite::Update(UpdKind::PostInc | UpdKind::PostDec) => {
             a.movz(9, 4, 0);
             a.stur(9, 20, -16);
             a.stur_d(0, 20, -8);
         }
-        UpdKind::IncDiscard | UpdKind::DecDiscard => {
+        NumericWrite::AddAssign => a.sub_imm(20, 20, 48),
+        NumericWrite::Update(UpdKind::IncDiscard | UpdKind::DecDiscard) => {
             a.sub_imm(20, 20, 16);
         }
     }
@@ -22166,6 +22369,11 @@ fn emit_loop_chain(
         cond_virgins.clone()
     );
     emit_pass!(0..plan.cond_len, exit_b, all_virgins.clone());
+    let bail_interrupt = a.new_label();
+    // x16/x17 hold resident receiver pointers across emit_loop_chain; use x9 scratch.
+    a.ldr_imm(9, 19, JIT_CTX_INTERRUPT_OFF as u32);
+    a.ldrb_imm(9, 9, 0);
+    a.cbnz(9, false, bail_interrupt);
     a.b(body_l);
 
     // ---- exits and bails -------------------------------------------------------------------
@@ -22206,6 +22414,12 @@ fn emit_loop_chain(
         restore_ext(a);
     }
     a.b(pc_labels[plan.exit_pc]);
+    a.bind(bail_interrupt);
+    emit_flush(a, &all_virgins);
+    if plan.uses_ext {
+        restore_ext(a);
+    }
+    a.b(pc_labels[plan.jump_pc]);
     if plan.uses_ext {
         a.bind(pre_fail);
         restore_ext(a);
@@ -22466,6 +22680,7 @@ pub fn run(
             )
         };
     }
+    let orig_args = args;
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
     let definition_env = env;
@@ -22515,6 +22730,7 @@ pub fn run(
         this_val,
         slots: slots.as_mut_ptr(),
         arguments,
+        interrupt_flag: i.interrupt_ptr as *const u8,
         inline_ic_safe: &i.inline_ic_safe as *const std::cell::Cell<bool> as *const u8,
         n_slots,
         slots_packed: false,
@@ -22529,8 +22745,25 @@ pub fn run(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: Rc::as_ptr(chunk),
+        slots: ctx.slots,
+        slots_packed: std::cell::Cell::new(&ctx.slots_packed as *const bool),
+        n_slots,
+        raw_args: Some((orig_args.as_ptr(), orig_args.len())),
+        argc: orig_args.len(),
+        surplus: (std::ptr::null(), 0),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame() {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
+    drop(_cf_guard);
     unsafe { ctx.unpack_slots() };
     // Drop any operands left on the raw stack (a throw can leave temporaries).
     unsafe {
@@ -22632,6 +22865,12 @@ pub(crate) unsafe fn run_moved_shared(
     (n_params, n_slots): (usize, usize),
 ) -> Result<Value, Abrupt> {
     let seed = n_params.min(argc);
+    let raw_snapshot = if chunk.has_activation_properties() && !chunk.simple_params() {
+        unsafe { std::slice::from_raw_parts(args, argc) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut surplus_vec = Vec::new();
     let mut legacy: Option<(Vec<Value>, Vec<Value>)> = None;
     let (slots_ptr, stack_base) = if n_slots + code.max_stack <= FRAME_BUF {
         let buf = i.frame_pool.pop().unwrap_or_else(|| {
@@ -22650,8 +22889,15 @@ pub(crate) unsafe fn run_moved_shared(
     };
     unsafe {
         std::ptr::copy_nonoverlapping(args, slots_ptr, seed);
-        for k in seed..argc {
-            std::ptr::drop_in_place(args.add(k));
+        if chunk.has_activation_properties() && chunk.simple_params() && argc > seed {
+            surplus_vec.reserve_exact(argc - seed);
+            for k in seed..argc {
+                surplus_vec.push(args.add(k).read());
+            }
+        } else {
+            for k in seed..argc {
+                std::ptr::drop_in_place(args.add(k));
+            }
         }
         for k in seed..n_slots {
             *(slots_ptr.add(k) as *mut u8) = 0;
@@ -22688,6 +22934,20 @@ pub(crate) unsafe fn run_moved_shared(
     let old_ret = std::mem::take(&mut caller.ret);
     let handlers_len = caller.handlers.len();
 
+    // The caller's own slots are unpacked while this shared-context callee runs; suspend its
+    // slots_packed pointer so reflective reads of the caller do not observe the callee's flag.
+    let caller_packed_ptr = &caller.slots_packed as *const bool;
+    let suspended_outer = unsafe {
+        if !i.compiled_frames.is_null()
+            && (*i.compiled_frames).slots_packed.get() == caller_packed_ptr
+        {
+            (*i.compiled_frames).slots_packed.set(std::ptr::null());
+            Some(i.compiled_frames)
+        } else {
+            None
+        }
+    };
+
     caller.stack_base = stack_base;
     caller.final_sp = stack_base;
     caller.slots = slots_ptr;
@@ -22704,9 +22964,33 @@ pub(crate) unsafe fn run_moved_shared(
         unsafe { caller.pack_slots() };
     }
 
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: Rc::as_ptr(chunk),
+        slots: slots_ptr,
+        slots_packed: std::cell::Cell::new(caller_packed_ptr),
+        n_slots,
+        raw_args: (chunk.has_activation_properties() && !chunk.simple_params())
+            .then_some((raw_snapshot.as_ptr(), raw_snapshot.len())),
+        argc,
+        surplus: (surplus_vec.as_ptr(), surplus_vec.len()),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame() {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
+
     let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(caller);
+    drop(_cf_guard);
+    drop(raw_snapshot);
+    drop(surplus_vec);
     unsafe { caller.unpack_slots() };
+    if let Some(outer) = suspended_outer {
+        unsafe { (*outer).slots_packed.set(caller_packed_ptr) };
+    }
     let callee_final_sp = caller.final_sp;
     let result = if ok == 1 {
         Ok(std::mem::take(&mut caller.ret))
@@ -22750,7 +23034,7 @@ pub(crate) unsafe fn run_moved_shared(
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
-                    drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                         slots_ptr as *mut std::mem::MaybeUninit<Value>,
                         FRAME_BUF,
                     )));
@@ -22874,6 +23158,12 @@ unsafe fn run_moved_inner(
     materialized: Option<(usize, Value)>,
 ) -> Result<Value, Abrupt> {
     let seed = n_params.min(argc);
+    let raw_snapshot = if chunk.has_activation_properties() && !chunk.simple_params() {
+        unsafe { std::slice::from_raw_parts(args, argc) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut surplus_vec = Vec::new();
     // Frame memory: one fixed-size raw buffer from the freelist ([slots | operand stack]);
     // oversized frames use the legacy pooled-Vec pair. The buffer is a plain allocation (not a
     // bump arena), so parked coroutines holding frames on other threads can't be aliased.
@@ -22895,9 +23185,16 @@ unsafe fn run_moved_inner(
     };
     unsafe {
         std::ptr::copy_nonoverlapping(args, slots_ptr, seed);
-        // Surplus arguments were still moved to us: drop them.
-        for k in seed..argc {
-            std::ptr::drop_in_place(args.add(k));
+        if chunk.has_activation_properties() && chunk.simple_params() && argc > seed {
+            surplus_vec.reserve_exact(argc - seed);
+            for k in seed..argc {
+                surplus_vec.push(args.add(k).read());
+            }
+        } else {
+            // Surplus arguments were still moved to us: drop them.
+            for k in seed..argc {
+                std::ptr::drop_in_place(args.add(k));
+            }
         }
         // Initializing a slot to Undefined only needs the tag byte (repr(u8) discriminant 0):
         // no consumer reads a Value's payload behind tag 0, so stale payload bytes are dead.
@@ -22924,7 +23221,7 @@ unsafe fn run_moved_inner(
         global_body: jit_global_body(i, code),
         genv: Rc::as_ptr(&i.global_env) as usize,
         env_parent_raw,
-        captured_base: chunk.jit_capture_base(&env),
+        captured_base: chunk.jit_capture_base(env),
         opstat_enabled: crate::bytecode::jit_opstat_enabled(),
         callstat_enabled: crate::bytecode::jit_callstat_enabled(),
         inline_recompile_at: crate::bytecode::inline_recompile_at(),
@@ -22934,6 +23231,7 @@ unsafe fn run_moved_inner(
         slots: slots_ptr,
         #[cfg(lumen_jit)]
         arguments: None,
+        interrupt_flag: i.interrupt_ptr as *const u8,
         #[cfg(target_arch = "x86_64")]
         stack_limit: if legacy.is_none() {
             slots_ptr.wrapping_add(FRAME_BUF)
@@ -22954,8 +23252,28 @@ unsafe fn run_moved_inner(
     if PACKED_LOCAL_SLOTS {
         unsafe { ctx.pack_slots() };
     }
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: Rc::as_ptr(chunk),
+        slots: slots_ptr,
+        slots_packed: std::cell::Cell::new(&ctx.slots_packed as *const bool),
+        n_slots,
+        raw_args: (chunk.has_activation_properties() && !chunk.simple_params())
+            .then_some((raw_snapshot.as_ptr(), raw_snapshot.len())),
+        argc,
+        surplus: (surplus_vec.as_ptr(), surplus_vec.len()),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame() {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let entry: Entry = unsafe { std::mem::transmute(code.mem) };
     let ok = entry(&mut ctx);
+    drop(_cf_guard);
+    drop(raw_snapshot);
+    drop(surplus_vec);
     unsafe { ctx.unpack_slots() };
     unsafe {
         let mut p = ctx.stack_base;
@@ -22999,7 +23317,7 @@ unsafe fn run_moved_inner(
                 i.frame_pool.push(buf);
             } else {
                 unsafe {
-                    drop(Box::from_raw(std::slice::from_raw_parts_mut(
+                    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                         slots_ptr as *mut std::mem::MaybeUninit<Value>,
                         FRAME_BUF,
                     )));

@@ -315,7 +315,13 @@ impl Values {
 
 // r10 is the borrowed receiver. Keep the destination in r8 until
 // commit. RHS probes preserve it and cannot release object owners.
-fn destination(a: &mut Asm, layout: &JitLayout, offsets: [i32; 11], cache: usize, miss: usize) {
+pub(super) fn destination(
+    a: &mut Asm,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    cache: usize,
+    miss: usize,
+) {
     a.bytes(&[0x4d, 0x89, 0xd3]);
     numeric_call::own_entry_tag::<1>(a, layout, offsets, cache, layout.exotic_none_tag, miss);
     a.mem(&[0xf6], 0x80, offsets[8]);

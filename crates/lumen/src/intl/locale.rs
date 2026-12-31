@@ -1,9 +1,10 @@
 //! `Intl.Locale` and the shared locale-support predicate.
 
+use super::set_slot;
 use super::{ab, coerce_options, def_getter, make_service};
 use crate::interpreter::Interp;
 use crate::intl::tags;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 /// Whether a canonical tag is serviced by our (minimal) locale data.
 #[allow(dead_code)]
@@ -44,7 +45,7 @@ fn valid_variants(s: &str) -> bool {
     !s.is_empty() && s.split('-').all(valid_variant_subtag)
 }
 /// A Unicode keyword type: one or more "-"-joined 3..8 alnum subtags (used by ca/co/nu).
-fn valid_type(s: &str) -> bool {
+pub(super) fn valid_type(s: &str) -> bool {
     !s.is_empty()
         && s.split('-')
             .all(|p| p.len() >= 3 && p.len() <= 8 && is_alnum(p))
@@ -90,12 +91,12 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         let o = this
             .as_obj()
             .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-        if !o.borrow().props.contains("__locale_tag") {
+        if !o.borrow().has_builtin_slot("__locale_tag") {
             return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
         }
-        let present = o.borrow().props.contains("__locale_kn");
+        let present = o.borrow().has_builtin_slot("__locale_kn");
         let is_false = matches!(
-            o.borrow().props.get("__locale_kn").map(|p| p.value()),
+            o.borrow().builtin_slot("__locale_kn"),
             Some(Value::Str(s)) if &*s == "false"
         );
         Ok(Value::Bool(present && !is_false))
@@ -112,25 +113,42 @@ pub fn install(it: &mut Interp, ns: &Gc) {
     // Intl.Locale-info: getX() return the locale's preferred values (the keyword override, if any,
     // else a data default) as a fresh Array.
     it.def_method(&proto, "getCalendars", 0, |i, this, _| {
-        info_list(i, &this, "__locale_ca", &["gregory"])
+        let tag = slot(i, &this, "__locale_tag")?;
+        info_list(i, &this, "__locale_ca", calendar_preferences(&tag))
     });
     it.def_method(&proto, "getCollations", 0, |i, this, _| {
-        info_list(i, &this, "__locale_co", &["default"])
+        let language = slot(i, &this, "__locale_language")?;
+        let defaults: &[&str] = if super::service::collation_language(&language) {
+            &["default"]
+        } else {
+            &["emoji", "eor"]
+        };
+        info_list(i, &this, "__locale_co", defaults)
     });
     it.def_method(&proto, "getHourCycles", 0, |i, this, _| {
-        info_list(i, &this, "__locale_hc", &["h23"])
+        let tag = slot(i, &this, "__locale_tag")?;
+        info_list(i, &this, "__locale_hc", hour_cycle_preferences(&tag))
     });
     it.def_method(&proto, "getNumberingSystems", 0, |i, this, _| {
-        info_list(i, &this, "__locale_nu", &["latn"])
+        let language = slot(i, &this, "__locale_language")?;
+        let region = opt_slot(i, &this, "__locale_region")?;
+        // CLDR's locale preferences list the default first, then additional systems.
+        let defaults: &[&str] = match language.as_str() {
+            "ar" if matches!(region, Value::Str(s) if &*s == "SA") => &["arab"],
+            "ar" => &["latn", "arab"],
+            "hi" => &["latn", "deva"],
+            _ => &["latn"],
+        };
+        info_list(i, &this, "__locale_nu", defaults)
     });
     it.def_method(&proto, "getTimeZones", 0, |i, this, _| {
         // Defined only for a locale with a region; otherwise `undefined`.
         let region = {
             let o = this.as_obj().ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-            if !o.borrow().props.contains("__locale_tag") {
+            if !o.borrow().has_builtin_slot("__locale_tag") {
                 return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
             }
-            matches!(o.borrow().props.get("__locale_region").map(|p| p.value()), Some(Value::Str(s)) if !s.is_empty())
+            matches!(o.borrow().builtin_slot("__locale_region"), Some(Value::Str(s)) if !s.is_empty())
         };
         if region {
             Ok(i.make_array(vec![Value::str("UTC")]))
@@ -139,27 +157,118 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         }
     });
     it.def_method(&proto, "getTextInfo", 0, |i, this, _| {
-        let _ = slot(i, &this, "__locale_tag")?;
+        let tag = slot(i, &this, "__locale_tag")?;
+        let direction = text_direction(&tag).map_or(Value::Undefined, Value::str);
         let o = i.new_object();
-        set_data(&o, "direction", Value::str("ltr"));
+        set_data(&o, "direction", direction);
         Ok(Value::Obj(o))
     });
     it.def_method(&proto, "getWeekInfo", 0, |i, this, _| {
-        let _ = slot(i, &this, "__locale_tag")?;
-        // firstDay comes from the fw keyword (option or -u-fw-), defaulting to Monday.
+        let tag = slot(i, &this, "__locale_tag")?;
+        let (default_first, weekend) = week_preferences(&tag);
+        // A recognized fw keyword overrides the first day, but never the weekend.
         let first = match opt_slot(i, &this, "__locale_fw")? {
-            Value::Str(s) => fw_to_num(&s).unwrap_or(1.0),
-            _ => 1.0,
+            Value::Str(s) => fw_to_num(&s).unwrap_or(f64::from(default_first)),
+            _ => f64::from(default_first),
         };
         let o = i.new_object();
         set_data(&o, "firstDay", Value::Num(first));
         set_data(
             &o,
             "weekend",
-            i.make_array(vec![Value::Num(6.0), Value::Num(7.0)]),
+            i.make_array(
+                weekend
+                    .iter()
+                    .map(|day| Value::Num(f64::from(*day)))
+                    .collect(),
+            ),
         );
         Ok(Value::Obj(o))
     });
+}
+
+/// Extract and canonicalize the region of a single Unicode subdivision identifier.
+fn subdivision_region(tag: &tags::LangTag, key: &str) -> Option<String> {
+    let (_, keywords) = tag.unicode.as_ref()?;
+    let (_, values) = keywords.iter().find(|(k, _)| k == key)?;
+    let [subdivision] = values.as_slice() else {
+        return None;
+    };
+    let n = if subdivision.as_bytes().first()?.is_ascii_digit() {
+        3
+    } else {
+        2
+    };
+    let region = subdivision.get(..n)?;
+    let suffix = subdivision.get(n..)?;
+    if !valid_region(region) || !(1..=4).contains(&suffix.len()) || !is_alnum(suffix) {
+        return None;
+    }
+    // CanonicalUnicodeSubdivision aliases the territory in isolation, as "und-REGION".
+    let canonical = tags::canonicalize_language_tag(&format!("und-{region}"))?;
+    Some(canonical.strip_prefix("und-")?.to_owned())
+}
+
+/// RegionPreference: an explicit region wins over a subdivision or a likely region.
+/// Keep rg separate, since it is only selected if the requested data are available.
+fn region_preference(tag: &tags::LangTag) -> (String, Option<String>) {
+    let region = if tag.region.is_empty() {
+        subdivision_region(tag, "sd")
+            .or_else(|| add_likely(&tag.language, &tag.script, "").map(|v| v.2))
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "001".to_owned())
+    } else {
+        tag.region.clone()
+    };
+    (region, subdivision_region(tag, "rg"))
+}
+
+fn lookup_region_preference<T>(
+    tag: &tags::LangTag,
+    lookup: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    let (region, override_region) = region_preference(tag);
+    override_region
+        .as_deref()
+        .and_then(&lookup)
+        .or_else(|| lookup(&region))
+}
+
+fn calendar_preferences(tag: &str) -> &'static [&'static str] {
+    tags::parse(tag)
+        .and_then(|tag| lookup_region_preference(&tag, super::data::regional_calendars))
+        .unwrap_or(&["gregory"])
+}
+
+fn hour_cycle_preferences(tag: &str) -> &'static [&'static str] {
+    tags::parse(tag)
+        .and_then(|tag| {
+            lookup_region_preference(&tag, |region| {
+                super::data::regional_hour_cycles(&tag.language, region)
+            })
+        })
+        .unwrap_or(&["h23"])
+}
+
+fn week_preferences(tag: &str) -> (u8, &'static [u8]) {
+    use super::data::regional_week_info;
+    let Some(t) = tags::parse(tag) else {
+        return (1, &[6, 7]);
+    };
+    let (region, override_region) = region_preference(&t);
+    if let Some(info) = override_region.as_deref().and_then(regional_week_info) {
+        return info;
+    }
+    let (mut first_day, weekend) = regional_week_info(&region).unwrap_or((1, &[6, 7]));
+    // UTS #35 First Day Overrides: ISO 8601 specifies Monday unless rg or fw wins.
+    if t.unicode.as_ref().is_some_and(|(_, keywords)| {
+        keywords
+            .iter()
+            .any(|(key, value)| key == "ca" && value.as_slice() == ["iso8601"])
+    }) {
+        first_day = 1;
+    }
+    (first_day, weekend)
 }
 
 /// The value list for a `getX` info method: `[keyword]` if the locale carries that keyword, else the
@@ -173,11 +282,11 @@ fn info_list(
     let o = this
         .as_obj()
         .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-    if !o.borrow().props.contains("__locale_tag") {
+    if !o.borrow().has_builtin_slot("__locale_tag") {
         return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
     }
-    let kw = match o.borrow().props.get(slot_name).map(|p| p.value()) {
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
+    let kw = match o.borrow().builtin_slot(slot_name) {
+        Some(Value::Str(s)) => Some(s.to_string()),
         _ => None,
     };
     let items: Vec<Value> = match kw {
@@ -191,7 +300,7 @@ fn slot(i: &mut Interp, this: &Value, name: &str) -> Result<String, Value> {
     let o = this
         .as_obj()
         .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-    match o.borrow().props.get(name).map(|p| p.value()) {
+    match o.borrow().builtin_slot(name) {
         Some(Value::Str(s)) => Ok(s.to_string()),
         _ => Err(i.make_error("TypeError", "receiver is not an Intl.Locale")),
     }
@@ -202,10 +311,10 @@ fn opt_slot(i: &mut Interp, this: &Value, name: &str) -> Result<Value, Value> {
     let o = this
         .as_obj()
         .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-    if !o.borrow().props.contains("__locale_tag") {
+    if !o.borrow().has_builtin_slot("__locale_tag") {
         return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
     }
-    match o.borrow().props.get(name).map(|p| p.value()) {
+    match o.borrow().builtin_slot(name) {
         Some(Value::Str(s)) => Ok(Value::Str(s)),
         _ => Ok(Value::Undefined),
     }
@@ -239,8 +348,8 @@ fn locale_construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Val
     let tag_arg = super::arg(a, 0);
     let mut base = match &tag_arg {
         Value::Str(s) => s.to_string(),
-        Value::Obj(o) if o.borrow().props.contains("__locale_tag") => {
-            match o.borrow().props.get("__locale_tag").map(|p| p.value()) {
+        Value::Obj(o) if o.borrow().has_builtin_slot("__locale_tag") => {
+            match o.borrow().builtin_slot("__locale_tag") {
                 Some(Value::Str(s)) => s.to_string(),
                 _ => String::new(),
             }
@@ -452,29 +561,29 @@ fn build_locale_object(i: &mut Interp, tag: &str) -> Result<Value, Value> {
         b.private.clear();
         tags::render(&b)
     };
-    set_builtin(&obj, "__locale_tag", Value::from_string(tag.to_string()));
-    set_builtin(&obj, "__locale_basename", Value::from_string(base));
-    set_builtin(
+    set_slot(&obj, "__locale_tag", Value::from_string(tag.to_string()));
+    set_slot(&obj, "__locale_basename", Value::from_string(base));
+    set_slot(
         &obj,
         "__locale_language",
         Value::from_string(p.language.clone()),
     );
     if !p.script.is_empty() {
-        set_builtin(
+        set_slot(
             &obj,
             "__locale_script",
             Value::from_string(p.script.clone()),
         );
     }
     if !p.region.is_empty() {
-        set_builtin(
+        set_slot(
             &obj,
             "__locale_region",
             Value::from_string(p.region.clone()),
         );
     }
     if !p.variants.is_empty() {
-        set_builtin(
+        set_slot(
             &obj,
             "__locale_variants",
             Value::from_string(p.variants.join("-")),
@@ -483,11 +592,7 @@ fn build_locale_object(i: &mut Interp, tag: &str) -> Result<Value, Value> {
     if let Some((_a, keywords)) = &p.unicode {
         for (k, types) in keywords {
             let slot = format!("__locale_{k}");
-            set_builtin(
-                &obj,
-                Box::leak(slot.into_boxed_str()),
-                Value::from_string(types.join("-")),
-            );
+            set_slot(&obj, &slot, Value::from_string(types.join("-")));
         }
     }
     Ok(Value::Obj(obj))
@@ -534,6 +639,18 @@ fn add_likely(lang: &str, script: &str, region: &str) -> Option<(String, String,
         }
     }
     None
+}
+
+/// TextDirectionOfLocale: the direction of the tag's script, or of its likely script when the tag
+/// names none.
+fn text_direction(tag: &str) -> Option<&'static str> {
+    let t = super::tags::parse(tag)?;
+    let script = if t.script.is_empty() {
+        add_likely(&t.language, "", &t.region)?.1
+    } else {
+        t.script
+    };
+    super::data::script_direction(&script)
 }
 
 /// Remove Likely Subtags (UTS #35): the shortest identifier that maximizes back to the same tag.

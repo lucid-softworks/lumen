@@ -3,7 +3,7 @@
 use super::collection_data::{CollectionData, CollectionKind};
 use super::{ab, new_from_ctor, set_to_string_tag, step_iter_with};
 use crate::interpreter::Interp;
-use crate::value::{Object, Value};
+use crate::value::{NativeFn, Object, Value};
 use std::rc::Rc;
 
 pub(super) mod brand;
@@ -13,7 +13,7 @@ pub(crate) mod lookup;
 mod set_methods;
 mod strong;
 mod weak;
-use iteration::map_set_iter_next;
+use iteration::{map_iter_next, set_iter_next};
 use set_methods::install_set_methods;
 use strong::{install_map_like, install_map_methods};
 use weak::install_weak;
@@ -21,21 +21,23 @@ use weak::install_weak;
 pub(super) fn install_collections(it: &mut Interp) {
     // %MapIteratorPrototype% / %SetIteratorPrototype%: distinct iterator prototypes (proto is
     // %IteratorPrototype%) with the right @@toStringTag and a live `next`.
-    for (key, tag, intrinsic) in [
+    for (key, tag, intrinsic, next) in [
         (
             "%MapIteratorPrototype%",
             "Map Iterator",
             "%MapIteratorNext%",
+            map_iter_next as NativeFn,
         ),
         (
             "%SetIteratorPrototype%",
             "Set Iterator",
             "%SetIteratorNext%",
+            set_iter_next,
         ),
     ] {
         let proto = Object::new(it.extra_protos.get("%IteratorPrototype%").cloned());
         set_to_string_tag(it, &proto, tag);
-        it.def_method(&proto, "next", 0, map_set_iter_next);
+        it.def_method(&proto, "next", 0, next);
         if let Some(Value::Obj(next)) = proto.borrow().props.get("next").map(|p| p.value()) {
             it.extra_protos.insert(intrinsic, next);
         }

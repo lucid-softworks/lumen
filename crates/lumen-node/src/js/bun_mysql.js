@@ -40,10 +40,11 @@
     }
     throw new Error("Invalid MySQL length-encoded integer");
   }
-  function lenstr(bytes, offset) {
+  function lenstr(bytes, offset, binary = false) {
     const [length, next] = lenenc(bytes, offset);
     if (length === null) return [null, next];
-    const size = Number(length); return [bytes.toString("utf8", next, next + size), next + size];
+    const end = next + Number(length);
+    return [binary ? Buffer.from(bytes.subarray(next, end)) : bytes.toString("utf8", next, end), end];
   }
   function mysqlError(payload) {
     const code = u16(payload, 1), hasState = payload[3] === 35;
@@ -189,8 +190,11 @@
         let name;
         for (let part = 0; part < 6; part++) { [value, offset] = lenstr(payload, offset); if (part === 4) name = value; }
         [value, offset] = lenenc(payload, offset);
-        offset += 2 + 4; const type = payload[offset++], flags = u16(payload, offset);
-        columns.push({ name, type, flags });
+        const charset = u16(payload, offset), type = payload[offset + 6];
+        // Charset 63 marks raw bytes for VARCHAR, the BLOB family, VAR_STRING and STRING.
+        // Numeric and JSON columns also use charset 63 but still use text in COM_QUERY.
+        const binary = charset === 63 && (type === 15 || (type >= 249 && type <= 254));
+        columns.push({ name, type, binary });
       }
       payload = (await this._next()).payload;
       const rows = [];
@@ -199,7 +203,10 @@
         if (payload[0] === 0xfe && payload.length < 9) break;
         if (payload[0] === 0xff) throw mysqlError(payload);
         let offset = 0, values = [];
-        for (let index = 0; index < columns.length; index++) { let value; [value, offset] = lenstr(payload, offset); values.push(decode(value, columns[index])); }
+        for (const column of columns) {
+          let value; [value, offset] = lenstr(payload, offset, column.binary);
+          values.push(decode(value, column));
+        }
         if (mode === "values") rows.push(values); else { const row = {}; columns.forEach((column, index) => { row[column.name] = values[index]; }); rows.push(row); }
       }
       rows.count = rows.length; rows.command = text.trim().split(/\s+/, 1)[0].toUpperCase(); return rows;

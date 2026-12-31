@@ -73,7 +73,7 @@ pub(crate) fn compile(func: &Function) -> Option<std::rc::Rc<super::Chunk>> {
             Expr::Update { arg, .. } => &mut **arg,
             other => other,
         };
-        if !matches!(target, Expr::Member {obj,prop, optional:false} if matches!(&**obj, Expr::This) && &**prop == key)
+        if !matches!(target, Expr::Member {obj,prop, optional:false, ..} if matches!(&**obj, Expr::This) && &**prop == key)
         {
             return None;
         }
@@ -146,6 +146,7 @@ fn rewrite(stmt: &mut Stmt, local: &str, class: &str, methods: &[(&String, Expr)
                 obj,
                 prop,
                 optional: false,
+                ..
             } = &**callee
             else {
                 return None;

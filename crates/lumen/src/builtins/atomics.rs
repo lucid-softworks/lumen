@@ -44,15 +44,15 @@ pub(super) fn install_atomics(it: &mut Interp) {
         Ok((info, idx as usize))
     }
 
-    /// RevalidateAtomicAccess after a value coercion (which may detach or shrink the buffer).
+    /// A resize during argument coercion can invalidate the view or just the index.
     fn revalidate(i: &mut Interp, info: &TaInfo, idx: usize) -> Result<(), Value> {
-        if i.ta_len(info).map(|l| idx < l) != Some(true) {
-            return Err(i.make_error(
-                "TypeError",
-                "Atomics: buffer was detached or shrunk during value coercion",
-            ));
+        match i.ta_len(info) {
+            None => Err(i.make_error("TypeError", "Atomics: detached or out-of-bounds TypedArray")),
+            Some(len) if idx >= len => {
+                Err(i.make_error("RangeError", "Atomics: index out of range"))
+            }
+            Some(_) => Ok(()),
         }
-        Ok(())
     }
     fn operand(i: &mut Interp, info: &TaInfo, v: &Value) -> Result<i128, Value> {
         if info.kind.is_bigint() {
@@ -264,19 +264,18 @@ pub(super) fn install_atomics(it: &mut Interp) {
             set_data(&result, "value", Value::str("timed-out"));
             return Ok(Value::Obj(result));
         }
-        // Otherwise wait asynchronously: a waiter thread reports the outcome, which the event loop
-        // uses to resolve the returned promise.
+        // Otherwise wait asynchronously: the event loop resolves the returned promise.
         let byte_index = info.offset + idx * info.kind.elsize();
-        // The waiter joins the wait list synchronously (a notify later in this same job must see
-        // it); only the blocking happens on the helper thread.
-        let waiter = crate::interpreter::futex_register(id, byte_index);
-        let (tx, rx) = std::sync::mpsc::channel::<&'static str>();
-        std::thread::spawn(move || {
-            let woken = crate::interpreter::futex_block(&waiter, id, byte_index, timeout);
-            let _ = tx.send(if woken { "ok" } else { "timed-out" });
-        });
         let promise = i.new_promise();
-        i.pending_async_waits.push((promise.clone(), rx));
+        i.pending_async_waits.push(crate::interpreter::AsyncWait {
+            promise: promise.clone(),
+            // A notify later in this same job must see the waiter.
+            waiter: crate::interpreter::futex_register(id, byte_index),
+            id,
+            index: byte_index,
+            // A deadline past the end of the clock never comes.
+            deadline: timeout.and_then(|t| std::time::Instant::now().checked_add(t)),
+        });
         set_data(&result, "async", Value::Bool(true));
         set_data(&result, "value", promise);
         Ok(Value::Obj(result))

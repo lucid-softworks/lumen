@@ -34,6 +34,45 @@ pub fn supported_language(lang: &str) -> bool {
     )
 }
 
+pub fn formatting_language(lang: &str) -> bool {
+    matches!(lang, "ku" | "ckb") || supported_language(lang)
+}
+
+/// NumberFormat supports additional languages for localized digits, percent signs and unit patterns.
+pub fn number_format_language(lang: &str) -> bool {
+    matches!(lang, "bn" | "da" | "eu" | "fa" | "sw" | "tr") || formatting_language(lang)
+}
+
+pub fn collation_language(lang: &str) -> bool {
+    matches!(
+        lang,
+        "ku" | "da"
+            | "nb"
+            | "nn"
+            | "no"
+            | "is"
+            | "fo"
+            | "fi"
+            | "kl"
+            | "se"
+            | "smn"
+            | "et"
+            | "lt"
+            | "lv"
+            | "fy"
+            | "az"
+            | "ee"
+            | "mt"
+            | "tk"
+            | "tr"
+            | "af"
+            | "haw"
+            | "cy"
+            | "cs"
+            | "sk"
+    ) || supported_language(lang)
+}
+
 /// The result of ResolveLocale: the chosen locale's base name plus the Unicode `-u-` keywords it
 /// carried (only those relevant to the service are kept by the caller).
 pub struct ResolvedLocale {
@@ -49,9 +88,17 @@ pub fn resolve_locale(
     requested: &[String],
     relevant_keys: &[&str],
 ) -> ResolvedLocale {
+    resolve_matching(requested, relevant_keys, supported_language)
+}
+
+pub fn resolve_matching(
+    requested: &[String],
+    relevant_keys: &[&str],
+    accepts: fn(&str) -> bool,
+) -> ResolvedLocale {
     for tag in requested {
         if let Some(parsed) = tags::parse(tag) {
-            if supported_language(&parsed.language) {
+            if accepts(&parsed.language) {
                 // base name (language-script-region-variants), no extensions.
                 let base = {
                     let mut b = parsed.clone();
@@ -92,11 +139,36 @@ pub fn is_supported_nu(n: &str) -> bool {
 /// `-u-nu-` addition is kept only when the value came from the requested locale's extension; an
 /// options value that differs from it drops the addition (per ResolveLocale steps for `nu`).
 pub fn resolve_locale_nu(requested: &[String], option: Option<&str>) -> (String, String) {
+    resolve_number_nu(requested, option, supported_language)
+}
+
+/// NumberFormat and the services that delegate to it share digit defaults.
+pub fn resolve_number_nu(
+    requested: &[String],
+    option: Option<&str>,
+    accepts: fn(&str) -> bool,
+) -> (String, String) {
+    let (locale, mut nu) = resolve_matching_nu(requested, option, accepts);
+    if !option.is_some_and(is_supported_nu) && !locale.contains("-u-nu-") {
+        match locale.as_str() {
+            "ar" | "ar-AE" => nu = "latn".to_string(),
+            "bn" => nu = "beng".to_string(),
+            _ => {}
+        }
+    }
+    (locale, nu)
+}
+
+pub fn resolve_matching_nu(
+    requested: &[String],
+    option: Option<&str>,
+    accepts: fn(&str) -> bool,
+) -> (String, String) {
     let mut base = "en".to_string();
     let mut ext_value: Option<String> = None;
     for tag in requested {
         if let Some(parsed) = tags::parse(tag) {
-            if supported_language(&parsed.language) {
+            if accepts(&parsed.language) {
                 let mut b = parsed.clone();
                 b.unicode = None;
                 b.transform = None;
@@ -123,6 +195,7 @@ pub fn resolve_locale_nu(requested: &[String], option: Option<&str>) -> (String,
             .unwrap_or("");
         match lang {
             "ar" if !matches!(region, "DZ" | "MA" | "TN" | "LY" | "EH" | "MR") => "arab",
+            "ckb" => "arab",
             "fa" | "ps" => "arabext",
             _ => "latn",
         }
@@ -183,24 +256,32 @@ pub fn get_option(
 
 /// Install `supportedLocalesOf` on a service constructor.
 pub fn install_supported_locales(it: &mut Interp, ctor: &Gc) {
-    let f = it.make_native("supportedLocalesOf", 1, |i, _t, a| {
-        let requested = canonicalize_locale_list(i, &arg(a, 0))?;
-        // Validate the options bag's localeMatcher (per spec) then filter by supported language.
-        let options = arg(a, 1);
-        if !matches!(options, Value::Undefined) {
-            read_locale_matcher(i, &options)?;
-        }
-        let out: Vec<Value> = requested
-            .into_iter()
-            .filter(|t| {
-                tags::parse(t)
-                    .map(|p| supported_language(&p.language))
-                    .unwrap_or(false)
-            })
-            .map(Value::from_string)
-            .collect();
-        Ok(i.make_array(out))
-    });
+    install_matching_locales(it, ctor, supported_language);
+}
+
+pub fn install_matching_locales(it: &mut Interp, ctor: &Gc, accepts: fn(&str) -> bool) {
+    let f = it.make_native_closure(
+        "supportedLocalesOf",
+        1,
+        std::rc::Rc::new(move |i, _t, a| {
+            let requested = canonicalize_locale_list(i, &arg(a, 0))?;
+            // Validate the options bag's localeMatcher (per spec) then filter by supported language.
+            let options = arg(a, 1);
+            if !matches!(options, Value::Undefined) {
+                read_locale_matcher(i, &options)?;
+            }
+            let out: Vec<Value> = requested
+                .into_iter()
+                .filter(|t| {
+                    tags::parse(t)
+                        .map(|p| accepts(&p.language))
+                        .unwrap_or(false)
+                })
+                .map(Value::from_string)
+                .collect();
+            Ok(i.make_array(out))
+        }),
+    );
     ctor.borrow_mut()
         .props
         .insert("supportedLocalesOf", Property::builtin(Value::Obj(f)));
@@ -209,7 +290,7 @@ pub fn install_supported_locales(it: &mut Interp, ctor: &Gc) {
 /// Brand-check helper: fetch the internal slot object of a service instance, or throw TypeError.
 pub fn brand_slot(i: &mut Interp, this: &Value, marker: &str) -> Result<Gc, Value> {
     match this.as_obj() {
-        Some(o) if o.borrow().props.contains(marker) => Ok(o.clone()),
+        Some(o) if o.borrow().has_builtin_slot(marker) => Ok(o.clone()),
         _ => Err(i.make_error("TypeError", "method called on an incompatible receiver")),
     }
 }

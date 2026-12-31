@@ -1196,7 +1196,7 @@ fn compile(
                     return None;
                 }
                 let r = reg(d.checked_sub(1)?)?;
-                a.bytes(&[0x40 | (r >> 3) * 5, 0x84, 0xc0 | (r & 7) * 9]);
+                a.bytes(&[0x40 | ((r >> 3) * 5), 0x84, 0xc0 | ((r & 7) * 9)]);
                 a.jcc(0x84, *labels.get(to)?);
                 let state = states.get_mut(to)?;
                 if state.as_ref().is_some_and(|v| v != &stack) {
@@ -1219,7 +1219,7 @@ fn compile(
                         a.jcc(cc, *labels.get(to)?);
                     } else {
                         let r = reg(d - 1)?;
-                        a.bytes(&[0x40 | (r >> 3) * 5, 0x84, 0xc0 | (r & 7) * 9]);
+                        a.bytes(&[0x40 | ((r >> 3) * 5), 0x84, 0xc0 | ((r & 7) * 9)]);
                         a.jcc(0x84, *labels.get(to)?);
                     }
                 } else {

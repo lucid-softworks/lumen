@@ -7,16 +7,19 @@
 //! template literals, comments, and regex literals — and (b) recognize when a `<` in expression
 //! position begins a JSX element. JSX regions are parsed recursively (attribute and child
 //! `{ … }` containers hold ordinary JS, which may contain more JSX) and re-emitted as factory
-//! calls. The classic runtime is used, so a component's own `import React` supplies the factory.
+//! calls. The classic runtime is used, so a component's own `import React` supplies the factory,
+//! unless the caller names another one.
 //!
 //! Scope: JSX, not TypeScript. A `.tsx` file's type annotations are not stripped here.
 
-const FACTORY: &str = "React.createElement";
-const FRAGMENT: &str = "React.Fragment";
+pub const FACTORY: &str = "React.createElement";
+pub const FRAGMENT: &str = "React.Fragment";
 
 /// Transform JSX source to JavaScript. Returns an error string on malformed JSX.
-pub fn transform(src: &str) -> Result<String, String> {
+pub fn transform(src: &str, factory: &str, fragment: &str) -> Result<String, String> {
     let mut t = T {
+        factory,
+        fragment,
         c: src.chars().collect(),
         i: 0,
         out: String::with_capacity(src.len() + src.len() / 2),
@@ -45,14 +48,16 @@ enum Stop {
     Brace,
 }
 
-struct T {
+struct T<'a> {
+    factory: &'a str,
+    fragment: &'a str,
     c: Vec<char>,
     i: usize,
     out: String,
     prev: Prev,
 }
 
-impl T {
+impl T<'_> {
     fn at(&self, k: usize) -> char {
         self.c.get(self.i + k).copied().unwrap_or('\0')
     }
@@ -69,10 +74,23 @@ impl T {
 
     /// Scan JavaScript, copying it to the output and lowering any JSX it contains, until `stop`.
     fn scan_js(&mut self, stop: Stop) -> Result<(), String> {
+        let mut depth = 0usize;
         while !self.done() {
             let ch = self.cur();
             match ch {
-                '}' if stop == Stop::Brace => return Ok(()),
+                // Object literals and callback blocks inside an expression
+                // container can close before the container itself.
+                '}' if stop == Stop::Brace && depth == 0 => return Ok(()),
+                '{' | '}' if stop == Stop::Brace => {
+                    if ch == '{' {
+                        depth += 1;
+                        self.prev = Prev::Start;
+                    } else {
+                        depth -= 1;
+                        self.prev = Prev::Value;
+                    }
+                    self.bump_copy();
+                }
                 '/' if self.at(1) == '/' => self.copy_line_comment(),
                 '/' if self.at(1) == '*' => self.copy_block_comment(),
                 '/' if self.prev == Prev::Start => self.copy_regex(),
@@ -239,9 +257,9 @@ impl T {
         // Fragment: `<> … </>`.
         if self.cur() == '>' {
             self.i += 1;
-            self.out.push_str(FACTORY);
+            self.out.push_str(self.factory);
             self.out.push('(');
-            self.out.push_str(FRAGMENT);
+            self.out.push_str(self.fragment);
             self.out.push_str(", null");
             self.emit_children("")?;
             self.out.push(')');
@@ -253,7 +271,7 @@ impl T {
             return Err("expected a JSX element name after `<`".to_string());
         }
 
-        self.out.push_str(FACTORY);
+        self.out.push_str(self.factory);
         self.out.push('(');
         self.emit_type(&name);
         self.out.push_str(", ");
@@ -591,10 +609,10 @@ fn clean_jsx_text(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::transform;
+    use super::{transform, FACTORY, FRAGMENT};
 
     fn t(src: &str) -> String {
-        transform(src).unwrap()
+        transform(src, FACTORY, FRAGMENT).unwrap()
     }
 
     #[test]
@@ -625,6 +643,14 @@ mod tests {
         assert_eq!(
             t("<p>{name}!</p>"),
             r#"React.createElement("p", null, name, "!")"#
+        );
+    }
+
+    #[test]
+    fn nested_braces_in_attributes_and_children() {
+        assert_eq!(
+            t("<p style={{x:1}}>{inc({n:41})}</p>"),
+            r#"React.createElement("p", { style: {x:1} }, inc({n:41}))"#
         );
     }
 

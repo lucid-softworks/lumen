@@ -22,6 +22,7 @@ enum Storage {
     Pending(Pending),
     Function(FunctionEntries),
     Graph(Box<DeferredGraph>),
+    Suffix(std::vec::IntoIter<Entry>),
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -99,27 +100,57 @@ struct FunctionEntries {
     owner: std::rc::Weak<std::cell::RefCell<Object>>,
     function: Rc<crate::ast::Function>,
     object_proto: Gc,
-    name: Option<Value>,
-    ready: OnceCell<Vec<Entry>>,
+    fields: FunctionFields,
+    ready: OnceCell<Box<[Entry]>>,
+}
+
+// Keep the common undecorated closure allocation-free. Once a creation
+// cache appends fields, keep the standard descriptors in the same
+// vector, leaving the prototype placeholder untouched until observation.
+#[cfg(target_arch = "x86_64")]
+enum FunctionFields {
+    Initial(Option<Value>),
+    Extended(Vec<Entry>),
 }
 
 #[cfg(target_arch = "x86_64")]
 impl FunctionEntries {
+    fn len(&self) -> usize {
+        match &self.fields {
+            FunctionFields::Initial(_) => self.template().len(),
+            FunctionFields::Extended(fields) => fields.len(),
+        }
+    }
+
+    /// The initial entries, always ending with `prototype`.
+    fn template(&self) -> &[Entry] {
+        &self.function.fn_maps.get().unwrap().entries
+    }
+
+    fn fields(&self, capacity: usize) -> Vec<Entry> {
+        match &self.fields {
+            FunctionFields::Initial(name) => {
+                let mut fields = Vec::with_capacity(capacity);
+                fields.extend_from_slice(self.template());
+                if let Some(name) = name {
+                    fields[1].1.set_value(name.clone());
+                }
+                fields
+            }
+            FunctionFields::Extended(fields) => fields.clone(),
+        }
+    }
+
     fn materialize(&self) -> &[Entry] {
         self.ready.get_or_init(|| {
-            let (map, proto) = self.function.fn_maps.get().unwrap();
-            let mut entries = map.entries.to_vec();
-            if let Some(name) = &self.name {
-                entries[1].1.set_value(name.clone());
-            }
-            let mut props = proto.as_ref().unwrap().clone();
-            props.entries[0]
-                .1
-                .set_value(Value::Obj(self.owner.upgrade().unwrap()));
+            let mut entries = self.fields(self.len());
+            let props = Props::constructor_prototype(self.owner.upgrade().unwrap());
             let prototype =
                 Object::new_with_parts(Some(self.object_proto.clone()), props, Exotic::None);
-            entries[2].1.set_value(Value::Obj(prototype));
-            entries
+            entries[self.template().len() - 1]
+                .1
+                .set_value(Value::Obj(prototype));
+            entries.into_boxed_slice()
         })
     }
 }
@@ -186,6 +217,10 @@ impl Pending {
 
 #[cfg(target_arch = "x86_64")]
 impl Props {
+    #[cfg(lumen_x64)]
+    pub(crate) fn readable_function_fields(&self) -> bool {
+        matches!(&self.entries.storage, Storage::Function(f) if f.ready.get().is_some())
+    }
     pub(in crate::value) fn has_eager_entries(&self) -> bool {
         matches!(self.entries.storage, Storage::Inline(_) | Storage::Heap(_))
     }
@@ -222,12 +257,12 @@ impl Props {
     ) {
         let mut object = owner.borrow_mut();
         let props = &mut object.props;
-        props.shape = function.fn_maps.get().unwrap().0.shape;
+        props.shape = function.fn_maps.get().unwrap().shape;
         props.entries.storage = Storage::Function(FunctionEntries {
             owner: Rc::downgrade(owner),
             function,
             object_proto,
-            name,
+            fields: FunctionFields::Initial(name),
             ready: OnceCell::new(),
         });
     }
@@ -236,8 +271,13 @@ impl Props {
         if let Storage::Graph(g) = &self.entries.storage {
             return Some(g.keys.iter().map(|k| &**k).collect());
         }
-        if matches!(self.entries.storage, Storage::Function(_)) {
-            return Some(vec!["length", "name", "prototype"]);
+        if let Storage::Function(f) = &self.entries.storage {
+            return Some(match &f.fields {
+                FunctionFields::Initial(_) => f.template().iter().map(|(k, _)| &**k).collect(),
+                FunctionFields::Extended(fields) => {
+                    fields.iter().take(4).map(|(k, _)| &**k).collect()
+                }
+            });
         }
         let Storage::Pending(p) = &self.entries.storage else {
             return None;
@@ -313,11 +353,14 @@ impl Entries {
     #[inline]
     pub(super) fn len(&self) -> usize {
         if self.len == 0 {
+            if let Storage::Suffix(v) = &self.storage {
+                return v.len();
+            }
             if let Storage::Graph(g) = &self.storage {
                 return g.keys.len();
             }
-            if matches!(self.storage, Storage::Function(_)) {
-                return 3;
+            if let Storage::Function(f) = &self.storage {
+                return f.len();
             }
             if let Storage::Pending(p) = &self.storage {
                 return p.template.fields.len();
@@ -326,8 +369,36 @@ impl Entries {
         self.len
     }
 
+    // Keep the live suffix contiguous and drop each removed key/value immediately.
+    // Like pending literals, publish zero physical length to native slot probes.
+    pub(super) fn remove_front(&mut self) -> bool {
+        if let Storage::Heap(v) = &mut self.storage {
+            self.storage = Storage::Suffix(std::mem::take(v).into_iter());
+            self.len = 0;
+        }
+        if let Storage::Suffix(v) = &mut self.storage {
+            return v.next().is_some();
+        }
+        false
+    }
+
+    pub(super) fn has_drop_children(&self) -> bool {
+        match &self.storage {
+            Storage::Inline(_) => self.len > 0,
+            Storage::Heap(v) => !v.is_empty(),
+            Storage::Suffix(v) => v.len() != 0,
+            Storage::Pending(_) | Storage::Graph(_) => true,
+            Storage::Function(f) => f.ready.get().is_some(),
+        }
+    }
+
     #[cold]
     fn resolve(&mut self) {
+        if let Storage::Suffix(v) = &mut self.storage {
+            self.len = v.len();
+            self.storage = Storage::Heap(v.collect());
+            return;
+        }
         if let Storage::Graph(g) = &mut self.storage {
             g.materialize();
             let v = g.ready.take().unwrap();
@@ -335,7 +406,7 @@ impl Entries {
             self.storage = Storage::Heap(v);
         } else if let Storage::Function(f) = &mut self.storage {
             f.materialize();
-            let v = f.ready.take().unwrap();
+            let v = f.ready.take().unwrap().into_vec();
             self.len = v.len();
             self.storage = Storage::Heap(v);
         } else if let Storage::Pending(p) = &mut self.storage {
@@ -351,8 +422,9 @@ impl Entries {
         match &self.storage {
             Storage::Inline(_) => N,
             Storage::Heap(v) => v.capacity(),
+            Storage::Suffix(v) => v.len(),
             Storage::Pending(p) => p.template.fields.len(),
-            Storage::Function(_) => 3,
+            Storage::Function(f) => f.len(),
             Storage::Graph(g) => g.keys.len(),
         }
     }
@@ -373,9 +445,23 @@ impl Entries {
 
     #[cold]
     fn grow_and_push(&mut self, item: Entry) {
+        // Only primitive data can stay deferred: the GC and iterative drop
+        // walks may skip an unobserved function's properties.
+        if let Storage::Function(f) = &mut self.storage {
+            if f.ready.get().is_none() && !item.1.accessor() && item.1.with_object(|_| ()).is_none()
+            {
+                if let FunctionFields::Initial(_) = f.fields {
+                    f.fields = FunctionFields::Extended(f.fields(f.len() + 3));
+                }
+                if let FunctionFields::Extended(fields) = &mut f.fields {
+                    fields.push(item);
+                    return;
+                }
+            }
+        }
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         } else {
@@ -391,7 +477,7 @@ impl Entries {
     pub(super) fn pop(&mut self) -> Option<Entry> {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -402,14 +488,16 @@ impl Entries {
         match &mut self.storage {
             Storage::Inline(a) => Some(unsafe { a[self.len].assume_init_read() }),
             Storage::Heap(v) => v.pop(),
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_) => {
+                unreachable!()
+            }
         }
     }
 
     pub(super) fn reserve_exact(&mut self, extra: usize) {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -441,7 +529,7 @@ impl Entries {
     pub(super) fn clear(&mut self) {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             *self = Self::with_capacity(0);
             return;
@@ -454,14 +542,16 @@ impl Entries {
     pub(super) fn remove(&mut self, index: usize) -> Entry {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
         assert!(index < self.len);
         let removed = match &mut self.storage {
             Storage::Heap(v) => v.remove(index),
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_) => {
+                unreachable!()
+            }
             Storage::Inline(a) => {
                 let old = unsafe { a[index].assume_init_read() };
                 a[index..self.len].rotate_left(1);
@@ -475,7 +565,7 @@ impl Entries {
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&Entry) -> bool) {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -516,6 +606,7 @@ impl Deref for Entries {
         match &self.storage {
             Storage::Inline(a) => unsafe { slice::from_raw_parts(a.as_ptr().cast(), self.len) },
             Storage::Heap(v) => v,
+            Storage::Suffix(v) => v.as_slice(),
             Storage::Pending(p) => p.materialize(),
             Storage::Function(f) => f.materialize(),
             Storage::Graph(g) => g.materialize(),
@@ -528,7 +619,7 @@ impl DerefMut for Entries {
     fn deref_mut(&mut self) -> &mut Self::Target {
         if matches!(
             self.storage,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_)
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_)
         ) {
             self.resolve();
         }
@@ -537,7 +628,9 @@ impl DerefMut for Entries {
                 slice::from_raw_parts_mut(a.as_mut_ptr().cast(), self.len)
             },
             Storage::Heap(v) => v,
-            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+            Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) | Storage::Suffix(_) => {
+                unreachable!()
+            }
         }
     }
 }
@@ -560,6 +653,37 @@ impl Drop for Entries {
 mod tests {
     use super::*;
     use crate::value::Value;
+
+    #[test]
+    fn cached_primitive_appends_keep_function_prototype_deferred() {
+        let mut engine = crate::Engine::new();
+        engine
+            .eval(
+                "function make(x) { return function() { return x; }; } var f = make(1);",
+                false,
+            )
+            .unwrap();
+        let env = engine.interp.global_env.clone();
+        let Ok(Value::Obj(f)) = engine.interp.get_var("f", &env) else {
+            panic!("missing closure");
+        };
+        let mut object = f.borrow_mut();
+        let props = &mut object.props;
+        for key in ["first", "second"] {
+            let (key, shape) = super::super::shapes::named_transition(props.shape, key);
+            props.append_new(key, Property::plain(Value::Num(42.0)), shape);
+        }
+        assert_eq!(props.entries.len(), 7);
+        assert!(matches!(&props.entries.storage, Storage::Function(f) if f.ready.get().is_none()));
+        assert!(matches!(
+            props.get("second").unwrap().value(),
+            Value::Num(42.0)
+        ));
+        assert!(matches!(
+            props.get("prototype").unwrap().value(),
+            Value::Obj(_)
+        ));
+    }
 
     #[test]
     fn moves_clones_spills_and_removals_balance_ownership() {
@@ -594,7 +718,10 @@ mod tests {
             let payload = match &map.storage {
                 Storage::Inline(a) => std::ptr::from_ref(a).cast::<u8>(),
                 Storage::Heap(v) => std::ptr::from_ref(v).cast::<u8>(),
-                Storage::Pending(_) | Storage::Function(_) | Storage::Graph(_) => unreachable!(),
+                Storage::Pending(_)
+                | Storage::Function(_)
+                | Storage::Graph(_)
+                | Storage::Suffix(_) => unreachable!(),
             };
             assert_eq!(tag.wrapping_add(8), payload);
             assert_eq!(unsafe { *tag }, u8::from(n > N));
@@ -630,6 +757,9 @@ impl ArmEntries {
             Some(Deferred::Literal(p)) => p.template.fields.len(),
             Some(Deferred::Graph(g)) => g.keys.len(),
         }
+    }
+    pub(super) fn has_drop_children(&self) -> bool {
+        !self.items.is_empty() || self.deferred.is_some()
     }
     pub(super) fn clear(&mut self) {
         self.deferred = None;

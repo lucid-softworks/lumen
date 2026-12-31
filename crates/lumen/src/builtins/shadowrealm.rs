@@ -17,7 +17,9 @@ pub(super) fn install_shadow_realm(it: &mut Interp) {
         }
         let obj = Object::new(i.extra_protos.get("ShadowRealm").cloned());
         let p = Rc::as_ptr(&obj) as usize;
-        i.shadow_realms.insert(p, Box::new(Interp::new()));
+        let mut realm = Box::new(Interp::new());
+        realm.kept_targets = i.kept_targets.clone();
+        i.shadow_realms.insert(p, realm);
         Ok(Value::Obj(obj))
     });
     ctor.borrow_mut().props.insert(
@@ -119,6 +121,7 @@ fn shadow_import_value(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value
         // SAFETY: pinned Box target (see shadow_evaluate).
         let sub: &mut Interp = unsafe { &mut *subptr };
         sub.module_loader = Some(loader);
+        sub.module_path_resolver = i.module_path_resolver.clone();
         sub.import_base = base;
         let loaded = {
             let r = sub.load_module(&key, &src);

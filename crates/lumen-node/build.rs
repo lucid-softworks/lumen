@@ -23,6 +23,14 @@ const JS_FILES: &[GlueFile] = &[
         wrap: false,
     },
     GlueFile {
+        name: "primordials.js",
+        wrap: false,
+    },
+    GlueFile {
+        name: "async_context.js",
+        wrap: false,
+    },
+    GlueFile {
         name: "buffer.js",
         wrap: false,
     },
@@ -103,6 +111,14 @@ const JS_FILES: &[GlueFile] = &[
     GlueFile {
         name: "http2.js",
         wrap: true,
+    },
+    GlueFile {
+        name: "fork_ipc.js",
+        wrap: false,
+    },
+    GlueFile {
+        name: "advanced_ipc.js",
+        wrap: false,
     },
     GlueFile {
         name: "child_process.js",

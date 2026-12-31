@@ -1,0 +1,6 @@
+interface:
+  display_name: "Lumen PR Sweep"
+  short_description: "Review open PRs oldest first and merge green fixes"
+
+policy:
+  allow_implicit_invocation: false

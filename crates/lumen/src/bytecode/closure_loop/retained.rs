@@ -22,7 +22,7 @@ impl Factory {
         let env = crate::interpreter::new_var_scope_with_bindings(Some(self.parent.clone()), vars);
         // The factory guard checked that the same anonymous arrow has
         // already been instantiated, with no inferred name or prototype.
-        let props = self.arrow.fn_maps.get().unwrap().0.clone();
+        let props = self.arrow.fn_maps.get().unwrap().clone();
         let obj = Object::new_with_parts(Some(self.proto.clone()), props, Exotic::None);
         obj.borrow_mut().call = Callable::user(self.arrow.clone(), env);
         Property::plain(Value::Obj(obj))

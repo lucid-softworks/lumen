@@ -125,7 +125,7 @@ impl Feedback {
     }
 }
 
-fn same_realm(interp: &Interp, env: &crate::interpreter::Env) -> bool {
+pub(super) fn same_realm(interp: &Interp, env: &crate::interpreter::Env) -> bool {
     let mut current = env.clone();
     for _ in 0..64 {
         let Ok(scope) = current.try_borrow() else {

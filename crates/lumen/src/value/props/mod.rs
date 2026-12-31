@@ -44,7 +44,7 @@ pub struct Props {
     /// whose value is `Num(mirror[n])`. Element reads become one indexed load (no entry chase,
     /// no tag check), and `MIRROR_ALL_I32` lets the JIT's int loops skip the exactness guard
     /// entirely. Entries stay authoritative: fast writers dual-store through
-    /// [`Props::set_index_value`]; any foreign `&mut` escape (`get_index_mut`, `get_mut` /
+    /// [`Props::set_index_value`]; any foreign `&mut` escape (`get_mut` /
     /// `entry_at_mut` on an index key) invalidates the mirror instead of tracking it.
     /// [`MIRROR_OK`] | [`MIRROR_ALL_I32`] | [`MIRROR_NO_HOLES`].
     pub(in crate::value) mirror_flags: u8,
@@ -148,6 +148,41 @@ impl Props {
         !self.proto_flag.get()
             && self.elems.0.is_none()
             && self.entries.len() + count <= shapes::INDEX_THRESHOLD
+    }
+
+    pub(crate) fn has_drop_children(&self) -> bool {
+        if self.elems.0.is_some() {
+            return true;
+        }
+        // Small eager records often contain only primitives. Dropping those
+        // fields directly cannot recurse into another JS object. Check the
+        // actual accessor storage, including partially converted descriptors.
+        // Never materialize deferred entries just to discard them.
+        if self.entries.len() <= 2 && self.eager_storage() {
+            return self.entries.iter().any(|(_, p)| {
+                p.packed.tag() == super::PACK_OBJ || p.meta & !super::PROP_FLAG_MASK != 0
+            });
+        }
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        let has_entries = self.entries.has_drop_children();
+        #[cfg(not(any(target_arch = "x86_64", lumen_arm64)))]
+        let has_entries = !self.entries.is_empty();
+        has_entries
+    }
+
+    /// Only materialized ordinary prototypes need a constructor backlink.
+    /// Share the descriptor layout, never the owning function or the prototype.
+    pub(crate) fn constructor_prototype(owner: crate::value::Gc) -> Props {
+        thread_local! {
+            static TEMPLATE: Props = {
+                let mut map = Props::new();
+                map.insert(fn_key(3), Property::builtin(Value::Undefined));
+                map
+            };
+        }
+        let mut props = TEMPLATE.with(Clone::clone);
+        props.entries[0].1.set_value(Value::Obj(owner));
+        props
     }
 
     pub(crate) fn new() -> Props {
@@ -285,4 +320,44 @@ impl Props {
             0
         }
     }
+}
+
+#[test]
+fn small_records_defer_only_potentially_recursive_drops() {
+    use crate::value::Object;
+
+    let mut props = Props::new();
+    props.insert_data("id", Value::Num(1.0));
+    props.insert_data("label", Value::from_string("leaf".into()));
+    assert!(!props.has_drop_children());
+
+    let child = Object::new(None);
+    let weak = Rc::downgrade(&child);
+    props.insert_data("label", Value::Obj(child.clone()));
+    assert!(props.has_drop_children());
+    props.insert(
+        "label",
+        Property::accessor_prop(Some(Value::Obj(child)), None, true, true),
+    );
+    assert!(props.has_drop_children());
+    drop(props);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn deep_records_still_drop_iteratively() {
+    use crate::value::Object;
+
+    let mut root = Object::new(None);
+    let leaf = Rc::downgrade(&root);
+    for _ in 0..20_000 {
+        let parent = Object::new(None);
+        parent
+            .borrow_mut()
+            .props
+            .insert_data("child", Value::Obj(root));
+        root = parent;
+    }
+    drop(root);
+    assert!(leaf.upgrade().is_none());
 }

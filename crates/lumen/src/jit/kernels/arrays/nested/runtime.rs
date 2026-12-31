@@ -24,7 +24,12 @@ pub(super) fn integer(n: f64) -> Option<i32> {
 unsafe fn convert_blocks(src: &[f64], dst: &mut [i32]) -> Option<()> {
     use std::arch::x86_64::*;
     let mut valid = _mm256_set1_epi64x(-1);
-    for (from, to) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+    for (from, to) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
         let x = _mm256_loadu_pd(from.as_ptr());
         let words = _mm256_cvttpd_epi32(x);
         let round = _mm256_cvtepi32_pd(words);
@@ -227,9 +232,7 @@ impl Access {
                 }
                 for &(other, k, field) in &p.fields {
                     if id != field && c.jit_name(k) == name {
-                        if b.props.slot_of(name).is_none() {
-                            return None;
-                        }
+                        b.props.slot_of(name)?;
                         if !distinct.contains(&(base, other)) {
                             distinct.push((base, other));
                         }

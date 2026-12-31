@@ -19,6 +19,67 @@ use crate::value::{Object, Property, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Each realm has its own module map, even when several documents load the same URL.
+pub(crate) struct RealmModuleMap<T> {
+    active: Rc<std::cell::Cell<usize>>,
+    realms: HashMap<usize, HashMap<String, T>>,
+}
+
+impl<T> RealmModuleMap<T> {
+    pub(crate) fn new(active: Rc<std::cell::Cell<usize>>) -> Self {
+        Self {
+            active,
+            realms: HashMap::new(),
+        }
+    }
+    pub(crate) fn set_realm(&self, id: usize) {
+        self.active.set(id);
+    }
+    pub(crate) fn get(&self, key: &str) -> Option<&T> {
+        self.realms.get(&self.active.get())?.get(key)
+    }
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut T> {
+        self.realms.get_mut(&self.active.get())?.get_mut(key)
+    }
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+    pub(crate) fn insert(&mut self, key: String, value: T) -> Option<T> {
+        self.realms
+            .entry(self.active.get())
+            .or_default()
+            .insert(key, value)
+    }
+    #[cfg(feature = "embed")]
+    fn iter(&self) -> impl Iterator<Item = (&String, &T)> {
+        self.realms.get(&self.active.get()).into_iter().flatten()
+    }
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&String, &mut T) -> bool) {
+        if let Some(map) = self.realms.get_mut(&self.active.get()) {
+            map.retain(keep);
+        }
+    }
+    pub(crate) fn values_in(&self, realm: usize) -> impl Iterator<Item = &T> {
+        self.realms
+            .get(&realm)
+            .into_iter()
+            .flat_map(|map| map.values())
+    }
+    pub(crate) fn remove_realm(&mut self, realm: usize) {
+        self.realms.remove(&realm);
+    }
+}
+
+impl<T, Q: AsRef<str> + ?Sized> std::ops::Index<&Q> for RealmModuleMap<T> {
+    type Output = T;
+    fn index(&self, key: &Q) -> &T {
+        self.get(key.as_ref()).expect("registered module")
+    }
+}
+
+#[cfg(feature = "embed")]
+struct DynamicImportHook(Value);
+
 #[cfg(feature = "embed")]
 struct ModuleSourceTransform {
     matches: fn(&str) -> bool,
@@ -37,6 +98,9 @@ pub enum NsBinding {
 /// A parsed + linked module: its body, scope, namespace object, resolved export tables, and
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
+    statement_lines: Vec<u32>,
+    pub(crate) locations: Option<crate::diagnostics::Locations>,
+    importer: Option<String>,
     pub(crate) native: Option<crate::snapshot::aot::Body>,
     pub(crate) body: Rc<Vec<Stmt>>,
     env: Env,
@@ -57,6 +121,8 @@ pub(crate) struct ModuleRec {
     star_as: HashMap<String, String>,
     /// Dependency keys of `export * from 'dep'` clauses.
     stars: Vec<String>,
+    /// A failed graph fetch/parse/link must stay failed when another entry reuses this record.
+    preparation_error: Option<Value>,
     linked: bool,
     evaluated: bool,
     evaluating: bool,
@@ -83,6 +149,19 @@ pub(crate) struct ModuleRec {
     cycle_root: Option<String>,
 }
 
+impl ModuleRec {
+    pub(crate) fn env(&self) -> &Env {
+        &self.env
+    }
+    pub(crate) fn values(&self) -> impl Iterator<Item = &Value> {
+        [&self.ns, &self.meta]
+            .into_iter()
+            .chain(self.preparation_error.iter())
+            .chain(self.eval_error.iter())
+            .chain(self.top_promise.iter())
+    }
+}
+
 /// The origin of a local name that is an import binding (so re-exports resolve to the source).
 enum ImportOrigin {
     /// `import * as x from 'dep'` — resolves to `dep`'s namespace object.
@@ -107,7 +186,52 @@ enum Resolution {
     NotFound,
 }
 
+#[cfg(feature = "embed")]
+struct ImportMetaResolver(fn(&mut Interp, &str, &[Value]) -> Result<Value, Value>);
+
+#[cfg(feature = "embed")]
+struct ModuleLoadError(Rc<std::cell::Cell<Option<(&'static str, String)>>>);
+
 impl Interp {
+    /// Let a synchronous host loader report a specific failure when returning None.
+    #[cfg(feature = "embed")]
+    pub fn set_module_load_error_for_host(
+        &mut self,
+        error: Rc<std::cell::Cell<Option<(&'static str, String)>>>,
+    ) {
+        self.op_state().put(ModuleLoadError(error));
+    }
+
+    /// Install a native `import.meta.resolve` for subsequently created module metadata.
+    /// Register before loading modules. Each function retains its original module URL,
+    /// even when detached or after script changes `import.meta.url`. The host handles
+    /// argument conversion, specifier resolution and any exceptions.
+    #[cfg(feature = "embed")]
+    pub fn set_import_meta_resolver_for_host(
+        &mut self,
+        resolver: fn(&mut Self, &str, &[Value]) -> Result<Value, Value>,
+    ) {
+        self.op_state().put(ImportMetaResolver(resolver));
+    }
+
+    /// Explicit export names for a host's static interop scan. Do not load
+    /// dependencies or execute the module while discovering names.
+    #[cfg(feature = "embed")]
+    pub fn explicit_export_names(source: &str) -> Vec<String> {
+        let Ok(body) = crate::parser::parse_module(source) else {
+            return Vec::new();
+        };
+        let tables = build_export_tables(&body, &HashMap::new());
+        let mut names: Vec<_> = tables
+            .local_exports
+            .into_keys()
+            .chain(tables.indirect.into_keys())
+            .chain(tables.star_as.into_keys())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     /// The runtime exposes already-installed builtins through synthetic leaf
     /// modules. Initialize their export bindings before a cyclic dependency
     /// can call back into the importing module.
@@ -118,7 +242,8 @@ impl Interp {
         graph
             .iter()
             .filter(|key| {
-                key.starts_with("node:") && self.module_recs[key.as_str()].dep_keys.is_empty()
+                (key.starts_with("node:") || matches!(key.as_str(), "bun" | "bun:sqlite"))
+                    && self.module_recs[key.as_str()].dep_keys.is_empty()
             })
             .map(String::as_str)
     }
@@ -127,17 +252,42 @@ impl Interp {
     /// can outlive module evaluation, so a process-wide base path is insufficient.
     #[cfg(feature = "embed")]
     pub fn compile_commonjs(&mut self, filename: &str, source: &str) -> Result<Value, Value> {
-        let wrapper = format!(
-            "function anonymous(exports,require,module,__filename,__dirname\n) {{\n{source}\n}}"
-        );
-        let program = self
-            .parse_cached(&wrapper, false)
-            .map_err(|e| self.make_error("SyntaxError", e.message))?;
+        const PREFIX: &str =
+            "function anonymous(exports,require,module,__filename,__dirname\n) {\n";
+        let wrapper = format!("{PREFIX}{source}\n}}");
+        let program = if self.file_diagnostics {
+            let mut locations =
+                crate::diagnostics::Locations::new(filename, &wrapper, PREFIX.len(), source.len());
+            crate::compile_cache::parse_file(
+                self.compile_cache.as_ref(),
+                &wrapper,
+                &mut locations,
+                None,
+            )
+            .map_err(|e| self.file_syntax_error(e, &locations))?
+        } else {
+            self.parse_cached(&wrapper, false)
+                .map_err(|e| self.make_error("SyntaxError", e.message))?
+        };
         let Some(Stmt::FuncDecl(function)) = program.into_iter().next() else {
             return Err(self.make_error("SyntaxError", "Invalid CommonJS wrapper"));
         };
         let env = new_scope(Some(self.global_env.clone()));
         crate::eval::bind(&env, "%importmeta%", self.build_import_meta(filename));
+        // CommonJS bundles use a bare `self` to detect a worker. Shadow the
+        // platform alias only in the wrapper, preserving real worker scopes,
+        // user-supplied globals and the five CommonJS arguments.
+        let global = self.global.borrow();
+        if global.props.get("postMessage").is_none()
+            && global.props.get("document").is_none()
+            && global
+                .props
+                .get("self")
+                .is_some_and(|p| self.strict_equals(&p.value(), &self.global_this()))
+        {
+            crate::eval::bind(&env, "self", Value::Undefined);
+        }
+        drop(global);
         Ok(self.make_function(function, env))
     }
 
@@ -167,6 +317,11 @@ impl Interp {
     pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
         // Phase 1: parse the whole graph (so every module's export tables exist before any linking).
         self.parse_and_register(key, Some(src.to_string()))?;
+        self.link_and_evaluate(key)
+    }
+
+    /// The complete graph must already have been parsed and registered.
+    pub(crate) fn link_and_evaluate(&mut self, key: &str) -> Result<Value, Abrupt> {
         // Phase 2: link (hoist bindings, wire live imports, build namespaces) depth-first.
         self.link_module(key)?;
         // Phase 3: evaluate module bodies depth-first. A graph containing top-level await
@@ -295,10 +450,31 @@ impl Interp {
             .put(ModuleSourceTransform { matches, transform });
     }
 
-    fn parse_module_source(&mut self, key: &str, source: String) -> Result<Vec<Stmt>, Abrupt> {
-        let parse = |ctx: &mut Self, text: &str| {
-            ctx.parse_cached(text, true)
-                .map_err(|e| ctx.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))
+    fn parse_module_source(
+        &mut self,
+        key: &str,
+        source: String,
+        lines: &mut Vec<u32>,
+        locations: &mut Option<crate::diagnostics::Locations>,
+    ) -> Result<Vec<Stmt>, Abrupt> {
+        let mut parse = |ctx: &mut Self, text: &str| {
+            if ctx.file_diagnostics {
+                let loc =
+                    locations.insert(crate::diagnostics::Locations::new(key, text, 0, text.len()));
+                return crate::compile_cache::parse_file(
+                    ctx.compile_cache.as_ref(),
+                    text,
+                    loc,
+                    Some(lines),
+                )
+                .map_err(|e| Abrupt::Throw(ctx.file_syntax_error(e, loc)));
+            }
+            if ctx.compile_cache.is_some() {
+                ctx.parse_cached(text, true)
+            } else {
+                crate::parser::parse_module_with_lines(text, Some(lines), None)
+            }
+            .map_err(|e| ctx.throw("SyntaxError", format!("{key}:{}: {}", e.line, e.message)))
         };
         #[cfg(feature = "embed")]
         if let Some(hook) = self
@@ -327,14 +503,19 @@ impl Interp {
         key: &str,
         src: Option<String>,
     ) -> Result<(), Abrupt> {
-        if self.module_recs.contains_key(key) {
-            return Ok(());
+        if let Some(rec) = self.module_recs.get(key) {
+            return match &rec.preparation_error {
+                Some(error) => Err(Abrupt::Throw(error.clone())),
+                None => Ok(()),
+            };
         }
         let src = match src {
             Some(s) => s,
             None => return Err(self.throw("TypeError", format!("module not found: {key}"))),
         };
-        let body = Rc::new(self.parse_module_source(key, src)?);
+        let mut lines = Vec::new();
+        let mut locations = None;
+        let body = Rc::new(self.parse_module_source(key, src, &mut lines, &mut locations)?);
 
         // Resolve every dependency specifier to a canonical key up front (fetching its source), so
         // the export tables can name dependencies by key. Duplicate specifiers resolve once.
@@ -372,12 +553,15 @@ impl Interp {
         }
 
         self.register_body(key, body, resolved, dep_keys);
+        let rec = self.module_recs.get_mut(key).unwrap();
+        rec.statement_lines = lines;
+        rec.locations = locations;
         // Recurse: parse each dependency (fetched during specifier resolution above).
         for (canon, dsrc) in dep_srcs {
             if let Err(error) = self.parse_and_register(&canon, Some(dsrc)) {
-                // A retry must never link a graph with a missing dependency.
-                self.module_recs.remove(key);
-                self.modules.remove(key);
+                if let Abrupt::Throw(reason) = &error {
+                    self.module_recs.get_mut(key).unwrap().preparation_error = Some(reason.clone());
+                }
                 return Err(error);
             }
         }
@@ -437,6 +621,9 @@ impl Interp {
         self.module_recs.insert(
             key.to_string(),
             ModuleRec {
+                statement_lines: Vec::new(),
+                locations: None,
+                importer: None,
                 native: None,
                 body: body.clone(),
                 env: env.clone(),
@@ -449,6 +636,7 @@ impl Interp {
                 indirect: tables.indirect,
                 star_as: tables.star_as,
                 stars: tables.stars,
+                preparation_error: None,
                 linked: false,
                 evaluated: false,
                 evaluating: false,
@@ -473,6 +661,44 @@ impl Interp {
     /// (functions initialized, lexicals in their temporal dead zone), wire imports to live cells,
     /// validate indirect exports, and build the namespace object.
     fn link_module(&mut self, key: &str) -> Result<(), Abrupt> {
+        // A completed member of a cycle may still depend on a member whose later parse or link
+        // failed. Validate the entire graph even when its entry was previously marked linked.
+        self.check_module_graph(key, &mut Vec::new())?;
+        self.link_module_inner(key)
+    }
+
+    fn check_module_graph(&mut self, key: &str, seen: &mut Vec<String>) -> Result<(), Abrupt> {
+        if seen.iter().any(|visited| visited == key) {
+            return Ok(());
+        }
+        seen.push(key.to_owned());
+        let Some(rec) = self.module_recs.get(key) else {
+            return Err(self.throw("TypeError", format!("module not found: {key}")));
+        };
+        if let Some(error) = &rec.preparation_error {
+            return Err(Abrupt::Throw(error.clone()));
+        }
+        let dependencies = rec.dep_keys.clone();
+        for dependency in dependencies {
+            self.check_module_graph(&dependency, seen)?;
+        }
+        Ok(())
+    }
+
+    fn link_module_inner(&mut self, key: &str) -> Result<(), Abrupt> {
+        let result = self.link_module_record(key);
+        if let Err(Abrupt::Throw(reason)) = &result {
+            let record = self.module_recs.get_mut(key).unwrap();
+            record.preparation_error = Some(reason.clone());
+            record.linked = false;
+        }
+        result
+    }
+
+    fn link_module_record(&mut self, key: &str) -> Result<(), Abrupt> {
+        if let Some(error) = &self.module_recs[key].preparation_error {
+            return Err(Abrupt::Throw(error.clone()));
+        }
         if self.module_recs[key].linked {
             return Ok(());
         }
@@ -491,7 +717,7 @@ impl Interp {
         };
         let dep_keys = self.module_recs[key].dep_keys.clone();
         for dep in &dep_keys {
-            self.link_module(dep)?;
+            self.link_module_inner(dep)?;
         }
 
         self.hoist(&body, &env, &[]);
@@ -540,8 +766,31 @@ impl Interp {
             Some(l) => l.clone(),
             None => return Err(self.throw("TypeError", "no module loader configured")),
         };
-        match loader(specifier, referrer, attr_type) {
+        let result = loader(specifier, referrer, attr_type);
+        #[cfg(feature = "embed")]
+        if result.is_none() {
+            if let Some((code, message)) = self
+                .op_state()
+                .get::<ModuleLoadError>()
+                .and_then(|e| e.0.take())
+            {
+                let error = self.make_error("Error", format!("[{code}] {message}"));
+                self.set_member(&error, "code", Value::str(code))?;
+                return Err(Abrupt::Throw(error));
+            }
+        }
+        match result {
             Some(pair) => Ok(pair),
+            // Dot segments in a file URL refer to the containing directory
+            // or its parent. Preserve successful custom loader resolutions.
+            None if matches!(specifier, "." | "..") && referrer.starts_with("file://") => {
+                let error = self.make_error(
+                    "Error",
+                    format!("Directory import '{specifier}' is not supported from {referrer}"),
+                );
+                self.set_member(&error, "code", Value::str("ERR_UNSUPPORTED_DIR_IMPORT"))?;
+                Err(Abrupt::Throw(error))
+            }
             None => Err(self.throw(
                 "TypeError",
                 format!("module not found: {specifier} (imported from {referrer})"),
@@ -555,12 +804,35 @@ impl Interp {
     /// plain paths.
     pub(crate) fn build_import_meta(&mut self, key: &str) -> Value {
         let meta = Object::new(None);
-        let is_path = key.starts_with('/');
-        let url = if is_path {
-            format!("file://{key}")
-        } else {
-            key.to_string()
+        let resolved_path = self
+            .module_path_resolver
+            .as_ref()
+            .and_then(|f| f(key))
+            .unwrap_or_else(|| key.to_string());
+        let file_url = file_url_from_path(&resolved_path);
+        let is_path = file_url.is_some();
+        let url = match file_url {
+            Some(base) => {
+                let suffix = key
+                    .strip_prefix(resolved_path.as_str())
+                    .and_then(|s| s.strip_prefix('\0'))
+                    .unwrap_or("");
+                format!("{base}{suffix}")
+            }
+            None => key.to_string(),
         };
+        #[cfg(feature = "embed")]
+        if let Some(resolve) = self.op_state().get::<ImportMetaResolver>().map(|r| r.0) {
+            let base = url.clone();
+            let function = self.new_native_fn(
+                "resolve",
+                1,
+                Rc::new(move |ctx, _, args| resolve(ctx, &base, args)),
+            );
+            meta.borrow_mut()
+                .props
+                .insert("resolve", Property::data(function, true, true, true));
+        }
         {
             let mut b = meta.borrow_mut();
             b.props.insert(
@@ -568,14 +840,14 @@ impl Interp {
                 Property::data(Value::from_string(url), true, true, true),
             );
             if is_path {
-                b.props.insert(
-                    "filename",
-                    Property::data(Value::from_string(key.to_string()), true, true, true),
-                );
-                let dir = std::path::Path::new(key)
+                let dir = std::path::Path::new(&resolved_path)
                     .parent()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                b.props.insert(
+                    "filename",
+                    Property::data(Value::from_string(resolved_path), true, true, true),
+                );
                 b.props.insert(
                     "dirname",
                     Property::data(Value::from_string(dir), true, true, true),
@@ -604,6 +876,7 @@ impl Interp {
                         value: Value::Undefined,
                         mutable: false,
                         strict_immutable: true,
+                        lexical: false,
                         initialized: false,
                         import_ref: None,
                         deletable: false,
@@ -663,6 +936,7 @@ impl Interp {
                         value: Value::Undefined,
                         mutable: false,
                         strict_immutable: true,
+                        lexical: false,
                         initialized: true,
                         import_ref: Some(Box::new((src_env, src_local.into()))),
                         deletable: false,
@@ -691,7 +965,7 @@ impl Interp {
     }
 
     /// The (cached, per canonical key) ModuleSource object a source-phase import binds: an
-    /// ordinary object whose prototype is %AbstractModuleSource%.prototype.
+    /// host module source object whose prototype inherits from %AbstractModuleSource%.prototype.
     pub(crate) fn module_source_of(&mut self, dep: &str) -> Value {
         if let Some(v) = self.module_source_objs.get(dep) {
             return v.clone();
@@ -700,7 +974,7 @@ impl Interp {
             .extra_protos
             .get("%AbstractModuleSourceProto%")
             .cloned();
-        let obj = Object::new(proto);
+        let obj = Object::new(Some(Object::new(proto)));
         let v = Value::Obj(obj);
         self.module_source_objs.insert(dep.to_string(), v.clone());
         v
@@ -1027,6 +1301,57 @@ impl Interp {
         deps.iter().all(|d| self.ready_for_sync(d, seen))
     }
 
+    /// Prepend the failing top-level statement and the static import chain.
+    /// Work on native frames only, without invoking user-defined stack getters.
+    pub(crate) fn add_module_frames(&self, error: &Value, key: &str, index: usize) {
+        let Some(limit) = self.error_stack_limit() else {
+            return;
+        };
+        let mut trace = Vec::new();
+        let mut current = key;
+        let mut position = index;
+        while trace.len() < limit {
+            let rec = &self.module_recs[current];
+            if let Some(locations) = &rec.locations {
+                self.add_file_frame(error, locations, position, false);
+            }
+            let frame = match rec.statement_lines.get(position) {
+                Some(line) => format!("{current}:{line}"),
+                None => current.to_owned(),
+            };
+            trace.push(Some(Rc::<str>::from(frame)));
+            let Some(parent) = rec.importer.as_deref() else {
+                break;
+            };
+            let caller = &self.module_recs[parent];
+            let Some(idx) = caller.body.iter().position(|stmt| {
+                let spec = match stmt {
+                    Stmt::Import(d) => dep_map_key(&d.source, d.attr_type.as_deref()),
+                    Stmt::ExportNamed {
+                        source: Some(s), ..
+                    }
+                    | Stmt::ExportAll { source: s, .. } => s.to_string(),
+                    _ => return false,
+                };
+                caller.resolved.get(&spec).is_some_and(|dep| dep == current)
+            }) else {
+                break;
+            };
+            current = parent;
+            position = idx;
+        }
+        let Some(obj) = error.as_obj() else { return };
+        let mut object = obj.borrow_mut();
+        let crate::value::Exotic::Error(data) = &mut object.exotic else {
+            return;
+        };
+        let Some(names) = data.frames.as_mut() else {
+            return;
+        };
+        trace.extend(names.iter().take(limit - trace.len()).cloned());
+        *names = trace.into();
+    }
+
     fn evaluate_module(&mut self, key: &str) -> Result<(), Abrupt> {
         {
             let rec = &self.module_recs[key];
@@ -1088,7 +1413,7 @@ impl Interp {
         let saved_strict = self.strict;
         self.import_meta = Some(meta);
         self.strict = true;
-        let result = self.run_list_with_entry(&body, &env, native);
+        let result = self.run_list_at(&body, &env, native, Some(key));
         self.import_meta = saved_meta;
         self.strict = saved_strict;
 
@@ -1222,6 +1547,10 @@ impl Interp {
             if deferred.contains(dep) {
                 self.defer_async_deps(key, dep, stack, index);
                 continue;
+            }
+            let child = self.module_recs.get_mut(dep).unwrap();
+            if !child.started && !child.evaluated {
+                child.importer = Some(key.to_owned());
             }
             self.inner_module_evaluation_async(dep, stack, index);
             if self.module_recs[dep.as_str()].on_stack {
@@ -1381,7 +1710,7 @@ impl Interp {
                     let saved_strict = i.strict;
                     i.import_meta = Some(meta);
                     i.strict = true;
-                    let result = i.run_list_with_entry(&body, &env, native);
+                    let result = i.run_list_at(&body, &env, native, Some(&module_key));
                     i.import_meta = saved_meta;
                     i.strict = saved_strict;
                     match result {
@@ -1396,21 +1725,22 @@ impl Interp {
                         }
                     }
                 });
-            let ptr = self as *mut Interp;
             let top = match top {
                 Some(t) => t,
                 None => self.new_promise(),
             };
-            let coro =
-                match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(closure)) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        let e = self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG);
-                        self.finish_dynamic_module(key, Some(e.clone()));
-                        self.reject_promise(&top, e);
-                        return;
-                    }
-                };
+            let coro = match crate::coroutine::spawn_coroutine(
+                self,
+                crate::coroutine::SendBody(closure),
+            ) {
+                Ok(c) => c,
+                Err(_) => {
+                    let e = self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG);
+                    self.finish_dynamic_module(key, Some(e.clone()));
+                    self.reject_promise(&top, e);
+                    return;
+                }
+            };
             if let Value::Obj(o) = &top {
                 self.generators.insert(Rc::as_ptr(o) as usize, coro);
             }
@@ -1431,7 +1761,7 @@ impl Interp {
         self.import_meta = Some(meta);
         self.strict = true;
         self.module_recs.get_mut(key).unwrap().evaluating = true;
-        let result = self.run_list_with_entry(&body, &env, native);
+        let result = self.run_list_at(&body, &env, native, Some(key));
         self.import_meta = saved_meta;
         self.strict = saved_strict;
         self.module_recs.get_mut(key).unwrap().evaluating = false;
@@ -1587,11 +1917,10 @@ impl Interp {
     pub(crate) fn dynamic_import(
         &mut self,
         specifier: &str,
-        attr_type: Option<&str>,
+        attributes: Vec<(String, crate::lstr::LStr)>,
         defer: bool,
         referrer: Option<Value>,
     ) -> Value {
-        let promise = self.new_promise();
         // The referrer is the importing module's `import.meta.url`. Prefer the value captured
         // lexically at the call site (passed in) — it survives `await`, unlike `self.import_meta`,
         // which is only set during a module's synchronous body.
@@ -1603,15 +1932,122 @@ impl Interp {
             },
             None => self.import_base.clone(),
         };
+        #[cfg(feature = "embed")]
+        if !defer {
+            if let Some(hook) = self.host_state.get::<DynamicImportHook>() {
+                let attrs = Object::new(None);
+                for (key, value) in attributes {
+                    attrs
+                        .borrow_mut()
+                        .props
+                        .insert_data(&key, Value::Str(value));
+                }
+                let args = [
+                    Value::from_string(specifier.to_owned()),
+                    Value::from_string(referrer),
+                    Value::Obj(attrs),
+                ];
+                return match self.invoke(hook.0.clone(), Value::Undefined, &args) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let promise = self.new_promise();
+                        self.reject_promise(&promise, error);
+                        promise
+                    }
+                };
+            }
+        }
+        let attr_type = attributes
+            .iter()
+            .find(|(key, _)| key == "type")
+            .map(|(_, value)| value.as_str());
+        let fetched = self.fetch_module(specifier, &referrer, attr_type);
+        self.finish_import(fetched, attr_type, defer, false)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn set_dynamic_import_hook(&mut self, hook: Value) {
+        if matches!(hook, Value::Null) {
+            self.host_state.take::<DynamicImportHook>();
+        } else {
+            self.host_state.put(DynamicImportHook(hook));
+        }
+    }
+
+    /// The default step in an embedder's loader chain must bypass the hook.
+    #[cfg(feature = "embed")]
+    pub fn fetch_import_source(
+        &mut self,
+        specifier: &str,
+        parent: &str,
+    ) -> Result<(String, String), Value> {
+        self.fetch_typed_import_source(specifier, parent, None)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn fetch_typed_import_source(
+        &mut self,
+        specifier: &str,
+        parent: &str,
+        kind: Option<&str>,
+    ) -> Result<(String, String), Value> {
+        self.fetch_module(specifier, parent, kind)
+            .map_err(crate::interpreter::abrupt_value)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn import_source(&mut self, key: String, source: String) -> Value {
+        self.import_typed_source(key, source, None)
+    }
+
+    #[cfg(feature = "embed")]
+    pub fn import_typed_source(
+        &mut self,
+        key: String,
+        source: String,
+        kind: Option<&str>,
+    ) -> Value {
+        self.finish_import(Ok((key, source)), kind, false, false)
+    }
+
+    /// Import source supplied by an existing JavaScript string (e.g. a JS load hook).
+    /// Unlike the native loader's scalar text, JSON content here already uses the
+    /// engine's UTF-16 representation and must not re-encode surrogate escapes.
+    #[cfg(feature = "embed")]
+    pub fn import_engine_typed_source(
+        &mut self,
+        key: String,
+        source: String,
+        kind: Option<&str>,
+    ) -> Value {
+        self.finish_import(Ok((key, source)), kind, false, true)
+    }
+
+    fn finish_import(
+        &mut self,
+        fetched: Result<(String, String), Abrupt>,
+        attr_type: Option<&str>,
+        defer: bool,
+        engine_source: bool,
+    ) -> Value {
+        let promise = self.new_promise();
         let result = (|| {
-            let (canon, src) = self.fetch_module(specifier, &referrer, attr_type)?;
+            let (canon, src) = fetched?;
             let canon = match attr_type {
                 Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                 _ => canon,
             };
-            let src = typed_module_source(src, attr_type);
-            self.parse_and_register(&canon, Some(src))?;
-            self.link_module(&canon)?;
+            // A linked leaf has no dependency whose preparation could have
+            // failed later in a cycle. Keep fetching through the host and
+            // settling through the usual evaluation promise on every import.
+            let linked_leaf = self.module_recs.get(&canon).is_some_and(|rec| {
+                rec.linked && rec.preparation_error.is_none() && rec.dep_keys.is_empty()
+            });
+            if !linked_leaf {
+                let src = typed_module_source_impl(src, attr_type, engine_source);
+                self.parse_and_register(&canon, Some(src))?;
+                self.link_module(&canon)?;
+            }
             Ok(canon)
         })();
         match result {
@@ -1652,6 +2088,18 @@ impl Interp {
     /// (which may use top-level await) completes. Dependencies evaluate synchronously first; the
     /// module's own body runs in a coroutine so a top-level await parks it.
     fn evaluate_module_dynamic(&mut self, key: &str) -> Value {
+        // Evaluate() step 1: an already evaluated (or async-evaluating) module redirects to its
+        // [[CycleRoot]] before anything else. A member that finished its own body can still
+        // belong to a cycle whose evaluation failed, and only the root records that error.
+        let root = {
+            let rec = &self.module_recs[key];
+            if rec.evaluated || rec.async_order.is_some() {
+                rec.cycle_root.clone()
+            } else {
+                None
+            }
+        };
+        let key = root.as_deref().unwrap_or(key);
         let (top, err, settled) = {
             let rec = &self.module_recs[key];
             (
@@ -1777,7 +2225,18 @@ fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 }
 
 /// The source text as a JS string literal (escaped).
-fn js_string_literal(text: &str) -> String {
+pub(crate) fn js_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, false)
+}
+
+// JSON text is data, not compiler source or native-path metadata. Escape
+// real scalars in the engine's surrogate-escape range in this synthetic
+// string literal so the JS lexer canonicalizes them before JSON.parse.
+fn json_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, true)
+}
+
+fn js_string_literal_impl(text: &str, json: bool) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('"');
     for c in text.chars() {
@@ -1791,6 +2250,9 @@ fn js_string_literal(text: &str) -> String {
             c if (c as u32) < 0x20 => {
                 lit.push_str(&format!("\\u{:04x}", c as u32));
             }
+            c if json && (c as u32) >= 0x10F800 => {
+                lit.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             c => lit.push(c),
         }
     }
@@ -1802,8 +2264,19 @@ fn js_string_literal(text: &str) -> String {
 /// exports it verbatim, bytes exports it as a Uint8Array of its UTF-8 bytes. An unknown type keeps
 /// the source as-is (an ordinary module).
 pub(crate) fn typed_module_source(text: String, attr_type: Option<&str>) -> String {
+    typed_module_source_impl(text, attr_type, false)
+}
+
+fn typed_module_source_impl(text: String, attr_type: Option<&str>, engine_source: bool) -> String {
     match attr_type {
-        Some("json") => format!("export default JSON.parse({});", js_string_literal(&text)),
+        Some("json") => format!(
+            "export default JSON.parse({});",
+            if engine_source {
+                js_string_literal(&text)
+            } else {
+                json_string_literal(&text)
+            }
+        ),
         Some("text") => format!("export default {};", js_string_literal(&text)),
         Some("bytes") => {
             // The text was decoded latin-1 style (char == byte) when non-UTF-8; a UTF-8 source
@@ -2061,4 +2534,65 @@ fn exported_decl_names(inner: &Stmt) -> Vec<String> {
         Stmt::ClassDecl(c) => c.name.clone().into_iter().collect(),
         _ => Vec::new(),
     }
+}
+
+/// Build the `file://` URL for an absolute module path, escaping the characters that
+/// `url.pathToFileURL` escapes so that the path round-trips through the ESM loader.
+pub(crate) fn file_url_from_path(path: &str) -> Option<String> {
+    module_file_url(path, cfg!(windows))
+}
+
+fn module_file_url(path: &str, windows: bool) -> Option<String> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len() + 8);
+    out.push_str("file://");
+    let path = if windows && !path.starts_with('/') {
+        // canonicalize returns verbatim drive paths. Keep the native key for the
+        // module cache, but expose the same URL as pathToFileURL.
+        let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+        match drive.as_bytes() {
+            [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic() => {
+                out.push('/');
+                drive
+            }
+            _ => return None,
+        }
+    } else if path.starts_with('/') {
+        path
+    } else {
+        return None;
+    };
+    for &b in path.as_bytes() {
+        // On POSIX a backslash is an ordinary name character; on Windows it is a separator.
+        if b == b'\\' && windows {
+            out.push('/');
+        } else if matches!(b, b'%' | b'#' | b'?' | b'\\') || b <= 0x20 || b >= 0x7f {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    Some(out)
+}
+
+#[test]
+fn module_urls_escape_drive_paths_and_preserve_non_file_keys() {
+    for path in [
+        r"C:\dir name\a%20b.mjs",
+        r"\\?\C:\dir name\a%20b.mjs",
+        "C:/dir name/a%20b.mjs",
+    ] {
+        assert_eq!(
+            module_file_url(path, true).as_deref(),
+            Some("file:///C:/dir%20name/a%2520b.mjs")
+        );
+    }
+    assert_eq!(module_file_url("node:fs", true), None);
+    assert_eq!(module_file_url("C:relative.mjs", true), None);
+    assert_eq!(
+        module_file_url(r"/a\b.mjs", false).as_deref(),
+        Some("file:///a%5Cb.mjs")
+    );
 }

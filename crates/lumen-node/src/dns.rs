@@ -2,11 +2,11 @@
 //!
 //! Two layers, both off-thread on the runtime's blocking pool (DNS blocks on the network):
 //!
-//! - **`lookup` / `resolve4` / `resolve6`** go through `std::net::ToSocketAddrs`, i.e. the system
+//! - **`lookup`** goes through `std::net::ToSocketAddrs`, i.e. the system
 //!   resolver (`getaddrinfo`) — honoring `/etc/hosts`, search domains, and the platform's DNS
 //!   configuration exactly as Node's own `dns.lookup` does.
 //! - **`resolve<T>` / `reverse`** (record-type queries: A/AAAA/CNAME/NS/MX/TXT/PTR) speak DNS over
-//!   UDP directly (RFC 1035) against the nameservers in `/etc/resolv.conf`, since `getaddrinfo`
+//!   UDP directly (RFC 1035) against the selected resolver servers, since `getaddrinfo`
 //!   can't return record types other than addresses.
 //!
 //! All using only `std::net` — no third-party crate.
@@ -36,10 +36,13 @@ pub fn op_lookup(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
     let hostname = arg_str(ctx, args, 0)?;
     let family = arg_num(args, 1) as u8;
     let (resolve, reject) = settle_pair(ctx, args, 2, "__dns.lookup")?;
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_addr_list);
+    let id = TaskRegistry::register(
+        ctx,
+        resolve,
+        Some(reject),
+        decode_addr_list,
+        "GETADDRINFOREQWRAP",
+    )?;
     spawn_handle(ctx).spawn_blocking(id, move || Box::new(system_lookup(&hostname, family)));
     Ok(Value::Undefined)
 }
@@ -91,17 +94,38 @@ fn decode_addr_list(
 
 // ---- record-type queries via DNS-over-UDP ----------------------------------------------------
 
-/// `__dns.resolve(hostname, rrtype, resolve, reject)` — a record-type query (A/AAAA/CNAME/NS/MX/
+fn server_address(value: &Value) -> Option<SocketAddr> {
+    let Value::Str(text) = value else {
+        return None;
+    };
+    text.parse::<IpAddr>()
+        .map(|ip| SocketAddr::new(ip, 53))
+        .ok()
+        .or_else(|| text.parse::<SocketAddr>().ok())
+}
+
+pub fn op_valid_server(_ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(args.first().and_then(server_address).is_some()))
+}
+
+/// `__dns.resolve(hostname, rrtype, resolve, reject, timeout, tries, ...servers)` — a record-type query (A/AAAA/CNAME/NS/MX/
 /// TXT/PTR) over UDP.
 pub fn op_resolve(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let name = arg_str(ctx, args, 0)?;
     let rrtype = arg_str(ctx, args, 1)?;
     let (resolve, reject) = settle_pair(ctx, args, 2, "__dns.resolve")?;
-    let id = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(resolve, Some(reject), decode_records);
-    spawn_handle(ctx).spawn_blocking(id, move || Box::new(udp_resolve(&name, &rrtype)));
+    let millis = args.get(4).and_then(Value::as_num_opt).unwrap_or(-1.0);
+    let timeout = Duration::from_millis(if millis < 0.0 {
+        5000
+    } else {
+        (millis as u64).max(1)
+    });
+    let tries = args.get(5).and_then(Value::as_num_opt).unwrap_or(1.0) as u32;
+    let servers: Vec<_> = args.iter().skip(6).filter_map(server_address).collect();
+    let id = TaskRegistry::register(ctx, resolve, Some(reject), decode_records, "QUERYWRAP")?;
+    spawn_handle(ctx).spawn_blocking(id, move || {
+        Box::new(udp_resolve(&name, &rrtype, &servers, timeout, tries))
+    });
     Ok(Value::Undefined)
 }
 
@@ -130,18 +154,31 @@ fn qtype_code(rrtype: &str) -> Option<u16> {
     })
 }
 
-fn udp_resolve(name: &str, rrtype: &str) -> Result<Vec<Rec>, String> {
+fn udp_resolve(
+    name: &str,
+    rrtype: &str,
+    servers: &[SocketAddr],
+    timeout: Duration,
+    tries: u32,
+) -> Result<Vec<Rec>, String> {
     let qtype = qtype_code(rrtype).ok_or_else(|| format!("unsupported query type {rrtype}"))?;
-    let servers = resolv_nameservers();
     if servers.is_empty() {
-        return Err("no nameservers configured (empty /etc/resolv.conf)".to_string());
+        return Err("no nameservers configured".to_string());
     }
     let packet = build_query(name, qtype);
     let mut last_err = String::from("no nameserver responded");
-    for ns in servers {
-        match query_server(ns, &packet) {
+    for ns in (0..tries).flat_map(|_| servers) {
+        match query_server(*ns, &packet, timeout) {
             Ok(response) => return parse_answers(&response, qtype),
-            Err(e) => last_err = format!("{ns}: {e}"),
+            Err(e) => {
+                last_err = match e.kind() {
+                    std::io::ErrorKind::ConnectionRefused => format!("{ns}: ECONNREFUSED"),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+                        format!("{ns}: timeout")
+                    }
+                    _ => format!("{ns}: {e}"),
+                }
+            }
         }
     }
     Err(format!("query{rrtype} {name}: {last_err}"))
@@ -184,19 +221,27 @@ fn build_query(name: &str, qtype: u16) -> Vec<u8> {
     p
 }
 
-/// Send a query to one nameserver and read the reply (5s timeout).
-fn query_server(ns: IpAddr, packet: &[u8]) -> std::io::Result<Vec<u8>> {
+/// Connect each socket to its selected peer so unrelated datagrams cannot supply answers.
+fn query_server(ns: SocketAddr, packet: &[u8], timeout: Duration) -> std::io::Result<Vec<u8>> {
     let bind = if ns.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let sock = UdpSocket::bind(bind)?;
-    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
-    sock.send_to(packet, SocketAddr::new(ns, 53))?;
+    sock.set_read_timeout(Some(timeout))?;
+    sock.connect(ns)?;
+    sock.send(packet)?;
     let mut buf = vec![0u8; 4096];
-    let (n, _) = sock.recv_from(&mut buf)?;
+    let n = sock.recv(&mut buf)?;
+    if n < 12 || buf[..2] != packet[..2] || buf[2] & 0x80 == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid DNS response",
+        ));
+    }
     buf.truncate(n);
     Ok(buf)
 }
 
-/// Parse the answer section, returning the records that match `qtype`.
+/// Parse the answer section, returning the records that match `qtype`. A successful response
+/// without any is the "no data" error, as in c-ares.
 fn parse_answers(buf: &[u8], qtype: u16) -> Result<Vec<Rec>, String> {
     if buf.len() < 12 {
         return Err("short DNS response".to_string());
@@ -237,6 +282,9 @@ fn parse_answers(buf: &[u8], qtype: u16) -> Result<Vec<Rec>, String> {
             }
         }
         pos = rdata_start + rdlen;
+    }
+    if out.is_empty() {
+        return Err("NODATA".to_string());
     }
     Ok(out)
 }
@@ -409,8 +457,12 @@ fn settle_pair(
 /// A DNS error carrying the `code` Node users switch on (best-effort mapping).
 fn dns_error(ctx: &mut Ctx, message: &str) -> Value {
     let err = ctx.make_error("Error", message.to_string());
-    let code = if message.contains("NXDOMAIN") || message.contains("no matching") {
+    let code = if message.ends_with("ECONNREFUSED") {
+        "ECONNREFUSED"
+    } else if message.contains("NXDOMAIN") || message.contains("no matching") {
         "ENOTFOUND"
+    } else if message == "NODATA" {
+        "ENODATA"
     } else if message.contains("timed out") || message.contains("timeout") {
         "ETIMEOUT"
     } else {
@@ -418,4 +470,40 @@ fn dns_error(ctx: &mut Ctx, message: &str) -> Value {
     };
     let _ = ctx.set_member(&err, "code", Value::str(code));
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A response to `build_query("x.test", 15)` with the given rcode and answer records.
+    fn response(rcode: u8, answers: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut buf = build_query("x.test", 15);
+        buf[2] = 0x81;
+        buf[3] = 0x80 | rcode;
+        buf[7] = answers.len() as u8;
+        for (rtype, rdata) in answers {
+            buf.extend_from_slice(&[0xC0, 12]); // pointer to the question's name
+            buf.extend_from_slice(&rtype.to_be_bytes());
+            buf.extend_from_slice(&[0, 1, 0, 0, 0, 60]); // class IN, TTL
+            buf.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            buf.extend_from_slice(rdata);
+        }
+        buf
+    }
+
+    #[test]
+    fn responses_without_matching_records_are_errors() {
+        let mx: &[u8] = &[0, 10, 1, b'm', 0];
+        assert_eq!(
+            parse_answers(&response(0, &[(15, mx)]), 15).unwrap().len(),
+            1
+        );
+        let error = |buf: Vec<u8>| parse_answers(&buf, 15).err();
+        assert_eq!(error(response(0, &[])).as_deref(), Some("NODATA"));
+        // Only a CNAME, no MX.
+        let cname: &[u8] = &[1, b'c', 0];
+        assert_eq!(error(response(0, &[(5, cname)])).as_deref(), Some("NODATA"));
+        assert_eq!(error(response(3, &[])).as_deref(), Some("NXDOMAIN"));
+    }
 }

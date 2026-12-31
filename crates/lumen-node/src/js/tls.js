@@ -5,33 +5,39 @@
   const { Duplex } = __builtins.get("stream");
   const EventEmitter = __builtins.get("events");
 
-  class TLSSocket extends Duplex {
-    constructor(socket, options = {}) {
-      const wrappedSocket = socket && typeof socket === "object" && typeof socket.write === "function" ? socket : null;
-      super({});
-      this._id = null;
-      this.connecting = false;
-      this.pending = true;
-      this.destroyed = false;
-      this.encrypted = true;
-      this.authorized = false;
-      this.authorizationError = null;
-      this.alpnProtocol = false;
-      this.servername = undefined;
-      this.remoteAddress = undefined;
-      this.remotePort = undefined;
-      this.localAddress = undefined;
-      this.localPort = undefined;
-      this.bytesRead = 0;
-      this.bytesWritten = 0;
-      this._protocol = null;
-      this._cipher = null;
-      this._closeEmitted = false;
-      this._sawEof = false;
-      this._serverSide = false;
-      if (wrappedSocket) this._upgrade(wrappedSocket, options);
-    }
-
+  function TLSSocket(socket, options = {}) {
+    const wrappedSocket = socket && typeof socket === "object" && typeof socket.write === "function" ? socket : null;
+    Duplex.call(this, {});
+    this._id = null;
+    this.connecting = false;
+    this.pending = true;
+    this.destroyed = false;
+    this.encrypted = true;
+    this.authorized = false;
+    this.authorizationError = null;
+    this.alpnProtocol = false;
+    this.servername = undefined;
+    this.remoteAddress = undefined;
+    this.remotePort = undefined;
+    this.localAddress = undefined;
+    this.localPort = undefined;
+    this.bytesRead = 0;
+    this.bytesWritten = 0;
+    this._protocol = null;
+    this._cipher = null;
+    this._closeEmitted = false;
+    this._sawEof = false;
+    this._serverSide = false;
+    // Keep writes in the Duplex queue until there is a native session.
+    const state = this._writableState;
+    const dispatch = state.dispatch;
+    state.dispatch = () => {
+      if (this.connecting) this._resumeWrite = dispatch;
+      else dispatch();
+    };
+    if (wrappedSocket) this._upgrade(wrappedSocket, options);
+  }
+  defineMethods(TLSSocket, class extends Duplex {
     _connect(options, callback) {
       const port = Number(options.port === undefined ? 443 : options.port);
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError(`Invalid TLS port ${options.port}`);
@@ -50,7 +56,7 @@
           this.emit("secureConnect");
           this.emit("ready");
         },
-        error => this.destroy(error),
+        error => this._handshakeFailed(error),
       );
       return this;
     }
@@ -63,10 +69,19 @@
       socket._id = null; socket.destroyed = true; socket.readable = false; socket.writable = false;
       this.connecting = true; this.servername = servername; this._rejectUnauthorized = options.rejectUnauthorized !== false;
       new Promise((resolve, reject) => __tls.upgrade(id, servername, alpn, options.rejectUnauthorized !== false, (...descriptor) => resolve(descriptor), reject)).then(
-        descriptor => { this._adopt(descriptor); this.emit("connect"); this.emit("secureConnect"); this.emit("ready"); },
-        error => this.destroy(error),
+        descriptor => { if (this.destroyed) { __tls.close(descriptor[0]); return; } this._adopt(descriptor); this.emit("connect"); this.emit("secureConnect"); this.emit("ready"); },
+        error => this._handshakeFailed(error),
       );
       return this;
+    }
+
+    _handshakeFailed(error) {
+      if (this.destroyed) return;
+      if (/unexpected eof|connection reset|TLS handshake failed \(SSL error 5/i.test(error.message)) {
+        error.code = "ECONNRESET";
+        this.push(null);
+      }
+      this.destroy(error);
     }
 
     _adopt(descriptor, serverSide = false) {
@@ -84,6 +99,10 @@
       this.authorizationError = this.authorized ? null : "UNABLE_TO_VERIFY_LEAF_SIGNATURE";
       this._serverSide = serverSide;
       this._pump();
+      if (this._resumeWrite) {
+        queueMicrotask(this._resumeWrite);
+        this._resumeWrite = null;
+      }
     }
 
     async _pump() {
@@ -117,6 +136,18 @@
     destroy(error) {
       if (this.destroyed) return this;
       this.destroyed = true;
+      const canceled = [];
+      if (this.connecting) {
+        const state = this._writableState;
+        if (state.active) canceled.push(state.active);
+        for (const entry of state.pending.slice(state.pendingIndex)) canceled.push(entry);
+        for (const entry of state.corkBuffer) canceled.push(entry);
+        state.active = this._resumeWrite = null;
+        state.pending = [];
+        state.corkBuffer = [];
+        state.pendingIndex = state.corked = state.length = 0;
+        state.needDrain = false;
+      }
       this.connecting = false;
       const id = this._id;
       this._id = null;
@@ -125,7 +156,15 @@
       this.writable = false;
       if (!this._closeEmitted) {
         this._closeEmitted = true;
-        queueMicrotask(() => { if (error) this.emit("error", error); this.emit("close", !!error); });
+        queueMicrotask(() => {
+          if (error) this.emit("error", error);
+          if (canceled.length) {
+            const reason = new Error("TLS write canceled");
+            reason.code = "ECANCELED";
+            for (const entry of canceled) if (entry.cb) entry.cb(reason);
+          }
+          this.emit("close", !!error);
+        });
       }
       return this;
     }
@@ -148,6 +187,10 @@
     getCertificate() { return {}; }
     getFinished() { return undefined; }
     getPeerFinished() { return undefined; }
+    getTLSTicket() {
+      const ticket = this._id === null ? undefined : __tls.ticket(this._id);
+      return ticket && Buffer.from(ticket);
+    }
     getSession() { return undefined; }
     isSessionReused() { return false; }
     renegotiate(_options, callback) { const error = new Error("TLS renegotiation is not supported"); if (callback) queueMicrotask(() => callback(error)); return false; }
@@ -156,7 +199,7 @@
     disableRenegotiation() {}
     ref() { return this; }
     unref() { return this; }
-  }
+  });
 
   function normalizeConnectArgs(args) {
     let options = {}, callback;
@@ -177,23 +220,51 @@
     return options.socket ? new TLSSocket()._upgrade(options.socket, options, callback) : new TLSSocket()._connect(options, callback);
   }
 
-  class SecureContext {
-    constructor(options = {}) { this.context = { ...options }; }
+  function SecureContext(options = {}) {
+    if (!(this instanceof SecureContext)) return new SecureContext(options);
+    this.context = { ...options };
   }
   function createSecureContext(options) { return new SecureContext(options); }
 
-  class Server extends EventEmitter {
-    constructor(options, listener) {
-      super();
-      if (typeof options === "function") { listener = options; options = {}; }
-      this.options = options || {};
-      this._id = null;
-      this._address = null;
-      this.listening = false;
-      this._connections = new Set();
-      if (listener) this.on("secureConnection", listener);
+  // Ticket state is private to the server that was constructed. A copy or an heir has none.
+  const { WeakMap, WeakMapPrototypeGet, WeakMapPrototypeSet } = primordials;
+  const ticketStates = new WeakMap();
+  function ticketState(server) {
+    const state = WeakMapPrototypeGet(ticketStates, server);
+    if (state === undefined) throw new TypeError("Receiver must be a tls.Server");
+    return state;
+  }
+
+  function Server(options, listener) {
+    if (!(this instanceof Server)) return new Server(options, listener);
+    EventEmitter.init.call(this);
+    WeakMapPrototypeSet(ticketStates, this, { keys: undefined, custom: false });
+    if (typeof options === "function") { listener = options; options = {}; }
+    this.options = options || {};
+    if (this.options.ticketKeys != null) this.setTicketKeys(this.options.ticketKeys);
+    this._id = null;
+    this._address = null;
+    this.listening = false;
+    this._connections = new Set();
+    if (listener) this.on("secureConnection", listener);
+  }
+  defineMethods(Server, class extends EventEmitter {
+    getTicketKeys() {
+      const state = ticketState(this);
+      state.keys ??= __builtins.get("crypto").randomBytes(48);
+      return Buffer.from(state.keys);
+    }
+    setTicketKeys(keys) {
+      if (!Buffer.isBuffer(keys)) throw Object.assign(new TypeError("Ticket keys must be a Buffer"), { code: "ERR_INVALID_ARG_TYPE" });
+      if (keys.length !== 48) throw new RangeError("Ticket keys must be 48 bytes");
+      if (this.listening) throw new Error("Live TLS ticket key rotation is unsupported");
+      const state = ticketState(this);
+      state.keys = Buffer.from(keys);
+      state.custom = true;
     }
     listen(...args) {
+      // Native accepts currently create independent SSL contexts.
+      if (ticketState(this).custom) throw new Error("Custom TLS ticket keys are unsupported by the native listener");
       let port = 0, host = "0.0.0.0", callback;
       if (args[0] && typeof args[0] === "object") {
         port = Number(args[0].port || 0);
@@ -246,7 +317,7 @@
     getConnections(callback) { queueMicrotask(() => callback(null, this._connections.size)); return this; }
     ref() { return this; }
     unref() { return this; }
-  }
+  });
   function createServer(options, listener) { return new Server(options, listener); }
 
   __builtins.set("tls", { ...base, connect, TLSSocket, Server, createServer, SecureContext, createSecureContext });

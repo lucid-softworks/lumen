@@ -1,0 +1,68 @@
+name: LLM authorship
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: llm-authorship-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  authorship:
+    name: Confirm LLM authorship
+    if: >-
+      !(github.event.pull_request.head.repo.full_name == github.repository &&
+        github.base_ref == 'main' &&
+        startsWith(github.head_ref, 'release-plz-') &&
+        github.event.pull_request.user.login == 'lumen-releases[bot]')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the Disclosure section
+        shell: python
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          import os
+          import re
+
+          body = re.sub(r"<!--.*?(?:-->|\Z)", "", os.environ["PR_BODY"], flags=re.S)
+          statement = "I confirm that an LLM generated this change, including all code and tests."
+          model_label = "**Model used:**"
+          placeholder = re.compile(
+              r"\b(?:unknown|unspecified|none|null|n\s*/?\s*a|tbd|todo|placeholder|"
+              r"not\s+(?:known|available|applicable|specified|provided|sure|disclosed))\b",
+              re.I,
+          )
+          confirmed = False
+          models = []
+          in_disclosure = False
+          fence = None
+          for line in body.splitlines():
+              line = line.rstrip()
+              if fence:
+                  if line.lstrip().startswith(fence) and not line.lstrip().strip(fence[0]):
+                      fence = None
+                  continue
+              if match := re.match(r" {0,3}(`{3,}|~{3,})", line):
+                  fence = match[1]
+                  continue
+              if re.match(r"^#{1,6}(?:\s|$)", line):
+                  if in_disclosure:
+                      break
+                  in_disclosure = line == "## Disclosure"
+              elif in_disclosure:
+                  if line in (f"- [x] {statement}", f"- [X] {statement}"):
+                      confirmed = True
+                  elif line.startswith(model_label):
+                      models.append(line.removeprefix(model_label).replace("_", " ").strip())
+
+          if not confirmed:
+              print(f"::error::Under '## Disclosure', confirm LLM authorship with '- [x] {statement}'")
+              raise SystemExit(1)
+          if len(models) != 1 or not any(c.isalpha() for c in models[0]) or placeholder.search(models[0]):
+              print("::error::Under '## Disclosure', list the model names on one '**Model used:**' line. "
+                    "Blank values and placeholders such as Unknown, N/A or Unspecified are not accepted.")
+              raise SystemExit(1)

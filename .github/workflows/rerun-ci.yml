@@ -1,0 +1,32 @@
+name: Retry PR checks
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: write # React to the command.
+
+jobs:
+  retry:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.issue.state == 'open' &&
+      github.event.comment.user.type == 'User' &&
+      startsWith(github.event.comment.body, '/rerun-ci')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency: retry-ci-${{ github.event.issue.number }}
+    steps:
+      # Only execute the handler from the default branch, never the PR.
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/rerun-ci.mjs
+          sparse-checkout-cone-mode: false
+      - run: node scripts/rerun-ci.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}

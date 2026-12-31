@@ -1,6 +1,8 @@
 //! Lower counted loops over dense arrays. Affine streams validate their
 //! entire range at the header. Computed indices use a checked access with
 //! a precise side exit. Both keep loads and stores in source order.
+#[path = "array_loop/contiguous.rs"]
+mod contiguous;
 #[path = "array_loop/countdown.rs"]
 mod countdown;
 #[path = "../kernels/arrays/dense.rs"]
@@ -33,6 +35,10 @@ use std::{mem::ManuallyDrop, rc::Rc};
 #[allow(clippy::vec_box)]
 pub(in crate::jit) type Pins = Vec<Box<Guards>>;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Guards are already boxed in Pins to keep their addresses stable"
+)]
 pub(in crate::jit) enum Guards {
     Affine(Affine),
     Indexed(indexed::Data),
@@ -219,7 +225,8 @@ pub(super) fn emit(
     if dense::emit(a, source, pcs, head, jump, pins) {
         return true;
     }
-    let Some(Plan { guards, code, peak }) = Plan::plan(source, head, jump, true) else {
+    let Some(Plan { guards, code, peak }) = Plan::build_with_stride(source, head, jump, true)
+    else {
         if fill::emit(a, source, pcs, head, jump, pins) {
             return true;
         }
@@ -228,6 +235,8 @@ pub(super) fn emit(
     let shadow = 0;
     let size =
         (shadow + std::mem::size_of::<View>() * guards.streams.len()).next_multiple_of(16) as u32;
+    let mut guards = guards;
+    guards.contiguous = contiguous::Kernel::plan(&guards, &code).map(Box::new);
     let pin = Box::new(Guards::Affine(guards));
     let Guards::Affine(guard) = &*pin else {
         unreachable!()
@@ -241,7 +250,7 @@ pub(super) fn emit(
     let scaled = guard.scaled();
     let dense_only = dense_only || scaled;
     let cached = a.label();
-    if guard.memo.is_some() {
+    if guard.memo.is_some() || guard.contiguous.is_some() {
         // A trip count is at most 2^32. MAX indicates a complete hit.
         a.bytes(&[0x49, 0x83, 0xf8, 0xff]); // cmp r8,-1
         a.jcc(0x84, cached);
@@ -429,6 +438,10 @@ pub(super) fn emit(
         if stride != 1 {
             a.bytes(&[0x4d, 0x89, 0xd9]); // r9 = iteration
         }
+    }
+    if let Some(reg) = home(guard.counter) {
+        super::numeric_loop::constant(a, 0, 1.0f64.to_bits());
+        a.bytes(&[0xf2, 0x0f, 0x58, 0xc0 | reg << 3]);
     }
     for (_, base, stride) in cursors {
         a.bytes(&[
@@ -806,4 +819,61 @@ fn scaled_reads_account_for_every_induction_step() {
         false,
     )
     .unwrap();
+}
+
+#[test]
+fn named_streams_recheck_bounds_storage_and_counter_values() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(0);
+    TRIPS.set(0);
+    let result = engine
+        .eval(
+            r#"
+        let count = 16, stride = 4, a = new Float32Array(64);
+        function fill(i) {
+            for (; i < count * stride; i++) a[i] = i * 0.5;
+            return i;
+        }
+        function sum() {
+            let s = 0;
+            for (let i = 0; i < count * stride; i++) s += a[i];
+            return s;
+        }
+        function local() {
+            const b = a;
+            let s = 0;
+            for (let i = 0; i < count * stride; i++) s += b[i];
+            return s;
+        }
+        for (let j = 0; j < 10; j++) {
+            if (fill(-0) !== 64 || !Object.is(a[0], -0) || sum() !== 1008 || local() !== 1008)
+                throw "typed";
+        }
+        a = new Array(64).fill(2);
+        if (sum() !== 128 || local() !== 128) throw "dense";
+        stride = 2;
+        if (fill(4) !== 32 || a[3] !== 2 || a[31] !== 15.5 || a[32] !== 2) throw "range";
+        let seen = 0;
+        Object.defineProperty(a, 5, {get(){ seen++; count = 3; return 9; }});
+        if (sum() !== 19 || seen !== 1) throw "accessor";
+        a = new Float32Array(4);
+        if (!Number.isNaN(sum())) throw "bounds";
+        count = {valueOf(){ seen++; return 1.25; }};
+        if (fill(0) !== 3 || seen !== 5) throw "coercion";
+        true
+    "#,
+            false,
+        )
+        .unwrap();
+    match result {
+        Completion::Value(v) => assert_eq!(v, "true"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+    assert!(
+        TRIPS.get() >= 3 * 8 * 64,
+        "{} native iterations",
+        TRIPS.get()
+    );
 }
