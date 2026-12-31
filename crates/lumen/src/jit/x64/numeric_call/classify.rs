@@ -35,6 +35,20 @@ fn evaluate(chunk: &Chunk, input: f64) -> Option<bool> {
                     pc += 2;
                 }
             }
+            [Op::JumpIfFalse(target), ..] if *target as usize > pc => {
+                if !result.take()? {
+                    pc = *target as usize;
+                } else {
+                    pc += 1;
+                }
+            }
+            [Op::Const(k), Op::Return, ..] if result.is_none() && chunk.jit_const_copyable(*k) => {
+                return match chunk.jit_const_bits(*k).0 {
+                    3 => Some(false),
+                    259 => Some(true),
+                    _ => None,
+                }
+            }
             [Op::Return, ..] => return result,
             _ => return None,
         }
@@ -50,8 +64,7 @@ pub(super) fn table(chunk: &Chunk) -> Option<[u8; 256]> {
                 Op::LoadLocal(0),
                 Op::Const(_),
                 _,
-                Op::JumpIfTruePeek(_) | Op::JumpIfFalsePeek(_),
-                Op::Pop,
+                Op::JumpIfTruePeek(_) | Op::JumpIfFalsePeek(_) | Op::JumpIfFalse(_),
                 ..
             ]
         )

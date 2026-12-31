@@ -104,6 +104,7 @@ pub(super) fn emit(
     if argc > 4 || !ilayout.valid {
         return None;
     }
+    let ascii = argc == 1 && super::string_call::ascii_return(source);
     let table = match source {
         Source::Live(chunk) if argc != 0 => classify::table(chunk),
         _ => None,
@@ -157,6 +158,7 @@ pub(super) fn emit(
     let mut indexed = false;
     let tail = &ops[first..];
     let body = match tail {
+        _ if ascii => &ops[..0],
         _ if flow.is_some() => ops,
         _ if effects.is_some() || extended.is_some() => &ops[..0],
         [body @ .., Op::SetElemDrop, Op::ReturnUndef]
@@ -195,9 +197,10 @@ pub(super) fn emit(
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = u8::from(table.is_some() || flow.is_some() || extended.is_some());
+    let mut depth = u8::from(ascii || table.is_some() || flow.is_some() || extended.is_some());
     let returns_this = effects.as_ref().is_some_and(|plan| plan.returns_this);
-    let mut reads_this = (effects.is_some() && (argc == 0 || returns_this))
+    let mut reads_this = ascii
+        || (effects.is_some() && (argc == 0 || returns_this))
         || extended.as_ref().is_some_and(|p| p.reads_this);
     let mut objects = extended.as_ref().map_or(
         u8::from(effects.is_some() && !returns_this && argc == 1),
@@ -325,12 +328,22 @@ pub(super) fn emit(
     }
     let borrowed = (0..argc).filter(|i| objects & (1 << i) != 0);
     for i in 0..argc {
+        // The classifier proved the returned value independent of the
+        // remaining arguments. They may be any non-owning primitives.
+        if table.is_some() && i != 0 {
+            a.cmp_byte_r13(argument(i), 4);
+            a.jcc(0x87, miss);
+            continue;
+        }
         a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
         a.jcc(0x85, miss);
     }
     if let Some(entry) = registers {
         a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x75, 0xf8]); // xmm6 = first argument
         a.bind(entry);
+    }
+    if ascii {
+        super::string_call::borrowed_ascii(a, source, layout, ilayout, offsets, receiver, miss);
     }
     let table_label = table.as_ref().map(|_| {
         let label = a.label();
@@ -499,7 +512,7 @@ pub(super) fn emit(
         a.bind(ordinary);
     }
     poll(a, depth_off, tick, miss);
-    if nested {
+    if nested || ascii {
         // A forwarded leaf still consumes a second frame and poll.
         a.mem(&[0x41, 0x81], 0xbb, depth_off);
         a.bytes(&(crate::interpreter::MAX_EVAL_DEPTH - 1).to_le_bytes());

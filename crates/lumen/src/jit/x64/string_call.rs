@@ -253,3 +253,90 @@ pub(super) fn guard_builtin(
     a.mem(&[0x49, 0x3b], 0x80, offset_of!(CallIc, global_env) as i32);
     a.jcc(0x85, miss);
 }
+
+// A numeric wrapper may return a code unit immediately or send wide
+// characters through an arbitrary slow path. Prove that the first arm
+// returns the unmodified result for the entire ASCII range.
+pub(super) fn ascii_return(source: &Source<'_>) -> bool {
+    use Op::*;
+    let [GetPropThis(..), GetMethod(..), LoadLocal(0), CallWithThis(1, _), tail @ ..] =
+        source.jit_ops()
+    else {
+        return false;
+    };
+    let method = source.site(1);
+    if !method.code_unit || method.char_at || [0, 1, 3].iter().any(|&pc| source.site(pc).cache == 0)
+    {
+        return false;
+    }
+    match tail {
+        [Return, ..] => true,
+        [StoreLocal(s), LoadLocal(t), Const(k), Le, JumpIfTruePeek(to), ..] if s == t => {
+            source
+                .jit_const_num(*k)
+                .is_some_and(|x| f64::from_bits(x) >= 127.0)
+                && matches!(source.jit_ops().get(*to as usize..),Some([JumpIfFalse(_),LoadLocal(v),Return,..]) if v==s)
+        }
+        _ => false,
+    }
+}
+
+// Numeric call entry. r8, r10 and ecx are live across a miss. The
+// receiver and argument are already tagged Object and Number.
+pub(super) fn borrowed_ascii(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    interp: &InterpLayout,
+    offsets: [i32; 11],
+    receiver: i32,
+    miss: usize,
+) {
+    let retry = a.label();
+    let done = a.label();
+    a.bytes(&[0x41, 0x50, 0x41, 0x52, 0x51]); // push r8,r10,rcx
+    numeric_call::own_entry(
+        a,
+        layout,
+        offsets,
+        source.site(0).cache,
+        Some(receiver),
+        retry,
+    );
+    pointer(a, offsets[9], PACK_STR, retry);
+    a.bytes(&[0x49, 0x89, 0xd2]); // r10 = string
+    a.mem(&[0x41, 0xf7], 0x82, lstr::CAP_OFF as i32);
+    a.bytes(&lstr::ASCII_HINT.to_le_bytes());
+    a.jcc(0x84, retry);
+    a.mem(&[0xf2, 0x49, 0x0f, 0x2c], 0x8d, -8); // rcx = trunc(argument)
+    a.mem(&[0x41, 0x8b], 0x82, lstr::LEN_OFF as i32);
+    a.bytes(&[0x48, 0x39, 0xc1]);
+    a.jcc(0x83, retry);
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]);
+    a.mem(&[0x4d, 0x8b], 0x9b, interp.string_proto as i32);
+    numeric_call::own_entry_tag::<1>(
+        a,
+        layout,
+        offsets,
+        source.site(1).cache,
+        layout.exotic_strwrap_tag,
+        retry,
+    );
+    guard_builtin(
+        a,
+        offsets[9],
+        layout.gc_data_off as i32,
+        source.site(3).cache,
+        INTRINSIC_ASCII_CODE_UNIT,
+        retry,
+    );
+    a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x0a]);
+    a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
+    a.bytes(&[0xf2, 0x0f, 0x2a, 0xc1]); // xmm0 = code unit
+    a.bytes(&[0x59, 0x41, 0x5a, 0x41, 0x58]);
+    a.jmp(done);
+    a.bind(retry);
+    a.bytes(&[0x59, 0x41, 0x5a, 0x41, 0x58]);
+    a.jmp(miss);
+    a.bind(done);
+}
