@@ -1821,6 +1821,7 @@ fn emit_code(
     }
     let output_head = trace::candidate(ops);
     let mut pc_offsets = Vec::with_capacity(ops.len());
+    let mut classifier_end = 0;
     let mut switch_end = 0;
     let mut field_run_end = 0;
     let mut string_call_end = 0;
@@ -1988,6 +1989,11 @@ fn emit_code(
                     a.jcc(0x85, pcs[end]);
                     a.bind(miss);
                 }
+            }
+        }
+        if pc >= classifier_end && !ilayout.interruptible && matches!(op, Op::LoadLocal(_)) {
+            if let Some(end) = numeric_call::classify::inline(&mut a, chunk, &pcs, pc) {
+                classifier_end = end;
             }
         }
         if pc >= string_call_end

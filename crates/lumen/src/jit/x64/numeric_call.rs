@@ -5,7 +5,7 @@
 #[path = "numeric_call/branches.rs"]
 pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
-mod classify;
+pub(super) mod classify;
 #[path = "numeric_call/closure_sum.rs"]
 mod closure_sum;
 #[path = "numeric_call/effects.rs"]
@@ -105,9 +105,10 @@ pub(super) fn emit(
         return None;
     }
     let ascii = argc == 1 && super::string_call::ascii_return(source);
-    let table = match source {
-        Source::Live(chunk) if argc != 0 => classify::table(chunk),
-        _ => None,
+    let table = if argc != 0 {
+        classify::table(source)
+    } else {
+        None
     };
     let flow = match source {
         Source::Live(chunk) if table.is_none() => branches::depths(chunk, argc),
