@@ -397,20 +397,34 @@ fn smuggled_low(c: char) -> Option<u16> {
 
 /// Format exact i32 operands without allocating an intermediate JS string.
 /// The round-trip guard also accepts -0, whose string representation is "0".
+#[inline]
 pub(crate) fn integer_digits(n: f64, buf: &mut [u8; 11]) -> Option<&str> {
     let integer = n as i32;
     if integer as f64 != n {
         return None;
     }
+    // Two digits per division. Use the same fixed-size buffer for every
+    // i32 including MIN, and keep zero as a single byte.
+    const PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819\
+                                2021222324252627282930313233343536373839\
+                                4041424344454647484950515253545556575859\
+                                6061626364656667686970717273747576777879\
+                                8081828384858687888990919293949596979899";
     let mut magnitude = integer.unsigned_abs();
     let mut pos = buf.len();
-    loop {
+    while magnitude >= 100 {
+        let index = (magnitude % 100) as usize * 2;
+        magnitude /= 100;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&PAIRS[index..index + 2]);
+    }
+    if magnitude >= 10 {
+        let index = magnitude as usize * 2;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&PAIRS[index..index + 2]);
+    } else {
         pos -= 1;
-        buf[pos] = b'0' + (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
+        buf[pos] = b'0' + magnitude as u8;
     }
     if integer < 0 {
         pos -= 1;
@@ -582,6 +596,20 @@ mod tests {
             assert_eq!(shared.as_str(), expected, "unit {unit:04x}");
             assert_eq!(super::units(&shared), [unit], "unit {unit:04x}");
             assert_eq!(super::unit_len(&shared), 1, "unit {unit:04x}");
+        }
+    }
+    #[test]
+    fn decimal_pairs_match_integer_display() {
+        let mut digits = [0; 11];
+        for n in (-10000..=10000).chain([i32::MIN, i32::MAX, 1000000000, -1000000001]) {
+            assert_eq!(
+                super::integer_digits(n as f64, &mut digits).unwrap(),
+                n.to_string()
+            );
+        }
+        assert_eq!(super::integer_digits(-0.0, &mut digits), Some("0"));
+        for n in [f64::NAN, f64::INFINITY, -0.5, 2147483648.0, -2147483649.0] {
+            assert_eq!(super::integer_digits(n, &mut digits), None);
         }
     }
 }

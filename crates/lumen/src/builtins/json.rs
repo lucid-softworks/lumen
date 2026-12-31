@@ -247,7 +247,42 @@ struct DataWalk {
     // An ordinary shape identifies the ordered name sequence. Only remember
     // names that need no escaping, reordering, filtering or hook checks.
     // Property attributes and values are still read for every object.
-    plain_keys: [u32; 32],
+    plain_keys: [[u32; 32]; 4],
+}
+
+// Reserve once per token. This common path receives a name already checked
+// for escapes, or a string whose bytes have just passed the same test.
+#[inline(always)]
+fn append_token(out: &mut String, prefix: &str, text: &str, suffix: &str) {
+    out.reserve(prefix.len() + text.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(text);
+    out.push_str(suffix);
+}
+
+#[inline(always)]
+fn data_key(out: &mut String, key: &str, first: &mut bool, simple: bool) {
+    let initial = std::mem::replace(first, false);
+    if simple {
+        append_token(out, if initial { "\"" } else { ",\"" }, key, "\":");
+    } else {
+        if !initial {
+            out.push(',');
+        }
+        write_json_quote(out, key);
+        out.push(':');
+    }
+}
+
+#[inline(always)]
+fn append_text(out: &mut String, s: &str) {
+    // Limit this shortcut to short fields to avoid a second scan of
+    // long escaped strings. The full serializer handles surrogate pairs.
+    if s.len() <= 32 && scan::portable::<true>(s.as_bytes()) == s.len() {
+        append_token(out, "\"", s, "\"");
+    } else {
+        write_json_quote(out, s);
+    }
 }
 
 /// Compact JSON for data trees. No user code may run here: if any read could
@@ -321,8 +356,8 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
             } else {
                 out.push('{');
                 let shape = obj.props.shape();
-                let slot = shape as usize % walk.plain_keys.len();
-                let known = shape != 0 && walk.plain_keys[slot] == shape;
+                let slot = shape as usize % 128;
+                let known = shape != 0 && walk.plain_keys[slot / 32][slot % 32] == shape;
                 let mut plain = !known;
                 let mut first = true;
                 for (key, prop) in obj.props.iter() {
@@ -350,36 +385,33 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
                     // Packed property tags occupy NaN encodings. Finite
                     // numbers can be emitted without unpacking a JS value.
                     let n = f64::from_bits(prop.packed_bits());
-                    let v = if n.is_finite() {
-                        None
-                    } else {
-                        match prop.value() {
-                            Value::Undefined | Value::Empty | Value::Sym(_) => continue,
-                            v => Some(v),
+                    if n.is_finite() {
+                        data_key(out, key, &mut first, known || plain);
+                        if let Some(text) = crate::jstr::integer_digits(n, &mut [0; 11]) {
+                            out.push_str(text);
+                        } else {
+                            Interp::write_finite_number(out, n);
                         }
-                    };
-                    if !first {
-                        out.push(',');
+                        continue;
                     }
-                    first = false;
-                    if known || plain {
-                        out.push('"');
-                        out.push_str(key);
-                        out.push_str("\":");
-                    } else {
-                        write_json_quote(out, key);
-                        out.push(':');
+                    if prop
+                        .with_string(|text| {
+                            data_key(out, key, &mut first, known || plain);
+                            append_text(out, text);
+                        })
+                        .is_some()
+                    {
+                        continue;
                     }
-                    if let Some(v) = v {
-                        write_json_data(i, &v, out, walk)?;
-                    } else if let Some(text) = crate::jstr::integer_digits(n, &mut [0; 11]) {
-                        out.push_str(text);
-                    } else {
-                        Interp::write_finite_number(out, n);
+                    let v = prop.value();
+                    if matches!(v, Value::Undefined | Value::Empty | Value::Sym(_)) {
+                        continue;
                     }
+                    data_key(out, key, &mut first, known || plain);
+                    write_json_data(i, &v, out, walk)?;
                 }
                 if plain {
-                    walk.plain_keys[slot] = shape;
+                    walk.plain_keys[slot / 32][slot % 32] = shape;
                 }
                 out.push('}');
             }
