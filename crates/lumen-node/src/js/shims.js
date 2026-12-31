@@ -567,10 +567,12 @@
       base.search = target.search;
       base.query = target.query;
     }
-    if (target.host !== null || targetPath) {
+    // A lone query keeps the path as it is, but a lone hash normalizes it.
+    const onlyHash = target.host === null && !targetPath && !target.search && target.hash && base.pathname;
+    if (target.host !== null || targetPath || onlyHash) {
       const basePath = base.pathname || "";
-      let path = targetPath;
-      if (target.host === null && !targetPath.startsWith("/")) {
+      let path = onlyHash ? basePath : targetPath;
+      if (!onlyHash && target.host === null && !targetPath.startsWith("/")) {
         path = basePath.slice(0, basePath.lastIndexOf("/") + 1) + targetPath;
         if (base.host && !path.startsWith("/")) path = "/" + path;
       }
