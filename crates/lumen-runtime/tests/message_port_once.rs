@@ -74,3 +74,28 @@ fn node_and_event_target_listeners_share_callback_identity() {
         )
         .unwrap();
 }
+
+#[test]
+fn message_port_reads_capture_once_per_operation() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import { MessageChannel } from "node:worker_threads";
+            const { port1, port2 } = new MessageChannel();
+            function listener() {}
+            for (const capture of [true, false]) {
+                let reads = 0;
+                const options = { get capture() { return ++reads === 1 ? capture : !capture; } };
+                port1.addEventListener("message", listener, options);
+                if (reads !== 1 || !port1.hasRef()) throw Error("add capture");
+                reads = 0;
+                port1.removeEventListener("message", listener, options);
+                if (reads !== 1 || port1.hasRef()) throw Error("remove capture");
+            }
+            port1.close();
+            port2.close();
+            "#,
+            "port_capture.mjs",
+        )
+        .unwrap();
+}

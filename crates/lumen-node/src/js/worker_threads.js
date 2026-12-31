@@ -336,8 +336,13 @@
     }
     addEventListener(type, fn, options) {
       const first = !this._listeners.get("message")?.length;
-      if (!(options === true || options?.capture)) fn = portListener(this, type, fn) ?? fn;
-      super.addEventListener(type, fn, options);
+      const capture = options === true || !!options?.capture;
+      if (!capture) fn = portListener(this, type, fn) ?? fn;
+      super.addEventListener(type, fn, {
+        capture,
+        get signal() { return options?.signal; },
+        get once() { return options?.once; },
+      });
       if (first && this._listeners.get("message")?.length) {
         this.ref();
         this.start();
@@ -345,8 +350,9 @@
     }
     removeEventListener(type, fn, options) {
       const hadMessages = this._listeners.get("message")?.length;
-      if (!(options === true || options?.capture)) fn = portListener(this, type, fn) ?? fn;
-      super.removeEventListener(type, fn, options);
+      const capture = options === true || !!options?.capture;
+      if (!capture) fn = portListener(this, type, fn) ?? fn;
+      super.removeEventListener(type, fn, capture);
       if (hadMessages && !this._listeners.get("message")?.length) {
         this._started = false;
         this.unref();
