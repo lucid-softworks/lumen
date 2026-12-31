@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-struct Server(Child, u16, std::sync::mpsc::Receiver<()>);
+struct Server(Child, u16, std::sync::mpsc::Receiver<()>, Option<u16>);
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -35,10 +35,14 @@ impl Server {
                 }
             }
         });
-        Self(child, port.trim().parse().unwrap(), rx)
+        let mut ports = port.trim().split(',').map(|p| p.parse().unwrap());
+        Self(child, ports.next().unwrap(), rx, ports.next())
     }
     fn send(&self, input: &str) -> String {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.1)).unwrap();
+        self.send_to(self.1, input)
+    }
+    fn send_to(&self, port: u16, input: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -129,4 +133,62 @@ fn empty_connection_preserves_bad_request_and_later_requests() {
             .send("GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
             .ends_with("open"));
     });
+}
+
+#[test]
+fn publish_request_updates_before_javascript_observes_them() {
+    let server = Server::start(
+        r#"
+        (() => {
+            let served = 10, remaining = 500;
+            const options = {hostname: '127.0.0.1', port: 0};
+            const observer = Lumen.serve(r => {
+                const body = served + '/' + remaining;
+                if (r.method === 'POST') served = '41';
+                return new Response(body);
+            }, options);
+            const s = Lumen.serve(r => {
+                served++;
+                --remaining;
+                const h = new Headers();
+                const alias = h;
+                h.append('X-Item', '  seed ');
+                const before = alias.get('x-item');
+                alias.append('x-item', r.headers.get('x-input'));
+                h.set('X-Marker', 'first');
+                alias.set('x-marker', 'second');
+                return new Response(before + '/' + h.get('X-Item'), {headers: alias});
+            }, options);
+            console.log(s.port + ',' + observer.port);
+        })()
+        "#,
+    );
+    let calls = std::cell::Cell::new(0);
+    let send = |method: &str| {
+        let data = server.send(&format!(
+            "{method} / HTTP/1.1\r\nHost: test\r\nX-Input: value\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(data.contains("X-Item: seed, value\r\n"), "{data}");
+        assert!(data.contains("x-marker: second\r\n"), "{data}");
+        assert!(data.ends_with("seed/seed, value"), "{data}");
+        calls.set(calls.get() + 1);
+    };
+    server.check_compiled(|| send("GET"));
+    for _ in 0..8 {
+        send("GET");
+    }
+    send("PUT"); // Unsupported native method. Count it once in JS.
+    let observe = |method: &str| {
+        server.send_to(
+            server.3.unwrap(),
+            &format!("{method} / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"),
+        )
+    };
+    assert!(observe("POST").ends_with(&format!("{}/{}", 10 + calls.get(), 500 - calls.get())));
+    send("GET"); // String counter requires JS ToNumeric and a new guard check.
+    let data = observe("GET");
+    assert!(
+        data.ends_with(&format!("42/{}", 500 - calls.get())),
+        "{data}"
+    );
 }
