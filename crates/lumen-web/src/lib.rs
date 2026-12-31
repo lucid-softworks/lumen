@@ -34,7 +34,6 @@ pub use http::{PendingArchive, RegistryClient};
 mod server;
 #[cfg(target_os = "linux")]
 pub use server::{enable_idle_servers, prepare_server_guards};
-mod sha1;
 mod sse;
 mod url;
 pub use url::serialize_file_url_suffix;
