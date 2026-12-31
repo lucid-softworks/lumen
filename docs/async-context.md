@@ -41,6 +41,8 @@ Registrations can coexist and each returns an independent stop function. Hook ca
 synchronous. Removing the last hook restores the engine's promise optimizations after the current
 resource has unwound. Exceptions from V8-style promise hooks reach the runtime's callback error
 reporter after the current subscribers finish, before the promise operation resumes.
+If the reporter itself triggers a throwing promise hook, the runtime suppresses that nested
+report to prevent recursion. Later independent errors still reach the reporter.
 
 See [the runnable examples](../examples/async-context/README.md) for concurrent HTTP requests,
 a custom work queue, lifecycle tracing, and promise observation.

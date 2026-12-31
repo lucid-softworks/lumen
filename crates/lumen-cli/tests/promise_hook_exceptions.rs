@@ -60,3 +60,27 @@ fn reports_hook_errors_after_the_subscribers_and_before_continuing_the_operation
         }
     }
 }
+
+#[test]
+fn async_exception_listeners_do_not_reenter_the_reporter() {
+    for hook in ["onInit", "onSettled"] {
+        let source = format!(
+            r#"
+            const {{ promiseHooks }} = require("node:v8");
+            let count = 0;
+            process.on("uncaughtException", async () => {{ count++; }});
+            const stop = promiseHooks.{hook}(() => {{ throw Error("hook"); }});
+            Promise.resolve(1);
+            Promise.resolve(2);
+            stop();
+            console.log(count);
+            "#
+        );
+        let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+            .args(["-e", &source])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{hook}: {output:?}");
+        assert_eq!(output.stdout, b"2\n", "{hook}: {output:?}");
+    }
+}

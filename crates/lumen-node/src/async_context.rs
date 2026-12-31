@@ -49,14 +49,22 @@ fn queue_microtask(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Val
     Ok(Value::Undefined)
 }
 
+struct ReportingPromiseHookError;
+
 fn report_promise_hook_error(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     let report = ctx
         .op_state()
         .get::<MicrotaskReporter>()
         .map(|reporter| reporter.0.clone());
     if let Some(report) = report {
-        // Reporting is independent of the result of the promise operation.
+        // An async exception listener can itself trigger the same throwing hook.
+        // Suppress only nested reports in this runtime, even if the reporter throws.
+        if ctx.op_state().get::<ReportingPromiseHookError>().is_some() {
+            return Ok(Value::Undefined);
+        }
+        ctx.op_state().put(ReportingPromiseHookError);
         let _ = ctx.invoke(report, Value::Undefined, &[arg(args, 0)]);
+        ctx.op_state().take::<ReportingPromiseHookError>();
     }
     Ok(Value::Undefined)
 }

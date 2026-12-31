@@ -1260,3 +1260,22 @@ fn tick_queue_preserves_context_through_nested_callbacks() {
         }
     }
 }
+
+#[test]
+fn promise_hook_errors_in_onerror_do_not_reenter_reporting() {
+    let (mut runtime, output, _) = test_runtime();
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { promiseHooks } = require("node:v8");
+        let count = 0;
+        globalThis.onerror = () => { count++; Promise.resolve(); return true; };
+        const stop = promiseHooks.onInit(() => { throw Error("hook"); });
+        Promise.resolve(1);
+        Promise.resolve(2);
+        stop();
+        console.log(count);
+        "#,
+    );
+    assert_eq!(output.lines(), ["2"]);
+}
