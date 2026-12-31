@@ -62,7 +62,9 @@ fn style_text_respects_stream_color_support_and_force_color() {
             process.env.TERM = "xterm";
             assert.equal(styleText("red", "x"), "x");
             assert.equal(styleText("red", "x", {stream}), "x");
-            assert.equal(styleText("red", "x", {stream:new ReadableStream()}), "x");
+            const readable = new ReadableStream();
+            Object.defineProperty(readable, "on", {get() { throw Error("on read"); }});
+            assert.equal(styleText("red", "x", {stream:readable}), "x");
             assert.equal(styleText("red", "x", {stream:new WritableStream()}), "x");
             assert.equal(styleText("red", "x", {stream:tty}), red);
             const mono = Object.assign(new PassThrough(), {isTTY:true, getColorDepth:() => 1});

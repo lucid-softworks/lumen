@@ -687,7 +687,7 @@ function stripVTControlCharacters(str) {
 
 function isStyleTextStream(stream) {
   return stream._readableState || stream._writableState ||
-    (typeof stream.on === "function" && (typeof stream.write === "function" || typeof stream.pipe === "function")) ||
+    ((typeof stream.write === "function" || typeof stream.pipe === "function") && typeof stream.on === "function") ||
     (typeof stream.pipeThrough === "function" && typeof stream.getReader === "function" && typeof stream.cancel === "function") ||
     (typeof stream.getWriter === "function" && typeof stream.abort === "function");
 }
