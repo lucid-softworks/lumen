@@ -998,7 +998,7 @@ impl Interp {
                             if scope.var_boundary {
                                 scope.lexical_names.push(name.to_owned());
                             }
-                            let tdz = Binding::data(Value::Undefined, true, false);
+                            let tdz = Binding::lexical(Value::Undefined, true, false);
                             if let Some(slot) = scope.vars.get_mut(name) {
                                 *slot = tdz;
                             } else {
@@ -1025,6 +1025,7 @@ impl Interp {
                                 value: f,
                                 mutable: true,
                                 strict_immutable: false,
+                                lexical: false,
                                 initialized: true,
                                 import_ref: None,
                                 deletable: false,
@@ -1042,6 +1043,7 @@ impl Interp {
                                 value: Value::Undefined,
                                 mutable: true,
                                 strict_immutable: false,
+                                lexical: false,
                                 initialized: false,
                                 import_ref: None,
                                 deletable: false,
@@ -1301,6 +1303,7 @@ impl Interp {
                                         value: Value::Undefined,
                                         mutable: true,
                                         strict_immutable: false,
+                                        lexical: false,
                                         initialized: false,
                                         import_ref: None,
                                         deletable: false,
@@ -1426,6 +1429,7 @@ impl Interp {
                         value: Value::Undefined,
                         mutable: true,
                         strict_immutable: false,
+                        lexical: false,
                         initialized: false,
                         import_ref: None,
                         deletable: false,
@@ -2218,9 +2222,11 @@ impl Interp {
 
     fn init_lexical(&mut self, name: &str, value: Value, is_const: bool, env: &Env) {
         let mut scope = env.borrow_mut();
-        let binding = Binding::data(value, !is_const, true);
+        let mut binding = Binding::data(value, !is_const, true);
         // Initializing a TDZ binding leaves its slot and name resolution intact.
         if let Some(slot) = scope.vars.get_mut(name) {
+            // Parameters use this initializer too, but have no lexical declaration.
+            binding.lexical = slot.lexical;
             *slot = binding;
         } else {
             scope.vars.insert(name, binding);
@@ -4755,6 +4761,7 @@ impl Interp {
                     value: Value::Undefined,
                     mutable: false,
                     strict_immutable: true,
+                    lexical: false,
                     initialized: false,
                     import_ref: None,
                     deletable: false,
@@ -7649,6 +7656,7 @@ pub(crate) fn bind(env: &Env, name: &str, value: Value) {
             value,
             mutable: true,
             strict_immutable: false,
+            lexical: false,
             initialized: true,
             import_ref: None,
             deletable: false,

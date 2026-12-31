@@ -864,6 +864,8 @@ struct Handler {
 pub(crate) enum CapInit {
     /// A captured parameter: seed from argument `k`.
     Param(u16, Rc<str>),
+    /// A destructured parameter initialized by the function prologue, not a body lexical.
+    PatternParam(Rc<str>),
     /// A captured function-scoped `var`: undefined, unless already bound (a same-named param).
     Var(Rc<str>),
     /// A hoisted function declaration: a closure over the activation itself (self-recursion).
@@ -2476,7 +2478,7 @@ fn compile_inner(
                 };
                 if captured.contains(name) {
                     c.cap_inits
-                        .push(CapInit::Lexical(Rc::from(name.as_str()), false));
+                        .push(CapInit::PatternParam(Rc::from(name.as_str())));
                     c.env_bind(name, false);
                 } else {
                     let slot = c.fresh_slot(name);

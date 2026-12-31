@@ -60,3 +60,81 @@ fn wire_order_is_separate_from_public_header_iteration() {
         )
         .unwrap();
 }
+
+#[test]
+fn served_headers_preserve_wire_values_and_support_mutation() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import assert from "node:assert/strict";
+            import net from "node:net";
+            let received;
+            const server = Lumen.serve(request => {
+                received = request.headers;
+                return new Response("ok");
+            }, { hostname: "127.0.0.1", port: 0 });
+            try {
+                await new Promise((resolve, reject) => {
+                    const client = net.connect(server.port, "127.0.0.1", () => client.write(
+                        "GET / HTTP/1.1\r\nHost: localhost\r\n" +
+                        "X-A:\t one \t\r\nCookie: a=1\r\nx-a: two\r\nCookie: b=2\r\n" +
+                        "Connection: close\r\n\r\n"));
+                    client.on("error", reject).on("close", resolve).resume();
+                });
+                assert.equal(received.get("X-A"), "one, two");
+                assert.equal(received.get("cookie"), "a=1; b=2");
+                assert.deepEqual(received._wirePairs().slice(1, -1), [
+                    ["X-A", "one"], ["Cookie", "a=1"], ["x-a", "two"], ["Cookie", "b=2"]
+                ]);
+                received.set("X-A", "updated");
+                received.delete("cookie");
+                received.append("x-a", "again");
+                assert.equal(received.get("x-a"), "updated, again");
+                assert.equal(received.has("Cookie"), false);
+            } finally {
+                await server.shutdown();
+            }
+            "#,
+            "served_headers.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
+fn response_serialization_preserves_header_snapshots_and_overrides() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import assert from "node:assert/strict";
+            let calls = 0;
+            const server = Lumen.serve(request => {
+                const response = new Response("ok", { headers: { "X-Origin": "original" } });
+                const headers = response.headers;
+                const snapshot = headers._wirePairs();
+                snapshot[0][1] = "changed";
+                if (request.url.endsWith("/override")) {
+                    const serialize = headers._wirePairs;
+                    headers._wirePairs = function () {
+                        assert.equal(this, headers);
+                        calls++;
+                        return [...serialize.call(this), ["X-Extra", "custom"]];
+                    };
+                }
+                return response;
+            }, {hostname: "127.0.0.1", port: 0});
+            try {
+                for (const path of ["/plain", "/override"]) {
+                    const result = await fetch("http://127.0.0.1:" + server.port + path);
+                    assert.equal(result.headers.get("x-origin"), "original");
+                    assert.equal(result.headers.get("x-extra"), path === "/plain" ? null : "custom");
+                    assert.equal(await result.text(), "ok");
+                }
+                assert.equal(calls, 1);
+            } finally {
+                await server.shutdown();
+            }
+            "#,
+            "served_header_snapshot.mjs",
+        )
+        .unwrap();
+}

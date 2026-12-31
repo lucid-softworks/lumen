@@ -4599,3 +4599,29 @@ fn static_import_cache_expires_before_module_evaluation() {
         )
         .unwrap();
 }
+
+#[test]
+fn esm_null_exports_field_allows_main_but_null_root_blocks_it() {
+    let dir = TempDir::new("esm-null-exports");
+    for (name, exports) in [("legacy", "null"), ("blocked", r#"{".":null}"#)] {
+        let pkg = dir.0.join("node_modules").join(name);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            format!(r#"{{"type":"module","main":"./main.js","exports":{exports}}}"#),
+        )
+        .unwrap();
+        std::fs::write(pkg.join("main.js"), "export default 88;").unwrap();
+        std::fs::write(pkg.join("index.js"), "export default 99;").unwrap();
+    }
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"import value from "legacy";
+           console.log(value);
+           try { await import("blocked"); } catch { console.log("blocked"); }"#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["88", "blocked"]);
+}

@@ -407,6 +407,8 @@ impl Runtime {
             .ctx()
             .set_module_load_error_for_host(module_paths.error.clone());
         engine.ctx().op_state().put(process::NextTicks::default());
+        #[cfg(target_os = "linux")]
+        lumen_web::prepare_server_guards(engine.ctx());
         Ok(Runtime {
             rejections: Rejections::Report,
             process,
@@ -912,6 +914,8 @@ impl Runtime {
                 let poll = Duration::from_millis(50);
                 wait = Some(wait.map_or(poll, |delay| delay.min(poll)));
             }
+            #[cfg(target_os = "linux")]
+            let permit = lumen_web::enable_idle_servers(self.engine.ctx());
             let done = match wait {
                 Some(delay) if delay.is_zero() => continue,
                 Some(delay) => match self.completions.recv_timeout(delay) {
@@ -924,6 +928,8 @@ impl Runtime {
                     Err(_) => return,
                 },
             };
+            #[cfg(target_os = "linux")]
+            drop(permit);
             if self.stopped(stop) {
                 return;
             }
