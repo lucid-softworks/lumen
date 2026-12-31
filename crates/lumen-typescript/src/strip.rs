@@ -29,10 +29,20 @@ enum Mask {
     Trivia,
 }
 
+// Index candidate tokens once, then visit only the relevant positions in
+// each pass. Module clauses can still protect candidates in later passes.
+#[derive(Default)]
+struct Candidates {
+    declarations: Vec<usize>,
+    variables: Vec<usize>,
+    functions: Vec<usize>,
+    assertions: Vec<usize>,
+}
+
 struct Source<'a> {
     text: &'a str,
     mask: Vec<Mask>,
-    erased: Vec<bool>,
+    output: Vec<u8>,
 }
 
 fn id_start(c: u8) -> bool {
@@ -55,19 +65,24 @@ pub fn strip_typescript_with_width(
     let mut s = Source {
         text,
         mask: vec![Mask::Code; text.len()],
-        erased: vec![false; text.len()],
+        output: text.as_bytes().to_vec(),
     };
-    s.lex();
-    s.declarations()?;
-    s.variables()?;
-    s.functions()?;
-    s.assertions()?;
+    let tokens = s.lex();
+    s.declarations(tokens.declarations)?;
+    s.variables(tokens.variables)?;
+    s.functions(tokens.functions)?;
+    s.assertions(tokens.assertions)?;
+    if text.is_ascii() {
+        return Ok(String::from_utf8(s.output).expect("ASCII source"));
+    }
+    // Each erased byte was blanked in place. Collapse multibyte characters
+    // to their UTF-16 widths without changing any surviving source text.
     let mut result = String::with_capacity(text.len());
     for (i, c) in text.char_indices() {
-        if s.erased[i] && !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+        if s.output[i] == b' ' && !c.is_ascii() && !matches!(c, '\u{2028}' | '\u{2029}') {
             result.extend(std::iter::repeat_n(' ', width(c)));
         } else {
-            result.push(c);
+            result.push(if c.is_ascii() { s.output[i] as char } else { c });
         }
     }
     Ok(result)
@@ -78,7 +93,8 @@ impl<'a> Source<'a> {
         self.text.as_bytes().get(i).copied().unwrap_or(0)
     }
 
-    fn lex(&mut self) {
+    fn lex(&mut self) -> Candidates {
+        let mut tokens = Candidates::default();
         let mut i = 0;
         while i < self.text.len() {
             let start = i;
@@ -152,6 +168,26 @@ impl<'a> Source<'a> {
                     }
                     Mask::Protected
                 }
+                c if id_part(c) => {
+                    i += 1;
+                    while id_part(self.at(i)) {
+                        i += 1;
+                    }
+                    match &self.text[start..i] {
+                        "export" | "import" | "interface" | "namespace" | "enum" | "type" => {
+                            tokens.declarations.push(start)
+                        }
+                        "let" | "const" | "var" => tokens.variables.push(start),
+                        "as" | "satisfies" => tokens.assertions.push(start),
+                        _ => {}
+                    }
+                    continue;
+                }
+                b'(' => {
+                    tokens.functions.push(i);
+                    i += 1;
+                    continue;
+                }
                 c if !c.is_ascii() => {
                     let ch = self.text[i..].chars().next().unwrap();
                     i += ch.len_utf8();
@@ -167,10 +203,15 @@ impl<'a> Source<'a> {
             };
             self.mask[start..i].fill(mask);
         }
+        tokens
     }
 
     fn blank(&mut self, start: usize, end: usize) {
-        self.erased[start..end].fill(true);
+        for byte in &mut self.output[start..end] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
     }
 
     fn trivia(&self, i: usize) -> bool {
@@ -229,10 +270,16 @@ impl<'a> Source<'a> {
             if depth == [0; 4] && stops.contains(&c) {
                 return i;
             }
-            if let Some(k) = b"<[({".iter().position(|&x| x == c) {
-                depth[k] += 1;
-            } else if let Some(k) = b">])}".iter().position(|&x| x == c) {
-                depth[k] = depth[k].saturating_sub(1);
+            match c {
+                b'<' => depth[0] += 1,
+                b'[' => depth[1] += 1,
+                b'(' => depth[2] += 1,
+                b'{' => depth[3] += 1,
+                b'>' => depth[0] = depth[0].saturating_sub(1),
+                b']' => depth[1] = depth[1].saturating_sub(1),
+                b')' => depth[2] = depth[2].saturating_sub(1),
+                b'}' => depth[3] = depth[3].saturating_sub(1),
+                _ => {}
             }
         }
         self.text.len()
@@ -312,12 +359,14 @@ impl<'a> Source<'a> {
         Ok(())
     }
 
-    fn declarations(&mut self) -> Result<(), StripError> {
+    fn declarations(&mut self, positions: Vec<usize>) -> Result<(), StripError> {
         let mut i = 0;
-        while i < self.text.len() {
-            let start = i;
-            let token = self.word(i);
-            i += token.len().max(1);
+        for start in positions {
+            if start < i || self.mask[start] != Mask::Code {
+                continue;
+            }
+            let token = self.word(start);
+            i = start + token.len();
             if matches!(token, "import" | "export") {
                 self.module_clause(token == "import", i)?;
             }
@@ -369,8 +418,14 @@ impl<'a> Source<'a> {
     }
 
     fn annotation(&mut self, colon: usize, stops: &[u8]) -> Result<usize, StripError> {
-        let end = self.type_end(colon + 1, stops);
-        if self.next(colon + 1) >= end {
+        let mut start = colon + 1;
+        while self.trivia(start) && !stops.contains(&self.at(start)) {
+            start += 1;
+        }
+        // A single identifier accounts for most annotations. Skip its
+        // contents before tracking delimiters in more complex types.
+        let end = self.type_end(start + self.word(start).len(), stops);
+        if start >= end {
             return Err(StripError::Syntax(
                 "Empty TypeScript type annotation".into(),
             ));
@@ -379,14 +434,12 @@ impl<'a> Source<'a> {
         Ok(end)
     }
 
-    fn variables(&mut self) -> Result<(), StripError> {
-        let mut i = 0;
-        while i < self.text.len() {
-            let token = self.word(i);
-            i += token.len().max(1);
-            if !matches!(token, "const" | "let" | "var") {
+    fn variables(&mut self, positions: Vec<usize>) -> Result<(), StripError> {
+        for start in positions {
+            if self.mask[start] != Mask::Code {
                 continue;
             }
+            let i = start + self.word(start).len();
             let name = self.next(i);
             let word = self.word(name);
             if word.is_empty() {
@@ -561,12 +614,10 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn functions(&mut self) -> Result<(), StripError> {
+    fn functions(&mut self, positions: Vec<usize>) -> Result<(), StripError> {
         let mut i = 0;
-        while i < self.text.len() {
-            let open = i;
-            i += 1;
-            if self.at(open) != b'(' || self.mask[open] != Mask::Code {
+        for open in positions {
+            if open < i || self.mask[open] != Mask::Code {
                 continue;
             }
             let close = self.matching(open)?;
@@ -591,18 +642,18 @@ impl<'a> Source<'a> {
         Ok(())
     }
 
-    fn assertions(&mut self) -> Result<(), StripError> {
+    fn assertions(&mut self, positions: Vec<usize>) -> Result<(), StripError> {
         let mut i = 0;
-        while i < self.text.len() {
-            let start = i;
-            let token = self.word(i);
-            i += token.len().max(1);
-            if matches!(token, "as" | "satisfies")
-                && !matches!(
-                    self.previous(start),
-                    "" | "." | "(" | "," | "{" | "=" | "function" | "return"
-                )
-            {
+        for start in positions {
+            if start < i || self.mask[start] != Mask::Code {
+                continue;
+            }
+            let token = self.word(start);
+            i = start + token.len();
+            if !matches!(
+                self.previous(start),
+                "" | "." | "(" | "," | "{" | "=" | "function" | "return"
+            ) {
                 let end = self.expression_end(i)?;
                 if end != i {
                     self.blank(start, end);
