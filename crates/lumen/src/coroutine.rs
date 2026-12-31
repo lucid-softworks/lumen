@@ -213,6 +213,7 @@ impl ThreadCoro {
         }
         self.started = true;
         let (saved_strict, saved_depth, saved_tco) = (i.strict, i.depth, i.tco_ok);
+        let saved_compiled = i.compiled_frames;
         let saved_coro = std::mem::replace(&mut i.cur_coro, self.id);
         let guarded = i.worker_stack_floor != 0;
         if guarded {
@@ -243,6 +244,7 @@ impl ThreadCoro {
             // through one.
             Err(_) => {
                 i.fn_frames.retain(|f| f.coro != self.id);
+                i.compiled_frames = saved_compiled;
                 self.done = true;
                 Suspend::Done(Value::Undefined)
             }

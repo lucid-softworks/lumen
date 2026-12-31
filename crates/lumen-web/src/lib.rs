@@ -31,6 +31,8 @@ use lumen_host::{ops, sha256, Ctx, Extension, OpState, SpawnHandle, TaskRegistry
 mod http;
 pub use http::{PendingArchive, RegistryClient};
 mod server;
+#[cfg(target_os = "linux")]
+pub use server::{enable_idle_servers, prepare_server_guards};
 mod sha1;
 mod sse;
 mod url;
@@ -170,7 +172,14 @@ pub fn extension() -> Extension {
                     "decodeFormComponent" (1) => op_decode_form_component,
                 ],
             ),
-            ("__http", ops!["request" (6) => op_http_request]),
+            (
+                "__http",
+                ops![
+                    "request" (6) => op_http_request,
+                    "headerName" (1) => op_header_name,
+                    "headerValue" (1) => op_header_value,
+                ],
+            ),
             (
                 "__http_server",
                 ops![
@@ -553,6 +562,48 @@ fn op_gunzip(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
 }
 
 // ---- fetch ----
+
+// RFC 9110 token grammar shared by the wire parser and Fetch Headers.
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+// The JS callers perform String conversion before entering these operations.
+// Reuse the original value when normalization would leave it unchanged.
+fn op_header_name(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(name)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "expected a header name"));
+    };
+    let name = name.as_str();
+    if !valid_header_name(name) {
+        return Err(ctx.make_error("TypeError", format!("invalid header name '{name}'")));
+    }
+    Ok(if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Value::from_string(name.to_ascii_lowercase())
+    } else {
+        args[0].clone()
+    })
+}
+
+fn op_header_value(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(value)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "expected a header value"));
+    };
+    let raw = value.as_str();
+    let trimmed = raw.trim_matches([' ', '\t', '\n', '\r']);
+    if trimmed.contains(['\0', '\n', '\r']) {
+        // Values may contain credentials. Never include them in diagnostics.
+        return Err(ctx.make_error("TypeError", "invalid header value"));
+    }
+    Ok(if trimmed.len() == raw.len() {
+        args[0].clone()
+    } else {
+        Value::str(trimmed)
+    })
+}
 
 /// `(method, url, headerPairs, bodyOrUndefined, resolve, reject, address, proxy, bypass, redirect)`:
 /// run the HTTP exchange on the threadpool and settle it through the TaskRegistry.

@@ -12,8 +12,7 @@
 //! - bare package -> the `node_modules` walk; an ESM entry (`.mjs`, or `package.json`
 //!   `type:module` / `exports` import condition / `module`) loads as real ESM, else it's
 //!   default-only CJS interop via `require`. A bare subpath (`hono/logger`) resolves as a
-//!   literal file first, then via the package's `exports` map (`"./logger"` -> its
-//!   `import`/`default` target).
+//!   literal file first, then via the package's `exports` map, unless explicitly blocked.
 //!
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
 //! uses source static-analysis we don't), import maps.
@@ -67,7 +66,11 @@ fn builtin_source<'a>(name: &str, keys: impl IntoIterator<Item = &'a str>) -> St
 
 const EXTENSIONS: [&str; 5] = [".mjs", ".js", ".jsx", ".json", ".cjs"];
 
-pub(crate) type ModulePaths = Rc<RefCell<HashMap<String, String>>>;
+#[derive(Clone, Default)]
+pub(crate) struct ModulePaths {
+    pub files: Rc<RefCell<HashMap<String, String>>>,
+    pub error: Rc<std::cell::Cell<Option<(&'static str, String)>>>,
+}
 
 /// Build the loader closure `eval_module` wants. It owns everything (`'static`); the engine
 /// caches results by the canonical key we return, so returning a stable realpath per file is
@@ -211,6 +214,21 @@ fn resolve(
     paths: &ModulePaths,
     graph: Option<&mut GraphCache>,
 ) -> Option<(String, String)> {
+    let resolve_package = |specifier: &str, from: &Path| {
+        resolve_package_from(specifier, from, |manifest, subpath| {
+            paths.error.set(Some((
+                "ERR_PACKAGE_PATH_NOT_EXPORTED",
+                if subpath.is_empty() {
+                    format!("No exports main defined in {}", manifest.display())
+                } else {
+                    format!(
+                        "Package subpath './{subpath}' is not defined by \"exports\" in {}",
+                        manifest.display()
+                    )
+                },
+            )));
+        })
+    };
     // Bun and node: specifiers are already canonical. Only Node builtins have bare aliases.
     let builtin = builtins.0.get_key_value(specifier).or_else(|| {
         if specifier == "sqlite" {
@@ -241,7 +259,7 @@ fn resolve(
         // Strip URL syntax before decoding literal filename characters.
         Some(file_url_to_path(referrer.split(['?', '#']).next()?)?)
     } else {
-        paths.borrow().get(referrer).cloned()
+        paths.files.borrow().get(referrer).cloned()
     };
     let referrer = mapped_referrer.as_deref().unwrap_or(referrer);
     let is_file_url_specifier = specifier.starts_with("file://");
@@ -269,7 +287,7 @@ fn resolve(
             // even from a real file whose name ends in the literal suffix.
             let suffix = lumen_web::serialize_file_url_suffix(suffix);
             let key = format!("{path}\0{suffix}");
-            paths.borrow_mut().insert(key.clone(), path);
+            paths.files.borrow_mut().insert(key.clone(), path);
             (key, src)
         }
     };
@@ -285,6 +303,16 @@ fn resolve(
         resolve_tsconfig_path(specifier, Path::new(referrer).parent()?)
     };
 
+    // A dynamic import from a generated function may have no referrer.
+    // Only relative paths need a containing directory.
+    let import_path = || {
+        if Path::new(specifier).is_absolute() {
+            Some(PathBuf::from(specifier))
+        } else {
+            Some(Path::new(referrer).parent()?.join(specifier))
+        }
+    };
+
     // A `with { type: "json" | "text" | "bytes" }` import wants the file's RAW contents — the
     // engine synthesizes the wrapper module itself. No CJS/ESM classification, no JSX transform:
     // the attribute defines the module type, whatever the extension says (importing a `.js` file
@@ -296,10 +324,10 @@ fn resolve(
             || specifier.starts_with("../")
             || is_absolute_specifier(specifier)
         {
-            let base = Path::new(referrer).parent()?.join(specifier);
+            let base = import_path()?;
             resolve_file_or_dir(&normalize(&base))?
         } else {
-            resolve_node_modules(specifier, Path::new(referrer).parent()?)?.0
+            resolve_package(specifier, Path::new(referrer).parent()?)?.0
         };
         let key = std::fs::canonicalize(&file)
             .unwrap_or_else(|_| file.to_path_buf())
@@ -312,7 +340,7 @@ fn resolve(
         || specifier.starts_with("../")
         || is_absolute_specifier(specifier)
     {
-        let base = Path::new(referrer).parent()?.join(specifier);
+        let base = import_path()?;
         let path = normalize(&base);
         if let Some(graph) = graph {
             if let Some(entry) = graph.sources.get(&path) {
@@ -366,7 +394,7 @@ fn resolve(
 
     // Bare package name.
     let from = Path::new(referrer).parent()?;
-    let (file, is_esm_pkg) = resolve_node_modules(specifier, from)?;
+    let (file, is_esm_pkg) = resolve_package(specifier, from)?;
     load_as_module(&file, !is_esm_pkg).map(with_suffix)
 }
 
@@ -487,7 +515,7 @@ pub(super) fn resolve_file_or_dir(base: &Path) -> Option<PathBuf> {
         return Some(f);
     }
     if base.is_dir() {
-        return resolve_directory(base);
+        return resolve_directory(base).ok().flatten();
     }
     None
 }
@@ -507,35 +535,86 @@ fn resolve_file(base: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_directory(dir: &Path) -> Option<PathBuf> {
+enum DirectoryError {
+    Blocked(PathBuf),
+    MissingExport,
+}
+
+/// A selected export is final. Only legacy packages can fall back to index.js.
+fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
     let pkg = dir.join("package.json");
-    if pkg.is_file() {
-        if let Ok(text) = std::fs::read_to_string(&pkg) {
-            if let Some(entry) = pkg_entry(&text) {
-                let target = normalize(&dir.join(entry));
-                if let Some(f) =
-                    resolve_file(&target).or_else(|| resolve_file(&target.join("index")))
-                {
-                    return Some(f);
-                }
+    if let Ok(text) = std::fs::read_to_string(&pkg) {
+        let (path, exported) = match exports_entry(&text) {
+            Some(ExportTarget::Blocked) => return Err(DirectoryError::Blocked(pkg)),
+            Some(ExportTarget::Path(path)) => (Some(path), true),
+            None => (legacy_entry(&text), false),
+        };
+        if let Some(path) = path {
+            let target = normalize(&dir.join(path));
+            if exported {
+                return target
+                    .is_file()
+                    .then_some(Some(target))
+                    .ok_or(DirectoryError::MissingExport);
+            }
+            if let Some(f) = resolve_file(&target).or_else(|| resolve_file(&target.join("index"))) {
+                return Ok(Some(f));
             }
         }
     }
-    resolve_file(&dir.join("index"))
+    Ok(resolve_file(&dir.join("index")))
 }
 
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
 /// caller loads real ESM vs. a CJS default-export wrapper).
 pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
+    resolve_package_from(name, start, |_, _| {})
+}
+
+fn resolve_package_from(
+    name: &str,
+    start: &Path,
+    blocked: impl FnOnce(&Path, &str),
+) -> Option<(PathBuf, bool)> {
+    let subpath = package_subpath(name);
     let mut dir = Some(start);
     while let Some(d) = dir {
         if d.file_name().is_some_and(|n| n == "node_modules") {
             dir = d.parent();
             continue;
         }
+        // Check explicit exclusions before probing literal files or ancestor packages.
+        if let Some(subpath) = &subpath {
+            let pkg_dir = package_dir(d, name);
+            let manifest = pkg_dir.join("package.json");
+            if let Ok(pkg) = std::fs::read_to_string(&manifest) {
+                match exports_subpath(&pkg, subpath) {
+                    Some(ExportTarget::Blocked) => {
+                        blocked(&manifest, subpath);
+                        return None;
+                    }
+                    Some(ExportTarget::Path(entry)) => {
+                        let file = normalize(&pkg_dir.join(entry));
+                        return file.is_file().then(|| {
+                            let esm = file_is_esm(&file);
+                            (file, esm)
+                        });
+                    }
+                    None => {}
+                }
+            }
+        }
         let target = d.join("node_modules").join(name);
         if target.is_dir() {
-            if let Some(f) = resolve_directory(&target) {
+            let entry = match resolve_directory(&target) {
+                Ok(entry) => entry,
+                Err(DirectoryError::MissingExport) => return None,
+                Err(DirectoryError::Blocked(manifest)) => {
+                    blocked(&manifest, subpath.as_deref().unwrap_or(""));
+                    return None;
+                }
+            };
+            if let Some(f) = entry {
                 // The resolved file's own nearest package.json decides ESM-ness — a package can
                 // ship an ESM build under `dist/es/` with its own `{"type":"module"}`.
                 let esm = file_is_esm(&f);
@@ -546,24 +625,6 @@ pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf,
         if let Some(f) = resolve_file(&target) {
             let esm = file_is_esm(&f);
             return Some((f, esm));
-        }
-        // A subpath that isn't a literal file may be mapped by the package's `exports`
-        // (`hono/logger` -> `"./logger": { "import": "./dist/middleware/logger/index.js" }`).
-        if let Some(subpath) = package_subpath(name) {
-            let pkg_dir = package_dir(d, name);
-            if let Some(entry) = std::fs::read_to_string(pkg_dir.join("package.json"))
-                .ok()
-                .and_then(|t| exports_subpath(&t, &subpath))
-            {
-                let mapped = normalize(&pkg_dir.join(&entry));
-                if let Some(f) =
-                    resolve_file(&mapped).or_else(|| resolve_file(&mapped.join("index")))
-                {
-                    // Resolved through the `import`/`default` condition, which names the ES
-                    // module build regardless of the file's extension.
-                    return Some((f, true));
-                }
-            }
         }
         dir = d.parent();
     }
@@ -664,7 +725,7 @@ fn wasm_source(bytes: &[u8]) -> String {
             return format!(
                 "throw new WebAssembly.CompileError({});",
                 js_string_literal(&error)
-            )
+            );
         }
     };
     let mut source = String::from("const imports = Object.create(null);\n");
@@ -1142,63 +1203,142 @@ fn is_reserved_word(name: &str) -> bool {
     )
 }
 
-/// Prefer the package's ESM exports over legacy module and main fields.
-fn pkg_entry(pkg_json: &str) -> Option<String> {
-    if let Some(entry) = exports_entry(pkg_json) {
-        return Some(entry);
-    }
-    if let Some(module) = json_string_field(pkg_json, "module") {
-        return Some(module);
-    }
-    json_string_field(pkg_json, "main")
+fn exports_entry(pkg_json: &str) -> Option<ExportTarget> {
+    json_field(pkg_json, "exports").and_then(|exports| {
+        // A null field disables exports. A null target inside the map blocks resolution.
+        if exports.starts_with("null") {
+            return None;
+        }
+        let target = if exports.starts_with('{') {
+            json_field(exports, ".").unwrap_or(exports)
+        } else {
+            exports
+        };
+        export_target(target, None)
+    })
 }
 
-fn exports_entry(pkg_json: &str) -> Option<String> {
-    let exports = json_field(pkg_json, "exports")?;
-    let target = if exports.starts_with('{') {
-        json_field(exports, ".").unwrap_or(exports)
+fn legacy_entry(pkg_json: &str) -> Option<String> {
+    json_string_field(pkg_json, "main").or_else(|| json_string_field(pkg_json, "module"))
+}
+
+/// The subpath of a bare specifier, if any: `hono/logger` -> `logger`, `@sc/pkg/a/b` -> `a/b`,
+/// and `hono` / `@sc/pkg` (bare package roots) -> `None`.
+fn package_subpath(name: &str) -> Option<String> {
+    let mut parts = if name.starts_with('@') {
+        name.splitn(3, '/')
     } else {
-        exports
+        name.splitn(2, '/')
     };
-    export_target(target)
+    parts.next()?; // package (or scope)
+    if name.starts_with('@') {
+        parts.next()?; // scoped name
+    }
+    parts.next().map(str::to_string)
 }
 
-/// Follow nested ESM conditions without recursing on package metadata.
-/// Keep fallback targets available if a nested object has no supported condition.
-fn export_target(target: &str) -> Option<String> {
-    // A null result blocks all pending condition fallbacks, but an array
-    // can still try its next alternative. Only conditions carry a generation.
-    let mut generation = 0usize;
-    let mut pending = vec![(target, None)];
-    while let Some((value, condition)) = pending.pop() {
-        if condition.is_some_and(|seen| seen != generation) {
-            continue;
-        }
-        if let Some(path) = parse_string(value) {
-            return Some(path);
-        }
-        // Node tries active conditions and array alternatives in manifest order.
-        // Reverse only the newly pushed entries so nested fallbacks stay local.
-        let start = pending.len();
-        if value.starts_with("null") {
-            generation += 1;
-        } else if value.starts_with('[') {
-            pending.extend(json_members(value).map(|item| (item, None)));
-            if start == pending.len() {
-                generation += 1; // An empty array resolves to null.
-            }
-        } else if value.starts_with('{') {
-            for member in json_members(value) {
-                let (key, rest) = parse_string_prefix(member)?;
-                if matches!(key.as_str(), "node" | "import" | "default") {
-                    let target = rest.trim_start().strip_prefix(':')?.trim_start();
-                    pending.push((target, Some(generation)));
-                }
-            }
-        }
-        pending[start..].reverse();
+#[derive(Debug, PartialEq)]
+enum ExportTarget {
+    Path(String),
+    Blocked,
+}
+
+/// Exact keys win. For patterns, prefer the longest prefix, then longest suffix.
+fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
+    let exports = json_field(pkg_json, "exports")?;
+    let request = format!("./{subpath}");
+    if let Some(target) = json_field(exports, &request) {
+        return export_target(target, None);
     }
-    None
+    if !exports.starts_with('{') || !exports.contains('*') {
+        return None;
+    }
+    let (_, capture, target) = json_members(exports)
+        .filter_map(|member| {
+            let (key, value) = parse_string_prefix(member)?;
+            let (prefix, suffix) = key.split_once('*')?;
+            if !prefix.starts_with("./") || suffix.contains('*') {
+                return None;
+            }
+            let capture = request.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            if capture.is_empty() {
+                return None;
+            }
+            let target = value.trim_start().strip_prefix(':')?.trim_start();
+            Some(((prefix.len(), suffix.len()), capture, target))
+        })
+        .max_by_key(|entry| entry.0)?;
+    export_target(target, Some(capture))
+}
+
+/// Validate package-relative targets before choosing an array alternative.
+/// File existence is checked only after a target has been selected.
+fn valid_export_path(target: &str) -> bool {
+    let Some(path) = target.strip_prefix("./") else {
+        return false;
+    };
+    !path.contains('\\')
+        && path.split('/').all(|part| {
+            let part = part.to_ascii_lowercase().replace("%2e", ".");
+            !matches!(part.as_str(), "." | ".." | "node_modules")
+                && !part.contains("%2f")
+                && !part.contains("%5c")
+        })
+}
+
+/// Visit active conditions and array alternatives in declaration order.
+/// A blocked branch skips enclosing conditions up to the next array alternative.
+fn export_target(target: &str, capture: Option<&str>) -> Option<ExportTarget> {
+    let mut frames = Vec::new();
+    let mut next = Some(target);
+    let mut blocked = false;
+    loop {
+        if let Some(value) = next.take() {
+            if let Some(path) = parse_string(value) {
+                let path = match capture {
+                    Some(text) => path.replace('*', text),
+                    None => path,
+                };
+                if valid_export_path(&path) {
+                    return Some(ExportTarget::Path(path));
+                }
+                blocked = true;
+            } else if value.starts_with('[') || value.starts_with('{') {
+                let array = value.starts_with('[');
+                let mut members = json_members(value).peekable();
+                if array && members.peek().is_none() {
+                    blocked = true;
+                } else {
+                    // Remember a blocked alternative while later entries are tried.
+                    frames.push((members, array, false));
+                    blocked = false;
+                }
+            } else {
+                blocked = true;
+            }
+        }
+        let Some((members, array, previous)) = frames.last_mut() else {
+            return blocked.then_some(ExportTarget::Blocked);
+        };
+        if *array {
+            *previous |= blocked;
+            next = members.next();
+        } else if !blocked {
+            next = members.find_map(|member| {
+                let (key, rest) = parse_string_prefix(member)?;
+                if !matches!(key.as_str(), "node" | "import" | "default") {
+                    return None;
+                }
+                Some(rest.trim_start().strip_prefix(':')?.trim_start())
+            });
+        }
+        if next.is_some() {
+            blocked = false;
+        } else {
+            blocked |= *previous;
+            frames.pop();
+        }
+    }
 }
 
 /// Direct members of a JSON array or object. A field lookup can return the
@@ -1238,59 +1378,6 @@ fn json_members(json: &str) -> impl Iterator<Item = &str> {
         }
         None
     })
-}
-
-/// The subpath of a bare specifier, if any: `hono/logger` -> `logger`, `@sc/pkg/a/b` -> `a/b`,
-/// and `hono` / `@sc/pkg` (bare package roots) -> `None`.
-fn package_subpath(name: &str) -> Option<String> {
-    let mut parts = if name.starts_with('@') {
-        name.splitn(3, '/')
-    } else {
-        name.splitn(2, '/')
-    };
-    parts.next()?; // package (or scope)
-    if name.starts_with('@') {
-        parts.next()?; // scoped name
-    }
-    parts.next().map(str::to_string)
-}
-
-/// Exact keys win. For patterns, prefer the longest prefix, then longest suffix.
-fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<String> {
-    let exports = json_field(pkg_json, "exports")?;
-    let request = format!("./{subpath}");
-    if let Some(target) = json_field(exports, &request) {
-        return export_target(target);
-    }
-    if !exports.starts_with('{') || !exports.contains('*') {
-        return None;
-    }
-    let (_, capture, target) = json_members(exports)
-        .filter_map(|member| {
-            let (key, value) = parse_string_prefix(member)?;
-            let (prefix, suffix) = key.split_once('*')?;
-            if !prefix.starts_with("./") || suffix.contains('*') {
-                return None;
-            }
-            let capture = request.strip_prefix(prefix)?.strip_suffix(suffix)?;
-            if capture.is_empty() {
-                return None;
-            }
-            let target = value.trim_start().strip_prefix(':')?.trim_start();
-            Some(((prefix.len(), suffix.len()), capture, target))
-        })
-        .max_by_key(|entry| entry.0)?;
-    let target = export_target(target)?.replace('*', capture);
-    // A wildcard must not allow a request to escape the package directory.
-    let path = target.strip_prefix("./")?;
-    if path.contains('\\')
-        || path
-            .split('/')
-            .any(|part| matches!(part, "." | "..") || part.eq_ignore_ascii_case("node_modules"))
-    {
-        return None;
-    }
-    Some(target)
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
@@ -1388,6 +1475,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absolute_import_without_referrer() {
+        let load = make_loader_with_paths(BuiltinModules::default(), ModulePaths::default());
+        let file = std::env::temp_dir().join(format!("lumen-absolute-{}.mjs", std::process::id()));
+        std::fs::write(&file, "export default 42;").unwrap();
+        let path = file.to_string_lossy().replace('\\', "/");
+        let url = if cfg!(windows) {
+            format!("file:///{path}")
+        } else {
+            format!("file://{path}")
+        };
+        for specifier in [&path, &url] {
+            for attr in [None, Some("text")] {
+                let (_, source) = load(specifier, "", attr).expect("absolute import");
+                assert_eq!(source, "export default 42;");
+            }
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn json_field_scan() {
         assert_eq!(
             json_string_field(r#"{"type":"module"}"#, "type").as_deref(),
@@ -1425,7 +1532,10 @@ mod tests {
                 "require": "./dist/cjs/index.js"
             } }
         }"#;
-        assert_eq!(pkg_entry(pkg).as_deref(), Some("./dist/index.js"));
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./dist/index.js".into()))
+        );
     }
 
     #[test]
@@ -1436,13 +1546,22 @@ mod tests {
             "./nested":{"node":{"require":"./wrong.cjs","import":"./nested.js"},"default":"./fallback.js"},
             "./skip":{"node":{"require":"./wrong.cjs"},"import":"./import.js"}
         }}"#;
-        assert_eq!(pkg_entry(pkg).as_deref(), Some("./server.js"));
-        assert_eq!(exports_subpath(pkg, "first").as_deref(), Some("./first.js"));
         assert_eq!(
-            exports_subpath(pkg, "nested").as_deref(),
-            Some("./nested.js")
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./server.js".into()))
         );
-        assert_eq!(exports_subpath(pkg, "skip").as_deref(), Some("./import.js"));
+        assert_eq!(
+            exports_subpath(pkg, "first"),
+            Some(ExportTarget::Path("./first.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "nested"),
+            Some(ExportTarget::Path("./nested.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "skip"),
+            Some(ExportTarget::Path("./import.js".into()))
+        );
     }
 
     #[test]
@@ -1457,12 +1576,22 @@ mod tests {
             "./empty":{"node":[],"default":"./wrong.js"}
         }}"#;
         for key in ["blocked", "nested", "exhausted", "empty"] {
-            assert_eq!(exports_subpath(pkg, key), None, "{key}");
+            assert_eq!(
+                exports_subpath(pkg, key),
+                Some(ExportTarget::Blocked),
+                "{key}"
+            );
         }
         for key in ["inactive", "skip"] {
-            assert_eq!(exports_subpath(pkg, key).as_deref(), Some("./fallback.js"));
+            assert_eq!(
+                exports_subpath(pkg, key),
+                Some(ExportTarget::Path("./fallback.js".into()))
+            );
         }
-        assert_eq!(exports_subpath(pkg, "array").as_deref(), Some("./next.js"));
+        assert_eq!(
+            exports_subpath(pkg, "array"),
+            Some(ExportTarget::Path("./next.js".into()))
+        );
     }
 
     #[test]
@@ -1472,62 +1601,19 @@ mod tests {
             "./sub":[{"types":"./unused.d.ts"},[{"default":"./a,b].js"}],"./later.js"],
             "./empty":[], "./next":"./next.js"
         }}"#;
-        assert_eq!(pkg_entry(pkg).as_deref(), Some("./entry.mjs"));
-        assert_eq!(exports_subpath(pkg, "sub").as_deref(), Some("./a,b].js"));
-        assert_eq!(exports_subpath(pkg, "empty"), None);
         assert_eq!(
-            exports_entry(r#"{"exports":[null,"./fallback.js"]}"#).as_deref(),
-            Some("./fallback.js")
-        );
-    }
-
-    #[test]
-    fn nested_export_conditions_select_only_supported_branches() {
-        let pkg = r#"{ "exports": {
-            ".": {
-                "require": { "default": "./wrong.cjs" },
-                "import": { "types": "./types.d.ts", "default": "./index.js" },
-                "default": "./fallback.js"
-            },
-            "./feature": { "default": { "import": "./feature.js" } },
-            "./other": { "import": { "types": "./other.d.ts" }, "default": "./other.js" },
-            "./missing": { "require": { "default": "./wrong.cjs" } }
-        } }"#;
-        assert_eq!(pkg_entry(pkg).as_deref(), Some("./index.js"));
-        assert_eq!(
-            exports_subpath(pkg, "feature").as_deref(),
-            Some("./feature.js")
-        );
-        assert_eq!(exports_subpath(pkg, "other").as_deref(), Some("./other.js"));
-        assert_eq!(exports_subpath(pkg, "missing"), None);
-    }
-
-    #[test]
-    fn pkg_entry_exports_string_then_module_then_main() {
-        assert_eq!(
-            pkg_entry(r#"{ "exports": "./e.js", "main": "./m.js" }"#).as_deref(),
-            Some("./e.js")
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./entry.mjs".into()))
         );
         assert_eq!(
-            pkg_entry(r#"{ "module": "./mod.js", "main": "./m.js" }"#).as_deref(),
-            Some("./mod.js")
+            exports_subpath(pkg, "sub"),
+            Some(ExportTarget::Path("./a,b].js".into()))
         );
+        assert_eq!(exports_subpath(pkg, "empty"), Some(ExportTarget::Blocked));
         assert_eq!(
-            pkg_entry(r#"{ "main": "./m.js" }"#).as_deref(),
-            Some("./m.js")
+            exports_entry(r#"{"exports":[null,"./fallback.js"]}"#),
+            Some(ExportTarget::Path("./fallback.js".into()))
         );
-    }
-
-    #[test]
-    fn package_subpath_splits_plain_and_scoped() {
-        assert_eq!(package_subpath("hono"), None);
-        assert_eq!(package_subpath("hono/logger").as_deref(), Some("logger"));
-        assert_eq!(
-            package_subpath("hono/dist/x.js").as_deref(),
-            Some("dist/x.js")
-        );
-        assert_eq!(package_subpath("@scope/pkg"), None);
-        assert_eq!(package_subpath("@scope/pkg/sub").as_deref(), Some("sub"));
     }
 
     #[test]
@@ -1546,11 +1632,119 @@ mod tests {
             ("plugins/exact.js", "./special.js"),
             ("other", "./all/other.js"),
         ] {
-            assert_eq!(exports_subpath(pkg, request).as_deref(), Some(expected));
+            assert_eq!(
+                exports_subpath(pkg, request),
+                Some(ExportTarget::Path(expected.into()))
+            );
         }
-        assert_eq!(exports_subpath(pkg, "plugins/blocked/x"), None);
-        assert_eq!(exports_subpath(pkg, "plugins/../escape"), None);
-        assert_eq!(exports_subpath(pkg, "plugins/node_modules/foo"), None);
+        assert_eq!(
+            exports_subpath(pkg, "plugins/blocked/x"),
+            Some(ExportTarget::Blocked)
+        );
+        assert_eq!(
+            exports_subpath(pkg, "plugins/../escape"),
+            Some(ExportTarget::Blocked)
+        );
+        assert_eq!(
+            exports_subpath(pkg, "plugins/node_modules/foo"),
+            Some(ExportTarget::Blocked)
+        );
+    }
+
+    #[test]
+    fn array_fallback_distinguishes_invalid_missing_and_blocked_targets() {
+        let pkg = r#"{"exports":{
+            ".":["invalid.js","./fallback.js"],
+            "./missing":["./missing.js","./fallback.js"],
+            "./blocked":{"node":[null,{"require":"./skip.js"}],"default":"./wrong.js"},
+            "./next":[{"node":null,"default":"./wrong.js"},{"import":"./fallback.js"}],
+            "./invalid":["../x","./%2e%2e/x","./node_modules/x","./fallback.js"],
+            "./inactive":{"node":[{"require":"./unused.cjs"}],"import":"./fallback.js"}
+        }}"#;
+        let fallback = Some(ExportTarget::Path("./fallback.js".into()));
+        assert_eq!(exports_entry(pkg), fallback);
+        for subpath in ["next", "invalid", "inactive"] {
+            assert_eq!(exports_subpath(pkg, subpath), fallback);
+        }
+        assert_eq!(
+            exports_subpath(pkg, "missing"),
+            Some(ExportTarget::Path("./missing.js".into()))
+        );
+        assert_eq!(exports_subpath(pkg, "blocked"), Some(ExportTarget::Blocked));
+    }
+
+    #[test]
+    fn nested_export_conditions_select_only_supported_branches() {
+        let pkg = r#"{ "exports": {
+            ".": {
+                "require": { "default": "./wrong.cjs" },
+                "import": { "types": "./types.d.ts", "default": "./index.js" },
+                "default": "./fallback.js"
+            },
+            "./feature": { "default": { "import": "./feature.js" } },
+            "./other": { "import": { "types": "./other.d.ts" }, "default": "./other.js" },
+            "./missing": { "require": { "default": "./wrong.cjs" } }
+        } }"#;
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./index.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "feature"),
+            Some(ExportTarget::Path("./feature.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "other"),
+            Some(ExportTarget::Path("./other.js".into()))
+        );
+        assert_eq!(exports_subpath(pkg, "missing"), None);
+    }
+
+    #[test]
+    fn nested_conditions_preserve_order_and_null_exclusions() {
+        let pkg = r#"{"exports":{
+            ".":{"import":{"default":"./source.js","import":"./other.js"},"default":"./source.js"},
+            "./feature":{"import":{"default":"./source.js","import":"./other.js"}},
+            "./blocked":{"import":{"default":null},"default":"./other.js"}
+        }}"#;
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./source.js".into()))
+        );
+        assert_eq!(exports_subpath(pkg, "feature"), exports_entry(pkg));
+        assert_eq!(exports_subpath(pkg, "blocked"), Some(ExportTarget::Blocked));
+    }
+
+    #[test]
+    fn pkg_entry_exports_string_then_main_then_module() {
+        assert_eq!(
+            exports_entry(r#"{ "exports": "./e.js", "main": "./m.js" }"#),
+            Some(ExportTarget::Path("./e.js".into()))
+        );
+        assert_eq!(
+            legacy_entry(r#"{ "module": "./mod.js", "main": "./m.js" }"#),
+            Some("./m.js".into())
+        );
+        assert_eq!(
+            legacy_entry(r#"{ "main": "./m.js" }"#),
+            Some("./m.js".into())
+        );
+        assert_eq!(
+            legacy_entry(r#"{ "module": "./mod.js" }"#),
+            Some("./mod.js".into())
+        );
+    }
+
+    #[test]
+    fn package_subpath_splits_plain_and_scoped() {
+        assert_eq!(package_subpath("hono"), None);
+        assert_eq!(package_subpath("hono/logger").as_deref(), Some("logger"));
+        assert_eq!(
+            package_subpath("hono/dist/x.js").as_deref(),
+            Some("dist/x.js")
+        );
+        assert_eq!(package_subpath("@scope/pkg"), None);
+        assert_eq!(package_subpath("@scope/pkg/sub").as_deref(), Some("sub"));
     }
 
     #[test]
@@ -1565,14 +1759,16 @@ mod tests {
             }
         } }"#;
         assert_eq!(
-            exports_subpath(pkg, "logger").as_deref(),
-            Some("./dist/middleware/logger/index.js")
+            exports_subpath(pkg, "logger"),
+            Some(ExportTarget::Path(
+                "./dist/middleware/logger/index.js".into()
+            ))
         );
         assert_eq!(exports_subpath(pkg, "cors"), None);
         // Bare-string subpath form.
         assert_eq!(
-            exports_subpath(r#"{ "exports": { "./x": "./lib/x.js" } }"#, "x").as_deref(),
-            Some("./lib/x.js")
+            exports_subpath(r#"{ "exports": { "./x": "./lib/x.js" } }"#, "x"),
+            Some(ExportTarget::Path("./lib/x.js".into()))
         );
     }
 

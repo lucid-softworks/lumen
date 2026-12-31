@@ -169,6 +169,64 @@ pub(super) fn emit(a: &mut Asm, stub: usize, layout: &JitLayout, integer: Option
     a.bytes(&[0x31, 0xc0, 0xc3]);
 }
 
+// An in-bounds index of an ASCII string is an immutable own property, so the
+// read needs no prototype guard. The operands stay in place on a miss.
+pub(super) fn read_string(a: &mut Asm, stub: usize, slot: Option<u16>, slow: usize, done: usize) {
+    a.cmp_byte_r13(-16, 4);
+    a.jcc(0x85, slow);
+    if let Some(s) = slot {
+        let off = i32::from(s) * 16;
+        a.mem(&[0x41, 0x80], 0xbf, off); // cmp byte [r15 + off], string
+        a.bytes(&[6]);
+        a.jcc(0x85, slow);
+        a.mem(&[0x4d, 0x8b], 0x8f, off + 8); // r9 = string
+    } else {
+        a.cmp_byte_r13(-32, 6);
+        a.jcc(0x85, slow);
+        a.mem(&[0x4d, 0x8b], 0x8d, -24); // r9 = string
+        a.bytes(&[0x49, 0x83, 0x39, 1]); // the helper frees a last owner
+        a.jcc(0x86, slow);
+    }
+    a.bytes(&[0xe8]);
+    a.rel32(stub);
+    a.bytes(&[0x48, 0x85, 0xc0]);
+    a.jcc(0x84, slow);
+    if slot.is_none() {
+        a.bytes(&[0x49, 0xff, 0x09]); // dec receiver strong count
+        a.add_sp(-16);
+    }
+    a.bytes(&[0x48, 0xff, 0x00]); // inc unit strong count
+    a.bytes(&[0x49, 0xc7, 0x45, 0xf0, 6, 0, 0, 0]); // String
+    a.bytes(&[0x49, 0x89, 0x45, 0xf8]);
+    a.jmp(done);
+}
+
+/// Return the pinned one-unit string for r9[key] in rax, or zero on a miss.
+pub(super) fn string_stub(a: &mut Asm, stub: usize, latin1_units: i32) {
+    use crate::lstr::{ASCII_HINT, CAP_OFF, DATA_OFF, LEN_OFF};
+    let miss = a.label();
+    a.bind(stub);
+    a.mem(&[0x41, 0xf7], 0x81, CAP_OFF as i32);
+    a.bytes(&ASCII_HINT.to_le_bytes());
+    a.jcc(0x84, miss);
+    a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x45, 0xf8]); // xmm0 = key
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc8]); // rcx = truncated key
+    a.bytes(&[0xf2, 0x48, 0x0f, 0x2a, 0xc9]); // xmm1 = rcx
+    a.bytes(&[0x66, 0x0f, 0x2e, 0xc1]);
+    a.jcc(0x85, miss);
+    // Unsigned bounds also reject negatives, NaN and conversion overflow.
+    a.mem(&[0x41, 0x8b], 0x81, LEN_OFF as i32);
+    a.bytes(&[0x48, 0x39, 0xc1]);
+    a.jcc(0x83, miss);
+    a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x09]); // ecx = byte [r9 + rcx + data]
+    a.bytes(&(DATA_OFF as i32).to_le_bytes());
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11 = interp
+    a.mem(&[0x49, 0x8b], 0x83, latin1_units); // rax = table
+    a.bytes(&[0x48, 0x8b, 0x04, 0xc8, 0xc3]); // rax = [rax + rcx*8]; ret
+    a.bind(miss);
+    a.bytes(&[0x31, 0xc0, 0xc3]);
+}
+
 // Consume an object-valued data property and a pure index without
 // materializing either operand. The original owner keeps the receiver
 // rooted through the non-calling dense/typed probe. A computed method

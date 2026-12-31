@@ -3473,9 +3473,10 @@ fn esm_resolves_node_modules_packages() {
     fs::create_dir_all(&cjs).unwrap();
     fs::write(
         cjs.join("package.json"),
-        r#"{ "name":"cjspkg", "main":"index.js" }"#,
+        r#"{ "name":"cjspkg", "main":"index.js", "module":"bundler.js" }"#,
     )
     .unwrap();
+    fs::write(cjs.join("bundler.js"), "export default 'bundler';").unwrap();
     fs::write(
         cjs.join("index.js"),
         "module.exports = { from: 'cjs-pkg' };",
@@ -3561,6 +3562,54 @@ fn esm_import_skips_effectful_cjs_accessors_but_keeps_forwarding_getters() {
 }
 
 #[test]
+fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
+    use std::fs;
+    let dir = TempDir::new("esm-array-exports");
+    let pkg = dir.0.join("node_modules/fixture");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{
+            ".":["invalid.js","./fallback.js"],
+            "./same":["./fallback.js"],
+            "./missing":["./missing","./fallback.js"]
+        }}"#,
+    )
+    .unwrap();
+    let missing = dir.0.join("node_modules/missing-root");
+    fs::create_dir_all(&missing).unwrap();
+    fs::write(
+        missing.join("package.json"),
+        r#"{"type":"module","exports":["./missing","./fallback.js"]}"#,
+    )
+    .unwrap();
+    fs::write(missing.join("missing.js"), "export default 42").unwrap();
+    fs::write(pkg.join("same.js"), "export default 55").unwrap();
+    fs::create_dir_all(pkg.join("missing")).unwrap();
+    fs::write(pkg.join("missing/index.js"), "export default 42").unwrap();
+    fs::write(missing.join("index.js"), "export default 77").unwrap();
+    fs::write(missing.join("fallback.js"), "export default 88").unwrap();
+    fs::write(pkg.join("invalid.js"), "export default 11").unwrap();
+    fs::write(pkg.join("fallback.js"), "export default 99").unwrap();
+    fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+        import answer from "fixture";
+        console.log(answer);
+        console.log((await import("fixture/same")).default);
+        for (const name of ["fixture/missing", "missing-root"]) {
+            try { await import(name); }
+            catch (e) { console.log(name); }
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["99", "99", "fixture/missing", "missing-root"]);
+}
+
+#[test]
 fn esm_imports_nested_default_from_package_exports() {
     let dir = TempDir::new("esm-nested-exports");
     let pkg = dir.0.join("node_modules/fixture");
@@ -3636,6 +3685,53 @@ fn esm_prefers_exports_import_over_cjs_main() {
     rt.run_module(&root.join("app.mjs").to_string_lossy())
         .expect("runs");
     assert_eq!(out.lines(), ["esm named subpath-esm"]);
+}
+
+#[test]
+fn esm_null_export_blocks_fallback_but_unmatched_conditions_continue() {
+    use std::fs;
+    let dir = TempDir::new("esm-null-export");
+    let pkg = dir.0.join("node_modules/limited");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","main":"./main.js","exports":{
+            ".":{"node":null,"import":"./fallback.js"},
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"node":{"require":"./unused.cjs"},"import":"./fallback.js"},
+            "./first":{"import":"./fallback.js","node":null}
+        }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("fallback.js"), "export default 'fallback'").unwrap();
+    fs::write(pkg.join("main.js"), "export default 'main'").unwrap();
+    fs::write(pkg.join("index.js"), "export default 'index'").unwrap();
+    let entry = dir.0.join("app.mjs");
+    fs::write(
+        &entry,
+        r#"
+        import inactive from "limited/inactive";
+        import first from "limited/first";
+        console.log(inactive, first);
+        for (const name of ["limited", "limited/blocked", "limited/nested"]) {
+            try { await import(name); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&entry.to_string_lossy()).expect("runs");
+    assert_eq!(
+        out.lines(),
+        [
+            "fallback fallback",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED",
+            "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        ]
+    );
 }
 
 #[test]
@@ -4550,4 +4646,30 @@ fn static_import_cache_expires_before_module_evaluation() {
             &root.path("main.mjs"),
         )
         .unwrap();
+}
+
+#[test]
+fn esm_null_exports_field_allows_main_but_null_root_blocks_it() {
+    let dir = TempDir::new("esm-null-exports");
+    for (name, exports) in [("legacy", "null"), ("blocked", r#"{".":null}"#)] {
+        let pkg = dir.0.join("node_modules").join(name);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            format!(r#"{{"type":"module","main":"./main.js","exports":{exports}}}"#),
+        )
+        .unwrap();
+        std::fs::write(pkg.join("main.js"), "export default 88;").unwrap();
+        std::fs::write(pkg.join("index.js"), "export default 99;").unwrap();
+    }
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"import value from "legacy";
+           console.log(value);
+           try { await import("blocked"); } catch { console.log("blocked"); }"#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["88", "blocked"]);
 }

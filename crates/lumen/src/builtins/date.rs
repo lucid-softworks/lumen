@@ -303,19 +303,7 @@ fn parse_rfc(s: &str) -> f64 {
             if word.ends_with(',') {
                 return f64::NAN;
             }
-            let mut p = tok.split(':');
-            let field = |text: &str| {
-                text.bytes()
-                    .all(|b| b.is_ascii_digit())
-                    .then(|| text.parse::<i64>().ok())
-                    .flatten()
-            };
-            let (Some(h), Some(m), Some(sec), None) = (
-                p.next().and_then(field),
-                p.next().and_then(field),
-                field(p.next().unwrap_or("0")),
-                p.next(),
-            ) else {
+            let Some((h, m, sec)) = parse_clock(tok) else {
                 return f64::NAN;
             };
             (hh, mm, ss) = (h, m, sec);
@@ -415,8 +403,23 @@ fn us_zone(name: &str) -> Option<i64> {
     Some(standard + name.ends_with("dt") as i64)
 }
 
-// Legacy month/day/year dates use the same midnight as the numeric
-// constructor. Require the whole date so malformed suffixes never disappear.
+// A legacy clock has hours and minutes, optionally followed by seconds.
+// Check ranges after applying any suffix (e.g. AM/PM in a mail date).
+fn parse_clock(text: &str) -> Option<(i64, i64, i64)> {
+    fn field(text: &str) -> Option<i64> {
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
+    let mut parts = text.split(':');
+    let h = field(parts.next()?)?;
+    let m = field(parts.next()?)?;
+    let s = field(parts.next().unwrap_or("0"))?;
+    parts.next().is_none().then_some((h, m, s))
+}
+
+// Legacy month/day/year dates use local time like the numeric constructor.
 fn parse_slash_date(s: &str) -> Option<f64> {
     fn number(s: &str, width: std::ops::RangeInclusive<usize>) -> Option<i64> {
         if !width.contains(&s.len()) || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -424,7 +427,8 @@ fn parse_slash_date(s: &str) -> Option<f64> {
         }
         s.parse().ok()
     }
-    let (month, rest) = s.trim().split_once('/')?;
+    let mut tokens = s.split_whitespace();
+    let (month, rest) = tokens.next()?.split_once('/')?;
     let (day, year) = rest.split_once('/')?;
     let month = number(month, 1..=2)?;
     let day = number(day, 1..=2)?;
@@ -436,7 +440,14 @@ fn parse_slash_date(s: &str) -> Option<f64> {
         y @ 50..=99 => y + 1900,
         y => y,
     };
-    Some(time_clip(parts_to_ms(year, month - 1, day, 0, 0, 0, 0)))
+    let (h, m, sec) = match tokens.next() {
+        None => (0, 0, 0),
+        Some(clock) => parse_clock(clock)?,
+    };
+    if tokens.next().is_some() || !is_time(h, m, sec, 0) {
+        return None;
+    }
+    Some(time_clip(parts_to_ms(year, month - 1, day, h, m, sec, 0)))
 }
 
 fn parse(s: &str) -> f64 {
