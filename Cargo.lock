@@ -153,6 +153,7 @@ dependencies = [
  "lumen-fs",
  "lumen-host",
  "lumen-tls",
+ "lumen-typescript",
 ]
 
 [[package]]
@@ -172,6 +173,7 @@ dependencies = [
  "lumen-host",
  "lumen-node",
  "lumen-timers",
+ "lumen-typescript",
  "lumen-web",
 ]
 
