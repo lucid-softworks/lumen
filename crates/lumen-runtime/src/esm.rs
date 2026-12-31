@@ -11,8 +11,8 @@
 //!   the nearest package decides. CommonJS modules bridge through the global `require`.
 //! - bare package -> the `node_modules` walk; an ESM entry (`.mjs`, or `package.json`
 //!   `type:module` / `exports` import condition / `module`) loads as real ESM, else it's
-//!   default-only CJS interop via `require`. A bare subpath (`hono/logger`) resolves as a
-//!   literal file first, then via the package's `exports` map, unless explicitly blocked.
+//!   default-only CJS interop via `require`. A selected export must resolve to the exact file.
+//!   Check subpath exports before probing literal files such as `hono/logger`.
 //!
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
 //! uses source static-analysis we don't), import maps.
