@@ -3735,6 +3735,41 @@ fn esm_null_export_blocks_fallback_but_unmatched_conditions_continue() {
 }
 
 #[test]
+fn esm_null_root_condition_blocks_index_fallback_without_main() {
+    use std::fs;
+    let dir = TempDir::new("esm-null-root");
+    for (name, exports) in [
+        ("blocked", r#"{".":{"node":null,"import":"./fallback.js"}}"#),
+        (
+            "inactive",
+            r#"{".":{"node":{"require":"./index.js"},"import":"./fallback.js"}}"#,
+        ),
+    ] {
+        let pkg = dir.0.join("node_modules").join(name);
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            format!(r#"{{"type":"module","exports":{exports}}}"#),
+        )
+        .unwrap();
+        fs::write(pkg.join("index.js"), "export default 'index';").unwrap();
+        fs::write(pkg.join("fallback.js"), "export default 'fallback';").unwrap();
+    }
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"
+        import value from "inactive";
+        console.log(value);
+        try { console.log((await import("blocked")).default); }
+        catch (e) { console.log(e.code); }
+        "#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(out.lines(), ["fallback", "ERR_PACKAGE_PATH_NOT_EXPORTED"]);
+}
+
+#[test]
 fn esm_top_level_await_on_timer_settles() {
     use std::fs;
     let dir = TempDir::new("esm-tla");

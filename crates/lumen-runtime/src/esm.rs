@@ -1565,6 +1565,36 @@ mod tests {
     }
 
     #[test]
+    fn esm_null_condition_blocks_siblings_but_not_array_alternatives() {
+        let pkg = r#"{"exports":{
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"require":null,"import":"./fallback.js"},
+            "./skip":{"node":[{"require":"./unused.cjs"}],"import":"./fallback.js"},
+            "./array":[{"node":null,"import":"./wrong.js"},{"import":"./next.js"}],
+            "./exhausted":{"node":[null,{"require":"./unused.cjs"}],"default":"./wrong.js"},
+            "./empty":{"node":[],"default":"./wrong.js"}
+        }}"#;
+        for key in ["blocked", "nested", "exhausted", "empty"] {
+            assert_eq!(
+                exports_subpath(pkg, key),
+                Some(ExportTarget::Blocked),
+                "{key}"
+            );
+        }
+        for key in ["inactive", "skip"] {
+            assert_eq!(
+                exports_subpath(pkg, key),
+                Some(ExportTarget::Path("./fallback.js".into()))
+            );
+        }
+        assert_eq!(
+            exports_subpath(pkg, "array"),
+            Some(ExportTarget::Path("./next.js".into()))
+        );
+    }
+
+    #[test]
     fn export_arrays_follow_the_first_matching_alternative() {
         let pkg = r#"{"exports":{
             ".":[{"import":"./entry.mjs","require":"./entry.cjs"},"./fallback.cjs"],
