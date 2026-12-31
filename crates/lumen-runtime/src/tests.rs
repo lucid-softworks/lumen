@@ -4601,6 +4601,38 @@ fn static_import_cache_expires_before_module_evaluation() {
 }
 
 #[test]
+fn esm_exhausted_export_conditions_block_competing_files() {
+    use std::fs;
+    let dir = TempDir::new("esm-exhausted-exports");
+    let pkg = dir.0.join("node_modules/inactiveonly");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","main":"./main.js","exports":{
+            ".":{"require":"./other.cjs"},
+            "./feature":{"require":"./other.cjs"},
+            "./nested":{"import":{"require":"./other.cjs"}}
+        }}"#,
+    )
+    .unwrap();
+    for file in ["main.js", "index.js", "feature.js", "nested.js"] {
+        fs::write(pkg.join(file), "export default 77;").unwrap();
+    }
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"
+        for (const name of ["inactiveonly", "inactiveonly/feature", "inactiveonly/nested"]) {
+            try { console.log((await import(name)).default); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(out.lines(), ["ERR_PACKAGE_PATH_NOT_EXPORTED"; 3]);
+}
+
+#[test]
 fn esm_null_exports_field_allows_main_but_null_root_blocks_it() {
     let dir = TempDir::new("esm-null-exports");
     for (name, exports) in [("legacy", "null"), ("blocked", r#"{".":null}"#)] {
