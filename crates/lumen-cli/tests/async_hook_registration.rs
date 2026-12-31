@@ -16,7 +16,9 @@ fn hook_changes_inside_promise_reactions_and_await_continuations() {
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "restored");
     };
-    run("node", &[]);
+    if Command::new("node").arg("-v").output().is_ok() {
+        run("node", &[]);
+    }
     for tier in ["interp", "bytecode", "jit"] {
         run(
             env!("CARGO_BIN_EXE_lumen-cli"),
