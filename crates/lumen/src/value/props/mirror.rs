@@ -182,6 +182,49 @@ impl Props {
         (self.mirror_flags & mask == mask).then_some(&self.elems.mirror)
     }
 
+    /// Arrays grown from an empty literal can have ordinary indexed
+    /// entries but no mirror. Adopt a complete, validated kernel input.
+    /// Never enable a mirror for packed storage, holes, non-writable
+    /// descriptors or a prefix of a larger slot table.
+    #[cfg(lumen_jit)]
+    pub(crate) fn promote_numeric_input(&mut self, values: &mut Vec<f64>) -> bool {
+        if values.is_empty()
+            || self.mirror_flags & MIRROR_OK != 0
+            || self.has_far.get()
+            || !self.elem_mode.get()
+            || self.proto_flag.get()
+            || self.elems.packed_is_some()
+            || self.elems.len() != values.len()
+            || !self.all_indexed_data(values.len(), |i, p| {
+                let bits = values[i].to_bits();
+                p.writable()
+                    && bits != MIRROR_HOLE
+                    && p.packed_bits() == bits
+                    && bits & (u64::MAX >> 1) < crate::value::PACK_UNDEFINED
+            })
+        {
+            return false;
+        }
+        let ints = values.iter().all(|&x| f64_exact_i32(x));
+        self.elems.buffers_mut().mirror = std::mem::take(values);
+        self.mirror_holes = 0;
+        self.mirror_flags = MIRROR_OK | MIRROR_NO_HOLES;
+        if ints {
+            self.mirror_flags |= MIRROR_ALL_I32;
+        }
+        true
+    }
+
+    /// A read-only numeric prefix for synchronous kernels. Unlike a mutable
+    /// range this does not detach shared literals or change integer flags.
+    pub(crate) fn numeric_prefix(&self, len: usize) -> Option<&[f64]> {
+        let mask = MIRROR_OK | MIRROR_NO_HOLES;
+        if self.mirror_flags & mask != mask || len > self.elems.len() {
+            return None;
+        }
+        self.elems.mirror.get(..len)
+    }
+
     /// The caller must guard every load from this table. Missing
     /// elements have a nonnumeric NaN payload in the mirror.
     pub(crate) fn jit_lookup_range(&mut self, len: usize) -> Option<&[f64]> {
@@ -235,4 +278,23 @@ fn overwrite_keeps_small_arrays_inline_and_detaches_literals() {
         right.get_index(1).unwrap().value(),
         Value::Num(2.0)
     ));
+}
+
+#[cfg(all(test, lumen_jit))]
+#[test]
+fn promoted_mirror_observes_writes_and_rejects_stale_input() {
+    let mut p = Props::dense_numeric_array(vec![Value::Num(2.0), Value::Num(4.0)]);
+    p.mirror_invalidate();
+    let mut values = vec![2.0, 4.0];
+    assert!(p.set_index_value(0, Value::Num(8.0)).is_ok());
+    assert!(!p.promote_numeric_input(&mut values));
+    values[0] = 8.0;
+    let ptr = values.as_ptr();
+    assert!(p.promote_numeric_input(&mut values));
+    assert_eq!(p.numeric_prefix(2).unwrap().as_ptr(), ptr);
+    assert!(p.set_index_value(1, Value::Num(-0.0)).is_ok());
+    assert_eq!(p.mirror_get(1).unwrap().to_bits(), (-0.0f64).to_bits());
+    assert!(p.int_slice().is_none());
+    assert!(p.set_index_value(0, Value::Null).is_ok());
+    assert!(p.numeric_prefix(2).is_none());
 }

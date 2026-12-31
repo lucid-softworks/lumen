@@ -685,7 +685,17 @@ function stripVTControlCharacters(str) {
   return str.replace(ANSI_PATTERN, "");
 }
 
+function isStyleTextStream(stream) {
+  return stream._readableState || stream._writableState ||
+    ((typeof stream.write === "function" || typeof stream.pipe === "function") && typeof stream.on === "function") ||
+    (typeof stream.pipeThrough === "function" && typeof stream.getReader === "function" && typeof stream.cancel === "function") ||
+    (typeof stream.getWriter === "function" && typeof stream.abort === "function");
+}
+
 function shouldColorize(stream) {
+  if (!isStyleTextStream(stream)) {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "stream" argument must be an instance of ReadableStream, WritableStream, or Stream.');
+  }
   const { FORCE_COLOR, NO_COLOR, NODE_DISABLE_COLORS, TERM } = process.env;
   if (FORCE_COLOR !== undefined) {
     return ["", "true", "1", "2", "3"].includes(FORCE_COLOR);

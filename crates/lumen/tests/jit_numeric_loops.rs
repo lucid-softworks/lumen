@@ -307,3 +307,248 @@ fn constant_remainders_preserve_signed_zero_and_side_exits() {
     "#,
     );
 }
+
+#[test]
+fn wide_local_loops_keep_high_registers_and_exact_exits() {
+    check(
+        r#"
+        function step(n, a,b,c,d,e,f,g,h,j,k,l,m) {
+            for (var i=0; i<n; ++i) {
+                a+=b; b-=c; c*=d; d/=e; e+=f; f-=g;
+                g*=h; h+=j; j-=k; k+=l; l*=m; m+=0.125;
+            }
+            return [i,a,b,c,d,e,f,g,h,j,k,l,m,1/c];
+        }
+        function combine(n,a,b,c) {
+            for (var i=0; i<n; ++i) {
+                a=(a+b)|0;
+                b^=c<<37;
+                c=(c+(a>>>3))|0;
+            }
+            return [i,a,b,c];
+        }
+        function bail(n,a,b,c,d,e,f) {
+            for (var i=0; i<n; ++i) {
+                a+=b*0.25; b-=c; c+=d; d+=e; e+=f;
+                f+=a+(b^d); d*=100000;
+            }
+            return [i,a,b,c,d,e,f];
+        }
+        let count=0, limit={valueOf(){count++;return 5}};
+        let out=[step(limit,1,2,-0,4,5,6,7,8,9,10,11,12),count];
+        for (let x of [0,-0,1.5,NaN,Infinity,-2147483648,2147483647,2**64]) {
+            out.push(step(11,x,2,-0,4,5,6,7,8,9,10,11,12),
+                combine(211,x,2147483647,-9),bail(13,x,2,3,4,5,6));
+        }
+        out.join('|')
+    "#,
+    );
+}
+
+#[test]
+fn literal_shifts_preserve_unsigned_results_and_mask_the_count() {
+    check(
+        r#"
+        function rotate(n,x) {
+            for (var i=0; i<n; i++) {
+                x=((x<<37)|(x>>>27))^0;
+                x^=x>>35;
+            }
+            return x;
+        }
+        function unsigned(n,x) {
+            for (var i=0; i<n; i++) x=(x-2)>>>32;
+            return x;
+        }
+        const out=[];
+        for (const x of [-1,0,9,2147483647,-2147483648,1.5,-0,NaN]) {
+            out.push(rotate(21,x),unsigned(8,x));
+        }
+        out.join(',')
+    "#,
+    );
+}
+
+#[test]
+fn float_stencils_keep_lane_order_bounds_and_aliases() {
+    check(
+        r#"
+    function sweep(a,b,n,first) {
+        var i=first;
+        for(;i<n-1;i++) b[i]=a[i]+0.125*(a[i-1]+a[i+1]-2*a[i]);
+        return i;
+    }
+    function map(a,b,n) {
+        var i=0;
+        for(;i<n;i++) b[i]=a[i]*2+a[i]*2;
+        return i;
+    }
+    var out=[];
+    for (var n=0;n<21;n++) {
+        var a=new Float64Array(24);
+        for(var j=0;j<a.length;j++) a[j]=j*j+0.125;
+        var b=new Float64Array(24);
+        out.push(sweep(a,b,n,1),b.join(),sweep(a,a,n,1),a.join());
+        var shifted=a.subarray(1);
+        out.push(sweep(a,shifted,n,1),a.join(),sweep(shifted,a,n,1),a.join());
+        out.push(map(a,b,n),b.join());
+    }
+    var x=new Float64Array([1,2,3,4,5,6]);
+    var y=new Float64Array(8);
+    out.push(sweep(x,y,8,1),y.join(),sweep(x,y,5.25,-1),y.join());
+    out.push(sweep(x,y,6,0.5),sweep(x,y,NaN,1),sweep(x,y,6,1),y.join());
+    var z=new Int32Array([3,5,7,9,10,12,17]);
+    out.push(sweep(z,z,7,1),z.join(),map(x,z,7),z.join());
+    var f=new Float64Array([1,-0,NaN,Infinity,-Infinity,3]);
+    out.push(map(f,y,6),y.join(),Object.is(y[1],-0));
+    out.join("|");
+    "#,
+    );
+}
+
+#[test]
+fn staged_record_updates_preserve_aliases_accessors_and_failures() {
+    check(
+        r#"
+    function move(a,b,t) {
+        var d=a.x-b.x, r=(a.v+b.v)/2;
+        a.x+=r*t;
+        a.h-=d*d/(100+b.k);
+    }
+    function integrate(a,t) {
+        var drag=(a.m.d+a.k)*t;
+        a.v-=drag*a.v;
+        a.x+=a.v*t;
+        if(a.x>12) a.x=12;
+    }
+    function alias(a,b,t) {a.x+=a.v*t; a.h-=b.x*t;}
+    var a={x:2,v:3,h:10,k:0.1,m:{d:0.2}}, b={x:-1,v:4,h:0,k:0.5,m:{d:0}};
+    var out=[];
+    for(var i=0;i<60;i++) {
+        move(a,b,0.25); integrate(a,0.5); alias(a,a,0.0625);
+        out.push(a.x,a.h,a.v);
+    }
+    move(a,a,0.5); out.push(a.x,a.h);
+    Object.defineProperty(a,"h",{writable:false});
+    move(a,b,1);out.push(a.x,a.h);
+    Object.defineProperty(b,"k",{get(){out.push("read",a.x);throw 7;}});
+    try { move(a,b,1); } catch(e) {out.push(e,a.x);}
+    Object.defineProperty(a.m,"d",{get(){out.push("nested");return 0.125;}});
+    integrate(a,0.25);out.push(a.x,a.v);
+    integrate(a,NaN);out.push(a.x,a.v);
+    out.join("|");
+    "#,
+    );
+}
+
+#[test]
+fn indirect_word_stores_preserve_byte_aliases_and_remainders() {
+    check(
+        r#"
+    function mix(words, bytes, n, state) {
+        for(var i=0;i<n;++i) {
+            state=(1664525*state+1013904223)>>>0;
+            var key=state%n;
+            words[key]=words[i]^state;
+            bytes[i*4+(state>>>30)]^=state>>>16;
+        }
+        return [i,state,key,words.join(),bytes.join()].join('|');
+    }
+    var log=[];
+    for (var T of [Int32Array,Uint32Array,Float32Array]) {
+        var b=new ArrayBuffer(300),w=new T(b,4,71),bytes=new Uint8Array(b,3);
+        for (var n of [0,1,2,17,64,71,81,3.5]) {
+            for (var seed of [0,-5,2**32-1,2**44]) {
+                log.push(mix(w,bytes,n,seed));
+            }
+        }
+    }
+    log.join(';')
+    "#,
+    );
+}
+
+#[test]
+fn packed_integer_maps_handle_offsets_overlap_and_scalar_tails() {
+    check(
+        r#"
+    function map(a,b,i,n) {
+        for (;i<n;++i) b[i]=((a[i]+32768)^i)-19;
+        return i;
+    }
+    var log=[];
+    for (var T of [Uint8Array,Int8Array,Uint16Array,Int16Array,Uint32Array,Int32Array]) {
+        var a=new T(67);
+        for(var i=0;i<a.length;i++)a[i]=i*123456-918273;
+        for(var b of [new T(67),a,a.subarray(1),a.subarray(2)]) {
+            for (var n of [1,4,8,16,17,32,63,64,65,66,68]) {
+                log.push(map(a,b,1,n),b.join());
+            }
+        }
+    }
+    log.join(';')
+    "#,
+    );
+}
+
+#[test]
+fn conditional_sweeps_check_bounds_shifts_aliases_and_replaced_callees() {
+    let source = r#"
+    var a=new Float64Array(39), b=new Float64Array(39);
+    function mag(x){if(x<0)return 0-x;return x;}
+    function sweep(n){
+        var i=1;
+        while(true){
+            var x=a[i],l=x-a[i-1],r=a[i+1]-x,s=r;
+            if(mag(l)<mag(r))s=l;
+            if(l*r<=0)s=0;
+            b[i]=x+(r-l)*0.125-s;
+            i=(i+1)|0;
+            if(i>=n)break;
+        }
+    }
+    var d=new Int32Array(39),e=new Int32Array(39),p=new Uint8Array(39);
+    function shift(n){
+        var i=1;
+        while(true){
+            var x=d[i], l=(d[i-1]-x)|0,r=(d[i+1]-x)|0;
+            var z=(x+(l>>p[i])+(r>>p[i+1]))|0;
+            if(z<0)z=0;
+            if(z>65535)z=65535;
+            e[i]=z;
+            i=(i+1)|0;
+            if(i>=n)break;
+        }
+    }
+    var log=[];
+    for(var i=0;i<a.length;i++){
+        a[i]=i*i%23-3;
+        p[i]=i*37;
+        d[i]=(i*999999999)|0;
+    }
+    for(var j=0;j<180;++j){sweep(38);shift(38);}
+    a[6]=-0; a[31]=NaN; a[16]=Infinity;
+    for(var n of [38,37,35,3,2,40,9.5]) {
+        sweep(n);shift(n);
+        log.push(b.join(),e.join());
+    }
+    b=a.subarray(1);e=d.subarray(1);
+    sweep(37);shift(37);
+    log.push(a.join(),d.join());
+    var count=0;
+    mag=function(x){ count++;return -x; };
+    sweep(37);
+    log.push(count,a.join());
+    log.join(';')
+    "#;
+    let run = |tier| {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(8);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(v) => v,
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    };
+    assert_eq!(run(Tier::Jit), run(Tier::Interp));
+}

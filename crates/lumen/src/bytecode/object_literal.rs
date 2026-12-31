@@ -46,7 +46,7 @@ impl Compiler {
         let start = self.names.len() as u32;
         self.names
             .extend(keys.iter().map(|key| Rc::from(key.as_str())));
-        let template = self.object_template(&keys);
+        let template = template(&mut self.obj_maps, &keys);
         self.emit(Op::MakeObject(start, count, template));
         Ok(())
     }
@@ -100,17 +100,17 @@ impl Compiler {
         }
         Ok(())
     }
+}
 
-    fn object_template(&mut self, keys: &[String]) -> u32 {
-        // Duplicate keys need insertion semantics instead of one template slot per property.
-        let mut sorted: Vec<_> = keys.iter().collect();
-        sorted.sort();
-        if !keys.is_empty() && sorted.windows(2).all(|pair| pair[0] != pair[1]) {
-            self.obj_maps += 1;
-            self.obj_maps - 1
-        } else {
-            u32::MAX
-        }
+pub(super) fn template(maps: &mut u32, keys: &[impl Ord]) -> u32 {
+    // Duplicate keys need insertion semantics instead of one template slot per property.
+    let mut sorted: Vec<_> = keys.iter().collect();
+    sorted.sort();
+    if !keys.is_empty() && sorted.windows(2).all(|pair| pair[0] != pair[1]) {
+        *maps += 1;
+        *maps - 1
+    } else {
+        u32::MAX
     }
 }
 

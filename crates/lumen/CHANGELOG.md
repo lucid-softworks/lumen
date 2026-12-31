@@ -7,6 +7,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.26](https://github.com/lucid-softworks/lumen/compare/v0.1.25...v0.1.26) - 2026-12-31
+
+### Added
+
+- *(embed)* reuse prepared classic scripts across fresh realms ([#1631](https://github.com/lucid-softworks/lumen/pull/1631))
+
+### Fixed
+
+- *(lexer)* treat slash after keyword property name as division ([#1625](https://github.com/lucid-softworks/lumen/pull/1625))
+- *(runtime)* respect null targets in ESM subpath exports ([#1624](https://github.com/lucid-softworks/lumen/pull/1624))
+- *(intl)* use plural units for nonzero compact and scientific scales ([#1319](https://github.com/lucid-softworks/lumen/pull/1319))
+- *(runtime)* share SharedArrayBuffer storage across worker messages ([#1577](https://github.com/lucid-softworks/lumen/pull/1577))
+- *(date)* parse local times after month/day/year dates ([#1619](https://github.com/lucid-softworks/lumen/pull/1619))
+- *(engine)* expose live fn.arguments across compiled bytecode and JIT frames ([#1532](https://github.com/lucid-softworks/lumen/pull/1532))
+- *(node)* resolve CommonJS parent directory requests relative to the caller ([#1587](https://github.com/lucid-softworks/lumen/pull/1587))
+- *(node)* resolve CommonJS dot requests from the calling directory ([#1586](https://github.com/lucid-softworks/lumen/pull/1586))
+- *(node)* forward inherited fork stdout after decoding IPC frames ([#1612](https://github.com/lucid-softworks/lumen/pull/1612))
+- *(runtime)* run standard stream write callbacks on the next tick ([#1610](https://github.com/lucid-softworks/lumen/pull/1610))
+- *(node)* honor explicit module.exports in synchronous ESM loads ([#1601](https://github.com/lucid-softworks/lumen/pull/1601))
+- *(node)* transfer MessagePorts over worker channels ([#1571](https://github.com/lucid-softworks/lumen/pull/1571))
+- *(util)* validate styleText streams like Node ([#1632](https://github.com/lucid-softworks/lumen/pull/1632))
+- *(node)* expose MessagePort listener aliases ([#1573](https://github.com/lucid-softworks/lumen/pull/1573))
+- *(node)* respect stream color support in util.styleText ([#1591](https://github.com/lucid-softworks/lumen/pull/1591))
+- *(node)* allow events.once to resolve without removeListener ([#1579](https://github.com/lucid-softworks/lumen/pull/1579))
+- *(node)* support buffered synchronous gzip chunks for npm tar writers ([#1615](https://github.com/lucid-softworks/lumen/pull/1615))
+- *(node)* alias EventEmitter.off to removeListener ([#1616](https://github.com/lucid-softworks/lumen/pull/1616))
+- *(node)* add ServerResponse assignSocket and detachSocket ([#1407](https://github.com/lucid-softworks/lumen/pull/1407))
+- *(runtime)* isolate MessagePort delivery from mocked timers ([#1583](https://github.com/lucid-softworks/lumen/pull/1583))
+- *(buffer)* match Node argument checks, ranges and transcoding ([#1368](https://github.com/lucid-softworks/lumen/pull/1368))
+- *(runtime)* resolve nested ESM package export conditions ([#1589](https://github.com/lucid-softworks/lumen/pull/1589))
+- *(web)* abort served Request signals when the client disconnects ([#1234](https://github.com/lucid-softworks/lumen/pull/1234))
+- *(runtime)* resolve absolute imports without a referrer ([#1574](https://github.com/lucid-softworks/lumen/pull/1574))
+- *(web)* keep MessagePort internals out of JSON ([#1565](https://github.com/lucid-softworks/lumen/pull/1565))
+- *(runtime)* expose the Node process string tag for worker detection ([#1595](https://github.com/lucid-softworks/lumen/pull/1595))
+- *(runtime)* prefer package main over the bundler module field ([#1593](https://github.com/lucid-softworks/lumen/pull/1593))
+- *(runtime)* skip effectful CommonJS accessors in named export discovery ([#1582](https://github.com/lucid-softworks/lumen/pull/1582))
+- *(web)* consume atomic operands during Wasm label scanning ([#1637](https://github.com/lucid-softworks/lumen/pull/1637))
+
+### Performance
+
+- *(embed)* cache named property reads on host handles ([#1640](https://github.com/lucid-softworks/lumen/pull/1640))
+- *(lumen)* specialize x64 typed-array loops and reuse verified bytecode ([#1638](https://github.com/lucid-softworks/lumen/pull/1638))
+- *(web)* support mutable Headers and captured counters in Fetch plans ([#1628](https://github.com/lucid-softworks/lumen/pull/1628))
+- *(web)* reuse HTTP connections and lower eligible Fetch handlers on Linux ([#1627](https://github.com/lucid-softworks/lumen/pull/1627))
+- *(jit)* inline ASCII string indexing, substring and Math.max on x64 ([#1228](https://github.com/lucid-softworks/lumen/pull/1228))
+- *(lexer)* separate keyword and punctuation tracking from token emission ([#1622](https://github.com/lucid-softworks/lumen/pull/1622))
+- *(json)* avoid format! for unicode escapes in write_json_quote ([#1606](https://github.com/lucid-softworks/lumen/pull/1606))
+- *(globals)* replace per-unit format! in escape() ([#1605](https://github.com/lucid-softworks/lumen/pull/1605))
+- *(uri)* replace per-byte format! in encodeURI and encodeURIComponent ([#1604](https://github.com/lucid-softworks/lumen/pull/1604))
+- *(typedarray)* avoid per-byte format! in toHex, Vec<char> in fromHex, and pre-size toBase64 ([#1603](https://github.com/lucid-softworks/lumen/pull/1603))
+- *(engine)* avoid temporary DataView byte allocations ([#1602](https://github.com/lucid-softworks/lumen/pull/1602))
+- *(date)* parse fixed-width UTC timestamps directly ([#1558](https://github.com/lucid-softworks/lumen/pull/1558))
+- *(bytecode)* add unboxed integer self_rec fast path ([#1552](https://github.com/lucid-softworks/lumen/pull/1552))
+
+### Testing
+
+- *(engine)* exercise recursive activation arguments across tiers ([#1521](https://github.com/lucid-softworks/lumen/pull/1521))
+- *(cli)* check hook registration changes across promise reactions and await ([#1528](https://github.com/lucid-softworks/lumen/pull/1528))
+- *(node)* cover Buffer JSON copy semantics and invalid inputs ([#1572](https://github.com/lucid-softworks/lumen/pull/1572))
+- *(node)* cover ServerResponse rejected chunks and status recovery ([#1545](https://github.com/lucid-softworks/lumen/pull/1545))
+
 ## [0.1.25](https://github.com/lucid-softworks/lumen/compare/v0.1.24...v0.1.25) - 2026-12-29
 
 ### Added
