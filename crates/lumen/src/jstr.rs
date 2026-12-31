@@ -281,23 +281,43 @@ impl Iterator for UnitIter<'_> {
     }
 }
 
-/// Whether `s` contains a lone surrogate: a smuggled scalar NOT part of an adjacent
-/// high+low pair (which canonically encodes a real smuggle-range character).
-pub fn has_lone_surrogate(s: &str) -> bool {
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if smuggled_high(c).is_some() {
-            if chars.peek().copied().and_then(smuggled_low).is_some() {
-                chars.next();
+/// Byte offsets and stored scalars for lone surrogates. A smuggled high+low pair
+/// represents a real character and must be skipped as a unit.
+fn lone_surrogates(s: &str) -> impl Iterator<Item = (usize, char)> + '_ {
+    let mut chars = s.char_indices().peekable();
+    std::iter::from_fn(move || {
+        while let Some((at, c)) = chars.next() {
+            if smuggled(c).is_none() {
                 continue;
             }
-            return true;
+            if chars
+                .next_if(|&(_, next)| paired_char(c, next).is_some())
+                .is_none()
+            {
+                return Some((at, c));
+            }
         }
-        if smuggled(c).is_some() {
-            return true;
-        }
+        None
+    })
+}
+
+pub fn has_lone_surrogate(s: &str) -> bool {
+    lone_surrogates(s).next().is_some()
+}
+
+/// Copy intact spans in their stored form, allocating only when a replacement is needed.
+pub(crate) fn replace_lone_surrogates(s: &str) -> Option<String> {
+    let mut lone = lone_surrogates(s).peekable();
+    lone.peek()?;
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0;
+    for (at, c) in lone {
+        out.push_str(&s[start..at]);
+        out.push(char::REPLACEMENT_CHARACTER);
+        start = at + c.len_utf8();
     }
-    false
+    out.push_str(&s[start..]);
+    Some(out)
 }
 
 /// The bytes `units` add when appended after the unit `prev` and stored by [`from_units`].

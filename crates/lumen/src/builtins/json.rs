@@ -70,7 +70,11 @@ pub(super) fn install_json(it: &mut Interp) {
             ),
             _ => String::new(),
         };
-        let mut out = String::new();
+        let mut out = if matches!(value, Value::Obj(_)) {
+            String::with_capacity(64)
+        } else {
+            String::new()
+        };
         if opts.func.is_none()
             && opts.keys.is_none()
             && gap.is_empty()
@@ -152,16 +156,40 @@ pub(super) fn install_json(it: &mut Interp) {
     set_builtin(&it.global, "JSON", Value::Obj(j));
 }
 
+fn push_unicode_escape(out: &mut String, u: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\');
+    out.push('u');
+    out.push(HEX[((u >> 12) & 0x0f) as usize] as char);
+    out.push(HEX[((u >> 8) & 0x0f) as usize] as char);
+    out.push(HEX[((u >> 4) & 0x0f) as usize] as char);
+    out.push(HEX[(u & 0x0f) as usize] as char);
+}
+
 fn write_json_quote(out: &mut String, s: &str) {
     out.push('"');
-    if s.bytes()
-        .all(|b| (0x20..0x80).contains(&b) && b != b'"' && b != b'\\')
-    {
-        out.push_str(s);
-        out.push('"');
-        return;
+    // Copy ordinary spans together. The first non-ASCII byte starts a
+    // character, so the Unicode path still sees both halves of a pair.
+    let mut rest = s;
+    loop {
+        let Some(index) = rest
+            .bytes()
+            .position(|b| !(0x20..0x80).contains(&b) || matches!(b, b'"' | b'\\'))
+        else {
+            out.push_str(rest);
+            out.push('"');
+            return;
+        };
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        match rest.as_bytes()[0] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            _ => break,
+        }
+        rest = &rest[1..];
     }
-    let mut chars = s.chars().peekable();
+    let mut chars = rest.chars().peekable();
     while let Some(mut c) = chars.next() {
         // A smuggled pair round-trips as its real character. If that character itself falls in
         // the smuggle range (a real plane-16 PUA code point), keep the smuggled representation so
@@ -183,10 +211,10 @@ fn write_json_quote(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             '\u{0008}' => out.push_str("\\b"),
             '\u{000C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => push_unicode_escape(out, c as u16),
             c => match crate::jstr::smuggled(c) {
                 // Well-formed JSON.stringify: a lone surrogate is written as its \u escape.
-                Some(u) => out.push_str(&format!("\\u{u:04x}")),
+                Some(u) => push_unicode_escape(out, u),
                 None => out.push(c),
             },
         }
@@ -560,7 +588,14 @@ fn serialize_json_prop(
                             _ => None,
                         })
                         .collect(),
-                    None => ordered_enum_keys(o).iter().map(|k| k.to_string()).collect(),
+                    None => {
+                        // A TypedArray's elements are not in its property map.
+                        let elements = ta_info(i, o).and_then(|info| i.ta_len(&info));
+                        (0..elements.unwrap_or(0))
+                            .map(|k| k.to_string())
+                            .chain(ordered_enum_keys(o).iter().map(|k| k.to_string()))
+                            .collect()
+                    }
                 };
                 out.push('{');
                 let start = out.len();
@@ -1009,8 +1044,7 @@ fn json_parse_string<'a>(
                         if (0xD800..0xDC00).contains(&n) && bytes[*pos..].starts_with(b"\\u") {
                             if let Some(low @ 0xDC00..=0xDFFF) = json_hex(bytes, *pos + 2) {
                                 *pos += 6;
-                                let cp = 0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00);
-                                out.push(char::from_u32(cp).unwrap());
+                                crate::jstr::append_units(&mut out, &[n, low]);
                                 start = *pos;
                                 continue;
                             }

@@ -1,5 +1,6 @@
 //! `Intl.ListFormat`.
 
+use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_matching_locales, instance_proto, read_locale_matcher,
     resolve_matching, supported_language,
@@ -9,14 +10,15 @@ use super::{
     make_service,
 };
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Value};
+use crate::value::{set_data, Value};
 
 fn list_language(lang: &str) -> bool {
     matches!(lang, "he" | "tr") || supported_language(lang)
 }
 
 /// The language whose patterns a locale uses: Chinese splits by script (or by region when no
-/// script is given), and European Portuguese has its own unit lists.
+/// script is given), European Portuguese has its own unit lists, and most English regions
+/// inherit from `en-001`.
 fn pattern_language(locale: &str) -> &str {
     let mut subtags = locale.split('-').take_while(|p| p.len() > 1);
     let lang = subtags.next().unwrap_or("en");
@@ -29,6 +31,8 @@ fn pattern_language(locale: &str) -> &str {
             "zh-Hant"
         }
         "pt" if rest.contains(&"PT") => "pt-PT",
+        "en" if rest.contains(&"IN") => "en-IN",
+        "en" if rest.iter().any(|p| data::is_world_english_region(p)) => "en-001",
         _ => lang,
     }
 }
@@ -76,10 +80,10 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.ListFormat")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__lf", Value::Bool(true));
-    set_builtin(&obj, "__lf_locale", Value::from_string(resolved.locale));
-    set_builtin(&obj, "__lf_type", Value::from_string(kind));
-    set_builtin(&obj, "__lf_style", Value::from_string(style));
+    set_slot(&obj, "__lf", Value::Bool(true));
+    set_slot(&obj, "__lf_locale", Value::from_string(resolved.locale));
+    set_slot(&obj, "__lf_type", Value::from_string(kind));
+    set_slot(&obj, "__lf_style", Value::from_string(style));
     Ok(Value::Obj(obj))
 }
 
@@ -179,7 +183,7 @@ fn assemble_segments(lang: &str, parts: &[String], pats: [&'static str; 4]) -> V
 
 fn format(i: &mut Interp, this: &Value, list: &Value, to_parts: bool) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__lf")?;
-    let get = |k: &str| match o.borrow().props.get(k).map(|p| p.value()) {
+    let get = |k: &str| match o.borrow().builtin_slot(k) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     };
@@ -209,13 +213,7 @@ fn format(i: &mut Interp, this: &Value, list: &Value, to_parts: bool) -> Result<
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     let o = brand_slot(i, &this, "__lf")?;
-    let get = |k: &str| {
-        o.borrow()
-            .props
-            .get(k)
-            .map(|p| p.value())
-            .unwrap_or(Value::Undefined)
-    };
+    let get = |k: &str| o.borrow().builtin_slot(k).unwrap_or(Value::Undefined);
     let res = i.new_object();
     set_data(&res, "locale", get("__lf_locale"));
     set_data(&res, "type", get("__lf_type"));

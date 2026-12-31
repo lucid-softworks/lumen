@@ -51,8 +51,10 @@ with tempfile.TemporaryDirectory() as tmp:
     calls, assets, tag = [], {}, ""
     publish(directory, "new", "1-1")
     assert tag == "new" and calls[-1][2] == "create"
+    retired = {"intel": "lumen-x86_64-apple-darwin", "intel-cli": "lumen-cli-x86_64-apple-darwin"}
+    assert not set(retired.values()).intersection(asset_names())
     for fail in (True, False):
-        assets, tag = original.copy(), "old"
+        assets, tag = {**original, **retired}, "old"
         try:
             publish(directory, "new", "2-1")
             assert not fail and tag == "new"
@@ -60,6 +62,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert not original.keys() & assets.keys()
         except RuntimeError:
             assert fail and tag == "old"
+            assert all(assets[i] == name for i, name in retired.items())
             assert all(assets[i] == name for i, name in original.items())
     calls.clear()
     (directory / "lumen-x86_64-pc-windows-msvc.exe").unlink()

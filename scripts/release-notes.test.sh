@@ -41,8 +41,9 @@ for tag in v1.2.2 v1.2.4 v1.2 main; do
   fi
 done
 
-# Use a fake GitHub API to test the publication step without credentials.
 cd "$(dirname "$0")"
+
+# Use a fake GitHub API to test the publication step without credentials.
 python3 - <<'PY'
 import runpy
 from unittest.mock import patch

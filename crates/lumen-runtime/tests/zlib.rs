@@ -53,3 +53,37 @@ fn sync_results_survive_reuse_errors_and_nested_calls() {
         panic!("{name}: {message}");
     }
 }
+
+#[test]
+fn synchronous_gzip_chunks_support_tar_writers() {
+    let mut rt = Runtime::new();
+    let source = r#"
+        const z = require("node:zlib");
+        const assert = require("node:assert/strict");
+        const {Z_NO_FLUSH, Z_FINISH} = z.constants;
+        const gzip = z.createGzip();
+        const input = Buffer.from("first");
+        const concat = Buffer.concat;
+        let archive;
+        try {
+            Buffer.concat = chunks => chunks;
+            gzip._processChunk(input, Z_NO_FLUSH);
+            input.fill(0);
+            gzip._processChunk(Buffer.from(" second"), Z_NO_FLUSH);
+            archive = gzip._processChunk(Buffer.alloc(0), Z_FINISH);
+        } finally {
+            Buffer.concat = concat;
+        }
+        assert.equal(z.gunzipSync(archive).toString(), "first second");
+        assert.equal(gzip._handle, null);
+        assert.throws(() => gzip._processChunk(input, Z_FINISH));
+        const gunzip = z.createGunzip();
+        gunzip._processChunk(archive.subarray(0, 4), Z_NO_FLUSH);
+        assert.equal(gunzip._processChunk(archive.subarray(4), Z_FINISH).toString(), "first second");
+        const empty = z.createGzip()._processChunk(Buffer.alloc(0), Z_FINISH);
+        assert.equal(z.gunzipSync(empty).length, 0);
+    "#;
+    if let Completion::Throw { name, message } = rt.eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+}

@@ -67,7 +67,7 @@ fn values_are_joined_and_inspected() {
         assert.strictEqual(logged({ a: "it's" }, "b"), `{ a: "it's" } b`);
         assert.strictEqual(logged(["a\nb", -0]), "[ 'a\\nb', -0 ]");
         assert.strictEqual(logged(new Uint8Array([1, 2])), "Uint8Array(2) [ 1, 2 ]");
-        assert.strictEqual(logged({ [Symbol("k")]: 1 }), "{ [Symbol(k)]: 1 }");
+        assert.strictEqual(logged({ [Symbol("k")]: 1 }), "{ Symbol(k): 1 }");
         assert.ok(logged(Array(120).fill(0)).endsWith("0,\n  ... 20 more items\n]"));
         assert.strictEqual(logged([1, , 3, , ,]), "[ 1, <1 empty item>, 3, <2 empty items> ]");
         assert.strictEqual(logged(Object.assign([, 2], { 1.5: "x" })), "[ <1 empty item>, 2, '1.5': 'x' ]");
@@ -168,5 +168,21 @@ fn custom_inspect_methods_are_called_like_in_node() {
         // The method still sees the proxy it was called on.
         const target = { n: 1, [custom]() { return `n=${this.n}`; } };
         assert.strictEqual(logged(new Proxy(target, { get: (object, key) => key === "n" ? 2 : object[key] })), "n=2");
+    "#);
+}
+
+#[test]
+fn headers_hide_storage_and_preserve_field_spelling() {
+    run(r#"
+        const h = new Headers({ X: "1" });
+        assert.deepStrictEqual(Object.keys(h), []);
+        assert.strictEqual(JSON.stringify(h), "{}");
+        assert.strictEqual(logged(h), "Headers { X: '1' }");
+        h.append("x", "2");
+        h.set("X-Test", "abc");
+        assert.strictEqual(util.inspect(h), "Headers { X: '1, 2', 'X-Test': 'abc' }");
+        h.delete("x");
+        h.delete("x-test");
+        assert.strictEqual(logged(h), "Headers {}");
     "#);
 }

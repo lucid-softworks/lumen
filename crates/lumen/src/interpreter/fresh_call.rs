@@ -50,41 +50,85 @@ impl Interp {
         // the environment differs, and that comes from the live callee object. One
         // borrow + pointer compare instead of a full call_jit_fast re-walk + refill
         // per instance.
-        let has_env_entry = site.entries.iter().any(|e| {
-            let p = e.as_ptr();
-            unsafe { (*p).direct & crate::bytecode::CALL_IC_NEEDS_ENV != 0 }
+        let candidates = site.entries.iter().filter(|e| {
+            let ic = unsafe { &*e.as_ptr() };
+            ic.callee != 0
+                && ic.native == 0
+                && ic.direct & CALL_IC_NEEDS_ENV != 0
+                && ic.global_env == genv
+                && ic.epoch == epoch
+                && !ic.func.is_null()
         });
-        if !has_env_entry {
+        candidates.clone().next()?;
+        let object = o.try_borrow().ok()?;
+        let Callable::User(user) = &object.call else {
+            return None;
+        };
+        let fp = Rc::as_ptr(&user.func);
+        let mut matching = candidates
+            .filter(|e| unsafe { (*e.as_ptr()).func == fp })
+            .peekable();
+        matching.peek()?;
+        // `under_with`: see the refusal in `call_jit_fast` — this retry runs a
+        // FRESH closure instance whose env was never vetted there.
+        if user.func.is_arrow
+            || user.env.try_borrow().ok()?.under_with
+            || (!self.class_info.is_empty() && self.class_info.contains_key(&key))
+        {
             return None;
         }
-        let (fp, ep) = match &o.borrow().call {
-            // `under_with`: see the refusal in `call_jit_fast` — this retry runs a
-            // FRESH closure instance whose env was never vetted there.
-            Callable::User(user) if !user.func.is_arrow && !user.env.borrow().under_with => {
-                (Rc::as_ptr(&user.func), Rc::as_ptr(&user.env))
-            }
-            _ => return None,
-        };
-        let mut found = None;
-        for e in &site.entries {
-            let p = e.as_ptr();
-            unsafe {
-                if (*p).direct & crate::bytecode::CALL_IC_NEEDS_ENV != 0
-                    && (*p).func == fp
-                    && (*p).global_env == genv
-                    && (*p).epoch == epoch
-                {
-                    found = Some(*p);
-                    break;
-                }
-            }
+        if self.multi_realm() && !same_root(&user.env, &self.global_env) {
+            return None;
         }
-        let mut ic = found?;
-        // The cached code belongs to the shared AST, but reflection and the
-        // frame's lifetime proof must identify the live closure on the stack.
-        ic.callee = key;
-        ic.env = ep;
-        Some(ic)
+        // Weak object pins do not pin dropped Function/Chunk/JitCode allocations.
+        // A new eval'd function can reuse a freed `func` pointer, so verify the
+        // live chunk, machine code, and frame metadata before authorizing a hit.
+        let selected = user
+            .func
+            .code2
+            .get()
+            .or_else(|| user.func.code.get())?
+            .as_ref()?;
+        if selected.jit_no_activation() {
+            return None;
+        }
+        let code = selected.jit.get()?.as_ref()?;
+        let (n_params, n_slots) = selected.jit_frame();
+        let n_params = u16::try_from(n_params).ok()?;
+        let n_slots = u16::try_from(n_slots).ok()?;
+        let uses_this = selected.uses_this();
+        let ep = Rc::as_ptr(&user.env);
+        for entry in matching {
+            let mut ic = unsafe { *entry.as_ptr() };
+            if !std::ptr::eq(ic.chunk, selected)
+                || ic.chunk_raw != Rc::as_ptr(selected)
+                || ic.code != Rc::as_ptr(code)
+                || ic.strict != user.func.is_strict
+                || ic.uses_this != uses_this
+                || ic.n_params != n_params
+                || ic.n_slots != n_slots
+            {
+                continue;
+            }
+            // The cached code belongs to the shared AST, but reflection, derived code
+            // pointers, and the frame's lifetime proof must come from the live callee.
+            ic.callee = key;
+            ic.env = ep;
+            ic.direct = CALL_IC_NEEDS_ENV;
+            ic.code_mem = code.mem_ptr();
+            ic.max_stack = code.max_stack.try_into().unwrap_or(u32::MAX);
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                ic.pc_offs_ptr = code.pc_offsets_ptr();
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                ic.binding_gen = 0;
+                ic.binding = std::ptr::null();
+            }
+            return Some(ic);
+        }
+        None
     }
 
     fn lean_call_ic(
@@ -406,6 +450,189 @@ mod tests {
                     .lean_call_ic(&site, &target, key, genv, epoch)
                     .is_none(),
                 "field {field}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, lumen_jit))]
+mod activation_tests {
+    use super::*;
+    use crate::{bytecode::Tier, Completion, Engine, Value};
+
+    fn eval(engine: &mut Engine, source: &str) -> String {
+        match engine.eval(source, false).expect("valid source") {
+            Completion::Value(value) => value,
+            Completion::Throw { name, message } => panic!("{name}: {message}"),
+        }
+    }
+
+    #[test]
+    fn eval_functions_at_tier_threshold_zero_do_not_hit_stale_activation_ic() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+
+        let first = eval(
+            &mut engine,
+            r#"
+            function run(f) {
+                var last;
+                for (var i = 0; i < 50; i++) last = f(1);
+                return last;
+            }
+            var a = run((0, eval)("(function (x) { const r = () => x; x = 8; return r(); })"));
+            var b = run((0, eval)("(function (x) { arguments[0] = 4; return x; })"));
+            var c = run((0, eval)("(function (x) { x = 8; return x; })"));
+            `${a},${b},${c}`
+        "#,
+        );
+        assert_eq!(first, "8,4,8");
+
+        let second = eval(
+            &mut engine,
+            r#"
+            var sources = [
+                "function f(x) { const r = () => x; x = 8; return [r(), 0]; }",
+                "function f(x) { arguments[0] = 4; return [x, 0]; }",
+                "function f(x) { x = 8; return [x, 0]; }",
+            ];
+            var out = [];
+            for (var source of sources) {
+                var f = (0, eval)("(function () { " + source + "; return f; })()");
+                var last;
+                for (var i = 0; i < 50; i++) last = f(1);
+                out.push(last[0]);
+            }
+            out.join(",")
+        "#,
+        );
+        assert_eq!(second, "8,4,8");
+    }
+
+    #[test]
+    fn activation_retry_rejects_recycled_func_with_mismatched_code_or_metadata() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+
+        eval(
+            &mut engine,
+            r#"
+            function makeEnv(seed) {
+                return function (x) {
+                    const r = () => x + seed;
+                    x = 8;
+                    return r();
+                };
+            }
+            var warm = makeEnv(1);
+            warm(1);
+            var fresh = makeEnv(2);
+            var uncompiled = function (x) {
+                const r = () => x;
+                return r();
+            };
+        "#,
+        );
+        let global = Value::Obj(engine.interp.global.clone());
+        let mut get_obj = |name: &str| match engine
+            .interp
+            .get_member(&global, name)
+            .unwrap_or_else(|_| panic!("{name}"))
+        {
+            Value::Obj(o) => o,
+            _ => panic!("{name} is not an object"),
+        };
+        let warm = get_obj("warm");
+        let fresh = get_obj("fresh");
+        let uncompiled = get_obj("uncompiled");
+
+        let genv = Rc::as_ptr(&engine.interp.global_env) as usize;
+        let epoch = crate::bytecode::CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        let mut baseline = CallIc::EMPTY;
+        {
+            let object = warm.borrow();
+            let Callable::User(user) = &object.call else {
+                panic!("user")
+            };
+            let selected = user
+                .func
+                .code2
+                .get()
+                .or_else(|| user.func.code.get())
+                .and_then(Option::as_ref)
+                .expect("compiled");
+            let code = selected
+                .jit
+                .get()
+                .and_then(Option::as_ref)
+                .expect("native code");
+            let (params, slots) = selected.jit_frame();
+            baseline.callee = Rc::as_ptr(&warm) as usize;
+            baseline.func = Rc::as_ptr(&user.func);
+            baseline.env = Rc::as_ptr(&user.env);
+            baseline.global_env = genv;
+            baseline.epoch = epoch;
+            baseline.chunk = selected;
+            baseline.chunk_raw = Rc::as_ptr(selected);
+            baseline.code = Rc::as_ptr(code);
+            baseline.strict = user.func.is_strict;
+            baseline.uses_this = selected.uses_this();
+            baseline.n_params = u16::try_from(params).unwrap();
+            baseline.n_slots = u16::try_from(slots).unwrap();
+            baseline.direct = CALL_IC_NEEDS_ENV;
+        }
+
+        let site = CallSite::empty();
+        site.entries[0].set(baseline);
+        let fresh_key = Rc::as_ptr(&fresh) as usize;
+        assert!(
+            engine
+                .interp
+                .activation_call_ic(&site, &fresh, fresh_key, genv, epoch)
+                .is_some(),
+            "live closure sharing the compiled Function must still hit activation retry"
+        );
+
+        // Simulate a recycled Function address whose new Function has not been compiled yet.
+        let uncompiled_fp = match &uncompiled.borrow().call {
+            Callable::User(user) => Rc::as_ptr(&user.func),
+            _ => panic!("user"),
+        };
+        let mut recycled = baseline;
+        recycled.func = uncompiled_fp;
+        site.entries[0].set(recycled);
+        assert!(
+            engine
+                .interp
+                .activation_call_ic(
+                    &site,
+                    &uncompiled,
+                    Rc::as_ptr(&uncompiled) as usize,
+                    genv,
+                    epoch
+                )
+                .is_none(),
+            "recycled Function address must not authorize a stale CallIc"
+        );
+
+        // Stale frame metadata on matching pointers must also be rejected.
+        for field in 0..4 {
+            let mut stale = baseline;
+            match field {
+                0 => stale.strict = !stale.strict,
+                1 => stale.uses_this = !stale.uses_this,
+                2 => stale.n_params = stale.n_params.wrapping_add(1),
+                _ => stale.n_slots = stale.n_slots.wrapping_add(1),
+            }
+            site.entries[0].set(stale);
+            assert!(
+                engine
+                    .interp
+                    .activation_call_ic(&site, &fresh, fresh_key, genv, epoch)
+                    .is_none(),
+                "stale field {field} must be rejected"
             );
         }
     }

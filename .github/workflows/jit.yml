@@ -6,21 +6,23 @@ on:
     branches: [main]
     paths:
       - 'crates/lumen/**'
+      - '!crates/lumen/CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'rust-toolchain*'
       - '.github/workflows/jit.yml'
-      - '.github/actions/rust-cache/**'
+      - 'scripts/ci-test.py'
   pull_request:
     paths:
       - 'crates/lumen/**'
+      - '!crates/lumen/CHANGELOG.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
       - 'rust-toolchain*'
       - '.github/workflows/jit.yml'
-      - '.github/actions/rust-cache/**'
+      - 'scripts/ci-test.py'
 
 permissions:
   contents: read
@@ -32,7 +34,7 @@ concurrency:
 
 jobs:
   test:
-    if: &run-jit >-
+    if: >-
       !(github.event.pull_request.head.repo.full_name == github.repository &&
         github.base_ref == 'main' &&
         startsWith(github.head_ref, 'release-plz-') &&
@@ -43,32 +45,26 @@ jobs:
         os:
           - ubuntu-latest
           - ubuntu-24.04-arm
-          - pulsar-macos
+          - lucid-macos-arm64
           - windows-latest
           - windows-11-arm
-    # Pulsar provisions one disposable ARM VM per job.
+    # The ARM64 pool provisions a disposable macOS VM per job.
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
-      # x64 benefits from faster runtime helpers; ARM tests are already quick,
-      # so avoid the larger cold-build cost of optimizing the ARM JIT backend.
-      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ (matrix.os == 'windows-11-arm' || matrix.os == 'ubuntu-24.04-arm' || matrix.os == 'pulsar-macos') && '0' || '1' }}
-      # Split code generation into smaller units without cross-unit LTO work.
+      # A fresh checkout builds only the engine and its test harnesses.
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '0'
       CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
       CARGO_PROFILE_TEST_LTO: 'off'
-      # Retain backtraces without storing full variable/type debug information.
-      CARGO_PROFILE_TEST_DEBUG: '1'
       CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
       CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
-      # Wait for MSVC hashes instead of letting the first executables bypass caching.
-      KACHE_NATIVE_RUNTIME_WARMUP: '0'
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - name: Cache Rust compilations
-        if: matrix.os != 'windows-11-arm'
-        uses: ./.github/actions/rust-cache
         with:
-          variant: jit
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Download V8 benchmark test fixtures
         shell: bash
         env:
@@ -77,68 +73,15 @@ jobs:
           mkdir -p v8-v7
           for fixture in base.js richards.js; do
             curl --fail --silent --show-error --location \
+              --retry 3 --retry-max-time 60 --connect-timeout 10 --max-time 30 \
               "https://raw.githubusercontent.com/mozilla/arewefastyet/${V8_BENCHMARK_REV}/benchmarks/v8-v7/${fixture}" \
               --output "v8-v7/${fixture}"
           done
       - name: Compile and run tests
-        run: cargo test -p lumen
-
-  build-intel:
-    if: *run-jit
-    runs-on: pulsar-macos
-    env:
-      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
-      CARGO_PROFILE_TEST_CODEGEN_UNITS: '256'
-      CARGO_PROFILE_TEST_LTO: 'off'
-      CARGO_PROFILE_TEST_DEBUG: '1'
-      CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
-      CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: x86_64-apple-darwin
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
-        with:
-          tool: nextest
-      - name: Download V8 benchmark test fixtures
         shell: bash
-        env:
-          V8_BENCHMARK_REV: 0e2160885d0ca693577d54f1bbbe572f052282c6
         run: |
-          mkdir -p v8-v7
-          for fixture in base.js richards.js; do
-            curl --fail --silent --show-error --location \
-              "https://raw.githubusercontent.com/mozilla/arewefastyet/${V8_BENCHMARK_REV}/benchmarks/v8-v7/${fixture}" \
-              --output "v8-v7/${fixture}"
-          done
-      - name: Build x86_64 test archive
-        run: cargo nextest archive -p lumen --target x86_64-apple-darwin --archive-file lumen-x86_64-apple-darwin.tar.zst
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: lumen-x86_64-apple-darwin
-          path: lumen-x86_64-apple-darwin.tar.zst
-          retention-days: 1
-
-  test-intel:
-    needs: build-intel
-    runs-on: macos-15-intel
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2
-        with:
-          tool: nextest
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: lumen-x86_64-apple-darwin
-      - name: Run tests (shard ${{ matrix.shard }}/3)
-        run: >-
-          cargo-nextest nextest run
-          --archive-file lumen-x86_64-apple-darwin.tar.zst
-          --workspace-remap .
-          --partition count:${{ matrix.shard }}/3
-          --no-fail-fast
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/ci-test.py jit
+          else
+            python3 scripts/ci-test.py jit
+          fi

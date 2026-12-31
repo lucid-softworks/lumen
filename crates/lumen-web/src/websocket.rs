@@ -474,10 +474,7 @@ pub(crate) fn op_ws_connect(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
         id
     };
 
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_connect);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_connect, "WEBSOCKET")?;
     let spawn = ctx
         .op_state()
         .get::<SpawnHandle>()
@@ -631,7 +628,7 @@ fn decode_connect(
                 mask_seed,
                 masked: true,
             };
-            arm_read(ctx, id, reader);
+            arm_read(ctx, id, reader)?;
             Ok(vec![
                 Value::from_string("open".into()),
                 Value::from_string(protocol),
@@ -640,15 +637,12 @@ fn decode_connect(
     }
 }
 
-fn arm_read(ctx: &mut Ctx, id: u64, mut reader: WsReader) {
+fn arm_read(ctx: &mut Ctx, id: u64, mut reader: WsReader) -> Result<(), Value> {
     let dispatch = match ws_registry(ctx).socks.get(&id) {
         Some(e) if !e.dead => e.dispatch.clone(),
-        _ => return,
+        _ => return Ok(()),
     };
-    let task = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("runtime installs the registry")
-        .register(dispatch, None, decode_read);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_read, "WEBSOCKET")?;
     let spawn = ctx
         .op_state()
         .get::<SpawnHandle>()
@@ -663,6 +657,18 @@ fn arm_read(ctx: &mut Ctx, id: u64, mut reader: WsReader) {
             reader: keep.then_some(reader),
         })
     });
+    Ok(())
+}
+
+// A real scalar in Lumen's surrogate-escape range must re-enter the engine
+// as a UTF-16 pair, or a peer echoing it back would create a lone surrogate.
+fn received_text(text: String) -> Value {
+    if text.as_bytes().contains(&0xf4) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        Value::from_string(lumen_host::string_from_utf16(&units))
+    } else {
+        Value::from_string(text)
+    }
 }
 
 fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<Vec<Value>, Value> {
@@ -674,17 +680,14 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
     match outcome {
         Ok(WsEvent::Text(s)) => {
             if let Some(r) = reader {
-                arm_read(ctx, id, r);
+                arm_read(ctx, id, r)?;
             }
-            Ok(vec![
-                Value::from_string("text".into()),
-                Value::from_string(s),
-            ])
+            Ok(vec![Value::from_string("text".into()), received_text(s)])
         }
         Ok(WsEvent::Binary(b)) => {
             let arr = ctx.make_uint8array(&b)?;
             if let Some(r) = reader {
-                arm_read(ctx, id, r);
+                arm_read(ctx, id, r)?;
             }
             Ok(vec![Value::from_string("binary".into()), arr])
         }
@@ -706,7 +709,7 @@ fn decode_read(ctx: &mut Ctx, payload: Box<dyn std::any::Any + Send>) -> Result<
             Ok(vec![
                 Value::from_string("close".into()),
                 Value::Num(code as f64),
-                Value::from_string(reason),
+                received_text(reason),
                 Value::Bool(true),
             ])
         }
@@ -748,7 +751,10 @@ pub(crate) fn op_ws_send(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<
     let (opcode, bytes) = match args.get(1) {
         Some(v) => match ctx.typed_array_bytes(v) {
             Some(b) => (0x2u8, b),
-            None => (0x1u8, ctx.coerce_string(v)?.to_string().into_bytes()),
+            None => {
+                let text = ctx.coerce_string(v)?;
+                (0x1u8, super::scalar_text(&text).into_owned().into_bytes())
+            }
         },
         None => return Err(ctx.make_error("TypeError", "send: missing data")),
     };
@@ -806,9 +812,7 @@ pub(crate) fn op_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result
         Some(Value::Num(n)) => *n as u16,
         _ => 1000,
     };
-    let reason = ctx
-        .coerce_string(args.get(2).unwrap_or(&Value::Undefined))?
-        .to_string();
+    let reason = ctx.coerce_string(args.get(2).unwrap_or(&Value::Undefined))?;
     let (writer, masked) = {
         let reg = ws_registry(ctx);
         let Some(e) = reg.socks.get_mut(&id) else {
@@ -820,7 +824,7 @@ pub(crate) fn op_ws_close(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result
         (e.writer.clone(), e.masked)
     };
     if let Some(w) = writer {
-        let payload = close_payload(code, &reason);
+        let payload = close_payload(code, &super::scalar_text(&reason));
         let frame = if masked {
             encode_frame(0x8, &payload, [0x1f, 0x2e, 0x3d, 0x4c])
         } else {
@@ -939,7 +943,7 @@ pub(crate) fn op_ws_upgrade(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Resu
         mask_seed: 0,
         masked: false,
     };
-    arm_read(ctx, id, reader);
+    arm_read(ctx, id, reader)?;
     Ok(Value::Num(id as f64))
 }
 

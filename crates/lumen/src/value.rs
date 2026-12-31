@@ -840,6 +840,8 @@ pub enum Exotic {
     Array,
     BoolWrap(bool),
     NumWrap(f64),
+    /// The [[DateValue]] slot, expressed in milliseconds since the Unix epoch.
+    Date(f64),
     StrWrap(Box<crate::lstr::LStr>),
     SymWrap(Rc<SymbolData>),
     BigIntWrap(Box<crate::bigint::JsBigInt>),
@@ -853,13 +855,35 @@ pub enum Exotic {
     /// An `arguments` exotic object (mapped index/parameter aliasing lives in
     /// `Interp::mapped_arguments`).
     Arguments,
-    ArrayBuffer,
+    ArrayBuffer {
+        max_byte_length: usize,
+        resizable: bool,
+    },
+    SharedArrayBuffer {
+        max_byte_length: usize,
+        growable: bool,
+    },
+    DataView(Gc),
+    /// Named state of native built-ins, inaccessible to JavaScript property operations.
+    BuiltinSlots(Box<Props>),
     Proxy(Box<ProxySlots>),
-    /// Internal slots of an iterator helper or an `Iterator.from` wrapper.
+    /// Internal slots of an iterator helper, an `Iterator.from` wrapper, or a built-in iterator
+    /// other than an Array Iterator.
     IteratorHelper(Box<Props>),
+    ArrayIterator(Box<ArrayIterator>),
     // These slots deliberately contribute no strong heap edges to cycle collection.
     WeakRefObject(std::rc::Weak<RefCell<Object>>),
     WeakRefSymbol(std::rc::Weak<SymbolData>),
+}
+
+/// Internal slots of an Array Iterator.
+#[derive(Clone)]
+pub struct ArrayIterator {
+    /// Undefined once the iterator is exhausted.
+    pub(crate) target: Value,
+    pub(crate) index: usize,
+    /// 0 = values, 1 = keys, 2 = [key, value] entries.
+    pub(crate) kind: u8,
 }
 
 pub(crate) type ErrorFrames = Rc<[Option<Rc<str>>]>;
@@ -937,6 +961,61 @@ impl Object {
     pub(crate) fn helper_slots(&self) -> Option<&Props> {
         match &self.exotic {
             Exotic::IteratorHelper(slots) => Some(slots),
+            _ => None,
+        }
+    }
+
+    /// Whether `key` is this function's own `arguments` or `caller` property.
+    pub(crate) fn has_activation_property(&self, key: &str) -> bool {
+        matches!(key, "arguments" | "caller")
+            && matches!(&self.call, Callable::User(user) if user.func.has_activation_properties())
+    }
+
+    pub(crate) fn array_iterator(&self) -> Option<&ArrayIterator> {
+        match &self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn array_iterator_mut(&mut self) -> Option<&mut ArrayIterator> {
+        match &mut self.exotic {
+            Exotic::ArrayIterator(state) => Some(state),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn builtin_slot(&self, key: &str) -> Option<Value> {
+        match &self.exotic {
+            Exotic::BuiltinSlots(slots) => slots.get(key).map(|property| property.value()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_builtin_slot(&self, key: &str) -> bool {
+        matches!(&self.exotic, Exotic::BuiltinSlots(slots) if slots.contains(key))
+    }
+
+    pub(crate) fn set_builtin_slot(&mut self, key: &str, value: Value) {
+        if matches!(self.exotic, Exotic::None) {
+            self.exotic = Exotic::BuiltinSlots(Box::default());
+        }
+        let Exotic::BuiltinSlots(slots) = &mut self.exotic else {
+            unreachable!("built-in slot on an incompatible object");
+        };
+        slots.insert(key, Property::data(value, true, false, false));
+    }
+
+    pub(crate) fn buffer_limits(&self) -> Option<(usize, bool)> {
+        match self.exotic {
+            Exotic::ArrayBuffer {
+                max_byte_length,
+                resizable,
+            } => Some((max_byte_length, resizable)),
+            Exotic::SharedArrayBuffer {
+                max_byte_length,
+                growable,
+            } => Some((max_byte_length, growable)),
             _ => None,
         }
     }
@@ -1028,51 +1107,81 @@ impl Drop for Object {
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
-        // An abandoned pending chain can own its entire tail through reactions.
-        // Drain those owners iteratively, without holding a borrow across drop.
+        // Drain all recursive ownership edges through one shared queue without holding a borrow across drop.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
+            || matches!(&self.exotic, Exotic::Proxy(_) | Exotic::DataView(_))
+            // A property can hold the target as well, so its count doesn't tell who drops it last.
+            || matches!(&self.exotic, Exotic::ArrayIterator(state) if matches!(state.target, Value::Obj(_)))
         {
-            let promise = std::mem::replace(&mut self.exotic, Exotic::None);
-            if let Some(queue) = state.dropping_promises.borrow_mut().as_mut() {
-                queue.push(promise);
-                return;
-            }
-            state.dropping_promises.replace(Some(Vec::new()));
-            drop(promise);
-            loop {
-                let next = state.dropping_promises.borrow_mut().as_mut().unwrap().pop();
-                let Some(next) = next else { break };
-                drop(next);
-            }
-            state.dropping_promises.take();
+            drain(
+                &state.dropping,
+                DeferredDrop::Exotic(std::mem::replace(&mut self.exotic, Exotic::None)),
+            );
+        }
+        // Built-ins and iterator helpers can own other objects through their slots.
+        if let Exotic::IteratorHelper(slots) | Exotic::BuiltinSlots(slots) = &mut self.exotic {
+            drain(
+                &state.dropping,
+                DeferredDrop::Props(std::mem::take(&mut **slots)),
+            );
         }
         // A deeply nested acyclic object/array graph can own its entire chain through `props`.
         // Drain those owners iteratively so dropping deep trees never overflows the native stack.
         if self.props.has_drop_children() {
-            state.drop_props(std::mem::take(&mut self.props));
+            drain(
+                &state.dropping,
+                DeferredDrop::Props(std::mem::take(&mut self.props)),
+            );
         }
-        // Chained iterator helpers own each other through their slots.
-        if let Exotic::IteratorHelper(slots) = &mut self.exotic {
-            state.drop_props(std::mem::take(&mut **slots));
+        // Bound functions, closures, wrapped callables, and native closures can form deep chains.
+        if matches!(&self.call, Callable::Bound(_) | Callable::WrappedCross(_))
+            || matches!(&self.call, Callable::User(u) if Rc::strong_count(u) == 1)
+            || matches!(&self.call, Callable::WrappedShadow(w) if Rc::strong_count(w) == 1)
+            || matches!(&self.call, Callable::NativeData(n) if Rc::strong_count(n) == 1)
+        {
+            drain(
+                &state.dropping,
+                DeferredDrop::Callable(std::mem::replace(&mut self.call, Callable::None)),
+            );
+        }
+        // The same for a long prototype chain. The properties and callable go first because they
+        // can hold the other reference to the prototype.
+        if self
+            .proto
+            .as_ref()
+            .is_some_and(|proto| Rc::strong_count(proto) == 1)
+        {
+            if let Some(proto) = self.proto.take() {
+                drain(&state.dropping, DeferredDrop::Object(proto));
+            }
         }
     }
 }
 
-impl GcState {
-    fn drop_props(&self, props: Props) {
-        if let Some(queue) = self.dropping_props.borrow_mut().as_mut() {
-            queue.push(props);
-            return;
-        }
-        self.dropping_props.replace(Some(Vec::new()));
-        drop(props);
-        loop {
-            let next = self.dropping_props.borrow_mut().as_mut().unwrap().pop();
-            let Some(next) = next else { break };
-            drop(next);
-        }
-        self.dropping_props.take();
+#[allow(dead_code, reason = "Variants are held only to defer their Drop")]
+enum DeferredDrop {
+    Exotic(Exotic),
+    Props(Props),
+    Callable(Callable),
+    Object(Gc),
+}
+
+/// Drop `owner`. What the drops inside it hand to the same `queue` is dropped here in a loop, so a
+/// chain of owners takes no native stack for its length.
+fn drain<T>(queue: &RefCell<Option<Vec<T>>>, owner: T) {
+    if let Some(queue) = queue.borrow_mut().as_mut() {
+        queue.push(owner);
+        return;
     }
+    queue.replace(Some(Vec::new()));
+    drop(owner);
+    loop {
+        // No borrow is held across the drop.
+        let next = queue.borrow_mut().as_mut().unwrap().pop();
+        let Some(next) = next else { break };
+        drop(next);
+    }
+    queue.take();
 }
 
 // The GC is a refcount-based cycle collector (lumen has no tracing GC). Every heap object is
@@ -1086,8 +1195,7 @@ struct GcRegistry {
 
 struct GcState {
     registry: RefCell<GcRegistry>,
-    dropping_promises: RefCell<Option<Vec<Exotic>>>,
-    dropping_props: RefCell<Option<Vec<Props>>>,
+    dropping: RefCell<Option<Vec<DeferredDrop>>>,
     live: Cell<i64>,
     #[cfg(feature = "embed")]
     allocated: Cell<u64>,
@@ -1104,8 +1212,7 @@ thread_local! {
         live: Cell::new(0),
         #[cfg(feature = "embed")]
         allocated: Cell::new(0),
-        dropping_promises: RefCell::new(None),
-        dropping_props: RefCell::new(None),
+        dropping: RefCell::new(None),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));
@@ -1525,6 +1632,15 @@ impl Property {
         Property {
             packed: PackedValue::pack(Value::Undefined),
             meta: ptr | flags,
+        }
+    }
+    /// Placeholder for a function's own `arguments` or `caller`, whose value depends on the call
+    /// stack. The accessor flag keeps inline caches and direct slot reads away without allocating
+    /// a pair. `Interp::own_property` reports it as a read-only data property.
+    pub(crate) fn activation() -> Property {
+        Property {
+            packed: PackedValue::pack(Value::Undefined),
+            meta: PROP_ACCESSOR,
         }
     }
     #[inline]

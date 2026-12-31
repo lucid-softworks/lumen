@@ -38,8 +38,39 @@ pub fn formatting_language(lang: &str) -> bool {
     matches!(lang, "ku" | "ckb") || supported_language(lang)
 }
 
+/// NumberFormat supports additional languages for localized digits, percent signs and unit patterns.
+pub fn number_format_language(lang: &str) -> bool {
+    matches!(lang, "bn" | "da" | "eu" | "fa" | "sw" | "tr") || formatting_language(lang)
+}
+
 pub fn collation_language(lang: &str) -> bool {
-    lang == "ku" || supported_language(lang)
+    matches!(
+        lang,
+        "ku" | "da"
+            | "nb"
+            | "nn"
+            | "no"
+            | "is"
+            | "fo"
+            | "fi"
+            | "kl"
+            | "se"
+            | "smn"
+            | "et"
+            | "lt"
+            | "lv"
+            | "fy"
+            | "az"
+            | "ee"
+            | "mt"
+            | "tk"
+            | "tr"
+            | "af"
+            | "haw"
+            | "cy"
+            | "cs"
+            | "sk"
+    ) || supported_language(lang)
 }
 
 /// The result of ResolveLocale: the chosen locale's base name plus the Unicode `-u-` keywords it
@@ -108,7 +139,24 @@ pub fn is_supported_nu(n: &str) -> bool {
 /// `-u-nu-` addition is kept only when the value came from the requested locale's extension; an
 /// options value that differs from it drops the addition (per ResolveLocale steps for `nu`).
 pub fn resolve_locale_nu(requested: &[String], option: Option<&str>) -> (String, String) {
-    resolve_matching_nu(requested, option, supported_language)
+    resolve_number_nu(requested, option, supported_language)
+}
+
+/// NumberFormat and the services that delegate to it share digit defaults.
+pub fn resolve_number_nu(
+    requested: &[String],
+    option: Option<&str>,
+    accepts: fn(&str) -> bool,
+) -> (String, String) {
+    let (locale, mut nu) = resolve_matching_nu(requested, option, accepts);
+    if !option.is_some_and(is_supported_nu) && !locale.contains("-u-nu-") {
+        match locale.as_str() {
+            "ar" | "ar-AE" => nu = "latn".to_string(),
+            "bn" => nu = "beng".to_string(),
+            _ => {}
+        }
+    }
+    (locale, nu)
 }
 
 pub fn resolve_matching_nu(
@@ -242,7 +290,7 @@ pub fn install_matching_locales(it: &mut Interp, ctor: &Gc, accepts: fn(&str) ->
 /// Brand-check helper: fetch the internal slot object of a service instance, or throw TypeError.
 pub fn brand_slot(i: &mut Interp, this: &Value, marker: &str) -> Result<Gc, Value> {
     match this.as_obj() {
-        Some(o) if o.borrow().props.contains(marker) => Ok(o.clone()),
+        Some(o) if o.borrow().has_builtin_slot(marker) => Ok(o.clone()),
         _ => Err(i.make_error("TypeError", "method called on an incompatible receiver")),
     }
 }

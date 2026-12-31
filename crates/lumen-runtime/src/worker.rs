@@ -3,7 +3,7 @@
 //!
 //! A `Worker` is a dedicated OS thread running its OWN [`Runtime`] (a fresh realm: its own global,
 //! intrinsics, event loop, and thread pool). Because engine `Value`s are `!Send`, messages cross
-//! the thread boundary as bytes: the sender serializes with the JS structured-clone wire format
+//! the thread boundary as bytes and shared buffer handles. The sender serializes in JS
 //! (`__serializeForClone`, see `lumen-web/src/js/serialize.js`) and the receiver deserializes in
 //! its own realm. Two `mpsc` channels carry those bytes; each side arms a blocking "inbox" task
 //! (the WebSocket-reader re-arm pattern) that delivers each message to JS and re-arms the next.
@@ -24,7 +24,6 @@
 //!   finishes it first (no preemption — the engine has no interrupt point). Pending timers are
 //!   dropped on stop. Likewise `process.exit()` in a worker stops at the next loop poll rather
 //!   than instantly.
-//! - **No `SharedArrayBuffer` sharing, no transfer list** (messages are always copied).
 //! - Reuses the full [`Runtime`] per worker (own 4-thread pool). Heavy but correct.
 
 use std::collections::HashMap;
@@ -32,7 +31,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 
-use lumen_host::{ops, CompletionSender, Ctx, Extension, TaskId, TaskRegistry, Value};
+use lumen_host::{
+    ops, CompletionSender, Ctx, Extension, SharedBufferHandle, TaskId, TaskRegistry, Value,
+};
 
 use crate::Runtime;
 
@@ -42,13 +43,63 @@ static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
 
 // ---- cross-thread messages (all Send) ---------------------------------------------------------
 
+// Wire indices select only buffers attached to this message. Never look
+// up a process-global shared memory id supplied by the serialized bytes.
+struct WorkerMessage {
+    bytes: Vec<u8>,
+    shared: Vec<SharedBufferHandle>,
+}
+
+impl WorkerMessage {
+    const ATTACHMENTS: &'static str = "__lumenSharedBuffers";
+
+    fn capture(ctx: &mut Ctx, data: &Value) -> Result<Self, Value> {
+        let bytes = ctx
+            .typed_array_bytes(data)
+            .ok_or_else(|| ctx.make_error("TypeError", "expected a Uint8Array"))?;
+        let mut shared = Vec::new();
+        if ctx.has_own_value(data, &Value::str(Self::ATTACHMENTS))? {
+            let list = ctx.member_get(data, Self::ATTACHMENTS)?;
+            let Value::Num(len) = ctx.member_get(&list, "length")? else {
+                return Err(ctx.make_error("TypeError", "invalid worker attachments"));
+            };
+            // Each attachment needs a tag and a four-byte index.
+            if !(0.0..=(bytes.len() / 5) as f64).contains(&len) || len.fract() != 0.0 {
+                return Err(ctx.make_error("TypeError", "invalid worker attachment count"));
+            }
+            for index in 0..len as usize {
+                let value = ctx.member_get_index(&list, index)?;
+                shared
+                    .push(ctx.shared_buffer_handle(&value).ok_or_else(|| {
+                        ctx.make_error("TypeError", "expected SharedArrayBuffer")
+                    })?);
+            }
+        }
+        Ok(Self { bytes, shared })
+    }
+
+    fn materialize(&self, ctx: &mut Ctx) -> Result<Value, Value> {
+        let data = ctx.make_uint8array(&self.bytes)?;
+        if !self.shared.is_empty() {
+            let buffers = self
+                .shared
+                .iter()
+                .map(|&h| ctx.make_shared_buffer(h))
+                .collect();
+            let list = ctx.make_array(buffers);
+            ctx.member_set(&data, Self::ATTACHMENTS, list)?;
+        }
+        Ok(data)
+    }
+}
+
 enum ToWorker {
-    Data(Vec<u8>),
+    Data(WorkerMessage),
 }
 
 enum ToMain {
     Online,
-    Message(Vec<u8>),
+    Message(WorkerMessage),
     Error(String),
     Exited(i32),
 }
@@ -80,8 +131,14 @@ fn subscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
         return Err(ctx.make_error("TypeError", "invalid broadcast subscription"));
     };
     let sender = ctx.op_state().get::<CompletionSender>().unwrap().clone();
+    let task = TaskRegistry::register(
+        ctx,
+        callback.clone(),
+        None,
+        |_, _| unreachable!("updates only"),
+        "MESSAGEPORT",
+    )?;
     let tasks = ctx.host_mut::<TaskRegistry>().unwrap();
-    let task = tasks.register(callback.clone(), None, |_, _| unreachable!("updates only"));
     tasks.set_unref(task);
     let reg = registry(ctx);
     let sub = Arc::new(Subscription {
@@ -101,7 +158,10 @@ fn unsubscribe(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> 
     if let Some(Value::Num(id)) = args.first() {
         let task = *id as TaskId;
         if registry(ctx).subscriptions.remove(&task).is_some() {
-            ctx.host_mut::<TaskRegistry>().unwrap().take(task);
+            let entry = ctx.host_mut::<TaskRegistry>().unwrap().take(task);
+            if let Some(entry) = entry {
+                entry.scope.destroy(ctx)?;
+            }
         }
     }
     Ok(Value::Undefined)
@@ -127,14 +187,11 @@ fn broadcast(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     if peers.is_empty() {
         return Ok(Value::Undefined);
     }
-    let bytes = Arc::new(
-        ctx.typed_array_bytes(data)
-            .ok_or_else(|| ctx.make_error("TypeError", "invalid broadcast data"))?,
-    );
+    let bytes = Arc::new(WorkerMessage::capture(ctx, data)?);
     for peer in peers {
         let bytes = bytes.clone();
         peer.sender.post(peer.task, false, move |ctx, callback| {
-            let data = ctx.make_uint8array(&bytes)?;
+            let data = bytes.materialize(ctx)?;
             ctx.invoke(callback, Value::Undefined, &[data]).map(|_| ())
         });
     }
@@ -185,7 +242,7 @@ struct WorkerSpec {
     is_node: bool,
     is_eval: bool,
     /// Structured-clone bytes of the web or Node worker initialization options.
-    init: Option<Vec<u8>>,
+    init: Option<WorkerMessage>,
     thread_id: u64,
 }
 
@@ -236,9 +293,10 @@ fn op_worker_spawn_with(
     let is_node = opt_bool(ctx, "node");
     let is_eval = opt_bool(ctx, "eval");
     let init = if has_opts {
-        ctx.get_member(&opts, "init")
-            .ok()
-            .and_then(|v| ctx.typed_array_bytes(&v))
+        match ctx.member_get(&opts, "init")? {
+            Value::Undefined => None,
+            data => Some(WorkerMessage::capture(ctx, &data)?),
+        }
     } else {
         None
     };
@@ -289,7 +347,7 @@ fn op_worker_spawn_with(
         id
     };
 
-    arm_main_inbox(ctx, MainInbox { id, rx: to_main_rx });
+    arm_main_inbox(ctx, MainInbox { id, rx: to_main_rx })?;
     let o = Value::Obj(ctx.new_object());
     let _ = ctx.set_member(&o, "id", Value::Num(id as f64));
     let _ = ctx.set_member(&o, "threadId", Value::Num(thread_id as f64));
@@ -342,9 +400,7 @@ pub(crate) fn op_worker_post(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result
         Some(Value::Num(n)) => *n as u64,
         _ => return Err(ctx.make_error("TypeError", "post: bad worker id")),
     };
-    let bytes = ctx
-        .typed_array_bytes(args.get(1).unwrap_or(&Value::Undefined))
-        .ok_or_else(|| ctx.make_error("TypeError", "post: expected a Uint8Array"))?;
+    let bytes = WorkerMessage::capture(ctx, args.get(1).unwrap_or(&Value::Undefined))?;
     if let Some(w) = registry(ctx).workers.get(&id) {
         if let Some(tx) = &w.to_worker {
             let _ = tx.send(ToWorker::Data(bytes));
@@ -398,16 +454,14 @@ pub(crate) fn op_worker_set_ref(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Res
     Ok(Value::Undefined)
 }
 
-fn arm_main_inbox(ctx: &mut Ctx, inbox: MainInbox) {
+fn arm_main_inbox(ctx: &mut Ctx, inbox: MainInbox) -> Result<(), Value> {
     let id = inbox.id;
     let (dispatch, keep_alive) = match registry(ctx).workers.get(&id) {
         Some(w) => (w.dispatch.clone(), w.keep_alive),
-        None => return, // already gone
+        None => return Ok(()), // already gone
     };
-    let reg = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry installed");
-    let task = reg.register(dispatch, None, decode_main_inbox);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_main_inbox, "MESSAGEPORT")?;
+    let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
     if !keep_alive {
         reg.set_unref(task);
     }
@@ -428,6 +482,7 @@ fn arm_main_inbox(ctx: &mut Ctx, inbox: MainInbox) {
             inbox: (!done).then_some(inbox),
         })
     });
+    Ok(())
 }
 
 fn decode_main_inbox(
@@ -438,12 +493,12 @@ fn decode_main_inbox(
         .downcast::<MainInboxResult>()
         .expect("main inbox payload");
     if let Some(inbox) = inbox {
-        arm_main_inbox(ctx, inbox);
+        arm_main_inbox(ctx, inbox)?;
     }
     match event {
         ToMain::Online => Ok(vec![Value::from_string("online".into())]),
         ToMain::Message(bytes) => {
-            let arr = ctx.make_uint8array(&bytes)?;
+            let arr = bytes.materialize(ctx)?;
             Ok(vec![Value::from_string("message".into()), arr])
         }
         ToMain::Error(msg) => Ok(vec![
@@ -516,7 +571,7 @@ fn run_worker(
             );
         }
         if let Some(bytes) = &spec.init {
-            match ctx.make_uint8array(bytes) {
+            match bytes.materialize(ctx) {
                 Ok(arr) => {
                     let _ = ctx.set_member(&global, "__lumenWorkerInit", arr);
                 }
@@ -592,7 +647,11 @@ fn run_worker(
     if !stop.load(Ordering::SeqCst) {
         // Arm the main→worker inbox, then pump the loop until stopped — or, in node mode with the
         // inbox unref'd, until nothing else is pending (a natural exit).
-        arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx });
+        if let Err(error) = arm_worker_inbox(rt.engine().ctx(), WorkerInbox { rx: to_worker_rx }) {
+            rt.report_uncaught(&error);
+            let _ = to_main_tx.send(ToMain::Exited(1));
+            return;
+        }
         let mut stalled = false;
         rt.run_worker_loop_until(&stop, |rt| {
             if !check_module {
@@ -650,26 +709,24 @@ struct WorkerInbox {
 }
 
 struct WorkerInboxResult {
-    bytes: Option<Vec<u8>>,
+    bytes: Option<WorkerMessage>,
     inbox: Option<WorkerInbox>,
 }
 
-fn arm_worker_inbox(ctx: &mut Ctx, inbox: WorkerInbox) {
+fn arm_worker_inbox(ctx: &mut Ctx, inbox: WorkerInbox) -> Result<(), Value> {
     // The JS dispatcher is a stable global installed by the scope bootstrap.
     let global = ctx.global_this();
     let dispatch = match ctx.get_member(&global, "__workerDispatchMessage") {
         Ok(v) if v.is_callable() => v,
-        _ => return,
+        _ => return Ok(()),
     };
     let keep_alive = ctx
         .op_state()
         .get::<WorkerSelf>()
         .map(|w| w.keep_alive)
         .unwrap_or(true);
-    let reg = ctx
-        .host_mut::<TaskRegistry>()
-        .expect("task registry installed");
-    let task = reg.register(dispatch, None, decode_worker_inbox);
+    let task = TaskRegistry::register(ctx, dispatch, None, decode_worker_inbox, "MESSAGEPORT")?;
+    let reg = ctx.host_mut::<TaskRegistry>().expect("registry");
     if !keep_alive {
         reg.set_unref(task);
     }
@@ -691,6 +748,7 @@ fn arm_worker_inbox(ctx: &mut Ctx, inbox: WorkerInbox) {
             inbox: keep.then_some(inbox),
         })
     });
+    Ok(())
 }
 
 fn decode_worker_inbox(
@@ -701,11 +759,11 @@ fn decode_worker_inbox(
         .downcast::<WorkerInboxResult>()
         .expect("worker inbox payload");
     if let Some(inbox) = inbox {
-        arm_worker_inbox(ctx, inbox);
+        arm_worker_inbox(ctx, inbox)?;
     }
     match bytes {
         Some(b) => {
-            let arr = ctx.make_uint8array(&b)?;
+            let arr = b.materialize(ctx)?;
             Ok(vec![arr])
         }
         // Channel closed (terminate): fire nothing; the loop exits via the stop flag.
@@ -715,9 +773,7 @@ fn decode_worker_inbox(
 
 /// `__wself.post(u8array)` — send an already-serialized message to the main thread.
 fn op_wself_post(ctx: &mut Ctx, _t: Value, args: &[Value]) -> Result<Value, Value> {
-    let bytes = ctx
-        .typed_array_bytes(args.first().unwrap_or(&Value::Undefined))
-        .ok_or_else(|| ctx.make_error("TypeError", "post: expected a Uint8Array"))?;
+    let bytes = WorkerMessage::capture(ctx, args.first().unwrap_or(&Value::Undefined))?;
     if let Some(w) = ctx.host_mut::<WorkerSelf>() {
         let _ = w.to_main.send(ToMain::Message(bytes));
     }
@@ -818,7 +874,7 @@ pub(crate) fn extension() -> Extension {
         )],
         state_init: Some(|state| state.put(WorkerRegistry::default())),
         js_init: Some(WORKER_JS),
-        js_init_snapshot: None,
+        js_init_snapshot: Some(crate::bootstrap::WORKER.0),
     }
 }
 
@@ -826,87 +882,7 @@ pub(crate) fn extension() -> Extension {
 /// stashing a hidden handle for the node glue's worker_threads Worker, whose js_init ran earlier
 /// and grabs the ops lazily on first use) and drives the message bridge through the
 /// structured-clone wire format.
-const WORKER_JS: &str = r#"
-(() => {
-  "use strict";
-  const __worker = globalThis.__worker;
-  delete globalThis.__worker;
-  // node:worker_threads (lumen-node glue) drives the same ops; hand them over via a hidden global.
-  Object.defineProperty(globalThis, "__lumenWorkerOps", {
-    value: __worker, configurable: true, enumerable: false, writable: false,
-  });
-  const serialize = globalThis.__serializeForClone;
-  const deserialize = globalThis.__deserializeClone;
-
-  // The worker channel carries diagnostics as text. Rebuild standard
-  // exceptions in the parent realm without looking up arbitrary globals.
-  const errorTypes = { Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError };
-  function workerError(message) {
-    const match = /^(?:Uncaught )?([A-Za-z]+Error|Error): ([\s\S]*)$/.exec(message);
-    if (!match || !Object.prototype.hasOwnProperty.call(errorTypes, match[1])) return undefined;
-    return new errorTypes[match[1]](match[2]);
-  }
-
-  class Worker extends EventTarget {
-    #id;
-    #terminated = false;
-    constructor(scriptURL, options = {}) {
-      super();
-      if (arguments.length === 0) throw new TypeError("Worker requires a scriptURL");
-      options = options && typeof options === "object" ? options : {};
-      const isModule = options.type === "module";
-      let path = String(scriptURL);
-      if (path.startsWith("file://")) path = path.slice(7);
-      const name = options.name;
-      const value = options.preload;
-      const preload = value === undefined ? [] : Array.isArray(value) ? value : [value];
-      for (const path of preload) {
-        if (typeof path !== "string" || !path) throw new TypeError("Worker preload expects module paths");
-      }
-      const init = serialize({name: name === undefined ? "" : String(name), data: options.data, preload});
-      this.#id = __worker.spawn(path, isModule, (kind, ...args) => this.#onEvent(kind, args), {init}).id;
-    }
-    postMessage(message, _transfer) {
-      if (this.#terminated) return;
-      let bytes;
-      try { bytes = serialize(message); }
-      catch (e) { throw e; } // DataCloneError surfaces to the caller
-      __worker.post(this.#id, bytes);
-    }
-    terminate() {
-      if (this.#terminated) return;
-      this.#terminated = true;
-      __worker.terminate(this.#id);
-    }
-    #fire(type, event) {
-      const h = this["on" + type];
-      if (typeof h === "function") { try { h.call(this, event); } catch (e) { reportError(e); } }
-      this.dispatchEvent(event);
-    }
-    #onEvent(kind, args) {
-      // An inbox read can already be queued when terminate() stops the worker.
-      if (this.#terminated) return;
-      if (kind === "message") {
-        let data;
-        try { data = deserialize(args[0]); }
-        catch { this.#fire("messageerror", new MessageEvent("messageerror", {})); return; }
-        this.#fire("message", new MessageEvent("message", { data }));
-      } else if (kind === "error") {
-        this.#fire("error", new ErrorEvent("error", { message: args[0], error: workerError(args[0]) }));
-      } else if (kind === "exit") {
-        this.#terminated = true;
-      }
-      // "online" is a node-mode event; the web Worker has no counterpart and ignores it.
-    }
-  }
-  for (const name of ["message", "messageerror", "error"]) {
-    Object.defineProperty(Worker.prototype, "on" + name, {
-      configurable: true, enumerable: true, writable: true, value: null,
-    });
-  }
-  globalThis.Worker = Worker;
-})();
-"#;
+const WORKER_JS: &str = include_str!("worker.js");
 
 /// The DedicatedWorkerGlobalScope surface, evaluated inside each *web* worker realm (see
 /// `run_worker`).

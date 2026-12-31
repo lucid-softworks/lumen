@@ -1,6 +1,8 @@
 //! Recursive-descent parser with Pratt precedence for binary operators. Produces the [`crate::ast`]
 //! tree. Any failure is a [`ParseError`], which the engine reports as a SyntaxError (parse phase).
 
+#[cfg(feature = "embed")]
+mod bundle;
 use crate::ast::*;
 use crate::diagnostics::Locations;
 use crate::lexer::tokenize_for_parser;
@@ -123,7 +125,7 @@ fn parse_script_source(
     let strict_prologue = p.has_use_strict_prologue();
     p.strict = p.strict || strict_prologue;
     let first_offset = locations.as_deref().map_or(0, |l| l.offsets.len());
-    let body = p.parse_stmts_until_eof(None, locations.as_deref_mut());
+    let body = p.parse_stmts_until_eof(None, None, locations.as_deref_mut());
     if !undefined_is_name && (p.rebinds_undefined || body.is_err()) {
         // A use may precede the binding, and the constant is not a valid assignment target, so the
         // whole source is parsed again.
@@ -180,18 +182,44 @@ pub(crate) fn parse_module_with_lines(
 
 fn parse_module_source(
     src: &str,
-    mut lines: Option<&mut Vec<u32>>,
-    mut locations: Option<&mut Locations>,
+    lines: Option<&mut Vec<u32>>,
+    locations: Option<&mut Locations>,
     undefined_is_name: bool,
 ) -> Result<Vec<Stmt>, ParseError> {
-    #[cfg(target_pointer_width = "64")]
-    let _allocation_scope = AllocationScope::for_source(src.len());
+    let (tokens, has_private_names) = module_tokens(src)?;
+    parse_module_items(
+        src,
+        tokens,
+        has_private_names,
+        lines,
+        None,
+        locations,
+        undefined_is_name,
+    )
+    .map(|(body, _)| body)
+}
+
+fn module_tokens(src: &str) -> Result<(Vec<Token<'_>>, bool), ParseError> {
     let (tokens, has_private_names) = tokenize_for_parser(src, false).map_err(|e| ParseError {
         at_eof: e.at_eof,
         message: e.message,
         line: e.line,
         offset: e.offset,
     })?;
+    Ok((tokens, has_private_names))
+}
+
+fn parse_module_items<'a>(
+    src: &'a str,
+    tokens: Vec<Token<'a>>,
+    has_private_names: bool,
+    mut lines: Option<&mut Vec<u32>>,
+    mut ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+    mut locations: Option<&mut Locations>,
+    undefined_is_name: bool,
+) -> Result<(Vec<Stmt>, Vec<Token<'a>>), ParseError> {
+    #[cfg(target_pointer_width = "64")]
+    let _allocation_scope = AllocationScope::for_source(src.len());
     let mut p = Parser {
         toks: tokens,
         has_private_names,
@@ -232,7 +260,11 @@ fn parse_module_source(
     };
     let first_line = lines.as_deref().map_or(0, Vec::len);
     let first_offset = locations.as_deref().map_or(0, |l| l.offsets.len());
-    let body = p.parse_stmts_until_eof(lines.as_deref_mut(), locations.as_deref_mut());
+    let body = p.parse_stmts_until_eof(
+        lines.as_deref_mut(),
+        ranges.as_deref_mut(),
+        locations.as_deref_mut(),
+    );
     if !undefined_is_name && (p.rebinds_undefined || body.is_err()) {
         if let Some(lines) = lines.as_deref_mut() {
             lines.truncate(first_line);
@@ -240,7 +272,19 @@ fn parse_module_source(
         if let Some(locations) = locations.as_deref_mut() {
             locations.offsets.truncate(first_offset);
         }
-        return parse_module_source(src, lines, locations, true);
+        if let Some(r) = &mut ranges {
+            r.clear();
+        }
+        let (tokens, has_private_names) = module_tokens(src)?;
+        return parse_module_items(
+            src,
+            tokens,
+            has_private_names,
+            lines,
+            ranges,
+            locations,
+            true,
+        );
     }
     let body = body?;
     validate_module(&body, &p)?;
@@ -253,7 +297,7 @@ fn parse_module_source(
             )
         })?;
     }
-    Ok(body)
+    Ok((body, p.toks))
 }
 
 /// Module-level early errors: ExportedNames must be unique, top-level lexical+import bindings must be
@@ -560,9 +604,47 @@ struct Parser<'a> {
     rebinds_undefined: bool,
 }
 
+// Short lists are cheaper to scan. Promote once instead of comparing every
+// declaration against every earlier name in a large block or generated bundle.
+enum DeclNames {
+    Small(Vec<String>),
+    Large(Box<crate::fasthash::FastSet<String>>),
+}
+
+impl Default for DeclNames {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl DeclNames {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Small(names) => names.iter().any(|n| n == name),
+            Self::Large(names) => names.contains(name),
+        }
+    }
+
+    fn push(&mut self, name: String) {
+        match self {
+            Self::Small(names) if names.len() < 16 => names.push(name),
+            Self::Small(names) => {
+                let mut set = std::mem::take(names)
+                    .into_iter()
+                    .collect::<crate::fasthash::FastSet<_>>();
+                set.insert(name);
+                *self = Self::Large(Box::new(set));
+            }
+            Self::Large(names) => {
+                names.insert(name);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct DeclScope {
-    lexical: Vec<String>,
+    lexical: DeclNames,
     var: Vec<String>,
     /// Sloppy-mode plain function declarations in this block (Annex B): duplicates among
     /// themselves are fine, but they conflict with same-block lexicals and vars.
@@ -763,7 +845,7 @@ impl<'a> Parser<'a> {
             // name must not collide with a lexical or var declared in the same block.
             let clash = {
                 let s = self.decl_scopes.last().unwrap();
-                s.lexical.iter().any(|n| n == name) || s.var.iter().any(|n| n == name)
+                s.lexical.contains(name) || s.var.iter().any(|n| n == name)
             };
             if clash {
                 return self.err_semantic(format!("Identifier '{name}' has already been declared"));
@@ -827,7 +909,7 @@ impl<'a> Parser<'a> {
     fn declare_lexical(&mut self, name: &str) -> Result<(), ParseError> {
         let conflict = {
             let s = self.decl_scopes.last().unwrap();
-            s.lexical.iter().any(|n| n == name)
+            s.lexical.contains(name)
                 || s.var.iter().any(|n| n == name)
                 || s.fn_lexical.iter().any(|n| n == name)
         };
@@ -847,8 +929,7 @@ impl<'a> Parser<'a> {
     /// false`) only conflicts in its own scope (Annex B.3.3 lets it shadow an enclosing lexical).
     fn declare_var(&mut self, name: &str, hoist_through: bool) -> Result<(), ParseError> {
         for scope in self.decl_scopes.iter().rev() {
-            if scope.lexical.iter().any(|n| n == name) || scope.fn_lexical.iter().any(|n| n == name)
-            {
+            if scope.lexical.contains(name) || scope.fn_lexical.iter().any(|n| n == name) {
                 return self.err_semantic(format!("Identifier '{name}' has already been declared"));
             }
             if scope.fn_boundary || !hoist_through {
@@ -898,6 +979,7 @@ impl<'a> Parser<'a> {
     fn parse_stmts_until_eof(
         &mut self,
         mut lines: Option<&mut Vec<u32>>,
+        mut ranges: Option<&mut Vec<std::ops::Range<usize>>>,
         mut locations: Option<&mut Locations>,
     ) -> Result<Vec<Stmt>, ParseError> {
         let mut out = Vec::new();
@@ -909,11 +991,15 @@ impl<'a> Parser<'a> {
             if let Some(lines) = &mut lines {
                 lines.push(self.line());
             }
+            let start = self.pos;
             if let Some(locations) = &mut locations {
                 locations.offsets.push(self.file_offset());
             }
             self.source.statement_line = self.line();
             out.push(self.parse_stmt()?);
+            if let Some(ranges) = &mut ranges {
+                ranges.push(start..self.pos);
+            }
             // Any duplicate-__proto__ record not forgiven by a destructuring reinterpretation
             // inside this statement is a genuine object-literal early error.
             if let Some(e) = self.proto_dups.pop() {
@@ -5444,6 +5530,20 @@ mod parameter_body_validation_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn large_scopes_keep_hoisting_and_module_errors() {
+        let bindings = (0..64).map(|i| format!("let v{i};")).collect::<String>();
+        for suffix in ["let v0;", "{var v17;}", "class v63 {}", "function v33() {}"] {
+            let source = format!("{bindings}{suffix}");
+            assert!(parse_script(&source, false).is_err());
+            assert!(parse_module(&source).is_err());
+        }
+        let source = format!("{bindings} var x; var x; export {{x,v1,v63}};");
+        assert!(parse_module(&source).is_ok());
+        assert!(parse_module(&format!("{source} export {{missing}};")).is_err());
+        assert!(parse_script(&format!("{bindings} {{let v63;}}"), false).is_ok());
     }
 
     #[test]

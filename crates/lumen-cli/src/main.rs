@@ -6,6 +6,8 @@
 //!   lumen-cli <file.js> [args...]      run a script to loop quiescence
 //!   lumen-cli -e '<code>'              evaluate a string
 //!   lumen-cli lint [options] [paths...]
+//!   lumen-cli build <entry>... [--outfile <path>]
+//!   lumen-cli compile <entry> [--outfile <path>]
 //!   lumen-cli build --compile <entry> [--outfile <path>]
 //!   lumen-cli -v | --version           print the version
 //!   --tier=interp|bytecode|jit, --tier-threshold=N   select the engine execution tier
@@ -51,8 +53,8 @@ static GLOBAL_ALLOC: lumen_host::ClassAlloc = lumen_host::ClassAlloc;
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // glibc passes argc/argv to ELF initializers before Rust allocates its
-// main-thread state. Short-lived package commands don't need mimalloc's
-// eager arena commit. Leave the JS runtime and explicit user options alone.
+// main-thread state. Commit arena pages on demand for both scripts and
+// package commands. Explicit MIMALLOC_ARENA_EAGER_COMMIT still takes priority.
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",
@@ -63,30 +65,13 @@ static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 ))]
 #[used]
 #[link_section = ".init_array.00101"]
-static CLI_ALLOCATOR_OPTIONS: unsafe extern "C" fn(i32, *const *const std::ffi::c_char) = {
-    unsafe extern "C" fn configure(argc: i32, argv: *const *const std::ffi::c_char) {
+static CLI_ALLOCATOR_OPTIONS: unsafe extern "C" fn() = {
+    unsafe extern "C" fn configure() {
         extern "C" {
             fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
         }
-        // SAFETY: glibc supplies argc valid C strings. The option number
-        // comes from mi_option_arena_eager_commit in the pinned mimalloc v3.
-        if argc > 1 {
-            let arg = unsafe { std::ffi::CStr::from_ptr(*argv.add(1)) }.to_bytes();
-            if matches!(
-                arg,
-                b"install"
-                    | b"i"
-                    | b"add"
-                    | b"remove"
-                    | b"rm"
-                    | b"-v"
-                    | b"--version"
-                    | b"-h"
-                    | b"--help"
-            ) {
-                unsafe { mi_option_set_default(4, 0) };
-            }
-        }
+        // SAFETY: option 4 is mi_option_arena_eager_commit in the pinned mimalloc v3.
+        unsafe { mi_option_set_default(4, 0) };
     }
     configure
 };
@@ -206,9 +191,9 @@ fn main() -> ExitCode {
                 Ok(code) => ExitCode::from(code),
                 Err(message) => die(2, &format!("lint: {message}")),
             };
-        } else if a == "build" {
-            if let Err(e) = standalone::build(args) {
-                die(2, &format!("build failed: {e}"));
+        } else if matches!(a.as_str(), "build" | "compile") && eval_source.is_none() {
+            if let Err(e) = standalone::build(args, a == "compile") {
+                die(2, &format!("{a} failed: {e}"));
             }
             return ExitCode::SUCCESS;
         } else if a == "repl" && file.is_none() {

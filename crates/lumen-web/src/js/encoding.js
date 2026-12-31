@@ -1,11 +1,48 @@
 // TextEncoder/TextDecoder over the native utf-8 ops, base64 globals, structuredClone.
 
+const encoderTypedArray = Object.getPrototypeOf(Uint8Array.prototype);
+const encoderTypeTag = Object.getOwnPropertyDescriptor(encoderTypedArray, Symbol.toStringTag).get;
+const encoderByteLength = Object.getOwnPropertyDescriptor(encoderTypedArray, "byteLength").get;
+const encoderSet = encoderTypedArray.set;
+
 class TextEncoder {
   get encoding() {
     return "utf-8";
   }
   encode(input = "") {
     return __encoding.encode(input);
+  }
+  encodeInto(src, dest) {
+    if (typeof src !== "string") {
+      throw Object.assign(new TypeError('The "src" argument must be of type string'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    let room;
+    try {
+      room = encoderTypeTag.call(dest) === "Uint8Array" ? encoderByteLength.call(dest) : undefined;
+    } catch {}
+    if (room === undefined) {
+      throw Object.assign(new TypeError('The "dest" argument must be an instance of Uint8Array'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    // A UTF-16 code unit takes at least one byte, so the rest of a long text can't fit.
+    const bytes = __encoding.encode(src.length > room ? src.slice(0, room + 1) : src);
+    let written = bytes.length;
+    let read = src.length;
+    if (written > room) {
+      // Stop before the first character that doesn't fit as a whole.
+      written = room;
+      while ((bytes[written] & 0xc0) === 0x80) written--;
+      read = 0;
+      for (let i = 0; i < written; i++) {
+        // Four bytes stand for a surrogate pair, which is two code units.
+        if ((bytes[i] & 0xc0) !== 0x80) read += bytes[i] >= 0xf0 ? 2 : 1;
+      }
+    }
+    encoderSet.call(dest, written === bytes.length ? bytes : bytes.subarray(0, written));
+    return { read, written };
   }
 }
 
@@ -120,6 +157,33 @@ function validateTransfer(buffer) {
   throw new DOMException("Invalid transferable", "DataCloneError");
 }
 
+const objectToString = Object.prototype.toString;
+const unboxers = [Boolean, Number, BigInt, String, Symbol].map((c) => c.prototype.valueOf);
+// The primitive inside a wrapper object, or undefined for any other object.
+function unboxPrimitive(v) {
+  // Fast path. Only a toStringTag (BigInt and Symbol wrappers inherit one) can hide a wrapper's tag.
+  if (!(Symbol.toStringTag in v) && objectToString.call(v) === "[object Object]") return undefined;
+  for (const valueOf of unboxers) {
+    // The intrinsic checks the internal slot.
+    try { return valueOf.call(v); } catch {}
+  }
+  return undefined;
+}
+
+// An array's own enumerable string keys, or null if they are exactly 0 to length - 1. Index keys
+// come first, so in that case the last of `length` keys is length - 1.
+function sparseKeys(array) {
+  const keys = Object.keys(array);
+  const n = keys.length;
+  return n === array.length && (n === 0 || keys[n - 1] === String(n - 1)) ? null : keys;
+}
+
+function setArrayProperty(array, key, value) {
+  if (key in array) {
+    Object.defineProperty(array, key, { value, writable: true, enumerable: true, configurable: true });
+  } else array[key] = value;
+}
+
 function structuredClone(value, options = {}) {
   const transfers = new Set();
   for (const buffer of options?.transfer ?? []) {
@@ -135,12 +199,15 @@ function structuredClone(value, options = {}) {
       throw new DOMException("value could not be cloned", "DataCloneError");
     }
     if (v === null || typeof v !== "object") return v;
-    if (uncloneableObjects.has(v)) {
+    if (__encoding.isProxy(v) || v instanceof WeakMap || v instanceof WeakSet || uncloneableObjects.has(v)) {
       throw new DOMException("Platform object cannot be cloned", "DataCloneError");
     }
     if (seen.has(v)) return seen.get(v);
-    if (v instanceof Date) return new Date(v.getTime());
-    if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+    if (v instanceof Date || v instanceof RegExp) {
+      const copy = v instanceof Date ? new Date(v.getTime()) : new RegExp(v.source, v.flags);
+      seen.set(v, copy);
+      return copy;
+    }
     if (v instanceof Promise) {
       throw new DOMException("a Promise cannot be cloned", "DataCloneError");
     }
@@ -175,13 +242,33 @@ function structuredClone(value, options = {}) {
       const e = new ctor(v.message);
       e.name = v.name;
       seen.set(v, e);
+      const cause = Object.getOwnPropertyDescriptor(v, "cause");
+      if (cause && Object.hasOwn(cause, "value")) {
+        Object.defineProperty(e, "cause", {
+          value: clone(cause.value), writable: true, configurable: true,
+        });
+      }
       return e;
     }
     if (Array.isArray(v)) {
-      const a = [];
+      const a = new Array(v.length);
       seen.set(v, a);
-      for (let i = 0; i < v.length; i++) if (i in v) a[i] = clone(v[i]);
+      const keys = sparseKeys(v);
+      // A getter may remove a later key.
+      if (keys) {
+        for (const k of keys) if (Object.hasOwn(v, k)) setArrayProperty(a, k, clone(v[k]));
+      } else {
+        for (let i = 0; i < a.length; i++) {
+          if (Object.hasOwn(v, i)) a[i] = clone(v[i]);
+        }
+      }
       return a;
+    }
+    const primitive = unboxPrimitive(v);
+    if (primitive !== undefined) {
+      const boxed = Object(clone(primitive)); // throws for a Symbol
+      seen.set(v, boxed);
+      return boxed;
     }
     const o = {};
     seen.set(v, o);

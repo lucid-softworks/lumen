@@ -8,7 +8,7 @@ const repository = { owner: { login: 'org' }, name: 'repo', default_branch: 'mai
 const label = 'claimed';
 const pr = { number: 99, user, base: { ref: 'main' } };
 
-function fixture() {
+function fixture(claimant = user) {
   const issues = Array.from({ length: 10 }, (_, number) =>
     ({ number, state: 'open', labels: [], assignees: [] }));
   const comments = [];
@@ -16,8 +16,8 @@ function fixture() {
   const api = {
     get: ({ issue_number }) => ({ data: issues[issue_number] }),
     addAssignees({ issue_number, assignees }) {
-      assert.deepEqual(assignees, [user.login]);
-      issues[issue_number].assignees.push(user);
+      assert.deepEqual(assignees, [claimant.login]);
+      issues[issue_number].assignees.push(claimant);
       return { data: issues[issue_number] };
     },
     removeAssignees({ issue_number, assignees }) {
@@ -66,7 +66,7 @@ function fixture() {
     },
   };
   const run = event => handleClaims({ repository, ...event }, github);
-  const command = (body, author = user) => run({ issue: issues[1], comment: { body, user: author } });
+  const command = (body, author = claimant) => run({ issue: issues[1], comment: { body, user: author } });
   return { issues, comments, api, command, run };
 }
 
@@ -194,4 +194,26 @@ test('another contributor’s reservation does not consume the fifth slot', asyn
   api.createComment({ issue_number: 3, body: '<!-- lumen-claim:2 -->' });
   await command('/claim');
   assert.deepEqual(issues[1].assignees, [user]);
+});
+
+test('ImLunaHey can claim beyond five by comment and PR without taking occupied issues', async () => {
+  const owner = { ...user, id: 105922175, login: 'ImLunaHey' };
+  const { command, run, issues, comments } = fixture(owner);
+  for (const issue of issues.slice(5)) issue.assignees.push(owner);
+  issues[3].assignees.push(other);
+  await command('/claim');
+  assert.deepEqual(issues[1].assignees, [owner]);
+  await run({ pull_request: { ...pr, user: owner } });
+  assert.deepEqual(issues[3].assignees, [other]);
+  assert.deepEqual(issues[4].assignees, [owner]);
+  assert.deepEqual(comments, []);
+});
+
+test('the same login on a different account does not bypass the limit', async () => {
+  const renamed = { ...user, login: 'ImLunaHey' };
+  const { command, issues, comments } = fixture(renamed);
+  for (const issue of issues.slice(5)) issue.assignees.push(renamed);
+  await command('/claim');
+  assert.deepEqual(issues[1].assignees, []);
+  assert.match(comments[0].body, /5 open issues/);
 });
