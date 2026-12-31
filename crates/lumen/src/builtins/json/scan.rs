@@ -2,7 +2,7 @@
 //! The input is already valid UTF-8. Output also stops on F4, the lead
 //! byte of plane-16 surrogate encodings. Never read past a slice boundary.
 #[inline]
-fn tail<const WRITE: bool>(bytes: &[u8]) -> usize {
+pub(super) fn tail<const WRITE: bool>(bytes: &[u8]) -> usize {
     bytes
         .iter()
         .position(|&b| b < 32 || b == b'"' || b == b'\\' || (WRITE && b == 0xf4))
@@ -36,20 +36,111 @@ pub(super) fn span<const WRITE: bool>(bytes: &[u8]) -> usize {
                 return pos + mask.trailing_zeros() as usize;
             }
             pos += 16;
+            #[cfg(lumen_avx512)]
+            if bytes.len() - pos >= 256 && std::is_x86_feature_detected!("avx512bw") {
+                // SAFETY: the CPU and OS support the masked comparisons.
+                return pos + unsafe { wide512::<WRITE>(&bytes[pos..]) };
+            }
             if bytes.len() - pos >= 64 && std::is_x86_feature_detected!("avx2") {
                 // SAFETY: runtime detection above includes operating system support.
                 return pos + unsafe { wide::<WRITE>(&bytes[pos..]) };
             }
         }
-        pos + tail::<WRITE>(&bytes[pos..])
+        pos + portable::<WRITE>(&bytes[pos..])
+    }
+    #[cfg(target_arch = "aarch64")]
+    if bytes.len() >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+        // SAFETY: NEON is present and the routine only reads full blocks.
+        return unsafe { neon::<WRITE>(bytes) };
     }
     #[cfg(not(target_arch = "x86_64"))]
-    tail::<WRITE>(bytes)
+    portable::<WRITE>(bytes)
+}
+
+// Use little-endian lanes even on big-endian hosts. A borrow can flag
+// later bytes but cannot change the first match.
+#[inline]
+pub(super) fn portable<const WRITE: bool>(bytes: &[u8]) -> usize {
+    const ONES: u64 = 0x0101010101010101;
+    const HIGH: u64 = ONES * 128;
+    let zero = |x: u64| x.wrapping_sub(ONES) & !x;
+    let mut pos = 0;
+    for block in bytes.as_chunks::<8>().0 {
+        let x = u64::from_le_bytes(*block);
+        let mut mask =
+            (x.wrapping_sub(32 * ONES) & !x) | zero(x ^ (34 * ONES)) | zero(x ^ (92 * ONES));
+        if WRITE {
+            mask |= zero(x ^ (244 * ONES));
+        }
+        mask &= HIGH;
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize / 8;
+        }
+        pos += 8;
+    }
+    pos + tail::<WRITE>(&bytes[pos..])
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+pub(super) unsafe fn neon<const WRITE: bool>(bytes: &[u8]) -> usize {
+    use std::arch::aarch64::*;
+    let mut pos = 0;
+    for block in bytes.as_chunks::<16>().0 {
+        // SAFETY: block contains 16 bytes. The load need not be aligned.
+        let v = unsafe { vld1q_u8(block.as_ptr()) };
+        let low = vcltq_u8(v, vdupq_n_u8(32));
+        let special = vorrq_u8(vceqq_u8(v, vdupq_n_u8(34)), vceqq_u8(v, vdupq_n_u8(92)));
+        let mut hits = vorrq_u8(low, special);
+        if WRITE {
+            hits = vorrq_u8(hits, vceqq_u8(v, vdupq_n_u8(244)));
+        }
+        if vmaxvq_u8(hits) != 0 {
+            return pos + portable::<WRITE>(block);
+        }
+        pos += 16;
+    }
+    pos + portable::<WRITE>(&bytes[pos..])
+}
+
+#[cfg(lumen_avx512)]
+#[target_feature(enable = "avx512bw")]
+pub(super) unsafe fn wide512<const WRITE: bool>(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    // The three exceptional bytes have distinct low nibbles.
+    // Other lanes contain zero, which is already a control character.
+    let mut keys = [0i8; 64];
+    for lane in keys.chunks_exact_mut(16) {
+        lane[2] = 34;
+        lane[12] = 92;
+        if WRITE {
+            lane[4] = -12;
+        }
+    }
+    // SAFETY: the four complete shuffle tables fill one vector.
+    let lookup = unsafe { _mm512_loadu_si512(keys.as_ptr().cast()) };
+    let mut pos = 0;
+    for block in bytes.as_chunks::<64>().0 {
+        // SAFETY: block contains a full unaligned 64-byte register.
+        let v = unsafe { _mm512_loadu_si512(block.as_ptr().cast()) };
+        let indices = if WRITE {
+            _mm512_and_si512(v, _mm512_set1_epi8(15))
+        } else {
+            v
+        };
+        let key = _mm512_shuffle_epi8(lookup, indices);
+        let mask = _mm512_cmplt_epu8_mask(v, _mm512_set1_epi8(32)) | _mm512_cmpeq_epi8_mask(v, key);
+        if mask != 0 {
+            return pos + mask.trailing_zeros() as usize;
+        }
+        pos += 64;
+    }
+    pos + portable::<WRITE>(&bytes[pos..])
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn wide<const WRITE: bool>(bytes: &[u8]) -> usize {
+pub(super) unsafe fn wide<const WRITE: bool>(bytes: &[u8]) -> usize {
     use std::arch::x86_64::*;
     let mut pos = 0;
     for block in bytes.as_chunks::<32>().0 {
@@ -70,23 +161,37 @@ unsafe fn wide<const WRITE: bool>(bytes: &[u8]) -> usize {
         }
         pos += 32;
     }
-    pos + tail::<WRITE>(&bytes[pos..])
+    pos + portable::<WRITE>(&bytes[pos..])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn verify<const WRITE: bool>(data: &[u8]) {
+        let expected = tail::<WRITE>(data);
+        assert_eq!(portable::<WRITE>(data), expected);
+        assert_eq!(span::<WRITE>(data), expected);
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") {
+            assert_eq!(unsafe { wide::<WRITE>(data) }, expected);
+        }
+        #[cfg(lumen_avx512)]
+        if std::is_x86_feature_detected!("avx512bw") {
+            assert_eq!(unsafe { wide512::<WRITE>(data) }, expected);
+        }
+    }
     #[test]
     fn all_byte_classes_match_scalar_at_block_boundaries() {
         for offset in [
             0, 1, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 79, 80, 81, 95, 96, 127, 128, 159,
+            255, 256, 257, 319, 320,
         ] {
             for byte in 0..=255 {
-                let mut bytes = [b'a'; 192];
+                let mut bytes = [b'a'; 384];
                 bytes[offset] = byte;
                 for data in [&bytes[..=offset], &bytes[..]] {
-                    assert_eq!(span::<false>(data), tail::<false>(data));
-                    assert_eq!(span::<true>(data), tail::<true>(data));
+                    verify::<false>(data);
+                    verify::<true>(data);
                 }
             }
         }

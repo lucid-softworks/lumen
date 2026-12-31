@@ -1175,6 +1175,7 @@ pub struct Interp {
     /// pointer) — see [`StrUnits`]. Small LRU: the hot case is one big source string being
     /// scanned a unit at a time.
     pub(crate) str_units: Vec<(crate::lstr::LStr, StrUnits)>,
+    last_unit_length: Option<(crate::lstr::LStr, usize)>,
     pub(crate) json_cache: crate::builtins::json::Cache,
     pub(crate) regexp_captures: crate::builtins::capture_cache::CaptureCache,
     pub(crate) regexp_result_layout: std::cell::OnceCell<(u32, [Rc<str>; 3])>,
@@ -2122,6 +2123,7 @@ impl Interp {
             interp_layout: std::cell::Cell::new(InterpLayout::default()),
             inline_ic_safe: std::cell::Cell::new(true),
             str_units: Vec::new(),
+            last_unit_length: None,
             json_cache: Default::default(),
             regexp_captures: Default::default(),
             regexp_result_layout: Default::default(),
@@ -5749,10 +5751,31 @@ impl Interp {
 
     /// `s.length` (UTF-16 units), through the cache.
     pub(crate) fn str_len(&mut self, s: &crate::lstr::LStr) -> usize {
-        match self.units_of(s) {
-            StrUnits::Ascii => s.len(),
-            StrUnits::Units(u) => u.len(),
+        use crate::lstr::LStr;
+        if s.ascii_hint() {
+            return s.len();
         }
+        if s.len() < 64 {
+            return crate::jstr::unit_len(s);
+        }
+        if let Some((source, len)) = &self.last_unit_length {
+            if LStr::ptr_eq(source, s) {
+                return *len;
+            }
+        }
+        // Length alone should not allocate an entire UTF-16 copy.
+        // Reuse a view obtained by a prior indexed read when available.
+        if let Some((_, StrUnits::Units(u))) = self
+            .str_units
+            .iter()
+            .rev()
+            .find(|(k, _)| LStr::ptr_eq(k, s))
+        {
+            return u.len();
+        }
+        let length = crate::jstr::unit_len(s);
+        self.last_unit_length = Some((s.clone(), length));
+        length
     }
 
     /// [`gc_check`] amortized for layered calls. Direct JIT calls perform the cheap live-object

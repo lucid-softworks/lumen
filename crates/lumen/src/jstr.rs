@@ -122,62 +122,15 @@ pub fn byte_slice_pays(start: usize, end: usize) -> bool {
     (end - start).saturating_mul(32) >= end
 }
 
+mod unit_count;
+
 /// The UTF-16 length of `s` without materializing the units.
 pub fn unit_len(s: &str) -> usize {
     if s.is_ascii() {
-        return s.len();
+        s.len()
+    } else {
+        unit_count::count(s)
     }
-    #[cfg(target_arch = "x86_64")]
-    if s.len() >= 128
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("popcnt")
-    {
-        // SAFETY: both instructions are supported by this CPU and OS.
-        return unsafe { wide_unit_len(s) };
-    }
-    s.chars()
-        .map(|c| {
-            if smuggled(c).is_some() {
-                1
-            } else {
-                c.len_utf16()
-            }
-        })
-        .sum()
-}
-
-// Each non-continuation byte begins one UTF-16 unit. Four-byte
-// sequences contribute another, except for Lumen's lone-surrogate
-// encoding. Count only leading bytes, even across a block boundary.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,popcnt")]
-unsafe fn wide_unit_len(s: &str) -> usize {
-    use std::arch::x86_64::*;
-    let bytes = s.as_bytes();
-    let mut at = 0;
-    let mut units = 0;
-    let extra = |k: usize| bytes[k] != 0xf4 || bytes[k + 1] != 0x8f || bytes[k + 2] < 0xa0;
-    while at + 32 <= bytes.len() {
-        // SAFETY: a full unaligned 32-byte block remains in the slice.
-        let v = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(at).cast()) };
-        let continuation = _mm256_cmpgt_epi8(_mm256_set1_epi8(-64), v);
-        let four = _mm256_cmpeq_epi8(_mm256_max_epu8(v, _mm256_set1_epi8(-16)), v);
-        units += 32 - (_mm256_movemask_epi8(continuation) as u32).count_ones() as usize;
-        units += (_mm256_movemask_epi8(four) as u32).count_ones() as usize;
-        let mut f4 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, _mm256_set1_epi8(-12))) as u32;
-        while f4 != 0 {
-            // Valid UTF-8 guarantees three following bytes, even when
-            // this lead byte is the final byte of a vector.
-            units -= usize::from(!extra(at + f4.trailing_zeros() as usize));
-            f4 &= f4 - 1;
-        }
-        at += 32;
-    }
-    for k in at..bytes.len() {
-        let b = bytes[k];
-        units += usize::from((b as i8) >= -64) + usize::from(b >= 0xf0 && extra(k));
-    }
-    units
 }
 
 #[test]
