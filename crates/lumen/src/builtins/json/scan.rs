@@ -110,7 +110,7 @@ pub(super) unsafe fn wide512<const WRITE: bool>(bytes: &[u8]) -> usize {
     // The three exceptional bytes have distinct low nibbles.
     // Other lanes contain zero, which is already a control character.
     let mut keys = [0i8; 64];
-    for lane in keys.chunks_exact_mut(16) {
+    for lane in keys.as_chunks_mut::<16>().0 {
         lane[2] = 34;
         lane[12] = 92;
         if WRITE {
@@ -144,7 +144,7 @@ pub(super) unsafe fn wide<const WRITE: bool>(bytes: &[u8]) -> usize {
     use std::arch::x86_64::*;
     let mut pos = 0;
     for block in bytes.as_chunks::<32>().0 {
-        // SAFETY: chunks_exact guarantees a full, possibly unaligned register.
+        // SAFETY: as_chunks guarantees a full, possibly unaligned register.
         let v = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
         let low = _mm256_cmpeq_epi8(_mm256_min_epu8(v, _mm256_set1_epi8(31)), v);
         let special = _mm256_or_si256(
