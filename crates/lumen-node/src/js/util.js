@@ -121,6 +121,33 @@ function formatError(error) {
   return message ? `${name}: ${message}` : name;
 }
 
+// The stack followed by what the program attached to the error, such as `code` and `cause`.
+function formatErrorWithProperties(error, options, seen, depth) {
+  const text = formatError(error);
+  const keys = Reflect.ownKeys(error).filter((key) => {
+    const { enumerable, value, get } = Object.getOwnPropertyDescriptor(error, key);
+    // The text already shows these, unless the program replaced them with something else.
+    if (enumerable && ["name", "message", "stack"].includes(key)) {
+      return !get && !(typeof value === "string" && text.includes(value));
+    }
+    return enumerable || options.showHidden || key === "cause" || (key === "errors" && Array.isArray(value));
+  });
+  const indented = text.replaceAll("\n", "\n" + "  ".repeat(depth));
+  if (keys.length === 0) return indented;
+  if (seen.has(error)) return "[Circular *1]";
+  if (options.depth !== null && depth > options.depth) return `[${constructorName(error) || "Error"}]`;
+  seen.add(error);
+  try {
+    const items = keys.map((key) => {
+      const label = propertyLabel(error, key, { ...options, showHidden: true });
+      return `${label}: ${formatProperty(error, key, options, seen, depth + 1)}`;
+    });
+    return formatContainer(indented + " {", items, "}", options, depth);
+  } finally {
+    seen.delete(error);
+  }
+}
+
 // Calls the object's own inspect method, if it has one. Its answer is printed in place of the object
 // unless that is the object itself. Undefined when there is nothing to print instead.
 function formatCustom(value, original, options, seen, depth) {
@@ -219,7 +246,7 @@ function formatValue(value, options, seen, depth) {
     const name = functionName(value);
     return name ? `[Function: ${name}]` : "[Function (anonymous)]";
   }
-  if (value instanceof Error) return formatError(value);
+  if (value instanceof Error) return formatErrorWithProperties(value, options, seen, depth);
   if (value instanceof RegExp) {
     const text = callBuiltIn(regExpToString, value);
     if (text !== undefined) return text;
