@@ -33,3 +33,44 @@ fn one_shot_listeners_remove_the_exact_registration_before_dispatch() {
         )
         .unwrap();
 }
+
+#[test]
+fn node_and_event_target_listeners_share_callback_identity() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+            const { port1: p, port2: q } = new MessageChannel();
+            const seen = [];
+            function record(x) { seen.push(typeof x === "object" ? "event:" + x.data : x); }
+            try {
+                p.once("message", record);
+                p.addEventListener("message", record);
+                q.postMessage("a");
+                q.postMessage("b");
+                await new Promise(resolve => setTimeout(resolve, 30));
+                if (seen.join() !== "a" || p.hasRef() || receiveMessageOnPort(p)?.message !== "b")
+                    throw Error("node first: " + seen);
+
+                p.addEventListener("message", record);
+                p.once("message", record);
+                p.once("message", x => seen.push("other:" + x));
+                q.postMessage("c");
+                q.postMessage("d");
+                await new Promise(resolve => setTimeout(resolve, 30));
+                if (seen.join() !== "a,event:c,other:c,event:d" || !p.hasRef())
+                    throw Error("web first: " + seen);
+                p.off("message", record);
+                if (p.hasRef()) throw Error("off did not remove web listener");
+                p.once("message", record);
+                p.removeEventListener("message", record);
+                if (p.hasRef()) throw Error("removeEventListener did not remove once");
+            } finally {
+                p.close();
+                q.close();
+            }
+            "#,
+            "port_mixed.mjs",
+        )
+        .unwrap();
+}

@@ -280,24 +280,24 @@
   // Node ports share the web queue, but message listeners control both
   // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
   const referencedPorts = new Set();
-  const nodeListeners = new WeakMap();
+  // Use the EventTarget list as the source of truth, including removals
+  // during dispatch. Node adapters share identity with the original callback.
+  const originalListener = new WeakMap();
+  function portListener(port, type, fn) {
+    if (typeof fn !== "function") return fn;
+    return port._listeners.get(type)?.find(({ callback, capture }) =>
+      !capture && (callback === fn || originalListener.get(callback) === fn)
+    )?.callback;
+  }
   function addPortListener(port, type, fn, once) {
     if (typeof fn !== "function") throw new TypeError("listener must be a function");
-    let list = nodeListeners.get(port);
-    if (!list) nodeListeners.set(port, list = []);
-    if (list.some(entry => entry.type === type && entry.fn === fn)) return port;
+    if (portListener(port, type, fn)) return port;
     const wrapped = event => {
-      if (once) {
-        // Remove this registration before calling user code, even if the
-        // same function was registered again for the same event.
-        port.removeEventListener(type, wrapped);
-        list.splice(list.indexOf(entry), 1);
-      }
+      if (once) port.removeEventListener(type, wrapped);
       if (type === "close") fn.call(port);
       else fn.call(port, type === "message" ? event.data : event);
     };
-    const entry = { type, fn, wrapped };
-    list.push(entry);
+    originalListener.set(wrapped, fn);
     port.addEventListener(type, wrapped);
     return port;
   }
@@ -336,6 +336,7 @@
     }
     addEventListener(type, fn, options) {
       const first = !this._listeners.get("message")?.length;
+      if (!(options === true || options?.capture)) fn = portListener(this, type, fn) ?? fn;
       super.addEventListener(type, fn, options);
       if (first && this._listeners.get("message")?.length) {
         this.ref();
@@ -344,6 +345,7 @@
     }
     removeEventListener(type, fn, options) {
       const hadMessages = this._listeners.get("message")?.length;
+      if (!(options === true || options?.capture)) fn = portListener(this, type, fn) ?? fn;
       super.removeEventListener(type, fn, options);
       if (hadMessages && !this._listeners.get("message")?.length) {
         this._started = false;
@@ -357,15 +359,7 @@
       return addPortListener(this, type, fn, true);
     }
     off(type, fn) {
-      const list = nodeListeners.get(this);
-      if (list) {
-        for (let i = list.length - 1; i >= 0; i--) {
-          if (list[i].type !== type || list[i].fn !== fn) continue;
-          this.removeEventListener(type, list[i].wrapped);
-          list.splice(i, 1);
-          break;
-        }
-      }
+      this.removeEventListener(type, fn);
       return this;
     }
   }
