@@ -2,6 +2,7 @@
 
 use super::*;
 mod cache;
+mod scan;
 pub(crate) use cache::Cache;
 
 pub(super) fn install_json(it: &mut Interp) {
@@ -181,14 +182,10 @@ fn push_unicode_escape(out: &mut String, u: u16) {
 
 fn write_json_quote(out: &mut String, s: &str) {
     out.push('"');
-    // Copy ordinary spans together. The first non-ASCII byte starts a
-    // character, so the Unicode path still sees both halves of a pair.
     let mut rest = s;
     loop {
-        let Some(index) = rest
-            .bytes()
-            .position(|b| !(0x20..0x80).contains(&b) || matches!(b, b'"' | b'\\'))
-        else {
+        let index = scan::span::<true>(rest.as_bytes());
+        if index == rest.len() {
             out.push_str(rest);
             out.push('"');
             return;
@@ -1026,7 +1023,9 @@ fn json_parse_string<'a>(
     *pos += 1;
     let mut start = *pos;
     let mut out = String::new();
-    while let Some(&c) = bytes.get(*pos) {
+    while *pos < bytes.len() {
+        *pos += scan::span::<false>(&bytes[*pos..]);
+        let Some(&c) = bytes.get(*pos) else { break };
         *pos += 1;
         match c {
             b'"' => {
