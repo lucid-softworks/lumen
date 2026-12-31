@@ -3562,6 +3562,30 @@ fn esm_import_skips_effectful_cjs_accessors_but_keeps_forwarding_getters() {
 }
 
 #[test]
+fn esm_rejects_invalid_wildcard_specifiers_before_substitution() {
+    let dir = TempDir::new("esm-invalid-pattern");
+    let pkg = dir.0.join("node_modules/pkg");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{"./features/*":"./features/*.js"}}"#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"
+        for (const name of ["pkg/features/%2e%2e/x.js", "pkg/features/.%2E/x.js"]) {
+            try { await import(name); }
+            catch (error) { console.log(error.code); }
+        }
+        "#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(out.lines(), ["ERR_INVALID_MODULE_SPECIFIER"; 2]);
+}
+
+#[test]
 fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
     use std::fs;
     let dir = TempDir::new("esm-array-exports");
@@ -4681,6 +4705,59 @@ fn static_import_cache_expires_before_module_evaluation() {
             &root.path("main.mjs"),
         )
         .unwrap();
+}
+
+#[test]
+fn esm_array_exports_keep_a_matching_legacy_entry_loadable() {
+    use std::fs;
+    let dir = TempDir::new("esm-array-legacy-entry");
+    let pkg = dir.0.join("node_modules/arr");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","main":"./entry.js","exports":["./entry.js"]}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("entry.js"), "export default 42;").unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"import x from "arr"; console.log(x);"#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(out.lines(), ["42"]);
+}
+
+#[test]
+fn esm_exhausted_export_conditions_block_competing_files() {
+    use std::fs;
+    let dir = TempDir::new("esm-exhausted-exports");
+    let pkg = dir.0.join("node_modules/inactiveonly");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","main":"./main.js","exports":{
+            ".":{"require":"./other.cjs"},
+            "./feature":{"require":"./other.cjs"},
+            "./nested":{"import":{"require":"./other.cjs"}}
+        }}"#,
+    )
+    .unwrap();
+    for file in ["main.js", "index.js", "feature.js", "nested.js"] {
+        fs::write(pkg.join(file), "export default 77;").unwrap();
+    }
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"
+        for (const name of ["inactiveonly", "inactiveonly/feature", "inactiveonly/nested"]) {
+            try { console.log((await import(name)).default); }
+            catch (e) { console.log(e.code); }
+        }
+        "#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(out.lines(), ["ERR_PACKAGE_PATH_NOT_EXPORTED"; 3]);
 }
 
 #[test]

@@ -215,7 +215,17 @@ fn resolve(
     graph: Option<&mut GraphCache>,
 ) -> Option<(String, String)> {
     let resolve_package = |specifier: &str, from: &Path| {
-        resolve_package_from(specifier, from, |manifest, subpath| {
+        resolve_package_from(specifier, from, |manifest, subpath, reason| {
+            if reason == ExportTarget::InvalidSpecifier {
+                paths.error.set(Some((
+                    "ERR_INVALID_MODULE_SPECIFIER",
+                    format!(
+                        "Invalid module specifier '{specifier}' imported from {}",
+                        from.display()
+                    ),
+                )));
+                return;
+            }
             paths.error.set(Some((
                 "ERR_PACKAGE_PATH_NOT_EXPORTED",
                 if subpath.is_empty() {
@@ -545,7 +555,9 @@ fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
     let pkg = dir.join("package.json");
     if let Ok(text) = std::fs::read_to_string(&pkg) {
         let (path, exported) = match exports_entry(&text) {
-            Some(ExportTarget::Blocked) => return Err(DirectoryError::Blocked(pkg)),
+            Some(ExportTarget::Blocked | ExportTarget::InvalidSpecifier) => {
+                return Err(DirectoryError::Blocked(pkg))
+            }
             Some(ExportTarget::Path(path)) => (Some(path), true),
             None => (legacy_entry(&text), false),
         };
@@ -568,13 +580,13 @@ fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
 /// caller loads real ESM vs. a CJS default-export wrapper).
 pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
-    resolve_package_from(name, start, |_, _| {})
+    resolve_package_from(name, start, |_, _, _| {})
 }
 
 fn resolve_package_from(
     name: &str,
     start: &Path,
-    blocked: impl FnOnce(&Path, &str),
+    blocked: impl FnOnce(&Path, &str, ExportTarget),
 ) -> Option<(PathBuf, bool)> {
     let subpath = package_subpath(name);
     let mut dir = Some(start);
@@ -589,8 +601,8 @@ fn resolve_package_from(
             let manifest = pkg_dir.join("package.json");
             if let Ok(pkg) = std::fs::read_to_string(&manifest) {
                 match exports_subpath(&pkg, subpath) {
-                    Some(ExportTarget::Blocked) => {
-                        blocked(&manifest, subpath);
+                    Some(reason @ (ExportTarget::Blocked | ExportTarget::InvalidSpecifier)) => {
+                        blocked(&manifest, subpath, reason);
                         return None;
                     }
                     Some(ExportTarget::Path(entry)) => {
@@ -610,7 +622,11 @@ fn resolve_package_from(
                 Ok(entry) => entry,
                 Err(DirectoryError::MissingExport) => return None,
                 Err(DirectoryError::Blocked(manifest)) => {
-                    blocked(&manifest, subpath.as_deref().unwrap_or(""));
+                    blocked(
+                        &manifest,
+                        subpath.as_deref().unwrap_or(""),
+                        ExportTarget::Blocked,
+                    );
                     return None;
                 }
             };
@@ -1241,6 +1257,7 @@ fn package_subpath(name: &str) -> Option<String> {
 enum ExportTarget {
     Path(String),
     Blocked,
+    InvalidSpecifier,
 }
 
 /// Exact keys win. For patterns, prefer the longest prefix, then longest suffix.
@@ -1268,6 +1285,9 @@ fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
             Some(((prefix.len(), suffix.len()), capture, target))
         })
         .max_by_key(|entry| entry.0)?;
+    if !valid_export_segments(capture) {
+        return Some(ExportTarget::InvalidSpecifier);
+    }
     export_target(target, Some(capture))
 }
 
@@ -1277,6 +1297,10 @@ fn valid_export_path(target: &str) -> bool {
     let Some(path) = target.strip_prefix("./") else {
         return false;
     };
+    valid_export_segments(path)
+}
+
+fn valid_export_segments(path: &str) -> bool {
     !path.contains('\\')
         && path.split('/').all(|part| {
             let part = part.to_ascii_lowercase().replace("%2e", ".");
@@ -1318,7 +1342,7 @@ fn export_target(target: &str, capture: Option<&str>) -> Option<ExportTarget> {
             }
         }
         let Some((members, array, previous)) = frames.last_mut() else {
-            return blocked.then_some(ExportTarget::Blocked);
+            return Some(ExportTarget::Blocked);
         };
         if *array {
             *previous |= blocked;
@@ -1643,11 +1667,11 @@ mod tests {
         );
         assert_eq!(
             exports_subpath(pkg, "plugins/../escape"),
-            Some(ExportTarget::Blocked)
+            Some(ExportTarget::InvalidSpecifier)
         );
         assert_eq!(
             exports_subpath(pkg, "plugins/node_modules/foo"),
-            Some(ExportTarget::Blocked)
+            Some(ExportTarget::InvalidSpecifier)
         );
     }
 
@@ -1697,7 +1721,18 @@ mod tests {
             exports_subpath(pkg, "other"),
             Some(ExportTarget::Path("./other.js".into()))
         );
-        assert_eq!(exports_subpath(pkg, "missing"), None);
+        assert_eq!(exports_subpath(pkg, "missing"), Some(ExportTarget::Blocked));
+    }
+
+    #[test]
+    fn absent_and_null_exports_allow_legacy_resolution() {
+        for pkg in [
+            r#"{"main":"./main.js"}"#,
+            r#"{"exports":null,"main":"./main.js"}"#,
+        ] {
+            assert_eq!(exports_entry(pkg), None);
+            assert_eq!(exports_subpath(pkg, "feature"), None);
+        }
     }
 
     #[test]
