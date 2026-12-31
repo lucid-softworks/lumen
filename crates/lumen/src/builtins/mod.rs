@@ -26,7 +26,7 @@ mod function_proto;
 mod globals;
 mod greek_upper;
 mod host;
-mod json;
+pub(crate) mod json;
 mod math;
 #[cfg(lumen_jit)]
 pub(crate) use math::scalar;

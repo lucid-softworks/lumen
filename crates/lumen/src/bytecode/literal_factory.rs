@@ -99,6 +99,7 @@ fn bounded(recipe: &[Text]) -> bool {
     true
 }
 
+#[derive(Default)]
 pub(crate) struct Strings {
     inputs: [Option<LStr>; 6],
     recipe: Rc<[Text]>,

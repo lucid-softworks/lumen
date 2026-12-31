@@ -1,6 +1,8 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
 use super::*;
+mod cache;
+pub(crate) use cache::Cache;
 
 pub(super) fn install_json(it: &mut Interp) {
     let j = it.new_object();
@@ -80,8 +82,13 @@ pub(super) fn install_json(it: &mut Interp) {
             && gap.is_empty()
             && matches!(value, Value::Obj(_))
         {
+            if let Some(hit) = cache::encoded(i, &value) {
+                return Ok(hit);
+            }
             if write_json_data(i, &value, &mut out, &mut DataWalk::default()).is_some() {
-                return Ok(Value::from_string(out));
+                let result = Value::from_string(out);
+                cache::remember_rows(i, &value, &result);
+                return Ok(result);
             }
             out.clear();
         }
@@ -113,11 +120,17 @@ pub(super) fn install_json(it: &mut Interp) {
             set_data(&root, "", v);
             return internalize_json_property(i, &Value::Obj(root), "", &reviver, Some(&record));
         }
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        if let Some(hit) = cache::parsed(i, &text) {
+            return Ok(hit);
+        }
         let v = json_parse_value(i, &text, &mut pos)?;
         json_skip_ws(text.as_bytes(), &mut pos);
         if pos != text.len() {
             return Err(i.make_error("SyntaxError", "Unexpected non-whitespace after JSON"));
         }
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        cache::remember_input(i, text, &v);
         Ok(v)
     });
     it.def_method(&j, "rawJSON", 1, |i, _t, args| {

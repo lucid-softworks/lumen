@@ -1175,6 +1175,7 @@ pub struct Interp {
     /// pointer) — see [`StrUnits`]. Small LRU: the hot case is one big source string being
     /// scanned a unit at a time.
     pub(crate) str_units: Vec<(crate::lstr::LStr, StrUnits)>,
+    pub(crate) json_cache: crate::builtins::json::Cache,
     pub(crate) regexp_captures: crate::builtins::capture_cache::CaptureCache,
     pub(crate) regexp_result_layout: std::cell::OnceCell<(u32, [Rc<str>; 3])>,
     pub(crate) regexp_spans: crate::bytecode::regexp_loop::SpanCache,
@@ -2121,6 +2122,7 @@ impl Interp {
             interp_layout: std::cell::Cell::new(InterpLayout::default()),
             inline_ic_safe: std::cell::Cell::new(true),
             str_units: Vec::new(),
+            json_cache: Default::default(),
             regexp_captures: Default::default(),
             regexp_result_layout: Default::default(),
             regexp_spans: Default::default(),
