@@ -1573,9 +1573,19 @@ async function readFilePromise(path, options) {
   finally { pendingFileReads--; }
 }
 async function writeStream(path, source, options) {
-  await withFile(path, options?.flag || "w", options?.mode, async fd => {
-    for await (const chunk of source) await writeFileAsync(fd, chunk, options, false);
-  });
+  // The source open can fail before the destination open has completed and
+  // the async iterator has installed its error listener.
+  let sourceError;
+  const rememberError = error => { sourceError = error; };
+  if (source instanceof ReadStream) source.once("error", rememberError);
+  try {
+    await withFile(path, options?.flag || "w", options?.mode, async fd => {
+      if (sourceError) throw sourceError;
+      for await (const chunk of source) await writeFileAsync(fd, chunk, options, false);
+    });
+  } finally {
+    if (source instanceof ReadStream) source.removeListener("error", rememberError);
+  }
 }
 
 const fsPromises = {
