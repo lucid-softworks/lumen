@@ -642,3 +642,35 @@ fn worker_views_track_shared_buffer_growth_after_startup() {
     );
     assert_eq!(lines, ["8,8,99", "4,8,42,4,42,true"]);
 }
+
+#[test]
+fn port_queues_reflect_getters_after_the_port_in_worker_data() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel, receiveMessageOnPort } = require("node:worker_threads");
+        const a = new MessageChannel(), b = new MessageChannel();
+        a.port1.postMessage("before");
+        b.port1.postMessage("drained");
+        const worker = new Worker(`
+            const { workerData, receiveMessageOnPort, parentPort } = require("node:worker_threads");
+            const take = p => receiveMessageOnPort(p)?.message;
+            const { added, removed } = workerData;
+            parentPort.postMessage([take(added), take(added), take(added), take(removed)]);
+            added.close();
+            removed.close();
+        `, {
+            eval: true,
+            workerData: {
+                added: a.port2, removed: b.port2,
+                get trigger() {
+                    a.port1.postMessage("during");
+                    return receiveMessageOnPort(b.port2).message;
+                }
+            },
+            transferList: [b.port2, a.port2]
+        });
+        worker.on("message", values => console.log(JSON.stringify(values)));
+        "#,
+    );
+    assert_eq!(lines, [r#"["before","during",null,null]"#]);
+}

@@ -50,6 +50,7 @@ function serializeForClone(value, ports) {
   let len = 0;
   let dv = new DataView(buf.buffer);
   let sharedBuffers;
+  const transferred = [];
   const memory = new Map(); // object -> assigned ref index
   const utf8 = new TextEncoder();
 
@@ -93,10 +94,7 @@ function serializeForClone(value, ports) {
       memory.set(v, ref);
       u8(T_PORT);
       u32(ports.get(v));
-      // receiveMessageOnPort can synchronously drain messages that were
-      // already queued when the endpoint moved.
-      u32(v._queue.length);
-      for (const entry of v._queue) write(entry.data);
+      transferred.push(v);
       return;
     }
     if (v instanceof Date) { memory.set(v, ref); u8(T_DATE); return f64(v.getTime()); }
@@ -189,6 +187,12 @@ function serializeForClone(value, ports) {
   };
 
   write(value);
+  // Later payload getters can enqueue or synchronously drain messages.
+  // Append queues in first-reference order once all getters have run.
+  for (const port of transferred) {
+    u32(port._queue.length);
+    for (const entry of port._queue) write(entry.data);
+  }
   const bytes = buf.subarray(0, len);
   if (sharedBuffers) Object.defineProperty(bytes, "__lumenSharedBuffers", { value: sharedBuffers });
   return bytes;
@@ -197,6 +201,7 @@ function serializeForClone(value, ports) {
 function deserializeClone(buf, receivePort) {
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const utf8 = new TextDecoder();
+  const transferred = [];
   const memory = []; // ref index -> value
   let pos = 0;
 
@@ -233,8 +238,7 @@ function deserializeClone(buf, receivePort) {
         if (!receivePort) throw new DOMException("Unexpected MessagePort", "DataCloneError");
         const port = receivePort(u32());
         memory.push(port);
-        const pending = u32();
-        for (let i = 0; i < pending; i++) port._enqueue(read());
+        transferred.push(port);
         return port;
       }
       case T_DATE: { const d = new Date(f64()); memory.push(d); return d; }
@@ -320,7 +324,12 @@ function deserializeClone(buf, receivePort) {
         throw new DOMException("malformed clone data", "DataCloneError");
     }
   };
-  return read();
+  const value = read();
+  for (const port of transferred) {
+    const pending = u32();
+    for (let i = 0; i < pending; i++) port._enqueue(read());
+  }
+  return value;
 }
 
 // Exposed for the Worker bridge (worker.js) — not global API.
