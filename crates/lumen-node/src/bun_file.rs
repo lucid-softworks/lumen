@@ -13,7 +13,7 @@ pub(super) fn reader(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
         .get(1)
         .and_then(Value::as_num_opt)
         .filter(|n| n.is_finite() && *n >= 1.0)
-        .map_or(64 * 1024, |n| (n as usize).min(1024 * 1024));
+        .map_or(256 * 1024, |n| (n as usize).min(1024 * 1024));
     let state = RefCell::new(Some(None));
     Ok(ctx.new_native_fn(
         "readChunk",
