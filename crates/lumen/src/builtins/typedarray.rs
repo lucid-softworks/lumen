@@ -294,7 +294,7 @@ fn make_array_buffer(i: &mut Interp, byte_len: usize) -> (Value, usize) {
     make_array_buffer_with_bytes(i, vec![0u8; byte_len])
 }
 
-fn make_array_buffer_with_bytes(i: &mut Interp, bytes: Vec<u8>) -> (Value, usize) {
+pub(super) fn make_array_buffer_with_bytes(i: &mut Interp, bytes: Vec<u8>) -> (Value, usize) {
     let byte_len = bytes.len();
     let obj = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
     obj.borrow_mut().exotic = Exotic::ArrayBuffer {
@@ -1670,7 +1670,7 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     Ok(new_view(i, proto, info, buffer, bytes))
 }
 
-fn new_view(
+pub(super) fn new_view(
     i: &mut Interp,
     proto: Option<Gc>,
     info: TaInfo,

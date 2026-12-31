@@ -184,107 +184,28 @@ function setArrayProperty(array, key, value) {
   } else array[key] = value;
 }
 
+// DOMException carries private fields. Reconstruct errors in the web realm,
+// then let the native traversal copy their (possibly cyclic) cause.
+function cloneError(value) {
+  if (value instanceof DOMException) return new DOMException(value.message, value.name);
+  const ctor = typeof value.constructor === "function" ? value.constructor : Error;
+  const copy = new ctor(value.message);
+  copy.name = value.name;
+  return copy;
+}
+
 function structuredClone(value, options = {}) {
-  const transfers = new Set();
+  let transfers;
   for (const buffer of options?.transfer ?? []) {
     validateTransfer(buffer);
+    transfers ??= new Set();
     if (transfers.has(buffer)) {
       throw new DOMException("Invalid or duplicate transferable", "DataCloneError");
     }
     transfers.add(buffer);
   }
-  const seen = new Map();
-  const clone = (v) => {
-    if (typeof v === "function" || typeof v === "symbol") {
-      throw new DOMException("value could not be cloned", "DataCloneError");
-    }
-    if (v === null || typeof v !== "object") return v;
-    if (__encoding.isProxy(v) || v instanceof WeakMap || v instanceof WeakSet || uncloneableObjects.has(v)) {
-      throw new DOMException("Platform object cannot be cloned", "DataCloneError");
-    }
-    if (seen.has(v)) return seen.get(v);
-    if (v instanceof Date || v instanceof RegExp) {
-      const copy = v instanceof Date ? new Date(v.getTime()) : new RegExp(v.source, v.flags);
-      seen.set(v, copy);
-      return copy;
-    }
-    if (v instanceof Promise) {
-      throw new DOMException("a Promise cannot be cloned", "DataCloneError");
-    }
-    if (v instanceof ArrayBuffer) {
-      const c = v.slice(0);
-      seen.set(v, c);
-      return c;
-    }
-    if (ArrayBuffer.isView(v)) {
-      // Multiple views must keep their offsets and share one cloned backing store.
-      const buffer = clone(v.buffer);
-      const c = v instanceof DataView
-        ? new DataView(buffer, v.byteOffset, v.byteLength)
-        : new v.constructor(buffer, v.byteOffset, v.length);
-      seen.set(v, c);
-      return c;
-    }
-    if (v instanceof Map) {
-      const m = new Map();
-      seen.set(v, m);
-      for (const [k, val] of v) m.set(clone(k), clone(val));
-      return m;
-    }
-    if (v instanceof Set) {
-      const s = new Set();
-      seen.set(v, s);
-      for (const item of v) s.add(clone(item));
-      return s;
-    }
-    if (v instanceof Error) {
-      let e;
-      if (v instanceof DOMException) e = new DOMException(v.message, v.name);
-      else {
-        const ctor = typeof v.constructor === "function" ? v.constructor : Error;
-        e = new ctor(v.message);
-        e.name = v.name;
-      }
-      seen.set(v, e);
-      const cause = Object.getOwnPropertyDescriptor(v, "cause");
-      if (cause && Object.hasOwn(cause, "value")) {
-        Object.defineProperty(e, "cause", {
-          value: clone(cause.value), writable: true, configurable: true,
-        });
-      }
-      return e;
-    }
-    if (Array.isArray(v)) {
-      const a = new Array(v.length);
-      seen.set(v, a);
-      const keys = sparseKeys(v);
-      // A getter may remove a later key.
-      if (keys) {
-        for (const k of keys) if (Object.hasOwn(v, k)) setArrayProperty(a, k, clone(v[k]));
-      } else {
-        for (let i = 0; i < a.length; i++) {
-          if (Object.hasOwn(v, i)) a[i] = clone(v[i]);
-        }
-      }
-      return a;
-    }
-    const primitive = unboxPrimitive(v);
-    if (primitive !== undefined) {
-      const boxed = Object(clone(primitive)); // throws for a Symbol
-      seen.set(v, boxed);
-      return boxed;
-    }
-    const o = {};
-    seen.set(v, o);
-    for (const k of Object.keys(v)) o[k] = clone(v[k]);
-    return o;
-  };
   // A failed clone must leave all of the sender's buffers attached.
-  const result = clone(value);
-  // A getter may have detached a later entry while cloning.
-  for (const buffer of transfers) validateTransfer(buffer);
-  for (const buffer of transfers) transferBuffer.call(buffer, 0);
-  return result;
+  return __encoding.structuredClone(value, uncloneableObjects, DOMException, cloneError, transfers);
 }
 
 globalThis.TextEncoder = TextEncoder;

@@ -48,7 +48,13 @@ fn dv_put(i: &mut Interp, buf: usize, start: usize, bytes: &[u8]) {
 }
 
 /// A valid empty view retains its offset. Only detached or out-of-bounds views return `None`.
-fn dv_view_len(i: &Interp, buf: usize, off: usize, len: usize, track: bool) -> Option<usize> {
+pub(super) fn dv_view_len(
+    i: &Interp,
+    buf: usize,
+    off: usize,
+    len: usize,
+    track: bool,
+) -> Option<usize> {
     let blen = i.buffer_len(buf)?;
     if track {
         if off > blen {
