@@ -400,12 +400,15 @@ impl Runtime {
             .ctx()
             .member_get(&global, "process")
             .unwrap_or_else(|_| panic!("process installed"));
-        let module_paths: esm::ModulePaths = std::rc::Rc::new(std::cell::RefCell::new(
-            std::collections::HashMap::new(),
-        ));
-        let paths_lookup = module_paths.clone();
+        let module_paths = esm::ModulePaths::default();
+        let paths_lookup = module_paths.files.clone();
         engine.set_module_path_resolver(move |key| paths_lookup.borrow().get(key).cloned());
+        engine
+            .ctx()
+            .set_module_load_error_for_host(module_paths.error.clone());
         engine.ctx().op_state().put(process::NextTicks::default());
+        #[cfg(target_os = "linux")]
+        lumen_web::prepare_server_guards(engine.ctx());
         Ok(Runtime {
             rejections: Rejections::Report,
             process,
@@ -911,6 +914,8 @@ impl Runtime {
                 let poll = Duration::from_millis(50);
                 wait = Some(wait.map_or(poll, |delay| delay.min(poll)));
             }
+            #[cfg(target_os = "linux")]
+            let permit = lumen_web::enable_idle_servers(self.engine.ctx());
             let done = match wait {
                 Some(delay) if delay.is_zero() => continue,
                 Some(delay) => match self.completions.recv_timeout(delay) {
@@ -923,6 +928,8 @@ impl Runtime {
                     Err(_) => return,
                 },
             };
+            #[cfg(target_os = "linux")]
+            drop(permit);
             if self.stopped(stop) {
                 return;
             }

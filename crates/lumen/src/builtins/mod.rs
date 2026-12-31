@@ -40,6 +40,7 @@ mod shadowrealm;
 mod string_code_point;
 mod string_substring;
 pub(crate) use string_code_point::nf_code_point_at;
+pub(crate) use string_substring::{ascii_substring, nf_string_substring};
 mod typedarray;
 mod weakrefs;
 
@@ -1777,7 +1778,8 @@ pub(crate) fn new_from_ctor(i: &mut Interp, default_proto: &str) -> Result<Gc, V
 /// Encode (sec-encodeuri-encode): per character; a lone (smuggled) surrogate is a URIError
 /// (`None`).
 fn uri_encode(s: &str, keep: &str) -> Option<String> {
-    let mut out = String::new();
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(mut c) = chars.next() {
         if crate::jstr::smuggled(c).is_some() {
@@ -1793,7 +1795,9 @@ fn uri_encode(s: &str, keep: &str) -> Option<String> {
         } else {
             let mut buf = [0u8; 4];
             for b in c.encode_utf8(&mut buf).bytes() {
-                out.push_str(&format!("%{b:02X}"));
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
             }
         }
     }
@@ -6211,6 +6215,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     // `arr[Symbol.iterator]` is `Array.prototype.values`.
     if let Some(sym) = it.iterator_sym.clone() {
         let values_fn = ap.borrow().props.get("values").map(|p| p.value()).unwrap();
+        if let Value::Obj(ref values_obj) = values_fn {
+            it.extra_protos.insert("%ArrayValues%", values_obj.clone());
+        }
         crate::bytecode::array_destructure::remember_values(it, &values_fn);
         ap.borrow_mut()
             .props

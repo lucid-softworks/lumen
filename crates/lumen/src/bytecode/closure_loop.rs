@@ -396,6 +396,7 @@ impl Plan {
                         .push((name, Some(Sym::Scalar(Scalar::Arg)), true))
                 }
                 CapInit::Lexical(name, is_const) => b.captures.push((name, None, !is_const)),
+                CapInit::PatternParam(name) => b.captures.push((name, None, true)),
                 _ => return None,
             }
         }

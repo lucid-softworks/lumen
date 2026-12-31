@@ -92,3 +92,35 @@ fn headers_iterators_follow_the_current_sorted_list() {
         )
         .unwrap();
 }
+
+#[test]
+fn native_normalization_keeps_coercion_order_and_rejects_invalid_fields() {
+    let source = r#"
+        const h = new Headers();
+        const log = [];
+        const key = {toString() { log.push('name'); return 'X-Case'; }};
+        const val = {toString() { log.push('value'); return ' \r\n\t a\t b \n'; }};
+        h.set(key, val);
+        h.append(key, val);
+        if (log.join() !== 'name,value,name,value' || h.get('x-CASE') !== 'a\t b, a\t b') {
+            throw new Error('conversion order or normalization');
+        }
+        for (let i = 0; i < 128; i++) {
+            const c = String.fromCharCode(i);
+            const valid = /^[A-Za-z0-9!#$%&'*+.^_|~-]$/.test(c) || i === 96;
+            try {
+                h.has(c);
+                if (!valid) throw new Error('accepted '+i);
+            } catch (e) { if (valid || !(e instanceof TypeError)) throw e; }
+        }
+        for (const x of ['a\0secret','a\rsecret','a\nsecret']) {
+            try { h.set('x',x); throw new Error('accepted bad value'); }
+            catch (e) { if (!(e instanceof TypeError) || e.message.includes('secret')) throw e; }
+        }
+        h.set('X', '\t\ud800α\u00a0 ');
+        if (h.get('x') !== '\ud800α\u00a0') throw new Error('UTF-16 or whitespace');
+    "#;
+    if let Completion::Throw { name, message } = Runtime::new().eval(source).unwrap() {
+        panic!("{name}: {message}");
+    }
+}

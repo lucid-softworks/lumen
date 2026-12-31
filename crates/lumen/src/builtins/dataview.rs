@@ -11,17 +11,22 @@ fn dv_info(i: &mut Interp, this: &Value) -> Result<(usize, usize, usize, bool), 
         .ok_or_else(|| i.make_error("TypeError", "receiver is not a DataView"))
 }
 
-/// Read `n` raw bytes of a (possibly shared) buffer.
-fn dv_bytes(i: &Interp, buf: usize, start: usize, n: usize) -> Option<Vec<u8>> {
+/// Decode a bounded slice in place. Shared memory remains locked until the
+/// decoder returns, so no borrowed bytes escape the lock.
+fn dv_read<T>(
+    i: &Interp,
+    buf: usize,
+    start: usize,
+    n: usize,
+    decode: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    let end = start.checked_add(n)?;
     if let Some(&id) = i.shared_buffers.get(&buf) {
-        return crate::interpreter::shared_mem_get(id).and_then(|m| {
-            let g = m.lock().unwrap();
-            (start + n <= g.len()).then(|| g[start..start + n].to_vec())
-        });
+        let m = crate::interpreter::shared_mem_get(id)?;
+        let g = m.lock().unwrap();
+        return g.get(start..end).map(decode);
     }
-    i.array_buffers
-        .get(&buf)
-        .and_then(|b| (start + n <= b.len()).then(|| b[start..start + n].to_vec()))
+    i.array_buffers.get(&buf)?.get(start..end).map(decode)
 }
 
 /// Write raw bytes into a (possibly shared) buffer (bounds-checked, silently dropped otherwise).
@@ -44,7 +49,7 @@ fn dv_put(i: &mut Interp, buf: usize, start: usize, bytes: &[u8]) {
 
 /// A valid empty view retains its offset. Only detached or out-of-bounds views return `None`.
 fn dv_view_len(i: &Interp, buf: usize, off: usize, len: usize, track: bool) -> Option<usize> {
-    let blen = i.array_buffers.get(&buf)?.len();
+    let blen = i.buffer_len(buf)?;
     if track {
         if off > blen {
             None
@@ -96,15 +101,21 @@ fn dv_get(i: &mut Interp, this: &Value, args: &[Value], kind: TaKind) -> Result<
         return Err(i.make_error("RangeError", "Offset is outside the bounds of the DataView"));
     }
     let start = off + byte_off;
-    let mut b = match dv_bytes(i, buf, start, es) {
-        Some(b) => b,
-        None => return Err(i.make_error("TypeError", "detached buffer")),
-    };
-    // `kind.read` is little-endian; DataView defaults to big-endian, so reverse unless little.
-    if !little {
-        b.reverse();
-    }
-    Ok(Value::Num(kind.read(&b)))
+    let value = dv_read(i, buf, start, es, |b| {
+        // `kind.read` is little-endian. Reverse big-endian reads into a
+        // fixed-size scratch buffer, never changing the original bytes.
+        if little || es == 1 {
+            kind.read(b)
+        } else {
+            let mut scratch = [0; 8];
+            let scratch = &mut scratch[..es];
+            scratch.copy_from_slice(b);
+            scratch.reverse();
+            kind.read(scratch)
+        }
+    })
+    .ok_or_else(|| i.make_error("TypeError", "detached buffer"))?;
+    Ok(Value::Num(value))
 }
 
 fn dv_set(i: &mut Interp, this: &Value, args: &[Value], kind: TaKind) -> Result<Value, Value> {
@@ -160,14 +171,15 @@ fn dv_get_big(i: &mut Interp, this: &Value, args: &[Value], signed: bool) -> Res
         return Err(i.make_error("RangeError", "Offset is outside the bounds of the DataView"));
     }
     let start = off + byte_off;
-    let mut b = match dv_bytes(i, buf, start, 8) {
-        Some(b) => b,
-        None => return Err(i.make_error("TypeError", "detached buffer")),
-    };
-    if !little {
-        b.reverse();
-    }
-    let raw = u64::from_le_bytes(b.try_into().unwrap());
+    let raw = dv_read(i, buf, start, 8, |b| {
+        let bytes: [u8; 8] = b.try_into().unwrap();
+        if little {
+            u64::from_le_bytes(bytes)
+        } else {
+            u64::from_be_bytes(bytes)
+        }
+    })
+    .ok_or_else(|| i.make_error("TypeError", "detached buffer"))?;
     Ok(Value::BigInt(if signed {
         crate::bigint::JsBigInt::from_i128(raw as i64 as i128)
     } else {
@@ -196,7 +208,7 @@ fn dv_set_big(i: &mut Interp, this: &Value, args: &[Value]) -> Result<Value, Val
     if byte_off.checked_add(8).is_none_or(|e| e > vlen) {
         return Err(i.make_error("RangeError", "Offset is outside the bounds of the DataView"));
     }
-    let mut bytes = (value.to_i128_wrapping() as u64).to_le_bytes().to_vec();
+    let mut bytes = (value.to_i128_wrapping() as u64).to_le_bytes();
     if !little {
         bytes.reverse();
     }
@@ -276,10 +288,9 @@ pub(super) fn install_dataview(it: &mut Interp) {
             None
         };
         // Re-read the (possibly mutated) buffer state after all coercions.
-        if !i.array_buffers.contains_key(&bp) {
+        let Some(buflen) = i.buffer_len(bp) else {
             return Err(i.make_error("TypeError", "ArrayBuffer is detached"));
-        }
-        let buflen = i.array_buffers[&bp].len();
+        };
         if offset > buflen {
             return Err(i.make_error("RangeError", "DataView byteOffset is out of bounds"));
         }
@@ -291,10 +302,9 @@ pub(super) fn install_dataview(it: &mut Interp) {
         // OrdinaryCreateFromConstructor does Get(newTarget, "prototype"), which can run a custom
         // proto getter that detaches or resizes the buffer — re-validate everything afterwards.
         let obj = new_from_ctor(i, "DataView")?;
-        if !i.array_buffers.contains_key(&bp) {
+        let Some(buflen) = i.buffer_len(bp) else {
             return Err(i.make_error("TypeError", "ArrayBuffer is detached"));
-        }
-        let buflen = i.array_buffers[&bp].len();
+        };
         if offset > buflen {
             return Err(i.make_error("RangeError", "DataView byteOffset is out of bounds"));
         }

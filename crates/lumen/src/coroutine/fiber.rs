@@ -78,6 +78,7 @@ impl Fiber {
         };
         self.started = true;
         let saved = (i.strict, i.depth, i.tco_ok, i.cur_coro);
+        let saved_compiled = i.compiled_frames;
         i.cur_coro = self.id;
         let parent = ACTIVE.replace(self.yielder);
         let was_async = ASYNC_GEN.replace(self.async_gen);
@@ -108,6 +109,7 @@ impl Fiber {
             }
             Err(_) => {
                 i.fn_frames.retain(|f| f.coro != self.id);
+                i.compiled_frames = saved_compiled;
                 self.done = true;
                 self.body = None;
                 Suspend::Done(super::Value::Undefined)
