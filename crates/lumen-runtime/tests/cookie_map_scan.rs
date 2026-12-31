@@ -51,6 +51,20 @@ fn lazy_cookie_lookup_is_independent_and_guards_overrides() {
                 return n;
             }
             if (await sum({C}, source, "empty") !== 800) throw Error("UTF-16");
+            async function batch(api, headers){
+                await 0;
+                let n=0;
+                for(let i=0;i<headers.length;i++){
+                    const x=new api.C(headers[i]);
+                    n+=x.get("a").length+x.get("b").length;
+                }
+                return n;
+            }
+            const headers=Array.from({length:400},(_,i)=>"a="+i+"; b=🍞");
+            if (await batch({C},headers)!==1890) throw Error("changing headers");
+            let reads=0;
+            Object.defineProperty(headers,320,{get(){reads++;return "a=%31;b=ok"}});
+            if (await batch({C},headers)!==1888 || reads!==1) throw Error("index accessor");
             let calls = 0;
             const api = {get C() { calls++; return C; }};
             if (await sum(api, source, "a") !== 1600 || calls !== 400) throw Error("getter");

@@ -317,11 +317,11 @@ fn cookie_pairs(header: &str) -> impl DoubleEndedIterator<Item = (&str, &str)> {
 
 // A duplicate updates the existing value without changing iteration order.
 // Single-key reads can therefore stop at the last matching field.
-fn cookie_lookup(header: &str, key: &str) -> Option<Value> {
+fn cookie_lookup<'a>(header: &'a str, key: &str) -> Option<Option<&'a str>> {
     match cookie_pairs(header).rfind(|(k, _)| *k == key) {
         Some((_, value)) if value.contains('%') => None,
-        Some((_, value)) => Some(Value::str(value)),
-        None => Some(Value::Undefined),
+        Some((_, value)) => Some(Some(value)),
+        None => Some(None),
     }
 }
 

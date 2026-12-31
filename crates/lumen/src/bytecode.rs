@@ -29,7 +29,7 @@ pub(crate) mod array_literal;
 pub(crate) mod array_search;
 mod async_inline;
 #[cfg(feature = "embed")]
-mod text_index;
+pub(crate) mod text_index;
 pub(crate) mod cache;
 mod call_site;
 mod call_spread;
@@ -6214,7 +6214,7 @@ fn run_vm(
                     i.gc_check_amortized()?;
                     #[cfg(feature = "embed")]
                     if *pc >= 12 && matches!(chunk.ops[*pc - 2], Op::UpdateLocal(_, UpdKind::IncDiscard)) {
-                        let _ = text_index::reduce(i, chunk, slots, t as usize, *pc - 1);
+                        let _ = text_index::reduce(i, chunk, env, slots, t as usize, *pc - 1);
                     }
                 }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)

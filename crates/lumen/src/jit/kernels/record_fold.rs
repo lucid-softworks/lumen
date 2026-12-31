@@ -13,6 +13,24 @@ use std::{mem::ManuallyDrop, rc::Rc};
 
 pub(in crate::jit) fn emit(a: &mut Asm, src: &Source<'_>, head: usize, jump: usize) {
     use Op::*;
+    #[cfg(feature = "embed")]
+    if let Some(
+        [LoadLocal(index), ops @ .., Add, StoreLocal(_), UpdateLocal(k, UpdKind::IncDiscard)],
+    ) = src.jit_ops().get(head..jump)
+    {
+        if index == k && ops.len() <= 128 && ops.iter().any(|op| matches!(op, New(1, _))) {
+            let skip = a.label();
+            a.mem(&[0x41, 0x80], 0xbf, i32::from(*index) * 16);
+            a.bytes(&[4]);
+            a.jcc(0x85, skip);
+            a.mem(&[0xf2, 0x41, 0x0f, 0x2c], 0x87, i32::from(*index) * 16 + 8);
+            a.bytes(&[0x24, 31, 0x3c, 1]);
+            a.jcc(0x85, skip);
+            super::call_loop(a, run as *const () as usize, head as u64, jump as u32);
+            a.bind(skip);
+            return;
+        }
+    }
     let Some(
         [LoadLocal(index), Const(_) | LoadLocal(_), Lt, JumpIfFalse(_), body @ .., Add, StoreLocal(_), UpdateLocal(i, UpdKind::IncDiscard)],
     ) = src.jit_ops().get(head..jump)
@@ -514,6 +532,8 @@ unsafe fn run(ctx:&JitCtx,head:u32,jump:u32) {
     // The executing activation owns both this environment and the frame.
     let env=ManuallyDrop::new(Rc::from_raw(ctx.env_raw.cast()));
     let slots=std::slice::from_raw_parts_mut(ctx.slots,ctx.n_slots);
+    #[cfg(feature = "embed")]
+    if crate::bytecode::text_index::reduce(&*ctx.interp,&*ctx.chunk,&env,slots,head as usize,jump as usize).is_some(){return;}
     let _=advance(&*ctx.interp,&env,&*ctx.chunk,slots,head as usize,jump as usize);
 }
 }

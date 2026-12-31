@@ -8,7 +8,8 @@ use std::{
     rc::{Rc, Weak},
 };
 
-type Lookup = fn(&str, &str) -> Option<Value>;
+// Outer None requests ordinary parsing, inner None denotes a missing key.
+type Lookup = for<'a> fn(&'a str, &str) -> Option<Option<&'a str>>;
 struct TextIndex {
     constructor: Weak<RefCell<Object>>,
     get: Weak<RefCell<Object>>,
@@ -68,7 +69,7 @@ impl Interp {
                     let state = i.member_get(&this, "_state")?;
                     if let Value::Str(source) = i.member_get(&state, "source")? {
                         if let Some(value) = lookup(&source, key) {
-                            return Ok(value);
+                            return Ok(value.map_or(Value::Undefined, Value::str));
                         }
                     }
                 }
@@ -107,57 +108,77 @@ fn integer(v: &Value) -> Option<u64> {
     (n >= 0.0 && n <= (1u64 << 53) as f64 && n.fract() == 0.0).then_some(n as u64)
 }
 
-pub(super) fn reduce(
+pub(crate) fn reduce(
     i: &Interp,
     c: &Chunk,
+    env: &crate::interpreter::Env,
     slots: &mut [Value],
     head: usize,
     jump: usize,
 ) -> Option<()> {
     use Op::*;
-    let [LoadLocal(index), bound, Lt, JumpIfFalse(exit), Tdz(temp), body @ .., Add, StoreLocal(total), UpdateLocal(k, UpdKind::IncDiscard)] =
+    let [LoadLocal(index), ops @ .., Add, StoreLocal(total), UpdateLocal(k, UpdKind::IncDiscard)] =
         c.ops.get(head..jump)?
     else {
         return None;
     };
     if index != k
         || index == total
-        || index == temp
-        || temp == total
-        || *exit as usize != jump + 1
-        || i.execution_control.is_some()
-        || i.multi_realm()
-        || i.constructing
-        || body.len() > 128
-        || i.depth + 4 >= crate::interpreter::MAX_EVAL_DEPTH
+        || ops.len() > 128
+        || !matches!(ops.get(1..=2), Some([Lt, ..] | [_, Lt]))
     {
         return None;
     }
     let current = integer(slots.get(*index as usize)?)?;
-    if current & 31 != 1 {
+    if current & 31 != 1
+        || i.execution_control.is_some()
+        || i.multi_realm()
+        || i.constructing
+        || i.depth + 4 >= crate::interpreter::MAX_EVAL_DEPTH
+    {
         return None;
     }
     let plan = i.host_state.get::<TextIndex>()?;
+    let at = ops.iter().take(3).position(|op| matches!(op, Lt))?;
+    let [Lt, JumpIfFalse(exit), Tdz(temp), body @ ..] = &ops[at..] else {
+        return None;
+    };
+    if index == temp || temp == total || *exit as usize != jump + 1 {
+        return None;
+    }
     let read = |op: &Op| match op {
-        Const(n) => c.consts.get(*n as usize),
-        LoadLocal(s) if s != temp && s != index && s != total => slots.get(*s as usize),
+        Const(n) => c.consts.get(*n as usize).cloned(),
+        LoadLocal(s) if s != temp && s != index && s != total => slots.get(*s as usize).cloned(),
+        LoadName(_, cache) => c.name_ic_hit(i, env, *cache),
         _ => None,
     };
-    let end = integer(read(bound)?)?;
+    let member = |v: &Value, n: u32| i.host_own_data(v, &c.names[n as usize]).flatten();
+    let property = |ops: &[Op]| match ops {
+        [GetPropLocal(s, n, _)] => member(&read(&LoadLocal(*s))?, *n),
+        [base, GetProp(n, _)] => member(&read(base)?, *n),
+        [other] => read(other),
+        _ => None,
+    };
+    let end = integer(&property(&ops[..at])?)?;
     if end > i32::MAX as u64 || end.saturating_sub(current) < 32 {
         return None;
     }
-    let [ctor, input, New(1, _), StoreLocal(dest), LoadLocal(acc), rest @ ..] = body else {
+    let new = body.iter().take(6).position(|op| matches!(op, New(1, _)))?;
+    let [New(1, _), StoreLocal(dest), LoadLocal(acc), rest @ ..] = &body[new..] else {
         return None;
     };
     if temp != dest || total != acc {
         return None;
     }
-    let ctor = match ctor {
-        GetPropLocal(s, n, _) => {
-            i.host_own_data(read(&LoadLocal(*s))?, &c.names[*n as usize])??
+    let (ctor, input, indexed) = match &body[..new] {
+        [ctor @ .., base, LoadLocal(s), GetElem] if s == index => {
+            (property(ctor)?, read(base)?, true)
         }
-        other => read(other)?.clone(),
+        [ctor @ .., LoadLocal(s), GetElemLocal(base)] if s == index => {
+            (property(ctor)?, read(&LoadLocal(*base))?, true)
+        }
+        [ctor @ .., input] => (property(ctor)?, read(input)?, false),
+        _ => return None,
     };
     if !Rc::ptr_eq(ctor.as_obj()?, &plan.constructor.upgrade()?) {
         return None;
@@ -167,11 +188,13 @@ pub(super) fn reduce(
     if !Rc::ptr_eq(method.as_obj()?, &plan.get.upgrade()?) {
         return None;
     }
-    let Value::Str(text) = read(input)? else {
-        return None;
-    };
+    // Compile the reduction to a list of independent string slices.
+    // Every operand is nonnegative. A safe final sum proves all partial
+    // sums exactly representable, regardless of the association of +.
+    let mut keys = Vec::new();
+    let mut bias = 0u64;
+    let mut depth = 0usize;
     let mut rest = rest;
-    let mut stack = Vec::new();
     while !rest.is_empty() {
         match rest {
             [LoadLocal(s), GetMethod(m, _), key, CallWithThis(1, _), GetProp(n, _), tail @ ..]
@@ -182,34 +205,78 @@ pub(super) fn reduce(
                 let Value::Str(key) = read(key)? else {
                     return None;
                 };
-                let Value::Str(v) = (plan.lookup)(text, key)? else {
-                    return None;
-                };
-                stack.push(crate::jstr::unit_len(&v) as u64);
+                keys.push(key);
+                depth += 1;
                 rest = tail;
             }
-            [Add, tail @ ..] => {
-                let a = stack.pop()?;
-                let b = stack.pop()?;
-                stack.push(a.checked_add(b)?);
+            [Add, tail @ ..] if depth >= 2 => {
+                depth -= 1;
                 rest = tail;
             }
             [op, tail @ ..] => {
-                stack.push(integer(read(op)?)?);
+                bias = bias.checked_add(integer(&read(op)?)?)?;
+                depth += 1;
                 rest = tail;
             }
             _ => return None,
         }
     }
-    let [delta] = stack.as_slice() else {
+    if depth != 1 || keys.is_empty() {
         return None;
+    }
+    let amount = |text: &str| {
+        let mut delta = bias;
+        for key in &keys {
+            let v = (plan.lookup)(text, key)??;
+            delta = delta.checked_add(crate::jstr::unit_len(v) as u64)?;
+        }
+        Some(delta)
     };
-    let n = end - current - 1;
-    let sum = integer(slots.get(*total as usize)?)?.checked_add(n.checked_mul(*delta)?)?;
+    let mut stop = (end - 1).min(current + 65536);
+    let mut sum = integer(slots.get(*total as usize)?)?;
+    if indexed {
+        let a = input.as_obj()?.try_borrow().ok()?;
+        if !matches!(a.exotic, crate::value::Exotic::Array) || !a.ic_plain.get() {
+            return None;
+        }
+        // Commit just the prefix before a hole, accessor, encoded
+        // value or unsupported type. Retrying the whole array at every
+        // latch would otherwise be quadratic on a late miss.
+        let item = |k| {
+            let p = a.props.get_index(k)?;
+            if p.accessor() {
+                return None;
+            }
+            let Value::Str(text) = p.value() else {
+                return None;
+            };
+            amount(&text)
+        };
+        let limit = stop;
+        stop = current;
+        while stop < limit {
+            let Some(delta) = item(stop as u32) else {
+                break;
+            };
+            let Some(next) = sum.checked_add(delta).filter(|n| *n < 1 << 53) else {
+                break;
+            };
+            sum = next;
+            stop += 1;
+        }
+        if stop == current {
+            return None;
+        }
+    } else {
+        let Value::Str(text) = input else {
+            return None;
+        };
+        sum = sum.checked_add((stop - current).checked_mul(amount(&text)?)?)?;
+    }
     if sum >= 1 << 53 || i.is_interrupted() {
         return None;
     }
     slots[*total as usize] = Value::Num(sum as f64);
-    slots[*index as usize] = Value::Num((end - 1) as f64);
+    slots[*index as usize] = Value::Num(stop as f64);
     Some(())
 }
