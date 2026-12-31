@@ -589,14 +589,7 @@ class BunFile {
   }
   stream(chunkSize) {
     const read = __node.bunReader(this._path, chunkSize);
-    return new ReadableStream({
-      pull(controller) {
-        const chunk = read();
-        if (chunk === null) controller.close();
-        else controller.enqueue(chunk);
-      },
-      cancel() { read(true); },
-    });
+    return ReadableStream._fromSyncReader(read);
   }
   slice(start, end, type) {
     const bytes = new Uint8Array(nodeFs.readFileSync(this._path));
