@@ -685,13 +685,27 @@ function stripVTControlCharacters(str) {
   return str.replace(ANSI_PATTERN, "");
 }
 
+function shouldColorize(stream) {
+  const { FORCE_COLOR, NO_COLOR, NODE_DISABLE_COLORS, TERM } = process.env;
+  if (FORCE_COLOR !== undefined) {
+    return ["", "true", "1", "2", "3"].includes(FORCE_COLOR);
+  }
+  if (!stream?.isTTY) return false;
+  if (typeof stream.getColorDepth === "function") return stream.getColorDepth() > 2;
+  // Lumen's standard streams may lack the TTY color-depth method.
+  if (stream === process.stdout || stream === process.stderr) {
+    return !NO_COLOR && !NODE_DISABLE_COLORS && TERM !== "dumb";
+  }
+  return true;
+}
+
 function styleText(fmt, text, options) {
   if (typeof text !== "string") throw new TypeError('The "text" argument must be of type string.');
   const opts = options || {};
   if (opts.validateStream !== undefined && typeof opts.validateStream !== "boolean") {
     throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "options.validateStream must be a boolean");
   }
-  if (opts.validateStream !== false && opts.stream?.isTTY === false) return text;
+  const colorize = opts.validateStream === false || shouldColorize(opts.stream ?? process.stdout);
   const formats = Array.isArray(fmt) ? fmt : [fmt];
   let open = "";
   let close = "";
@@ -701,6 +715,7 @@ function styleText(fmt, text, options) {
     if (code === undefined) {
       throw codedError(TypeError, "ERR_INVALID_ARG_VALUE", `The argument 'format' must be a valid color/style. Received ${JSON.stringify(name)}`);
     }
+    if (!colorize) continue;
     const start = "\x1b[" + code[0] + "m";
     const end = "\x1b[" + code[1] + "m";
     open += start;
@@ -708,6 +723,7 @@ function styleText(fmt, text, options) {
     // Colors share a reset code. The last selected color is the active one.
     restore.set(end, start);
   }
+  if (!colorize) return text;
   if (text.includes("\x1b[")) {
     text = text.replace(/\x1b\[\d+m/g, sequence => {
       if (sequence === "\x1b[0m") return sequence + open;

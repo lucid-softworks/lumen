@@ -2,18 +2,6 @@
 // can be consumed once, either through `text()`/`json()`/… or by reading its `.body` ReadableStream
 // (see streams.js). The two share one "consumed" flag.
 
-function validateHeaderNameString(name) {
-  if (name === "" || /[^\x21-\x7e]/.test(name) || /[()<>@,;:\\"/[\]?={} \t]/.test(name)) {
-    throw new TypeError(`invalid header name '${name}'`);
-  }
-}
-
-function normalizeHeaderName(name) {
-  name = String(name);
-  validateHeaderNameString(name);
-  return name.toLowerCase();
-}
-
 const headerFields = new WeakMap();
 // Keep the original field sequence for the HTTP bridge, independently of
 // the combined map used by public Headers methods.
@@ -46,14 +34,6 @@ function headerEntries(init) {
     entries.push(entry);
   }
   return entries;
-}
-
-// A line break inside a value would start another header on the wire. The value stays out of the
-// message because it may be a credential.
-function normalizeHeaderValue(value) {
-  value = String(value).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, "");
-  if (/[\0\n\r]/.test(value)) throw new TypeError("invalid header value");
-  return value;
 }
 
 // Iterators keep a position in the live sorted list. Share the sorted names
@@ -115,6 +95,20 @@ function checkHeadersMutable(headers) {
   if (immutableHeaders.has(headers)) throw new TypeError("immutable");
 }
 
+function appendHeaderField(map, name, value, key) {
+  const existing = map.get(key);
+  if (!existing) {
+    map.set(key, { name, value, values: [value] });
+    return;
+  }
+  const values = [...existing.values, value];
+  map.set(key, {
+    name: existing.name,
+    value: values.join(key === "cookie" ? "; " : ", "),
+    values,
+  });
+}
+
 class Headers {
   constructor(init) {
     uncloneableObjects.add(this);
@@ -129,21 +123,14 @@ class Headers {
   }
   append(name, value) {
     name = String(name);
-    validateHeaderNameString(name);
-    value = normalizeHeaderValue(value);
+    const key = __http.headerName(name);
+    value = __http.headerValue(String(value));
     checkHeadersMutable(this);
-    const key = name.toLowerCase();
     rawHeaderFields.get(this).push([name, value]);
-    const existing = this._map.get(key);
-    const values = existing ? [...existing.values, value] : [value];
-    this._map.set(key, {
-      name: existing ? existing.name : name,
-      value: values.join(key === "cookie" ? "; " : ", "),
-      values,
-    });
+    appendHeaderField(this._map, name, value, key);
   }
   delete(name) {
-    name = normalizeHeaderName(name);
+    name = __http.headerName(String(name));
     checkHeadersMutable(this);
     if (this._map.delete(name)) {
       sortedHeaderNames.delete(this._map);
@@ -151,7 +138,7 @@ class Headers {
     }
   }
   get(name) {
-    const hit = this._map.get(normalizeHeaderName(name));
+    const hit = this._map.get(__http.headerName(String(name)));
     return hit ? hit.value : null;
   }
   getSetCookie() {
@@ -159,14 +146,13 @@ class Headers {
     return field ? [...field.values] : [];
   }
   has(name) {
-    return this._map.has(normalizeHeaderName(name));
+    return this._map.has(__http.headerName(String(name)));
   }
   set(name, value) {
     name = String(name);
-    validateHeaderNameString(name);
-    value = normalizeHeaderValue(value);
+    const key = __http.headerName(name);
+    value = __http.headerValue(String(value));
     checkHeadersMutable(this);
-    const key = name.toLowerCase();
     const pairs = rawHeaderFields.get(this);
     if (this._map.has(key)) {
       // Like Map.set, replace in place rather than moving the field to the end.
@@ -377,6 +363,13 @@ function markStreamConsumed(stream) {
   stream.getReader();
 }
 
+function consumeBufferedBody(owner) {
+  if (owner[kBodyStream]?.locked) throw new TypeError("body is locked");
+  owner[kConsumed] = true;
+  if (owner[kBodyStream]) markStreamConsumed(owner[kBodyStream]);
+  return owner._bodyBytes || new Uint8Array(0);
+}
+
 function bodyMixin(proto) {
   proto.text = async function () {
     return new TextDecoder().decode(await this._consume());
@@ -417,10 +410,7 @@ function bodyMixin(proto) {
       this[kConsumed] = true;
       return consumeBodyStream(stream);
     }
-    if (this[kBodyStream]?.locked) throw new TypeError("body is locked");
-    this[kConsumed] = true;
-    if (this[kBodyStream]) markStreamConsumed(this[kBodyStream]);
-    return this._bodyBytes || new Uint8Array(0);
+    return consumeBufferedBody(this);
   };
   // Buffer a deferred stream for callers that still require synchronous bytes (clone/send).
   proto._materialize = function () {
@@ -534,6 +524,34 @@ function makeBodyStream(owner) {
 // Only a Request delivered by serve (or a copy derived from it) can
 // carry the one-shot upgrade capability. Headers alone are insufficient.
 const serverConnections = new WeakMap();
+// The HTTP parser supplies an uppercase method, validated header pairs and
+// optional Uint8Array. No public RequestInit dictionary or source Request is
+// involved, so initialize its default slots directly.
+function makeServerRequest(url, method, pairs, body) {
+  if (method === "CONNECT" || method === "TRACE" || method === "TRACK") {
+    throw new TypeError("forbidden request method");
+  }
+  const request = Object.create(Request.prototype);
+  uncloneableObjects.add(request);
+  request.url = new URL(url).href;
+  request.method = method;
+  request.headers = new Headers();
+  const fields = headerFields.get(request.headers);
+  rawHeaderFields.set(request.headers, pairs);
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    appendHeaderField(fields, pair[0], pair[1], pair[0].toLowerCase());
+  }
+  request._bodyBytes = body;
+  requestRedirects.set(request, "follow");
+  request[kIntegrity] = "";
+  request[kCredentials] = "same-origin";
+  request[kRequestMode] = "cors";
+  request[kRequestCache] = "default";
+  request[kConsumed] = false;
+  return request;
+}
+
 class Request {
   constructor(input, init = {}) {
     uncloneableObjects.add(this);

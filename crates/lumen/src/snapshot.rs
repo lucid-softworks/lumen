@@ -37,7 +37,31 @@ struct DecodedSource {
     body_end: usize,
     roots: Vec<SharedSource>,
     index: &'static [(u32, u32, u8)],
+    next_body: Cell<usize>,
     body_ends: RefCell<crate::fasthash::FastMap<usize, usize>>,
+}
+
+impl DecodedSource {
+    fn indexed_body(&self, start: usize) -> R<(usize, u8)> {
+        // The bootstrap walks sibling functions in source order. Skip over
+        // small nested subtrees, but bound the scan when a deferred body is
+        // materialized later, potentially in arbitrary order.
+        let next = self.next_body.get();
+        let pos = self.index[next..]
+            .iter()
+            .take(8)
+            .position(|entry| entry.0 as usize == start)
+            .map(|offset| next + offset)
+            .or_else(|| {
+                self.index
+                    .binary_search_by_key(&start, |entry| entry.0 as usize)
+                    .ok()
+            })
+            .ok_or("snapshot: missing embedded body")?;
+        self.next_body.set(pos + 1);
+        let (_, end, flags) = self.index[pos];
+        Ok((end as usize, flags))
+    }
 }
 
 /// A body range is exposed only after every tag, field and nested body has been validated.
@@ -313,8 +337,22 @@ pub fn embedded_index(bytes: &[u8]) -> R<String> {
 /// check for external inputs.
 fn fingerprint(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
-    let mut hash = crate::fasthash::FxHasher::default();
-    hash.write(bytes);
+    use crate::fasthash::FxHasher;
+    // Independent accumulators let the CPU process multiple words per cycle
+    // while still checking every byte of the embedded artifact.
+    let mut lanes: [FxHasher; 4] = Default::default();
+    let mut blocks = bytes.chunks_exact(32);
+    for block in &mut blocks {
+        for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(8)) {
+            lane.write_u64(u64::from_le_bytes(word.try_into().unwrap()));
+        }
+    }
+    let mut hash = FxHasher::default();
+    hash.write_u64(bytes.len() as u64);
+    for lane in lanes {
+        hash.write_u64(lane.finish());
+    }
+    hash.write(blocks.remainder());
     hash.finish()
 }
 
@@ -449,6 +487,7 @@ fn decode_indexed(
         body_end,
         roots,
         index,
+        next_body: Cell::new(0),
         body_ends: RefCell::new(Default::default()),
     });
     let mut reader = Reader {
@@ -1789,16 +1828,12 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
         let known_end = if source.index.is_empty() {
             source.body_ends.borrow().get(&start).copied()
         } else {
-            let i = source
-                .index
-                .binary_search_by_key(&start, |entry| entry.0 as usize)
-                .map_err(|_| "snapshot: missing embedded body")?;
-            let (_, end, flags) = source.index[i];
-            if end as usize <= start || end as usize > r.buf.len() {
+            let (end, flags) = source.indexed_body(start)?;
+            if end <= start || end > r.buf.len() {
                 return Err("snapshot: invalid embedded body".into());
             }
             scan = flags;
-            Some(end as usize)
+            Some(end)
         };
         if let Some(end) = known_end {
             r.pos = end;
@@ -2057,6 +2092,100 @@ fn dec_declkind(r: &mut Reader) -> R<DeclKind> {
 #[cfg(test)]
 mod tests {
     use super::{decode, decode_eager as eager, encode, Expr, Stmt, Writer, MAGIC, VERSION};
+
+    fn indexed_script(source: &str) -> (&'static [u8], super::EmbeddedIndex) {
+        let bytes = crate::compile_snapshot(source).unwrap().leak();
+        let mut writer = Writer::new(None);
+        writer.index = Some(Vec::new());
+        let writer = super::write_script(writer, &eager(bytes).unwrap()).unwrap();
+        let mut entries = writer.index.unwrap();
+        entries.sort_unstable_by_key(|entry| entry.0);
+        let index = (super::fingerprint(bytes), entries.leak() as &[_]);
+        (bytes, index)
+    }
+
+    #[cfg(feature = "embed")]
+    #[test]
+    fn embedded_values_keep_closures_exceptions_and_host_microtasks() {
+        use crate::{bytecode::Tier, embed::Value, Engine};
+
+        let (bytes, index) = indexed_script(
+            "(() => { let n = 1; Promise.resolve().then(() => n++); return () => n; })()",
+        );
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Bytecode);
+        let Ok(handler) = engine.eval_embedded_snapshot_value(bytes, index).unwrap() else {
+            panic!("bootstrap threw");
+        };
+        assert_eq!(engine.interp.tier, Tier::Bytecode);
+        let call = |engine: &mut Engine| {
+            engine
+                .call_function(&handler, Value::Undefined, &[])
+                .ok()
+                .and_then(|n| n.as_num_opt())
+        };
+        assert_eq!(call(&mut engine), Some(1.0));
+        engine.run_microtasks();
+        assert_eq!(call(&mut engine), Some(2.0));
+
+        let (throwing, thrown_index) = indexed_script("throw 42");
+        let thrown = engine
+            .eval_embedded_snapshot_value(throwing, thrown_index)
+            .unwrap();
+        assert_eq!(thrown.err().and_then(|n| n.as_num_opt()), Some(42.0));
+        assert_eq!(engine.interp.tier, Tier::Bytecode);
+        assert!(engine
+            .eval_embedded_snapshot_value(throwing, index)
+            .is_err());
+        let (empty, empty_index) = indexed_script("var a;");
+        assert!(matches!(
+            engine.eval_embedded_snapshot_value(empty, empty_index),
+            Ok(Ok(Value::Undefined))
+        ));
+    }
+
+    #[test]
+    fn embedded_bootstrap_restores_application_tier() {
+        use crate::{bytecode::Tier, Completion, Engine};
+
+        let (bytes, index) = indexed_script(
+            "(() => { let n = 0; while (n < 5) n++; globalThis.readN = () => n; })();",
+        );
+        for tier in [Tier::Bytecode, Tier::Jit, Tier::Interp] {
+            let mut engine = Engine::new();
+            engine.set_tier(tier);
+            engine.set_tier_threshold(0);
+            engine.eval_embedded_snapshot(bytes, index, false).unwrap();
+            assert_eq!(engine.interp.tier, tier);
+            assert!(matches!(engine.eval("readN()", false), Ok(Completion::Value(v)) if v == "5"));
+            assert!(engine
+                .eval_embedded_snapshot(b"stale", index, false)
+                .is_err());
+            assert_eq!(engine.interp.tier, tier);
+        }
+    }
+
+    #[test]
+    fn indexed_functions_can_be_materialized_in_reverse_order() {
+        let mut code = String::new();
+        for n in 0..16 {
+            code.push_str(&format!("function f{n}() {{ return () => {n}; }}\n"));
+        }
+        let (bytes, index) = indexed_script(&code);
+        let body = super::decode_embedded(bytes, index).unwrap();
+        for stmt in body.iter().rev() {
+            let Stmt::FuncDecl(f) = stmt else { panic!("expected function") };
+            assert!(!f.body.is_materialized());
+            assert_eq!(f.body.len(), 1);
+        }
+        assert_eq!(encode(&body), bytes);
+        for pos in [0, 8, 16, 24, 32, bytes.len() - 1] {
+            let mut changed = bytes.to_vec();
+            changed[pos] ^= 1;
+            assert_ne!(super::fingerprint(&changed), index.0);
+        }
+    }
+
     #[test]
     fn indexed_bodies_match_eager_scans_and_reject_stale_bytes() {
         let code = "function outer(n) { return () => this.value + n + arguments.length; }";

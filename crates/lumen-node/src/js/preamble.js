@@ -149,7 +149,8 @@ const http2WriteAdmissions = new WeakMap();
 const http2CompatibilityDestinations = new WeakMap();
 
 // Internal dependencies still use the full registry. Filter public lookups only.
-const __allowedBuiltins = globalThis.__lumenAllowedBuiltins === undefined
-  ? null : new Set(globalThis.__lumenAllowedBuiltins.split(","));
+const __builtinAllowlist = globalThis.__lumenAllowedBuiltins;
+const __allowedBuiltins = __builtinAllowlist === undefined
+  ? null : new Set(__builtinAllowlist.split(","));
 delete globalThis.__lumenAllowedBuiltins;
 const __allowsBuiltin = name => __allowedBuiltins === null || __allowedBuiltins.has(name);

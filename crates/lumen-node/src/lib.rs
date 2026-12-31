@@ -57,6 +57,61 @@ fn spawn_handle(ctx: &mut Ctx) -> SpawnHandle {
 #[derive(Default)]
 pub struct PortRef(pub bool);
 
+/// Immutable export names captured before user code can modify the registry.
+/// A disabled core name must never fall through to a package.
+#[derive(Clone, Default)]
+pub struct BuiltinModules(
+    pub std::rc::Rc<std::collections::HashMap<String, Option<BuiltinExports>>>,
+);
+
+/// Only the source is cached. Evaluation still reads live values from the registry.
+pub struct BuiltinExports {
+    pub keys: Vec<Value>,
+    pub source: std::cell::OnceCell<String>,
+}
+
+fn capture_builtin_exports(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [registry, allowed, Value::Str(process)] = args else {
+        return Err(ctx.make_error("TypeError", "Invalid builtin registry"));
+    };
+    let mut modules = std::collections::HashMap::new();
+    let mut names = Vec::new();
+    for (name, module) in ctx.map_entries(registry)? {
+        let Value::Str(name) = name else { continue };
+        let name = name.as_str();
+        let key = match name {
+            "bun" | "bun:sqlite" => name.to_owned(),
+            _ if name.contains(':') => continue,
+            _ => {
+                names.push(name.to_owned());
+                format!("node:{name}")
+            }
+        };
+        if matches!(allowed, Value::Str(list) if !list.split(',').any(|item| item == name)) {
+            modules.insert(key, None);
+            continue;
+        }
+        let mut keys = match (name, &module) {
+            ("process", _) => process.split(',').map(|k| Value::Str(k.into())).collect(),
+            (_, Value::Obj(_)) => ctx.enumerable_own_keys(&module)?,
+            _ => Vec::new(),
+        };
+        // Synthetic exports read each property at evaluation time. Keep service clients lazy.
+        if name == "bun" {
+            keys.retain(|k| !matches!(k, Value::Str(s) if matches!(s.as_str(), "redis" | "s3" | "sql" | "postgres")));
+        }
+        modules.insert(
+            key,
+            Some(BuiltinExports {
+                keys,
+                source: std::cell::OnceCell::new(),
+            }),
+        );
+    }
+    ctx.op_state().put(BuiltinModules(modules.into()));
+    Ok(Value::Str(names.join(",").into()))
+}
+
 pub fn extension() -> Extension {
     Extension {
         name: "node",
@@ -66,6 +121,7 @@ pub fn extension() -> Extension {
             (
                 "__node",
                 ops![
+                    "captureBuiltinExports" (3) => capture_builtin_exports,
                     "vmTimeout" (2) => op_vm_timeout,
                     "cookieFields" (1) => op_cookie_fields,
                     "setPortRef" (1) => |ctx, _, args| {

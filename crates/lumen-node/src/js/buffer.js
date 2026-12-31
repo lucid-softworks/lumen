@@ -4,16 +4,19 @@
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 function normEncoding(enc) {
-  enc = (enc || "utf8").toLowerCase();
+  enc = String(enc || "utf8").toLowerCase();
   if (enc === "utf-8") return "utf8";
   if (enc === "utf-16le" || enc === "ucs2" || enc === "ucs-2") return "utf16le";
   if (enc === "binary") return "latin1";
   return enc;
 }
 
+function unknownEncoding(enc) {
+  return fillError(TypeError, "ERR_UNKNOWN_ENCODING", `Unknown encoding: ${enc}`);
+}
+
 function bytesFromString(str, enc) {
-  enc = normEncoding(enc);
-  switch (enc) {
+  switch (normEncoding(enc)) {
     case "utf8":
       return new TextEncoder().encode(str);
     case "ascii":
@@ -42,7 +45,7 @@ function bytesFromString(str, enc) {
       return out;
     }
     default:
-      throw new TypeError(`Unknown encoding: ${enc}`);
+      throw unknownEncoding(enc);
   }
 }
 
@@ -50,8 +53,8 @@ function stringFromBytes(bytes, enc, start, end) {
   start = start || 0;
   end = end === undefined ? bytes.length : end;
   const view = bytes.subarray(start, end);
-  enc = normEncoding(enc);
-  switch (enc) {
+  const name = normEncoding(enc);
+  switch (name) {
     case "utf8":
       return new TextDecoder("utf-8", { ignoreBOM: true }).decode(view);
     case "ascii": {
@@ -78,7 +81,7 @@ function stringFromBytes(bytes, enc, start, end) {
         s += i + 1 < view.length ? B64[(n >> 6) & 63] : "=";
         s += i + 2 < view.length ? B64[n & 63] : "=";
       }
-      if (enc === "base64url") s = s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      if (name === "base64url") s = s.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       return s;
     }
     case "utf16le": {
@@ -87,7 +90,7 @@ function stringFromBytes(bytes, enc, start, end) {
       return s;
     }
     default:
-      throw new TypeError(`Unknown encoding: ${enc}`);
+      throw unknownEncoding(enc);
   }
 }
 
@@ -135,6 +138,9 @@ function fillIndex(value, name, max) {
 
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
 const typedArrayTag = Object.getOwnPropertyDescriptor(typedArrayPrototype, Symbol.toStringTag).get;
+const typedArrayLength = Object.getOwnPropertyDescriptor(typedArrayPrototype, "length").get;
+// Unlike instanceof, this does not depend on the prototype, which can be replaced.
+const isUint8Array = (value) => typedArrayTag.call(value) === "Uint8Array";
 const [typedArrayBounds, dataViewBounds] = [typedArrayPrototype, DataView.prototype].map((prototype) =>
   ["buffer", "byteOffset", "byteLength"].map((key) => Object.getOwnPropertyDescriptor(prototype, key).get));
 
@@ -160,7 +166,7 @@ function fillBytes(buf, value, offset, end, encoding) {
       throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", `The "encoding" argument must be of type string. Received type ${typeof encoding}`);
     }
     if (encoding && !Buffer.isEncoding(encoding)) {
-      throw fillError(TypeError, "ERR_UNKNOWN_ENCODING", `Unknown encoding: ${encoding}`);
+      throw unknownEncoding(encoding);
     }
   }
   // Without an offset the whole buffer is filled, whatever `end` is.
@@ -226,6 +232,36 @@ function rangeError(name, range, value) {
 
 function numberTypeError(value, name) {
   return fillError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be of type number. Received ${describeReceived(value)}`);
+}
+
+function instanceTypeError(value, name, expected = "Buffer or Uint8Array") {
+  return fillError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be an instance of ${expected}. Received ${describeReceived(value)}`);
+}
+
+// Reject an index or a count that is not an integer from 0 to `max`.
+function checkIndex(value, name, max = kMaxLength) {
+  if (typeof value !== "number") throw numberTypeError(value, name);
+  if (!Number.isInteger(value)) throw rangeError(name, "an integer", value);
+  if (value < 0 || value > max) throw rangeError(name, `>= 0 && <= ${max}`, value);
+  return value;
+}
+
+// Unlike an index, a size may have a fraction, which is dropped.
+function allocate(size) {
+  if (typeof size !== "number") throw numberTypeError(size, "size");
+  if (!(size >= 0 && size <= kMaxLength)) throw rangeError("size", `>= 0 && <= ${kMaxLength}`, size);
+  return new Buffer(size);
+}
+
+// Reads both arrays by index, because their own properties can shadow `length` and `subarray`.
+function compareBytes(a, b, aStart = 0, aEnd = Infinity, bStart = 0, bEnd = Infinity) {
+  const aLength = Math.max(Math.min(aEnd, typedArrayLength.call(a)) - aStart, 0);
+  const bLength = Math.max(Math.min(bEnd, typedArrayLength.call(b)) - bStart, 0);
+  const n = Math.min(aLength, bLength);
+  for (let i = 0; i < n; i++) {
+    if (a[aStart + i] !== b[bStart + i]) return a[aStart + i] < b[bStart + i] ? -1 : 1;
+  }
+  return aLength === bLength ? 0 : aLength < bLength ? -1 : 1;
 }
 
 // The fixed-width accessors test the common case inline and call this only when a byte is missing,
@@ -345,7 +381,7 @@ function copyBound(value, name) {
 function copyBytes(source, target, targetStart, sourceStart, sourceEnd) {
   for (const [value, name] of [[source, "source"], [target, "target"]]) {
     if (name === "source" ? value instanceof Uint8Array : ArrayBuffer.isView(value)) continue;
-    throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be an instance of Buffer or Uint8Array. Received ${describeReceived(value)}`);
+    throw instanceTypeError(value, name);
   }
   targetStart = targetStart === undefined ? 0 : copyBound(targetStart, "targetStart");
   if (sourceStart === undefined) sourceStart = 0;
@@ -379,9 +415,11 @@ function swapBytes(buf, size) {
 }
 
 const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+const sharedByteLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
 function arrayBufferLength(value) {
   if (typeof value !== "object" || value === null || !arrayBufferByteLength) return -1;
   try {
+    if (value instanceof SharedArrayBuffer) return sharedByteLength.call(value);
     return arrayBufferByteLength.call(value);
   } catch {
     return -1;
@@ -390,7 +428,10 @@ function arrayBufferLength(value) {
 
 class Buffer extends Uint8Array {
   static from(value, encOrOffset, length) {
-    if (typeof value === "string") return new Buffer(bytesFromString(value, encOrOffset));
+    if (typeof value === "string") {
+      // Anything but a string counts as no encoding, so list.map(Buffer.from) works.
+      return new Buffer(bytesFromString(value, typeof encOrOffset === "string" ? encOrOffset : "utf8"));
+    }
     const byteLength = arrayBufferLength(value);
     if (byteLength >= 0) {
       let offset = encOrOffset === undefined ? 0 : +encOrOffset;
@@ -409,25 +450,47 @@ class Buffer extends Uint8Array {
       return new Buffer(value, offset, length);
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
-    if (Array.isArray(value) || (value && typeof value.length === "number")) {
-      const b = new Buffer(value.length);
-      for (let i = 0; i < value.length; i++) b[i] = value[i] & 0xff;
-      return b;
+    if (typeof value === "object" && value !== null) {
+      const inner = typeof value.valueOf === "function" ? value.valueOf() : undefined;
+      if (inner != null && inner !== value && (typeof inner === "string" || typeof inner === "object")) {
+        return Buffer.from(inner, encOrOffset, length);
+      }
+      // The second form is what toJSON() returns.
+      const list = value.length === undefined && value.type === "Buffer" && Array.isArray(value.data) ? value.data : value;
+      if (list.length !== undefined) {
+        const b = new Buffer(typeof list.length === "number" ? Math.max(list.length, 0) : 0);
+        for (let i = 0; i < b.length; i++) b[i] = list[i] & 0xff;
+        return b;
+      }
+      if (typeof value[Symbol.toPrimitive] === "function") {
+        const text = value[Symbol.toPrimitive]("string");
+        if (typeof text === "string") return Buffer.from(text, encOrOffset);
+      }
     }
-    throw new TypeError("Buffer.from: unsupported value");
+    throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", `The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object. Received ${describeReceived(value)}`);
+  }
+  // copyBytesFrom(view[, offset[, length]]): offset and length count elements, not bytes.
+  static copyBytesFrom(view, offset, length) {
+    if (typedArrayTag.call(view) === undefined) throw instanceTypeError(view, "view", "TypedArray");
+    const bytes = bytesOfView(view);
+    if (bytes.length === 0) return new Buffer(0);
+    offset = offset === undefined ? 0 : checkIndex(offset, "offset");
+    const size = bytes.length / typedArrayLength.call(view);
+    const end = length === undefined ? undefined : (offset + checkIndex(length, "length")) * size;
+    return new Buffer(bytes.subarray(offset * size, end));
   }
   static alloc(size, fill, enc) {
-    const b = new Buffer(size);
+    const b = allocate(size);
     return fill === undefined || fill === 0 || b.length === 0 ? b : fillBytes(b, fill, 0, b.length, enc);
   }
   static allocUnsafe(size) {
-    return new Buffer(size);
+    return allocate(size);
   }
   // Node distinguishes allocUnsafeSlow (un-pooled) from allocUnsafe; we don't pool, so they are
   // the same. Its presence also matters for feature-detection: safe-buffer only passes the real
   // Buffer through when all four of from/alloc/allocUnsafe/allocUnsafeSlow exist.
   static allocUnsafeSlow(size) {
-    return new Buffer(size);
+    return allocate(size);
   }
   static isBuffer(x) {
     return x instanceof Buffer;
@@ -436,12 +499,9 @@ class Buffer extends Uint8Array {
     return typeof enc === "string" && ["utf8", "utf-8", "hex", "base64", "base64url", "latin1", "binary", "ascii", "ucs2", "ucs-2", "utf16le", "utf-16le"].includes(enc.toLowerCase());
   }
   static compare(a, b) {
-    if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b)) throw new TypeError("Arguments must be Buffers");
-    const len = Math.min(a.length, b.length);
-    for (let i = 0; i < len; i++) {
-      if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
-    }
-    return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+    if (!isUint8Array(a)) throw instanceTypeError(a, "buf1");
+    if (!isUint8Array(b)) throw instanceTypeError(b, "buf2");
+    return compareBytes(a, b);
   }
   static byteLength(str, enc) {
     if (typeof str !== "string") return str.byteLength ?? str.length ?? 0;
@@ -462,7 +522,13 @@ class Buffer extends Uint8Array {
     }
     return out;
   }
+  // Bounds are truncated and clamped. A negative one counts as 0, not from the end as in slice().
   toString(enc, start, end) {
+    start = Math.max(Math.trunc(start) || 0, 0);
+    end = end === undefined ? this.length : Math.min(Math.trunc(end) || 0, typedArrayLength.call(this));
+    // Node looks at the encoding only when there is something to decode.
+    if (start >= end) return "";
+    if (!enc && enc !== undefined) throw unknownEncoding(enc);
     return stringFromBytes(this, enc, start, end);
   }
   write(string, offset, length, enc) {
@@ -496,16 +562,17 @@ class Buffer extends Uint8Array {
     return this.indexOf(value, offset, encoding) !== -1;
   }
   equals(other) {
-    if (!(other instanceof Uint8Array) || other.length !== this.length) return false;
-    for (let i = 0; i < this.length; i++) if (this[i] !== other[i]) return false;
-    return true;
+    if (!isUint8Array(other)) throw instanceTypeError(other, "otherBuffer");
+    return typedArrayLength.call(other) === typedArrayLength.call(this) && compareBytes(this, other) === 0;
   }
-  compare(other) {
-    const n = Math.min(this.length, other.length);
-    for (let i = 0; i < n; i++) {
-      if (this[i] !== other[i]) return this[i] < other[i] ? -1 : 1;
-    }
-    return this.length === other.length ? 0 : this.length < other.length ? -1 : 1;
+  compare(target, targetStart, targetEnd, sourceStart, sourceEnd) {
+    if (!isUint8Array(target)) throw instanceTypeError(target, "target");
+    if (arguments.length === 1) return compareBytes(this, target);
+    targetStart = targetStart === undefined ? 0 : checkIndex(targetStart, "targetStart");
+    targetEnd = targetEnd === undefined ? target.length : checkIndex(targetEnd, "targetEnd", target.length);
+    sourceStart = sourceStart === undefined ? 0 : checkIndex(sourceStart, "sourceStart");
+    sourceEnd = sourceEnd === undefined ? this.length : checkIndex(sourceEnd, "sourceEnd", this.length);
+    return compareBytes(this, target, sourceStart, sourceEnd, targetStart, targetEnd);
   }
   toJSON() {
     return { type: "Buffer", data: Array.from(this) };
@@ -836,7 +903,13 @@ function transcode(source, fromEnc, toEnc) {
       return out;
     }
   }
-  return new Buffer(bytesFromString(stringFromBytes(bytes, fromEnc), toEnc));
+  let text = stringFromBytes(bytes, fromEnc);
+  // A character the target cannot hold becomes one question mark, or nothing if it is invisible, like a BOM.
+  const substitute = (char) => (/\p{Default_Ignorable_Code_Point}/u.test(char) ? "" : "?");
+  const target = normEncoding(toEnc);
+  if (target === "latin1") text = text.replace(/[^\x00-\xff]/gu, substitute);
+  else if (target === "ascii") text = text.replace(/[^\x00-\x7f]/gu, substitute);
+  return new Buffer(bytesFromString(text, toEnc));
 }
 
 const resolveObjectURL = URL[Symbol.for("lumen.resolveObjectURL")];

@@ -1038,13 +1038,35 @@ __builtins.set("tty", {
       configurable: true,
       get() {
         const Transform = __builtins.get("stream").Transform;
+        // minizlib temporarily replaces Buffer.concat while processing a chunk.
+        const concat = Buffer.concat;
         function Codec(options) {
           if (!(this instanceof Codec)) return new Codec(options);
           Transform.call(this, options);
           this._chunks = [];
           this._codecOptions = options;
+          this._handle = { close: () => { this._chunks.length = 0; } };
         }
         defineMethods(Codec, class extends Transform {
+          close() {
+            this._handle?.close();
+            this._handle = null;
+          }
+          // The native codecs are one-shot. Keep owned input until the final
+          // chunk so tar writers produce one complete gzip member.
+          _processChunk(chunk, flushFlag) {
+            if (!this._handle) throw new Error("zlib binding closed");
+            if (flushFlag !== zlib.constants.Z_NO_FLUSH && flushFlag !== zlib.constants.Z_FINISH) {
+              throw new Error("Intermediate synchronous zlib flushes are not supported");
+            }
+            if (chunk.length) this._chunks.push(Buffer.from(chunk));
+            if (flushFlag === zlib.constants.Z_NO_FLUSH) return Buffer.alloc(0);
+            try {
+              return syncFn(concat(this._chunks), this._codecOptions);
+            } finally {
+              this.close();
+            }
+          }
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
             next();

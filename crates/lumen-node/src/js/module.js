@@ -65,7 +65,7 @@ function resolveExports(target, select = value => typeof value === "string" ? va
   return undefined;
 }
 
-function loadAsDirectory(dir) {
+function loadAsDirectory(dir, useExports = true) {
   const pkgPath = path.join(dir, "package.json");
   if (__node.isFile(pkgPath)) {
     let pkg;
@@ -74,7 +74,7 @@ function loadAsDirectory(dir) {
     } catch (e) {
       throw new Error(`invalid package.json in ${dir}: ${e.message}`);
     }
-    const fromExports = pkg.exports ? resolveExports(pkg.exports) : null;
+    const fromExports = useExports && pkg.exports ? resolveExports(pkg.exports) : null;
     const entry = fromExports || pkg.main;
     if (entry) {
       const target = path.resolve(dir, entry);
@@ -236,10 +236,21 @@ function defaultResolveFilename(specifier, fromDir, conditions = workerCondition
   if (bundled) return bundled;
   const core = isCoreSpecifier(specifier);
   if (core) return "node:" + core;
-  if (specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
+  return resolveNonCore(specifier, fromDir, conditions, paths);
+}
+
+// Normalizing a directory request loses its trailing separator. Do not let
+// extension probing pick a sibling file, or package exports override main.
+function isDirectoryRequest(specifier) {
+  return specifier === "." || specifier === "./" || specifier === ".." || specifier === "../";
+}
+
+function resolveNonCore(specifier, fromDir, conditions, paths) {
+  const directory = isDirectoryRequest(specifier);
+  if (directory || specifier.startsWith("./") || specifier.startsWith("../") || path.isAbsolute(specifier)) {
     for (const dir of paths ?? [fromDir]) {
       const base = path.resolve(dir, specifier);
-      const found = loadAsFile(base) || loadAsDirectory(base);
+      const found = directory ? loadAsDirectory(base, false) : loadAsFile(base) || loadAsDirectory(base);
       if (found) return __node.realpath(found);
     }
     const e = new Error(`Cannot find module '${specifier}' from '${fromDir}'`);
@@ -419,7 +430,7 @@ function loadViaHooks(module, filename) {
   const source = hookSourceToString(result.source);
   if (result.format === "module") {
     // Use the hook's source, including edits, with the normal synchronous ESM cache.
-    module.exports = __requireEsm(filename, source);
+    module.exports = exportsForRequire(__requireEsm(filename, source));
     return true;
   }
   if (result.format === "json") {
@@ -480,7 +491,15 @@ function makeRequire(fromDir, parentModule) {
       const parent = parentModule || {path: fromDir, children: []};
       return Module._load(String(specifier), parent, false);
     }
-    const filename = resolveFilename(String(specifier), fromDir, parentFilename);
+    const spec = String(specifier);
+    // A normal builtin require needs neither a synthetic filename nor a
+    // temporary module record. Bundles and hooks can redirect even core names.
+    if (!bundledPaths && __registeredHooks.length === 0) {
+      const core = isCoreSpecifier(spec);
+      if (core) return __builtins.get(core);
+      return loadModule(resolveNonCore(spec, fromDir, workerConditions), parentModule).exports;
+    }
+    const filename = resolveFilename(spec, fromDir, parentFilename);
     return loadModule(filename, parentModule).exports;
   };
   // Node v22.16 quirk, mirrored deliberately: require.resolve() does NOT consult registerHooks
@@ -580,10 +599,16 @@ function wrap(source) {
   return wrapper[0] + source + wrapper[1];
 }
 
+// An ESM module can explicitly choose what CommonJS callers receive.
+// Keep the original namespace intact for subsequent imports.
+function exportsForRequire(namespace) {
+  return Object.hasOwn(namespace, "module.exports") ? namespace["module.exports"] : namespace;
+}
+
 function loadAsEsm(module, filename) {
   const namespace = __requireEsm(filename);
   if (namespace === undefined) return false;
-  module.exports = namespace;
+  module.exports = exportsForRequire(namespace);
   return true;
 }
 
@@ -900,7 +925,9 @@ async function runImportHooks(specifier, parentURL, importAttributes = {}) {
   function fetchSource(name, parent, attributes) {
     const type = attributes?.type;
     const [key, source] = __fetchImportSource(name, parent, type);
-    const builtin = Object.hasOwn(__esmBuiltinExports, key);
+    const builtin = key === "bun" || key === "bun:sqlite" ||
+      (key.startsWith("node:") && !key.slice(5).includes(":") &&
+       key !== "node:bun" && __builtins.has(key.slice(5)));
     const url = builtin ? key : pathToFileUrl(key);
     const format = builtin ? "builtin" : (["json", "text", "bytes"].includes(type) ? type : "module");
     sources.set(url, {key, source, format});
@@ -1058,26 +1085,7 @@ const PROCESS_EXPORTS = [
   "setuid", "seteuid", "setgid", "setegid", "setgroups", "initgroups",
 ];
 
-// Derive the Node names from the same registry as require(), excluding Bun
-// modules and the duplicate node:module alias.
-const __BUILTIN_NAMES = [...__builtins.keys()].filter(name => name !== "bun" && !name.includes(":"));
-const __esmBuiltinExports = {};
-// Bun specifiers are ESM keys in their own right. Keep the builder's Node list separate.
-for (const name of [...__BUILTIN_NAMES, "bun", "bun:sqlite"]) {
-  const key = name === "bun" || name.startsWith("bun:") ? name : "node:" + name;
-  // Reserve disabled names so the ESM resolver cannot fall back to node_modules.
-  if (!__allowsBuiltin(name)) {
-    __esmBuiltinExports[key] = null;
-    continue;
-  }
-  const m = __builtins.get(name);
-  // Synthetic exports read every property at evaluation time. Keep service clients lazy.
-  if (name === "bun") {
-    __esmBuiltinExports[key] = Object.keys(m).filter(k => !["redis", "s3", "sql", "postgres"].includes(k));
-    continue;
-  }
-  __esmBuiltinExports[key] = name === "process" ? PROCESS_EXPORTS : m && (typeof m === "object" || typeof m === "function") ? Object.keys(m) : [];
-}
-globalThis.__esmBuiltinNames = Object.keys(__esmBuiltinExports).join(",");
-globalThis.__esmBuiltinExports = __esmBuiltinExports;
-globalThis.__builtinNames = __BUILTIN_NAMES.join(",");
+// Capture names once, before user code can mutate CommonJS exports.
+globalThis.__builtinNames = __node.captureBuiltinExports(
+  __builtins, __builtinAllowlist, PROCESS_EXPORTS.join(",")
+);

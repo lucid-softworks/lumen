@@ -9,14 +9,18 @@ fn intrinsic(i: &Interp, value: &Value, key: &str) -> bool {
 }
 
 fn promise_resolve(i: &mut Interp, ctor: &Value, v: Value) -> Result<Value, Value> {
+    let is_intrinsic_ctor = intrinsic(i, ctor, "%PromiseCtor%");
     // A promise whose `constructor` matches the requested constructor is returned unchanged.
+    if is_intrinsic_ctor && has_default_constructor(i, &v) {
+        return Ok(v);
+    }
     if i.is_promise_value(&v) {
         let c = ab(i.get_member(&v, "constructor"))?;
         if same_value(&c, ctor) {
             return Ok(v);
         }
     }
-    if intrinsic(i, ctor, "%PromiseCtor%") {
+    if is_intrinsic_ctor {
         let promise = i.new_promise();
         i.resolve_promise(&promise, v);
         return Ok(promise);
@@ -29,7 +33,7 @@ fn promise_resolve(i: &mut Interp, ctor: &Value, v: Value) -> Result<Value, Valu
 
 // Check only own descriptors on known ordinary objects. A miss must leave
 // every observable read (including accessor calls) to the general path.
-fn has_default_constructor(i: &Interp, value: &Value) -> bool {
+pub(crate) fn has_default_constructor(i: &Interp, value: &Value) -> bool {
     let Some(o) = value.as_obj() else {
         return false;
     };

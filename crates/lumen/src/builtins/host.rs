@@ -129,7 +129,7 @@ fn agent_make_shared(i: &mut Interp, id: u64, len: usize) -> Value {
     let obj = Object::new(i.extra_protos.get("SharedArrayBuffer").cloned());
     let p = Rc::as_ptr(&obj) as usize;
     i.gc_pin(&obj);
-    i.array_buffers.insert(p, vec![0u8; len]); // length placeholder; bytes live in the registry
+    i.array_buffers.insert(p, Vec::new());
     obj.borrow_mut().exotic = Exotic::SharedArrayBuffer {
         max_byte_length: len,
         growable: false,
@@ -182,7 +182,7 @@ pub(super) fn install_agent(it: &mut Interp, host: &Gc) {
             .shared_buffers
             .get(&p)
             .ok_or_else(|| i.make_error("TypeError", "broadcast requires a SharedArrayBuffer"))?;
-        let len = i.array_buffers.get(&p).map(|b| b.len()).unwrap_or(0);
+        let len = i.buffer_len(p).unwrap_or(0);
         if let Some(ag) = &i.agent {
             for tx in &ag.agent_broadcast_txs {
                 let _ = tx.send((id, len));
