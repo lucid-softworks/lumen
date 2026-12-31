@@ -69,6 +69,52 @@ fn inline_entry(a: &mut Asm, source: &Source<'_>, layout: &JitLayout, pcs: &[usi
     }
 }
 
+// A cursor often keeps both the source string and index on one object.
+// On the matching shape, a check of the higher slot proves both bounds.
+// The entries base stays in rax until both descriptors have been checked.
+// A layout change goes to the live probes before touching the stack.
+fn cursor_fields(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    index: usize,
+    text: usize,
+) -> Option<usize> {
+    let (slot, _) = field(source.jit_ops()[index])?;
+    if field(source.jit_ops()[text])?.0 != slot {
+        return None;
+    }
+    let i = source.site(index).preferred?;
+    let t = source.site(text).preferred?;
+    if i.depth != 0 || t.depth != 0 || i.recv_shape != t.recv_shape || i.slot == t.slot {
+        return None;
+    }
+    let (hi, lo) = if i.slot > t.slot { (i, t) } else { (t, i) };
+    let offset = |slot: u32, member: usize| {
+        let start = layout.entry_size.checked_mul(slot as usize)?;
+        i32::try_from(start.checked_add(member)?).ok()
+    };
+    let flags = offset(lo.slot, layout.entry_accessor)?;
+    let number = offset(i.slot, layout.entry_value)?;
+    let string = offset(t.slot, layout.entry_value)?;
+    let retry = a.label();
+    let recv = slot.map_or(PropRecv::This, PropRecv::Slot);
+    if !super::emit_prop_word(a, layout, hi, Some(recv), retry) {
+        a.bind(retry);
+        return None;
+    }
+    a.mem(&[0xf6], 0x80, flags);
+    a.bytes(&[crate::value::PROP_ACCESSOR as u8]);
+    a.jcc(0x85, retry);
+    a.mem(&[0xf2, 0x48, 0x0f, 0x2c], 0x88, number);
+    pointer(a, string, PACK_STR, retry);
+    a.bytes(&[0x49, 0x89, 0xd2]); // r10 = borrowed string
+    let ready = a.label();
+    a.jmp(ready);
+    a.bind(retry);
+    Some(ready)
+}
+
 pub(super) fn emit(
     a: &mut Asm,
     source: &Source<'_>,
@@ -143,6 +189,7 @@ pub(super) fn emit(
         a.bytes(&[0x4d, 0x89, 0xd3]); // r11 = receiver
         numeric_call::own_entry(a, layout, offsets, source.site(i).cache, None, miss);
     };
+    let ready = cursor_fields(a, source, layout, index, text);
     // Both operands must be plain data. We can read the index early
     // because no getter or coercion can run on the successful path.
     if let Op::LoadLocal(slot) = arg {
@@ -167,6 +214,9 @@ pub(super) fn emit(
         a.bytes(&[6]);
         a.jcc(0x85, miss);
         a.mem(&[0x4d, 0x8b], 0x97, off + 8); // r10 = borrowed local
+    }
+    if let Some(label) = ready {
+        a.bind(label);
     }
     a.mem(&[0x41, 0xf7], 0x82, lstr::CAP_OFF as i32);
     a.bytes(&lstr::ASCII_HINT.to_le_bytes());

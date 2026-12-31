@@ -88,3 +88,32 @@ fn nested_integer_tests_keep_side_exits_and_reassigned_callees() {
     "#;
     assert_eq!(run(Tier::Jit, source), run(Tier::Interp, source));
 }
+
+#[test]
+fn paired_cursor_fields_preserve_evaluation_order_and_receiver_changes() {
+    let source = r#"
+    function bounded(c) { return c.i < c.s.length && c.s.charCodeAt(c.i); }
+    function read() { return this.s.charCodeAt(this.i); }
+    const a = {i:1, s:"aBc", read}, b = {read, s:"def", i:2};
+    const log = [];
+    let sum = 0;
+    for (let k=0; k<300; ++k) sum += bounded(a) + b.read();
+    log.push(sum, bounded(b), read.call(a));
+    a.s = "😀z";
+    log.push(bounded(a), a.read());
+    a.i = -1;
+    log.push(a.read());
+    a.i = {valueOf(){log.push("coerce"); return 0}};
+    log.push(bounded(a), a.read());
+    Object.defineProperty(a, "s", {get(){log.push("s");return "abc"}});
+    Object.defineProperty(a, "i", {get(){log.push("i");return 2}});
+    log.push(bounded(a), a.read());
+    delete b.i;
+    Object.setPrototypeOf(b, {get i(){log.push("inherited");return 1}});
+    log.push(b.read());
+    String.prototype.charCodeAt = function(n){log.push("new");return 99+n};
+    log.push(bounded({i:0,s:"ok"}), read.call({s:"ok",i:0}));
+    log.join(",")
+    "#;
+    assert_eq!(run(Tier::Jit, source), run(Tier::Interp, source));
+}
