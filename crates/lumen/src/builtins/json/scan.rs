@@ -52,7 +52,7 @@ pub(super) fn span<const WRITE: bool>(bytes: &[u8]) -> usize {
 unsafe fn wide<const WRITE: bool>(bytes: &[u8]) -> usize {
     use std::arch::x86_64::*;
     let mut pos = 0;
-    for block in bytes.chunks_exact(32) {
+    for block in bytes.as_chunks::<32>().0 {
         // SAFETY: chunks_exact guarantees a full, possibly unaligned register.
         let v = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
         let low = _mm256_cmpeq_epi8(_mm256_min_epu8(v, _mm256_set1_epi8(31)), v);

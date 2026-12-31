@@ -6,6 +6,9 @@
 mod guards;
 #[path = "numeric_loop/integer.rs"]
 mod integer;
+#[cfg(not(windows))]
+#[path = "numeric_loop/masked.rs"]
+mod masked;
 #[path = "numeric_loop/views.rs"]
 mod views;
 #[cfg(not(windows))]
@@ -472,7 +475,17 @@ pub(super) fn emit(
     reads: &mut Option<(usize, usize)>,
     stores: &mut Option<(usize, usize, usize, usize)>,
 ) -> bool {
-    if head >= jump || jump + 1 >= pcs.len() || jump - head > 64 {
+    if head >= jump || jump + 1 >= pcs.len() {
+        return false;
+    }
+    #[cfg(not(windows))]
+    if !interruptible && layout.valid && jump - head <= 160 {
+        if let Some(plan) = masked::Plan::parse(chunk, head, jump) {
+            plan.emit(a, chunk, layout, pcs[head], pcs[jump], pcs[jump + 1]);
+            return true;
+        }
+    }
+    if jump - head > 64 {
         return false;
     }
     if chunk.site(jump).affine_loop {
