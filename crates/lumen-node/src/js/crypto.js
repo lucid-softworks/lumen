@@ -709,6 +709,12 @@ function dhBigInt(value, encoding) {
   if (typeof value === "number") return BigInt(value);
   return bytesToBigIntBE(toBytes(value, encoding));
 }
+function dhPower(base, secret, prime) {
+  if (__crypto.hasAsymmetric()) {
+    return __crypto.dhPower(bigIntToBytesBE(prime), bigIntToBytesBE(base), bigIntToBytesBE(secret));
+  }
+  return bigIntToBytesBE(modPow(base, secret, prime), Math.ceil(bitLength(prime) / 8));
+}
 class DiffieHellman {
   constructor(prime, generator = 2) {
     this._prime = prime;
@@ -719,19 +725,22 @@ class DiffieHellman {
   }
   generateKeys(encoding) {
     if (this._private === null) {
-      const size = Math.ceil(bitLength(this._prime) / 8);
-      do {
+      if (this._prime < 5n) throw new RangeError("Invalid DH prime");
+      if (__crypto.hasAsymmetric()) {
+        this._private = bytesToBigIntBE(__crypto.dhPrivate(bigIntToBytesBE(this._prime)));
+      } else {
+        const size = Math.ceil(bitLength(this._prime) / 8);
         this._private = 2n + bytesToBigIntBE(randomBytes(size)) % (this._prime - 3n);
-      } while (this._private <= 1n);
+      }
     }
-    this._public = modPow(this._generator, this._private, this._prime);
+    this._public = bytesToBigIntBE(dhPower(this._generator, this._private, this._prime));
     return this.getPublicKey(encoding);
   }
   computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
     if (this._private === null) throw new Error("No private key - did you forget to generate one?");
     const other = dhBigInt(otherPublicKey, inputEncoding);
     if (other <= 1n || other >= this._prime - 1n) throw new Error("Supplied key is too small");
-    const bytes = Buffer.from(bigIntToBytesBE(modPow(other, this._private, this._prime), Math.ceil(bitLength(this._prime) / 8)));
+    const bytes = Buffer.from(dhPower(other, this._private, this._prime));
     return outputEncoding ? bytes.toString(outputEncoding) : bytes;
   }
   getPrime(encoding) {
@@ -757,7 +766,7 @@ class DiffieHellman {
     const value = dhBigInt(key, encoding);
     if (value <= 1n || value >= this._prime - 1n) throw new RangeError("Private key is not valid for specified group");
     this._private = value;
-    this._public = modPow(this._generator, value, this._prime);
+    this._public = bytesToBigIntBE(dhPower(this._generator, value, this._prime));
   }
 }
 class DiffieHellmanGroup extends DiffieHellman {
@@ -1421,11 +1430,15 @@ const DIGEST_INFO_PREFIX = {
   sha384: Uint8Array.from([0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]),
   sha512: Uint8Array.from([0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]),
 };
+function nativeRsa(key, privateOp) {
+  return __crypto.hasAsymmetric() && key.n >= (1n << 511n) &&
+    (!privateOp || !!(key.p && key.q && key.dp && key.dq && key.qi));
+}
 function rsaModLen(key) { return Math.ceil(bitLength(key.n) / 8); }
 // Public op (encrypt / verify): m^e mod n.
 function rsaEP(key, m) {
   if (m >= key.n) throw new Error("RSA: data too large for the modulus");
-  if (__crypto.hasAsymmetric() && key.n >= (1n << 511n)) {
+  if (nativeRsa(key, false)) {
     return bytesToBigIntBE(__crypto.asymmetric("rsaPublic", encodeSpki(key), bigIntToBytesBE(m, rsaModLen(key))));
   }
   return modPow(m, key.e, key.n);
@@ -1434,7 +1447,7 @@ function rsaEP(key, m) {
 function rsaDP(key, c) {
   if (c >= key.n) throw new Error("RSA: data too large for the modulus");
   if (key.p && key.q && key.dp && key.dq && key.qi) {
-    if (__crypto.hasAsymmetric() && key.n >= (1n << 511n)) {
+    if (nativeRsa(key, true)) {
       return bytesToBigIntBE(__crypto.asymmetric("rsaPrivate", encodeRsaPrivatePkcs1(key), bigIntToBytesBE(c, rsaModLen(key))));
     }
     const m1 = modPow(c, key.dp, key.p);
@@ -1492,16 +1505,16 @@ function emsaPssVerify(mHash, em, emBits, reg, sLen) {
   for (let i = 0; i < hLen; i++) if (H[i] !== H2[i]) return false;
   return true;
 }
-function pssSaltLenForSign(opts, reg, key) {
-  const sl = opts.saltLength;
-  if (sl === undefined || sl === constants.RSA_PSS_SALTLEN_DIGEST) return reg.outLen;
-  if (sl === constants.RSA_PSS_SALTLEN_MAX_SIGN) return Math.ceil((bitLength(key.n) - 1) / 8) - reg.outLen - 2;
+function pssSaltLenForSign(sl, reg, key) {
+  if (sl === constants.RSA_PSS_SALTLEN_DIGEST) return reg.outLen;
+  if (sl === undefined || sl === constants.RSA_PSS_SALTLEN_MAX_SIGN) return Math.ceil((bitLength(key.n) - 1) / 8) - reg.outLen - 2;
   return sl;
 }
 function rsaOaepEncrypt(key, msg, reg, label) {
   const k = rsaModLen(key);
   const hLen = reg.outLen;
   if (msg.length > k - 2 * hLen - 2) throw new Error("RSA-OAEP: message too long");
+  if (nativeRsa(key, false)) return __crypto.asymmetric("oaepEncrypt", encodeSpki(key), msg, label, reg.id);
   const lHash = reg.fn(label || new Uint8Array(0));
   const DB = concatAll([lHash, new Uint8Array(k - msg.length - 2 * hLen - 2), Uint8Array.of(0x01), msg]);
   const seed = Uint8Array.from(randomBytes(hLen));
@@ -1513,6 +1526,7 @@ function rsaOaepEncrypt(key, msg, reg, label) {
 function rsaOaepDecrypt(key, ct, reg, label) {
   const k = rsaModLen(key);
   const hLen = reg.outLen;
+  if (nativeRsa(key, true)) return __crypto.asymmetric("oaepDecrypt", encodeRsaPrivatePkcs1(key), ct, label, reg.id);
   const em = bigIntToBytesBE(rsaDP(key, bytesToBigIntBE(ct)), k);
   const lHash = reg.fn(label || new Uint8Array(0));
   if (em[0] !== 0x00) throw new Error("RSA-OAEP: decryption error");
@@ -1529,6 +1543,7 @@ function rsaOaepDecrypt(key, ct, reg, label) {
 function rsaPkcs1Encrypt(key, msg) {
   const k = rsaModLen(key);
   if (msg.length > k - 11) throw new Error("RSA-PKCS1: message too long");
+  if (nativeRsa(key, false)) return __crypto.asymmetric("pkcsEncrypt", encodeSpki(key), msg);
   const ps = new Uint8Array(k - msg.length - 3);
   for (let i = 0; i < ps.length; i++) { let b = 0; while (b === 0) b = randomBytes(1)[0]; ps[i] = b; }
   const em = concatAll([Uint8Array.of(0x00, 0x02), ps, Uint8Array.of(0x00), msg]);
@@ -1583,32 +1598,54 @@ function isProbablePrime(n, rounds) {
   return true;
 }
 function randomPrime(bits, safe, add, rem) {
-  if (!Number.isInteger(bits) || bits < 2) throw new RangeError("prime size must be an integer >= 2 bits");
-  for (;;) {
+  if (!Number.isInteger(bits) || bits < 2 || bits > 2147483647 || (safe && bits < 3)) throw new RangeError("prime size must be an integer >= 2 bits");
+  const native = __crypto.hasAsymmetric();
+  let first, step, count;
+  if (add !== undefined) {
+    // Restrict the progression to odd values of exactly the requested width.
+    const low = 1n << BigInt(bits - 1);
+    first = low + amod(rem - low, add);
+    if ((first & 1n) === 0n) first += add;
+    step = (add & 1n) === 0n ? add : 2n * add;
+    if (first >= low * 2n) throw new RangeError("No candidate for add/rem constraints");
+    count = (low * 2n - 1n - first) / step + 1n;
+    if (native) return bytesToBigIntBE(__crypto.generatePrime(bits, safe,
+      bigIntToBytesBE(first), bigIntToBytesBE(step), bigIntToBytesBE(count)));
+  } else {
+    if (native) return bytesToBigIntBE(__crypto.generatePrime(bits, safe));
+    if (safe && (bits === 4 || bits === 5)) throw new Error("bits too small");
+  }
+  const attempts = add === undefined ? Infinity : Math.max(256, 16 * bits * bits);
+  for (let i = 0; i < attempts; i++) {
     let cand = randomBigIntBits(bits);
-    cand |= 1n;
-    cand |= 1n << BigInt(bits - 1);
-    if (bits >= 3) cand |= 1n << BigInt(bits - 2); // full-size products for RSA
     if (add !== undefined) {
-      cand += (rem - cand % add + add) % add;
-      if ((cand & 1n) === 0n && (add & 1n) === 1n) cand += add;
-      if (bitLength(cand) !== bits) continue;
+      cand = first + (cand % count) * step;
+    } else {
+      cand |= 1n;
+      cand |= 1n << BigInt(bits - 1);
+      if (bits >= 3) cand |= 1n << BigInt(bits - 2); // full-size products for RSA
     }
     if (safe) {
-      if ((cand & 3n) !== 3n) continue; // safe primes are ≡ 3 (mod 4)
+      if (cand !== 5n && (cand & 3n) !== 3n) continue; // safe primes are ≡ 3 (mod 4)
       if (isProbablePrime((cand - 1n) >> 1n, 8) && isProbablePrime(cand, 20)) return cand;
     } else if (isProbablePrime(cand, 20)) {
       return cand;
     }
   }
+  throw new Error("No prime found for add/rem constraints");
 }
 
 function checkPrimeSync(candidate, options) {
   let n;
   if (typeof candidate === "bigint") n = candidate;
   else n = bytesToBigIntBE(toBytes(candidate));
-  const checks = options && options.checks ? options.checks : 40;
-  return isProbablePrime(n, checks);
+  const checks = options && options.checks !== undefined ? options.checks : 0;
+  if (typeof checks !== "number") throw new TypeError("checks must be a number");
+  if (!Number.isInteger(checks) || checks < 0 || checks > 2147483647) throw new RangeError("Invalid prime checks");
+  if (n < 0n) throw new RangeError("candidate must be non-negative");
+  if (n < 2n) return false;
+  if (__crypto.hasAsymmetric()) return __crypto.checkPrime(bigIntToBytesBE(n), checks);
+  return isProbablePrime(n, checks || 40);
 }
 function checkPrime(candidate, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }
@@ -1626,7 +1663,7 @@ function generatePrimeSync(size, options) {
       : typeof options.rem === "bigint" ? options.rem : bytesToBigIntBE(toBytes(options.rem));
     if (add <= 0n) throw new RangeError("generatePrime option 'add' must be greater than zero");
     if (rem < 0n || rem >= add) throw new RangeError("generatePrime option 'rem' must be non-negative and less than 'add'");
-    if (size > 2 && (add & 1n) === 0n && (rem & 1n) === 0n) throw new RangeError("generatePrime add/rem constraints cannot produce an odd prime");
+    if ((add & 1n) === 0n && (rem & 1n) === 0n) throw new RangeError("generatePrime add/rem constraints cannot produce an odd prime");
   }
   const p = randomPrime(size, !!options.safe, add, rem);
   if (options.bigint) return p;
@@ -1718,6 +1755,7 @@ function privateEncrypt(keyLike, buffer) {
   const k = rsaModLen(struct);
   const msg = data;
   if (msg.length > k - 11) throw new Error("privateEncrypt: message too long");
+  if (nativeRsa(struct, true)) return Buffer.from(__crypto.asymmetric("privateEncrypt", encodeRsaPrivatePkcs1(struct), data));
   const ps = new Uint8Array(k - msg.length - 3).fill(0xff);
   const em = concatAll([Uint8Array.of(0x00, 0x01), ps, Uint8Array.of(0x00), msg]);
   return Buffer.from(bigIntToBytesBE(rsaDP(struct, bytesToBigIntBE(em)), k));
@@ -1730,6 +1768,7 @@ function publicDecrypt(keyLike, buffer) {
   const data = toBytes(buffer);
   if (padding === constants.RSA_NO_PADDING) return Buffer.from(rsaNoPadding(struct, data, false));
   if (padding !== constants.RSA_PKCS1_PADDING) throw new Error(`publicDecrypt: padding ${padding} is not supported in lumen`);
+  if (nativeRsa(struct, false)) return Buffer.from(__crypto.asymmetric("publicDecrypt", encodeSpki(struct), data));
   const k = rsaModLen(struct);
   const em = bigIntToBytesBE(rsaEP(struct, bytesToBigIntBE(data)), k);
   if (em[0] !== 0x00 || em[1] !== 0x01) throw new Error("publicDecrypt: decryption error");
@@ -1819,12 +1858,22 @@ function verifyDigest(algorithm, data, keyLike, signature) {
   if (struct.kind === "ec") return ecdsaVerifyHash(struct, mHash, sig, opts);
   throw new Error(`crypto.verify: unsupported key type '${struct.kind}'`);
 }
+function rsaSaltLength(padding, opts) {
+  if (padding !== constants.RSA_PKCS1_PSS_PADDING) return undefined;
+  const salt = opts.saltLength === undefined ? constants.RSA_PSS_SALTLEN_AUTO : opts.saltLength;
+  if (!Number.isInteger(salt) || salt < -2 || salt > 2147483647) throw new RangeError("Invalid salt length");
+  return salt;
+}
 function rsaSignHash(struct, digestName, reg, mHash, opts) {
   if (struct.d === undefined) throw new Error("crypto.sign: an RSA private key is required");
   const padding = opts.padding === undefined ? constants.RSA_PKCS1_PADDING : opts.padding;
+  const salt = rsaSaltLength(padding, opts);
+  if (nativeRsa(struct, true) && (padding === constants.RSA_PKCS1_PADDING || padding === constants.RSA_PKCS1_PSS_PADDING)) {
+    return __crypto.asymmetric("rsaSign", encodeRsaPrivatePkcs1(struct), mHash, undefined, reg.id, salt);
+  }
   if (padding === constants.RSA_PKCS1_PSS_PADDING) {
     const emBits = bitLength(struct.n) - 1;
-    const em = emsaPssEncode(mHash, emBits, reg, pssSaltLenForSign(opts, reg, struct));
+    const em = emsaPssEncode(mHash, emBits, reg, pssSaltLenForSign(salt, reg, struct));
     return bigIntToBytesBE(rsaDP(struct, bytesToBigIntBE(em)), rsaModLen(struct));
   }
   if (padding !== constants.RSA_PKCS1_PADDING) throw new Error(`crypto.sign: RSA padding ${padding} is not supported in lumen`);
@@ -1836,12 +1885,16 @@ function rsaVerifyHash(struct, digestName, reg, mHash, sig, opts) {
   const k = rsaModLen(struct);
   if (sig.length !== k) return false;
   const padding = opts.padding === undefined ? constants.RSA_PKCS1_PADDING : opts.padding;
+  const salt = rsaSaltLength(padding, opts);
+  if (nativeRsa(struct, false) && (padding === constants.RSA_PKCS1_PADDING || padding === constants.RSA_PKCS1_PSS_PADDING)) {
+    return __crypto.asymmetric("rsaVerify", encodeSpki(struct), mHash, sig, reg.id, salt)[0] === 1;
+  }
   let m;
   try { m = rsaEP(struct, bytesToBigIntBE(sig)); } catch (_e) { return false; }
   if (padding === constants.RSA_PKCS1_PSS_PADDING) {
     const emBits = bitLength(struct.n) - 1;
     const em = bigIntToBytesBE(m, Math.ceil(emBits / 8));
-    let sLen = opts.saltLength;
+    let sLen = salt;
     if (sLen === undefined || sLen === constants.RSA_PSS_SALTLEN_AUTO) sLen = -1; // auto-detect
     else if (sLen === constants.RSA_PSS_SALTLEN_DIGEST) sLen = reg.outLen;
     return emsaPssVerify(mHash, em, emBits, reg, sLen);

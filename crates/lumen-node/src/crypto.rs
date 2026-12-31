@@ -28,7 +28,25 @@ pub const CRYPTO_OPS: &[OpDecl] = ops![
         ctx.make_uint8array(&der)
     },
     "hasAsymmetric" (0) => |_,_,_| Ok(Value::Bool(lumen_tls::crypto::available())),
-    "asymmetric" (4) => op_asymmetric,
+    "asymmetric" (6) => op_asymmetric,
+    "dhPrivate" (1) => |ctx, _, args| {
+        let prime = required_bytes(ctx, args, 0)?;
+        let out = lumen_tls::crypto::dh_private(&prime).map_err(|e| ctx.make_error("Error", e))?;
+        ctx.make_uint8array(&out)
+    },
+    "dhPower" (3) => |ctx, _, args| {
+        let prime = required_bytes(ctx, args, 0)?;
+        let base = required_bytes(ctx, args, 1)?;
+        let private = required_bytes(ctx, args, 2)?;
+        let out = lumen_tls::crypto::dh_power(&prime, &base, &private).map_err(|e| ctx.make_error("Error", e))?;
+        ctx.make_uint8array(&out)
+    },
+    "checkPrime" (2) => |ctx, _, args| {
+        let candidate = required_bytes(ctx, args, 0)?;
+        let checks = args.get(1).and_then(Value::as_num_opt).unwrap_or_default() as i32;
+        lumen_tls::crypto::check_prime(&candidate, checks).map(Value::Bool).map_err(|e| ctx.make_error("Error", e))
+    },
+    "generatePrime" (5) => op_generate_prime,
     "rsaKey" (1) => |ctx,_,args| {
         let bits=args.first().and_then(Value::as_num_opt).unwrap_or_default() as usize;
         let der=lumen_tls::crypto::rsa_key(bits).map_err(|e|ctx.make_error("Error",e))?;
@@ -824,24 +842,47 @@ fn output(ctx: &mut Ctx, args: &[Value], data: &[u8]) -> Result<Value, Value> {
     ctx.make_uint8array_with_proto(data, args.get(1).unwrap_or(&Value::Undefined))
 }
 
+fn op_generate_prime(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let bits = args.first().and_then(Value::as_num_opt).unwrap_or_default() as i32;
+    let safe = matches!(args.get(1), Some(Value::Bool(true)));
+    let (first, step, count);
+    let progression = if args.len() > 2 {
+        first = required_bytes(ctx, args, 2)?;
+        step = required_bytes(ctx, args, 3)?;
+        count = required_bytes(ctx, args, 4)?;
+        Some((first.as_slice(), step.as_slice(), count.as_slice()))
+    } else {
+        None
+    };
+    let out = lumen_tls::crypto::generate_prime(bits, safe, progression)
+        .map_err(|e| ctx.make_error("Error", e))?;
+    ctx.make_uint8array(&out)
+}
+
 fn op_asymmetric(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
-    use lumen_tls::crypto::{asymmetric, Operation};
+    use lumen_tls::crypto::{asymmetric, Operation, Padding};
     let Some(Value::Str(mode)) = args.first() else {
         return Err(ctx.make_error("TypeError", "Expected operation"));
     };
     let key = required_bytes(ctx, args, 1)?;
     let input = bytes_arg(ctx, args, 2).unwrap_or_default();
-    let signature;
+    let extra = bytes_arg(ctx, args, 3).unwrap_or_default();
+    let digest = args.get(4).and_then(Value::as_num_opt).unwrap_or_default() as u32;
+    let salt = args.get(5).and_then(Value::as_num_opt).map(|n| n as i32);
     let op = match mode.as_str() {
         "public" => Operation::PublicKey,
         "derive" => Operation::Derive(&input),
         "sign" => Operation::Sign(&input),
-        "verify" => {
-            signature = required_bytes(ctx, args, 3)?;
-            Operation::Verify(&input, &signature)
-        }
-        "rsaPublic" => Operation::RsaPublic(&input),
-        "rsaPrivate" => Operation::RsaPrivate(&input),
+        "verify" => Operation::Verify(&input, &extra),
+        "rsaPublic" => Operation::RsaPublic(&input, Padding::Raw),
+        "rsaPrivate" => Operation::RsaPrivate(&input, Padding::Raw),
+        "oaepEncrypt" => Operation::RsaPublic(&input, Padding::Oaep(digest, &extra)),
+        "oaepDecrypt" => Operation::RsaPrivate(&input, Padding::Oaep(digest, &extra)),
+        "pkcsEncrypt" => Operation::RsaPublic(&input, Padding::Pkcs1),
+        "privateEncrypt" => Operation::RsaSign(&input, Padding::Pkcs1),
+        "publicDecrypt" => Operation::Recover(&input),
+        "rsaSign" => Operation::RsaSign(&input, Padding::Digest(digest, salt)),
+        "rsaVerify" => Operation::RsaVerify(&input, &extra, Padding::Digest(digest, salt)),
         _ => return Err(ctx.make_error("TypeError", "Unknown operation")),
     };
     let out = asymmetric(&key, op).map_err(|e| ctx.make_error("Error", e))?;

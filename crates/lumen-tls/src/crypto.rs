@@ -111,20 +111,99 @@ pub fn rsa_key(bits: usize) -> Result<Vec<u8>, String> {
     })
 }
 
+mod numbers;
+pub use numbers::{check_prime, dh_power, dh_private, generate_prime};
+
+pub enum Padding<'a> {
+    Raw,
+    Pkcs1,
+    Oaep(u32, &'a [u8]),
+    Digest(u32, Option<i32>),
+}
+
+fn configure(lib: &Library, ctx: Ptr, padding: &Padding<'_>) -> Result<(), String> {
+    // SAFETY: ctx is initialized for the requested operation. EVP owns the
+    // digest descriptors and takes ownership of a copied label on success.
+    unsafe {
+        let set: unsafe extern "C" fn(Ptr, c_int) -> c_int =
+            lib.function("EVP_PKEY_CTX_set_rsa_padding")?;
+        let mode = match padding {
+            Padding::Raw => 3,
+            Padding::Pkcs1 | Padding::Digest(_, None) => 1,
+            Padding::Oaep(..) => 4,
+            Padding::Digest(_, Some(_)) => 6,
+        };
+        check(set(ctx, mode) > 0)?;
+        let (Padding::Oaep(id, _) | Padding::Digest(id, _)) = padding else {
+            return Ok(());
+        };
+        let name = [
+            c"md5",
+            c"sha1",
+            c"sha256",
+            c"sha512",
+            c"sha384",
+            c"sha512-224",
+            c"sha512-256",
+        ];
+        let digest: unsafe extern "C" fn(*const c_char) -> Ptr =
+            lib.function("EVP_get_digestbyname")?;
+        let md = digest(name.get(*id as usize).ok_or("Invalid digest")?.as_ptr());
+        check(!md.is_null())?;
+        let set_md: unsafe extern "C" fn(Ptr, Ptr) -> c_int = lib.function(if mode == 4 {
+            "EVP_PKEY_CTX_set_rsa_oaep_md"
+        } else {
+            "EVP_PKEY_CTX_set_signature_md"
+        })?;
+        check(set_md(ctx, md) > 0)?;
+        match padding {
+            Padding::Digest(_, Some(salt)) => {
+                let set_salt: unsafe extern "C" fn(Ptr, c_int) -> c_int =
+                    lib.function("EVP_PKEY_CTX_set_rsa_pss_saltlen")?;
+                check(set_salt(ctx, *salt) > 0)?;
+            }
+            Padding::Oaep(_, label) if !label.is_empty() => {
+                let len = c_int::try_from(label.len()).map_err(|_| "Label too large")?;
+                let copy: unsafe extern "C" fn(*const u8, usize, *const c_char, c_int) -> Ptr =
+                    lib.function("CRYPTO_memdup")?;
+                let free: unsafe extern "C" fn(Ptr, *const c_char, c_int) =
+                    lib.function("CRYPTO_free")?;
+                let set_label: unsafe extern "C" fn(Ptr, Ptr, c_int) -> c_int =
+                    lib.function("EVP_PKEY_CTX_set0_rsa_oaep_label")?;
+                let ptr = copy(label.as_ptr(), label.len(), null(), 0);
+                check(!ptr.is_null())?;
+                if set_label(ctx, ptr, len) <= 0 {
+                    free(ptr, null(), 0);
+                    return Err("Invalid OAEP label".into());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 pub enum Operation<'a> {
     PublicKey,
     Derive(&'a [u8]),
     Sign(&'a [u8]),
     Verify(&'a [u8], &'a [u8]),
-    RsaPublic(&'a [u8]),
-    RsaPrivate(&'a [u8]),
+    RsaPublic(&'a [u8], Padding<'a>),
+    Recover(&'a [u8]),
+    RsaSign(&'a [u8], Padding<'a>),
+    RsaVerify(&'a [u8], &'a [u8], Padding<'a>),
+    RsaPrivate(&'a [u8], Padding<'a>),
 }
 
 pub fn asymmetric(der: &[u8], op: Operation<'_>) -> Result<Vec<u8>, String> {
     use Operation::*;
     LIB.with(|lib| {
         let lib = lib.as_ref().ok_or("OpenSSL unavailable")?;
-        let key = decode(lib, der, !matches!(op, Verify(..) | RsaPublic(_)))?;
+        let key = decode(
+            lib,
+            der,
+            !matches!(op, Verify(..) | RsaPublic(..) | Recover(_) | RsaVerify(..)),
+        )?;
         if matches!(op, PublicKey) {
             return encode(lib, &key, false);
         }
@@ -138,13 +217,21 @@ pub fn asymmetric(der: &[u8], op: Operation<'_>) -> Result<Vec<u8>, String> {
             check(!p.is_null())?;
             let init: unsafe extern "C" fn(Ptr) -> c_int = lib.function(match op {
                 Derive(_) => "EVP_PKEY_derive_init",
-                Sign(_) => "EVP_PKEY_sign_init",
-                Verify(..) => "EVP_PKEY_verify_init",
-                RsaPublic(_) => "EVP_PKEY_encrypt_init",
-                RsaPrivate(_) => "EVP_PKEY_decrypt_init",
+                Sign(_) | RsaSign(..) => "EVP_PKEY_sign_init",
+                Verify(..) | RsaVerify(..) => "EVP_PKEY_verify_init",
+                Recover(_) => "EVP_PKEY_verify_recover_init",
+                RsaPublic(..) => "EVP_PKEY_encrypt_init",
+                RsaPrivate(..) => "EVP_PKEY_decrypt_init",
                 PublicKey => unreachable!(),
             })?;
             check(init(p) > 0)?;
+            match &op {
+                RsaPublic(_, pad) | RsaPrivate(_, pad) | RsaSign(_, pad) | RsaVerify(_, _, pad) => {
+                    configure(lib, p, pad)?
+                }
+                Recover(_) => configure(lib, p, &Padding::Pkcs1)?,
+                _ => {}
+            }
             match op {
                 PublicKey => unreachable!(),
                 Derive(peer) => {
@@ -156,7 +243,7 @@ pub fn asymmetric(der: &[u8], op: Operation<'_>) -> Result<Vec<u8>, String> {
                     check(set(p, peer.0) > 0)?;
                     sized_output(|out, len| derive(p, out, len))
                 }
-                Verify(hash, sig) => {
+                Verify(hash, sig) | RsaVerify(hash, sig, _) => {
                     let verify: unsafe extern "C" fn(
                         Ptr,
                         *const u8,
@@ -168,20 +255,16 @@ pub fn asymmetric(der: &[u8], op: Operation<'_>) -> Result<Vec<u8>, String> {
                         verify(p, sig.as_ptr(), sig.len(), hash.as_ptr(), hash.len()) == 1,
                     )])
                 }
-                Sign(data) | RsaPublic(data) | RsaPrivate(data) => {
-                    let name = if matches!(op, Sign(_)) {
-                        "EVP_PKEY_sign"
-                    } else {
-                        // The Node shim has already applied the requested padding.
-                        let padding: unsafe extern "C" fn(Ptr, c_int) -> c_int =
-                            lib.function("EVP_PKEY_CTX_set_rsa_padding")?;
-                        const RSA_NO_PADDING: c_int = 3;
-                        check(padding(p, RSA_NO_PADDING) > 0)?;
-                        if matches!(op, RsaPublic(_)) {
-                            "EVP_PKEY_encrypt"
-                        } else {
-                            "EVP_PKEY_decrypt"
-                        }
+                Sign(data)
+                | RsaSign(data, _)
+                | Recover(data)
+                | RsaPublic(data, _)
+                | RsaPrivate(data, _) => {
+                    let name = match op {
+                        Sign(_) | RsaSign(..) => "EVP_PKEY_sign",
+                        Recover(_) => "EVP_PKEY_verify_recover",
+                        RsaPublic(..) => "EVP_PKEY_encrypt",
+                        _ => "EVP_PKEY_decrypt",
                     };
                     let transform: unsafe extern "C" fn(
                         Ptr,
