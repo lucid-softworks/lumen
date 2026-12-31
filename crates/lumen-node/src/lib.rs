@@ -131,6 +131,7 @@ pub fn extension() -> Extension {
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
+                    "stripTypeScript" (1) => op_strip_typescript,
                     "readText" (1) => op_read_text,
                     "readJsonText" (1) => op_read_json_text,
                     "readBytes" (1) => op_read_bytes,
@@ -424,6 +425,32 @@ fn op_transform_jsx(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
 fn op_is_dir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     Ok(Value::Bool(Path::new(&p).is_dir()))
+}
+
+fn op_strip_typescript(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(source)) = args.first() else {
+        return Err(ctx.make_error("TypeError", r#"The "code" argument must be of type string"#));
+    };
+    lumen_typescript::strip_typescript_with_width(source.as_str(), |c| {
+        // The engine reserves part of plane 16 for individual surrogate units.
+        if c >= '\u{100000}' {
+            lumen_host::string_utf16_units(c.encode_utf8(&mut [0; 4])).len()
+        } else {
+            c.len_utf16()
+        }
+    })
+    .map(Value::from_string)
+    .map_err(|error| {
+        let exception = ctx.make_error("SyntaxError", error.message());
+        if matches!(error, lumen_typescript::StripError::Unsupported(_)) {
+            let _ = ctx.set_member(
+                &exception,
+                "code",
+                Value::str("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
+            );
+        }
+        exception
+    })
 }
 
 /// Read a module/JSON source as text; a miss is an error the resolver turns into
