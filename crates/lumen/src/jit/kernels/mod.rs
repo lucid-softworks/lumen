@@ -31,6 +31,8 @@ pub(in crate::jit) mod range_fill;
 pub(in crate::jit) mod search;
 #[cfg(lumen_x64)]
 pub(in crate::jit) mod word_calls;
+#[cfg(lumen_x64)]
+pub(in crate::jit) mod record_fold;
 pub(crate) mod trace;
 
 #[cfg(lumen_arm64)]
