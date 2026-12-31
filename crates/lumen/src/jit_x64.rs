@@ -1991,6 +1991,15 @@ fn emit_code(
                 }
             }
         }
+        if pc >= classifier_end && !ilayout.interruptible && matches!(op, Op::LoadNameForCall(..)) {
+            if let Some(entries) = prop_probes {
+                if let Some(end) =
+                    numeric_call::classify::named(&mut a, chunk, layout, &pcs, pc, entries[6])
+                {
+                    classifier_end = end;
+                }
+            }
+        }
         if pc >= classifier_end && !ilayout.interruptible && matches!(op, Op::LoadLocal(_)) {
             if let Some(end) = numeric_call::classify::inline(&mut a, chunk, &pcs, pc) {
                 classifier_end = end;
