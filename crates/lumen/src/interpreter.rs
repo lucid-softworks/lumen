@@ -421,9 +421,19 @@ pub struct Binding {
     /// expression's own name (CreateImmutableBinding(_, false)) is a silent no-op in sloppy code
     /// and throws only under strict mode. Irrelevant when `mutable` is true.
     pub strict_immutable: bool,
+    /// A lexical slot, as distinct from var declarations and ordinary parameters.
+    /// Host plans may only batch updates to directly owned lexical slots.
+    pub lexical: bool,
 }
 
 impl Binding {
+    pub(crate) fn lexical(value: Value, mutable: bool, initialized: bool) -> Binding {
+        Binding {
+            lexical: true,
+            ..Self::data(value, mutable, initialized)
+        }
+    }
+
     pub(crate) fn data(value: Value, mutable: bool, initialized: bool) -> Binding {
         Binding {
             value,
@@ -433,6 +443,7 @@ impl Binding {
             deletable: false,
             // An immutable binding created through this helper (const/TDZ) is strict by default.
             strict_immutable: !mutable,
+            lexical: false,
         }
     }
 }
@@ -1890,6 +1901,7 @@ impl Interp {
                 value: g,
                 mutable: false,
                 strict_immutable: true,
+                lexical: false,
                 initialized: true,
                 import_ref: None,
                 deletable: false,
@@ -2194,6 +2206,7 @@ impl Interp {
                 value: g,
                 mutable: false,
                 strict_immutable: true,
+                lexical: false,
                 initialized: true,
                 import_ref: None,
                 deletable: false,
@@ -9032,6 +9045,7 @@ impl Interp {
                         deletable: false,
                         // Non-strict immutable: reassignment is a silent no-op in sloppy code.
                         strict_immutable: false,
+                        lexical: false,
                     },
                 );
             }
@@ -9080,6 +9094,7 @@ impl Interp {
                         value: self.new_target.clone(),
                         mutable: false,
                         strict_immutable: false,
+                        lexical: false,
                         initialized: true,
                         import_ref: None,
                         deletable: false,
@@ -9116,6 +9131,7 @@ impl Interp {
                         value: this_val,
                         mutable: false,
                         strict_immutable: true,
+                        lexical: false,
                         initialized: !derived_tdz,
                         import_ref: None,
                         deletable: false,
@@ -9140,6 +9156,7 @@ impl Interp {
                         value: Value::Obj(ao),
                         mutable: true,
                         strict_immutable: false,
+                        lexical: false,
                         initialized: true,
                         import_ref: None,
                         deletable: false,
@@ -10684,6 +10701,7 @@ impl Interp {
                         value: f,
                         mutable: true,
                         strict_immutable: false,
+                        lexical: false,
                         initialized: true,
                         import_ref: None,
                         deletable: false,
@@ -10722,6 +10740,7 @@ fn undef_var_binding() -> Binding {
         value: Value::Undefined,
         mutable: true,
         strict_immutable: false,
+        lexical: false,
         initialized: true,
         import_ref: None,
         deletable: false,

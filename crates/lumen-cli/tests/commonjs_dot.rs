@@ -1,7 +1,7 @@
 use std::{fs, process::Command};
 
 #[test]
-fn current_directory_uses_index_or_main_from_the_caller() {
+fn dot_and_parent_requests_use_the_callers_directory() {
     let root = std::env::temp_dir().join(format!("lumen-cjs-dot-{}", std::process::id()));
     let app = root.join("app");
     let other = root.join("other");
@@ -9,6 +9,7 @@ fn current_directory_uses_index_or_main_from_the_caller() {
     fs::create_dir(&other).unwrap();
     fs::write(root.join("app.js"), "throw Error('sibling file')").unwrap();
     fs::write(app.join("index.js"), "module.exports = 43").unwrap();
+    fs::write(root.join("index.js"), "module.exports = 41").unwrap();
     fs::write(other.join("entry.js"), "module.exports = 42").unwrap();
     fs::write(
         other.join("package.json"),
@@ -22,6 +23,11 @@ fn current_directory_uses_index_or_main_from_the_caller() {
         assert.equal(require("."), 43);
         assert.equal(require.resolve("."), require.resolve("./index.js"));
         assert.equal(require("./"), 43);
+        assert.equal(require(".."), 41);
+        assert.equal(require.resolve(".."), require.resolve("../index.js"));
+        assert.equal(require("../"), 41);
+        assert.equal(require.resolve("..", {paths:["app/nested"]}), require.resolve("./index.js"));
+        assert.throws(() => require.resolve("..", {paths:[]}), {code:"MODULE_NOT_FOUND"});
         assert.equal(require.resolve(".", {paths:["other"]}), require.resolve("../other/entry.js"));
         assert.throws(() => require.resolve(".", {paths:[]}), {code:"MODULE_NOT_FOUND"});
         "#,

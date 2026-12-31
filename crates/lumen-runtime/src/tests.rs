@@ -3571,7 +3571,8 @@ fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
         pkg.join("package.json"),
         r#"{"type":"module","exports":{
             ".":["invalid.js","./fallback.js"],
-            "./missing":["./missing.js","./fallback.js"]
+            "./same":["./fallback.js"],
+            "./missing":["./missing","./fallback.js"]
         }}"#,
     )
     .unwrap();
@@ -3579,9 +3580,13 @@ fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
     fs::create_dir_all(&missing).unwrap();
     fs::write(
         missing.join("package.json"),
-        r#"{"type":"module","exports":["./missing.js","./fallback.js"]}"#,
+        r#"{"type":"module","exports":["./missing","./fallback.js"]}"#,
     )
     .unwrap();
+    fs::write(missing.join("missing.js"), "export default 42").unwrap();
+    fs::write(pkg.join("same.js"), "export default 55").unwrap();
+    fs::create_dir_all(pkg.join("missing")).unwrap();
+    fs::write(pkg.join("missing/index.js"), "export default 42").unwrap();
     fs::write(missing.join("index.js"), "export default 77").unwrap();
     fs::write(missing.join("fallback.js"), "export default 88").unwrap();
     fs::write(pkg.join("invalid.js"), "export default 11").unwrap();
@@ -3591,6 +3596,7 @@ fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
         r#"
         import answer from "fixture";
         console.log(answer);
+        console.log((await import("fixture/same")).default);
         for (const name of ["fixture/missing", "missing-root"]) {
             try { await import(name); }
             catch (e) { console.log(name); }
@@ -3600,7 +3606,7 @@ fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
     .unwrap();
     let (mut rt, out, _) = test_runtime();
     rt.run_module(&dir.path("app.mjs")).unwrap();
-    assert_eq!(out.lines(), ["99", "fixture/missing", "missing-root"]);
+    assert_eq!(out.lines(), ["99", "99", "fixture/missing", "missing-root"]);
 }
 
 #[test]
@@ -4640,4 +4646,30 @@ fn static_import_cache_expires_before_module_evaluation() {
             &root.path("main.mjs"),
         )
         .unwrap();
+}
+
+#[test]
+fn esm_null_exports_field_allows_main_but_null_root_blocks_it() {
+    let dir = TempDir::new("esm-null-exports");
+    for (name, exports) in [("legacy", "null"), ("blocked", r#"{".":null}"#)] {
+        let pkg = dir.0.join("node_modules").join(name);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            format!(r#"{{"type":"module","main":"./main.js","exports":{exports}}}"#),
+        )
+        .unwrap();
+        std::fs::write(pkg.join("main.js"), "export default 88;").unwrap();
+        std::fs::write(pkg.join("index.js"), "export default 99;").unwrap();
+    }
+    std::fs::write(
+        dir.0.join("app.mjs"),
+        r#"import value from "legacy";
+           console.log(value);
+           try { await import("blocked"); } catch { console.log("blocked"); }"#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(out.lines(), ["88", "blocked"]);
 }

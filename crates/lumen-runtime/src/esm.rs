@@ -303,6 +303,16 @@ fn resolve(
         resolve_tsconfig_path(specifier, Path::new(referrer).parent()?)
     };
 
+    // A dynamic import from a generated function may have no referrer.
+    // Only relative paths need a containing directory.
+    let import_path = || {
+        if Path::new(specifier).is_absolute() {
+            Some(PathBuf::from(specifier))
+        } else {
+            Some(Path::new(referrer).parent()?.join(specifier))
+        }
+    };
+
     // A `with { type: "json" | "text" | "bytes" }` import wants the file's RAW contents — the
     // engine synthesizes the wrapper module itself. No CJS/ESM classification, no JSX transform:
     // the attribute defines the module type, whatever the extension says (importing a `.js` file
@@ -314,7 +324,7 @@ fn resolve(
             || specifier.starts_with("../")
             || is_absolute_specifier(specifier)
         {
-            let base = Path::new(referrer).parent()?.join(specifier);
+            let base = import_path()?;
             resolve_file_or_dir(&normalize(&base))?
         } else {
             resolve_package(specifier, Path::new(referrer).parent()?)?.0
@@ -330,7 +340,7 @@ fn resolve(
         || specifier.starts_with("../")
         || is_absolute_specifier(specifier)
     {
-        let base = Path::new(referrer).parent()?.join(specifier);
+        let base = import_path()?;
         let path = normalize(&base);
         if let Some(graph) = graph {
             if let Some(entry) = graph.sources.get(&path) {
@@ -541,11 +551,14 @@ fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
         };
         if let Some(path) = path {
             let target = normalize(&dir.join(path));
+            if exported {
+                return target
+                    .is_file()
+                    .then_some(Some(target))
+                    .ok_or(DirectoryError::MissingExport);
+            }
             if let Some(f) = resolve_file(&target).or_else(|| resolve_file(&target.join("index"))) {
                 return Ok(Some(f));
-            }
-            if exported {
-                return Err(DirectoryError::MissingExport);
             }
         }
     }
@@ -571,7 +584,6 @@ fn resolve_package_from(
             continue;
         }
         // Check explicit exclusions before probing literal files or ancestor packages.
-        let mut mapped = None;
         if let Some(subpath) = &subpath {
             let pkg_dir = package_dir(d, name);
             let manifest = pkg_dir.join("package.json");
@@ -581,7 +593,13 @@ fn resolve_package_from(
                         blocked(&manifest, subpath);
                         return None;
                     }
-                    Some(ExportTarget::Path(entry)) => mapped = Some(pkg_dir.join(entry)),
+                    Some(ExportTarget::Path(entry)) => {
+                        let file = normalize(&pkg_dir.join(entry));
+                        return file.is_file().then(|| {
+                            let esm = file_is_esm(&file);
+                            (file, esm)
+                        });
+                    }
                     None => {}
                 }
             }
@@ -607,13 +625,6 @@ fn resolve_package_from(
         if let Some(f) = resolve_file(&target) {
             let esm = file_is_esm(&f);
             return Some((f, esm));
-        }
-        if let Some(mapped) = mapped {
-            let mapped = normalize(&mapped);
-            if let Some(f) = resolve_file(&mapped).or_else(|| resolve_file(&mapped.join("index"))) {
-                return Some((f, true));
-            }
-            return None;
         }
         dir = d.parent();
     }
@@ -1194,6 +1205,10 @@ fn is_reserved_word(name: &str) -> bool {
 
 fn exports_entry(pkg_json: &str) -> Option<ExportTarget> {
     json_field(pkg_json, "exports").and_then(|exports| {
+        // A null field disables exports. A null target inside the map blocks resolution.
+        if exports.starts_with("null") {
+            return None;
+        }
         let target = if exports.starts_with('{') {
             json_field(exports, ".").unwrap_or(exports)
         } else {
@@ -1458,6 +1473,26 @@ fn js_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_import_without_referrer() {
+        let load = make_loader_with_paths(BuiltinModules::default(), ModulePaths::default());
+        let file = std::env::temp_dir().join(format!("lumen-absolute-{}.mjs", std::process::id()));
+        std::fs::write(&file, "export default 42;").unwrap();
+        let path = file.to_string_lossy().replace('\\', "/");
+        let url = if cfg!(windows) {
+            format!("file:///{path}")
+        } else {
+            format!("file://{path}")
+        };
+        for specifier in [&path, &url] {
+            for attr in [None, Some("text")] {
+                let (_, source) = load(specifier, "", attr).expect("absolute import");
+                assert_eq!(source, "export default 42;");
+            }
+        }
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[test]
     fn json_field_scan() {
