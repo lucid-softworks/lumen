@@ -23,6 +23,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, TaskRegistry, Value};
 
+mod worker;
+pub use worker::{dispatch, op_file_async};
+
 pub fn extension() -> Extension {
     Extension {
         name: "fs",
@@ -221,6 +224,14 @@ pub fn path_arg(ctx: &mut Ctx, args: &[Value], index: usize) -> Result<std::path
 
 fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = path_arg(ctx, args, 0)?;
+    let (options, read_only) = open_options(ctx, args)?;
+    let file = options
+        .open(&path)
+        .map_err(|e| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
+    Ok(register_file(ctx, file, read_only))
+}
+
+fn open_options(ctx: &mut Ctx, args: &[Value]) -> Result<(std::fs::OpenOptions, bool), Value> {
     let mode = match args.get(1) {
         None | Some(Value::Undefined) => "r".to_string(),
         Some(v) => ctx.coerce_string(v)?.to_string(),
@@ -231,34 +242,31 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(bits as u32);
     }
-    let file = match mode.as_str() {
-        "rx" => opts.read(true).write(true).create_new(true).open(&path),
+    match mode.as_str() {
+        "rx" => opts.read(true).write(true).create_new(true),
         "wx" | "wx+" | "ax" | "ax+" => opts
             .read(mode.ends_with('+'))
             .write(true)
             .append(mode.starts_with('a'))
-            .create_new(true)
-            .open(&path),
-        "r" => opts.read(true).open(&path),
-        "w" => opts.write(true).create(true).truncate(true).open(&path),
-        "a" => opts.append(true).create(true).open(&path),
+            .create_new(true),
+        "r" => opts.read(true),
+        "w" => opts.write(true).create(true).truncate(true),
+        "a" => opts.append(true).create(true),
         // Read+write variants back FileHandle and the fd read/write ops.
-        "r+" => opts.read(true).write(true).open(&path),
-        "w+" => opts
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path),
-        "a+" => opts.read(true).append(true).create(true).open(&path),
+        "r+" => opts.read(true).write(true),
+        "w+" => opts.read(true).write(true).create(true).truncate(true),
+        "a+" => opts.read(true).append(true).create(true),
         other => return Err(ctx.make_error("TypeError", format!("openSync: bad mode '{other}'"))),
-    }
-    .map_err(|e| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
+    };
+    Ok((opts, mode == "rx"))
+}
+
+fn register_file(ctx: &mut Ctx, file: File, read_only: bool) -> Value {
     let rid = ctx.resource_table().add(FsHandle {
         file: RefCell::new(file),
-        read_only: mode == "rx",
+        read_only,
     });
-    Ok(Value::Num(rid as f64))
+    Value::Num(rid as f64)
 }
 
 /// Duplicate an open file for child stdio without transferring the parent's handle.
@@ -308,7 +316,6 @@ fn op_write_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value
 
 fn op_close_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let fd = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))?;
-    // Only the table owns a live file between ops: all descriptor ops are synchronous.
     // Remove the entry before closing, even if the OS reports a write-back failure.
     close_fd_with(ctx, fd, close_file)
 }
@@ -318,6 +325,11 @@ fn close_fd_with(
     fd: f64,
     close: impl FnOnce(File) -> std::io::Result<()>,
 ) -> Result<Value, Value> {
+    close(take_file(ctx, fd)?).map_err(|e| close_error(ctx, e))?;
+    Ok(Value::Undefined)
+}
+
+fn take_file(ctx: &mut Ctx, fd: f64) -> Result<File, Value> {
     let handle = if (0.0..=f64::from(u32::MAX)).contains(&fd) && fd.fract() == 0.0 {
         ctx.resource_table().get::<FsHandle>(fd as u32)
     } else {
@@ -334,30 +346,31 @@ fn close_fd_with(
         .map_err(|_| ctx.make_error("Error", "cannot close a borrowed file"))?
         .file
         .into_inner();
-    close(file).map_err(|e| {
-        // Preserve common close(2)/CloseHandle failures without a new OS crate.
-        let code = match e.raw_os_error() {
-            #[cfg(unix)]
-            Some(9) => "EBADF",
-            #[cfg(unix)]
-            Some(28) => "ENOSPC",
-            #[cfg(target_os = "linux")]
-            Some(122) => "EDQUOT",
-            #[cfg(target_os = "macos")]
-            Some(69) => "EDQUOT",
-            #[cfg(windows)]
-            Some(6) => "EBADF",
-            #[cfg(windows)]
-            Some(39 | 112) => "ENOSPC",
-            _ if e.kind() == std::io::ErrorKind::Interrupted => "EINTR",
-            _ => "EIO",
-        };
-        let error = io_error(ctx, "close", "fd", e);
-        let _ = ctx.member_set(&error, "code", Value::str(code));
-        let _ = ctx.member_set(&error, "syscall", Value::str("close"));
-        error
-    })?;
-    Ok(Value::Undefined)
+    Ok(file)
+}
+
+fn close_error(ctx: &mut Ctx, e: std::io::Error) -> Value {
+    // Preserve common close(2)/CloseHandle failures without a new OS crate.
+    let code = match e.raw_os_error() {
+        #[cfg(unix)]
+        Some(9) => "EBADF",
+        #[cfg(unix)]
+        Some(28) => "ENOSPC",
+        #[cfg(target_os = "linux")]
+        Some(122) => "EDQUOT",
+        #[cfg(target_os = "macos")]
+        Some(69) => "EDQUOT",
+        #[cfg(windows)]
+        Some(6) => "EBADF",
+        #[cfg(windows)]
+        Some(39 | 112) => "ENOSPC",
+        _ if e.kind() == std::io::ErrorKind::Interrupted => "EINTR",
+        _ => "EIO",
+    };
+    let error = io_error(ctx, "close", "fd", e);
+    let _ = ctx.member_set(&error, "code", Value::str(code));
+    let _ = ctx.member_set(&error, "syscall", Value::str("close"));
+    error
 }
 
 #[cfg(unix)]
@@ -421,44 +434,7 @@ fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
         0
     };
     if matches!(args.first(), Some(Value::Num(fd)) if *fd == 0.0) {
-        if cap == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0; cap.min(65536)];
-        let read = if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
-            // A redirected regular file can be seekable. Clone the descriptor
-            // so positional reads never take ownership of process stdin.
-            #[cfg(unix)]
-            {
-                use std::os::fd::AsFd;
-                std::io::stdin()
-                    .as_fd()
-                    .try_clone_to_owned()
-                    .and_then(|fd| read_at_position(&mut File::from(fd), &mut buf, pos as u64))
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = pos;
-                Err(std::io::Error::from(std::io::ErrorKind::NotSeekable))
-            }
-        } else {
-            std::io::stdin().read(&mut buf)
-        };
-        let n = read.map_err(|e| {
-            let code = match e.kind() {
-                std::io::ErrorKind::NotSeekable => "ESPIPE",
-                std::io::ErrorKind::WouldBlock => "EAGAIN",
-                std::io::ErrorKind::Interrupted => "EINTR",
-                _ if e.raw_os_error() == Some(9) => "EBADF",
-                _ => "EIO",
-            };
-            let error = ctx.make_error("Error", format!("{code}: {e}, read"));
-            let _ = ctx.member_set(&error, "code", Value::str(code));
-            let _ = ctx.member_set(&error, "syscall", Value::str("read"));
-            error
-        })?;
-        buf.truncate(n);
-        return Ok(buf);
+        return read_stdin(cap, position).map_err(|e| stdin_error(ctx, e));
     }
     let handle = fd_handle(ctx, args)?;
     let mut file = handle.file.borrow_mut();
@@ -470,6 +446,48 @@ fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
     .map_err(|e| io_error(ctx, "read", "fd", e))?;
     buf.truncate(n);
     Ok(buf)
+}
+
+fn read_stdin(cap: usize, position: Option<f64>) -> std::io::Result<Vec<u8>> {
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = vec![0; cap.min(65536)];
+    let read = if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
+        // A redirected regular file can be seekable. Clone the descriptor
+        // so positional reads never take ownership of process stdin.
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            std::io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .and_then(|fd| read_at_position(&mut File::from(fd), &mut buf, pos as u64))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pos;
+            Err(std::io::Error::from(std::io::ErrorKind::NotSeekable))
+        }
+    } else {
+        std::io::stdin().read(&mut buf)
+    };
+    buf.truncate(read?);
+    Ok(buf)
+}
+
+fn stdin_error(ctx: &mut Ctx, e: std::io::Error) -> Value {
+    let code = match e.kind() {
+        std::io::ErrorKind::NotSeekable => "ESPIPE",
+        std::io::ErrorKind::WouldBlock => "EAGAIN",
+        std::io::ErrorKind::Interrupted => "EINTR",
+        _ if e.raw_os_error() == Some(9) => "EBADF",
+        _ => "EIO",
+    };
+    let error = ctx.make_error("Error", format!("{code}: {e}, read"));
+    let _ = ctx.member_set(&error, "code", Value::str(code));
+    let _ = ctx.member_set(&error, "syscall", Value::str("read"));
+    error
 }
 
 fn read_at_position(file: &mut File, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
