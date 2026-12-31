@@ -432,11 +432,11 @@ class Buffer extends Uint8Array {
       // Anything but a string counts as no encoding, so list.map(Buffer.from) works.
       return new Buffer(bytesFromString(value, typeof encOrOffset === "string" ? encOrOffset : "utf8"));
     }
-    const byteLength = arrayBufferLength(value);
-    if (byteLength >= 0) {
+    // Offset coercion can resize the backing store after the brand check.
+    if (arrayBufferLength(value) >= 0) {
       let offset = encOrOffset === undefined ? 0 : +encOrOffset;
       if (Number.isNaN(offset)) offset = 0;
-      const available = byteLength - offset;
+      const available = arrayBufferLength(value) - offset;
       if (available < 0) {
         throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"offset" is outside of buffer bounds');
       }

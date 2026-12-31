@@ -47,6 +47,14 @@ fn buffer_from_array_buffer_and_ascii_transcode_match_node() {
         const nullProto = Object.setPrototypeOf(new ArrayBuffer(3), null);
         assert(Buffer.from(nullProto).length === 3, "null-proto ArrayBuffer length");
 
+        const resizable = new ArrayBuffer(2, { maxByteLength: 8 });
+        const grown = Buffer.from(resizable, { valueOf() { resizable.resize(6); return 3; } }, 1);
+        grown[0] = 77;
+        assert(grown.length === 1 && grown.byteOffset === 3, "grown buffer bounds");
+        assert(new Uint8Array(resizable)[3] === 77, "grown buffer aliases its backing store");
+        checkOutOfBounds("shrinking offset", () =>
+            Buffer.from(resizable, { valueOf() { resizable.resize(2); return 3; } }, 1));
+
         const sliced = Buffer.from(new ArrayBuffer(4), 1, 2);
         assert(sliced.length === 2 && sliced.byteOffset === 1, "valid offset/length slice");
 
