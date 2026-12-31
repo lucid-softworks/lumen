@@ -1,5 +1,6 @@
 //! Optional source-validated parse cache. A miss or unreadable/corrupt entry always parses
-//! the original source. Entries contain ASTs, never executable machine code or live values.
+//! the original source. Entries contain ASTs, activation flags and optional verified VM instructions.
+//! Machine code and live values never cross the disk boundary.
 use crate::{ast::Stmt, diagnostics::Locations, parser::ParseError};
 use std::{
     collections::hash_map::DefaultHasher,
@@ -8,8 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAGIC: &[u8; 8] = b"LUMAST01";
-const MAX_ENTRY: usize = 64 * 1024 * 1024;
+#[cfg(lumen_reflink)]
+pub(crate) mod mapping;
+
+const MAGIC: &[u8; 8] = b"LUMAST04";
+pub(crate) const MAX_ENTRY: usize = 64 * 1024 * 1024;
 
 fn hash(value: impl Hash) -> u64 {
     let mut hash = DefaultHasher::new();
@@ -19,6 +23,9 @@ fn hash(value: impl Hash) -> u64 {
 
 pub(crate) struct CompileCache {
     directory: PathBuf,
+    // At most one extra lease per engine, for small/medium entries only.
+    #[cfg(lumen_reflink)]
+    recent: std::cell::RefCell<Option<std::rc::Rc<mapping::Mapping>>>,
 }
 impl CompileCache {
     pub(crate) fn new(root: &Path) -> std::io::Result<Self> {
@@ -49,7 +56,11 @@ impl CompileCache {
         let file = private_create(&probe)?;
         drop(file);
         std::fs::remove_file(probe)?;
-        Ok(Self { directory })
+        Ok(Self {
+            directory,
+            #[cfg(lumen_reflink)]
+            recent: Default::default(),
+        })
     }
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
@@ -77,7 +88,7 @@ impl CompileCache {
         module: bool,
         locations: Option<&mut Locations>,
     ) -> Option<Vec<Stmt>> {
-        let mut file = std::fs::File::open(path).ok()?;
+        let mut file = open_entry(path)?;
         let metadata = file.metadata().ok()?;
         if !metadata.is_file() || !private(&metadata) || metadata.len() > MAX_ENTRY as u64 {
             return None;
@@ -95,7 +106,40 @@ impl CompileCache {
         let payload_len = (metadata.len() as usize)
             .checked_sub(header.len())?
             .checked_sub(source.len())?;
-        // Compare the full source, but keep only the snapshot in memory after loading.
+        #[cfg(lumen_reflink)]
+        {
+            use crate::snapshot::{decode_cache, Bytes};
+            use std::rc::Rc;
+            let start = header.len() + source.len();
+            let end = locations.as_ref().map(|loc| loc.file.end);
+            // Always open and check permissions, identity, header and the full source.
+            // Only reuse validated offsets on the same immutable clone.
+            let matches = |map: &mapping::Mapping| {
+                map[..header.len()] == header && &map[header.len()..start] == source.as_bytes()
+            };
+            if let Some(map) = self
+                .recent
+                .borrow()
+                .as_ref()
+                .filter(|m| m.unchanged(&metadata) && m.file_end == end && matches(m))
+            {
+                return decode_cache(Bytes::Mapped(map.clone(), start), source, locations).ok();
+            }
+            if let Some(map) = mapping::Mapping::open(&self.directory, &file, &metadata, end) {
+                // In-place edits may have raced the initial read_exact.
+                if !matches(&map) || hash(&map[start..]) != checksum {
+                    return None;
+                }
+                let map = Rc::new(map);
+                let body =
+                    decode_cache(Bytes::Mapped(map.clone(), start), source, locations).ok()?;
+                if map.len() <= 4 * 1024 * 1024 && map.bodies.borrow().capacity() <= 65536 {
+                    self.recent.replace(Some(map));
+                }
+                return Some(body);
+            }
+        }
+        // Compare every source byte without allocating another whole-file buffer.
         let mut scratch = [0; 16384];
         for chunk in source.as_bytes().chunks(scratch.len()) {
             let buf = &mut scratch[..chunk.len()];
@@ -104,17 +148,18 @@ impl CompileCache {
                 return None;
             }
         }
-        let mut payload = Vec::with_capacity(payload_len);
+        let mut payload = Vec::with_capacity(payload_len + 1);
         file.take(payload_len as u64 + 1)
             .read_to_end(&mut payload)
             .ok()?;
         if payload.len() != payload_len || hash(&payload[..]) != checksum {
             return None;
         }
-        match locations {
-            Some(loc) => crate::snapshot::decode_file(payload, loc),
-            None => crate::snapshot::decode_owned(payload),
-        }
+        crate::snapshot::decode_cache(
+            crate::snapshot::Bytes::Plain(std::borrow::Cow::Owned(payload)),
+            source,
+            locations,
+        )
         .ok()
     }
     fn write(
@@ -129,11 +174,7 @@ impl CompileCache {
             return;
         }
         let limit = MAX_ENTRY - 25 - source.len();
-        let payload = match locations {
-            Some(loc) => crate::snapshot::encode_file(body, limit, loc),
-            None => crate::snapshot::encode_limited(body, limit),
-        };
-        let Some(payload) = payload else {
+        let Some(payload) = crate::snapshot::encode_cache(body, limit, locations, source) else {
             return;
         };
         // Exclusive private temp files plus rename avoid truncated entries and following a
@@ -143,10 +184,12 @@ impl CompileCache {
             .join(format!("entry-{}-{}.tmp", std::process::id(), unique()));
         let result = (|| -> std::io::Result<()> {
             let mut file = private_create(&temp)?;
-            file.write_all(MAGIC)?;
-            file.write_all(&[entry_kind(module, locations.is_some())])?;
-            file.write_all(&(source.len() as u64).to_le_bytes())?;
-            file.write_all(&hash(&payload[..]).to_le_bytes())?;
+            let mut header = [0; 25];
+            header[..8].copy_from_slice(MAGIC);
+            header[8] = entry_kind(module, locations.is_some());
+            header[9..17].copy_from_slice(&(source.len() as u64).to_le_bytes());
+            header[17..].copy_from_slice(&hash(&payload[..]).to_le_bytes());
+            file.write_all(&header)?;
             file.write_all(source.as_bytes())?;
             file.write_all(&payload)?;
             drop(file);
@@ -206,6 +249,32 @@ fn unique() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
+// On the common Linux and Apple targets, reject symlinks atomically and
+// avoid blocking on FIFOs. Elsewhere do a best-effort preflight check.
+// The caller validates the opened handle on every platform.
+pub(crate) fn open_entry(path: &Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, 0x20000 | 0x800); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(target_vendor = "apple")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, 0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        ),
+        target_vendor = "apple"
+    )))]
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    options.open(path).ok()
+}
+
 fn private_create(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -405,5 +474,353 @@ mod tests {
         std::fs::set_permissions(cache.directory(), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         assert!(CompileCache::new(&root.0).is_err());
+    }
+
+    #[test]
+    fn disk_source_is_stored_once_and_scans_leave_nested_bodies_lazy() {
+        use crate::ast::{SCAN_ARGUMENTS, SCAN_THIS};
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let source = r#"function outer() {
+            function first() { return () => this.x + arguments[0]; }
+            function second() { return 2; }
+            return first.call(this, arguments[0])() + second();
+        } outer.call({x: 4}, 3)"#;
+        let path = cache.path(source, false);
+        assert!(cache.parse(source, false).is_ok());
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            bytes
+                .windows(source.len())
+                .filter(|s| *s == source.as_bytes())
+                .count(),
+            1
+        );
+        let body = cache.read(&path, source, false).unwrap();
+        let Stmt::FuncDecl(outer) = &body[0] else {
+            panic!()
+        };
+        let mask = SCAN_ARGUMENTS | SCAN_THIS;
+        assert_eq!(outer.scan_flags() & mask, mask);
+        assert!(!outer.body.is_materialized());
+        let copy = outer.body.clone();
+        let Stmt::FuncDecl(second) = &copy[1] else {
+            panic!()
+        };
+        assert_eq!(second.body.len(), 1);
+        assert!(!outer.body.is_materialized());
+        let Stmt::FuncDecl(first) = &outer.body[0] else {
+            panic!()
+        };
+        assert_eq!(first.scan_flags() & mask, mask);
+        assert!(!first.body.is_materialized());
+        let mut engine = crate::Engine::new();
+        assert_eq!(
+            engine.interp.run_program(&body).ok().unwrap().as_num_opt(),
+            Some(9.0)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_does_not_follow_entry_symlinks() {
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let source = "let answer = 42;";
+        assert!(cache.parse(source, false).is_ok());
+        let path = cache.path(source, false);
+        let target = path.with_extension("other");
+        std::fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(cache.read(&path, source, false).is_none());
+        assert!(cache.parse(source, false).is_ok());
+        assert!(path.symlink_metadata().unwrap().is_file());
+    }
+
+    #[test]
+    #[ignore = "manual disk cache benchmark"]
+    fn cache_hit_benchmark() {
+        let source = (0..4000)
+            .map(|i| {
+                format!(
+                    "function fn{i}(req,res) {{ const id=req.params.id * {i}+1; \
+                     const items = req.body.items.filter(x => x.kind === 'a{i}'); \
+                     return res.json({{id,count:items.length,ok:id>{i}}}); }}\n"
+                )
+            })
+            .collect::<String>();
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        assert!(cache.parse(&source, false).is_ok());
+        let size = cache.path(&source, false).metadata().unwrap().len();
+        let mut times = Vec::new();
+        for _ in 0..31 {
+            let start = std::time::Instant::now();
+            let body = cache
+                .read(&cache.path(&source, false), &source, false)
+                .unwrap();
+            assert_eq!(body.len(), 4000);
+            std::hint::black_box(&body);
+            times.push(start.elapsed().as_micros());
+            if times.len() == 1 {
+                println!("first read {} us", times[0]);
+            }
+        }
+        times.sort_unstable();
+        println!(
+            "source {} B, entry {size} B, median {} us",
+            source.len(),
+            times[15]
+        );
+    }
+
+    #[test]
+    fn standalone_snapshot_outlives_the_file() {
+        let root = Directory::new();
+        std::fs::create_dir(&root.0).unwrap();
+        let path = root.0.join("program.snap");
+        let bytes = crate::compile_snapshot("function lazy(x){ /* β */ return x*3; }").unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut engine = crate::Engine::new();
+        engine.eval_snapshot_file(&path, false).unwrap();
+        std::fs::write(&path, []).unwrap();
+        let result = engine.eval("lazy(7)+':'+lazy.toString()", false).unwrap();
+        assert!(
+            matches!(result,crate::Completion::Value(s) if s=="21:function lazy(x){ /* β */ return x*3; }")
+        );
+        assert!(engine.eval_snapshot_file(&path, false).is_err());
+    }
+
+    #[test]
+    #[ignore = "manual standalone snapshot benchmark"]
+    fn standalone_snapshot_benchmark() {
+        let root = Directory::new();
+        std::fs::create_dir(&root.0).unwrap();
+        let path = root.0.join("bundle.snap");
+        let source = (0..4000).map(|i| {
+            format!("function fn{i}(a,n,p){{var s={i}; for(var i=0;i<n;i++) s+=a[i]; p.x+=s; return p.x;}}\n")
+        }).collect::<String>();
+        let bytes = crate::compile_snapshot(&source).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        for run in 0..21 {
+            for j in 0..3 {
+                let mode = (run + j) % 3;
+                let start = std::time::Instant::now();
+                let body = match mode {
+                    0 => crate::snapshot::decode_eager(&std::fs::read(&path).unwrap()),
+                    1 => crate::snapshot::decode_owned(std::fs::read(&path).unwrap()),
+                    _ => crate::snapshot::decode_file(&path),
+                }
+                .unwrap();
+                times[mode].push(start.elapsed().as_micros());
+                assert_eq!(body.len(), 4000);
+                std::hint::black_box(body);
+            }
+        }
+        let [eager, lazy, file] = times.map(|mut v| {
+            v.sort_unstable();
+            v[10]
+        });
+        println!(
+            "snapshot {} B, eager {eager} us, owned lazy {lazy} us, file {file} us",
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn bytecode_hit_runs_without_materializing_the_body() {
+        use crate::bytecode::Tier;
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let source = "function f(a,n,p){var s=0; for(var i=0;i<n;i++) s+=a[i]; p.x+=s; return p.x;} f(new Float64Array([2,4,8]),3,{x:1})";
+        for tier in [Tier::Bytecode, Tier::Jit, Tier::Interp] {
+            assert!(cache.parse(source, false).is_ok());
+            let path = cache.path(source, false);
+            let body = cache.read(&path, source, false).unwrap();
+            let Stmt::FuncDecl(f) = &body[0] else {
+                panic!()
+            };
+            assert!(!f.body.is_materialized());
+            let (bytes, range) = f.body.bytecode_image().expect("expected VM image");
+            #[cfg(lumen_reflink)]
+            if std::env::var_os("LUMEN_REQUIRE_MMAP").is_some() {
+                assert!(matches!(&*bytes, crate::snapshot::Bytes::Mapped(..)));
+            }
+            assert!(!range.is_empty());
+            drop(bytes);
+            // The mapping and toString view must survive in-place truncation.
+            std::fs::write(&path, []).unwrap();
+            assert!(f.source.as_deref().unwrap().ends_with("return p.x;}"));
+            let mut engine = crate::Engine::new();
+            engine.set_tier(tier);
+            let result = engine.interp.run_program(&body).ok().unwrap();
+            assert_eq!(result.as_num_opt(), Some(15.0));
+            if tier != Tier::Interp {
+                assert!(matches!(f.code.get(), Some(Some(_))));
+                assert!(!f.body.is_materialized());
+            } else {
+                assert!(f.code.get().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn verified_calls_keys_and_branch_joins_keep_the_tree_deferred() {
+        use crate::bytecode::Tier;
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        for (source,expected) in [
+            ("function f(x){var y=new Int32Array(5);y[2]=x; y[2]^=3; return Math.max(y[2],4);} f(8)",11.0),
+            ("function f(a,k){return a[k](5) + a.x(7);} f({x:Math.abs},'x')",12.0),
+            ("function f(x){return (x ? 'abc' : 'abcd').length+(x??0);} f(4)+f(null)",11.0),
+            ("function f(x){return (x && true) ? x++ : 0;} f(17)",17.0),
+            ("function f(x){return Number(x) + (typeof x === 'string' ? 1 : 0);} f('41')",42.0),
+        ] {
+            assert!(cache.parse(source,false).is_ok());
+            for tier in [Tier::Bytecode,Tier::Jit] {
+                let body=cache.read(&cache.path(source,false),source,false).unwrap();
+                let Stmt::FuncDecl(f)=&body[0] else {panic!()};
+                assert!(f.body.bytecode_image().is_some(),"{source}");
+                let mut engine=crate::Engine::new();
+                engine.set_tier(tier);
+                engine.set_tier_threshold(0);
+                assert_eq!(engine.interp.run_program(&body).ok().unwrap().as_num_opt(),Some(expected),"{source}");
+                assert!(matches!(f.code.get(),Some(Some(_))),"{source}");
+                assert!(!f.body.is_materialized(),"{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn cold_image_is_consumed_once_and_invalidated_by_ast_mutation() {
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let body = cache
+            .parse(
+                "function f(n){var x=0; for(var i=0;i<n;i++) x+=i; return x;}",
+                false,
+            )
+            .ok()
+            .unwrap();
+        let Stmt::FuncDecl(f) = &body[0] else {
+            panic!()
+        };
+        let mut copy = f.body.clone();
+        assert!(copy.clone().take_cold_image().is_some());
+        copy.clear();
+        assert!(copy.take_cold_image().is_none());
+        assert!(crate::bytecode::compile(f).is_some());
+        assert!(f.body.take_cold_image().is_none());
+    }
+
+    #[test]
+    fn malformed_vm_image_recompiles_the_validated_ast() {
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let source = "function plus(x){return x+1;} plus(41)";
+        assert!(cache.parse(source, false).is_ok());
+        let path = cache.path(source, false);
+        let body = cache.read(&path, source, false).unwrap();
+        let Stmt::FuncDecl(f) = &body[0] else {
+            panic!()
+        };
+        let (_, range) = f.body.bytecode_image().unwrap();
+        let start = 25 + source.len();
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Keep the outer checksum valid, so the bytecode verifier itself
+        // must reject an invalid return opcode.
+        bytes[start + range.end - 1] = 255;
+        let checksum = hash(&bytes[start..]);
+        bytes[17..25].copy_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let body = cache.read(&path, source, false).unwrap();
+        let Stmt::FuncDecl(f) = &body[0] else {
+            panic!()
+        };
+        assert!(f.body.bytecode_image().is_some());
+        assert!(!f.body.is_materialized());
+        let mut engine = crate::Engine::new();
+        engine.set_tier(crate::bytecode::Tier::Jit);
+        assert_eq!(
+            engine.interp.run_program(&body).ok().unwrap().as_num_opt(),
+            Some(42.0)
+        );
+        assert!(f.body.is_materialized());
+    }
+
+    #[test]
+    fn repeated_file_hits_rebind_locations_and_keep_nested_images_lazy() {
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let source =
+            "function outer(){function inner(x){var y=x*3;return y+1;}return inner(2);} outer()";
+        let mut before = Locations::new("first.js", source, 0, source.len());
+        assert!(parse_file(Some(&cache), source, &mut before, None).is_ok());
+        let path = cache.path(source, false).with_extension("file.ast");
+        for name in ["second.js", "third.js"] {
+            let mut locations = Locations::new(name, source, 0, source.len());
+            let body = cache
+                .read_entry(&path, source, false, Some(&mut locations))
+                .unwrap();
+            let Stmt::FuncDecl(f) = &body[0] else {
+                panic!()
+            };
+            assert!(!f.body.is_materialized());
+            let Stmt::FuncDecl(inner) = &f.body[0] else {
+                panic!()
+            };
+            assert!(std::rc::Rc::ptr_eq(
+                &locations.file,
+                &inner.body.locations.as_ref().unwrap().file
+            ));
+            assert!(inner.body.bytecode_image().is_some());
+            assert!(crate::bytecode::compile(inner).is_some());
+            assert!(!inner.body.is_materialized());
+            let mut engine = crate::Engine::new();
+            assert_eq!(
+                engine.interp.run_program(&body).ok().unwrap().as_num_opt(),
+                Some(7.0)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual bytecode restore benchmark"]
+    fn cache_restore_benchmark() {
+        let source = (0..2000).map(|i| {
+            format!("function fn{i}(a,n,p){{var s={i}; for(var i=0;i<n;i++) s+=a[i]; p.x+=s; return p.x;}}\n")
+        }).collect::<String>();
+        let root = Directory::new();
+        let cache = CompileCache::new(&root.0).unwrap();
+        let start = std::time::Instant::now();
+        assert!(cache.parse(&source, false).is_ok());
+        let cold = start.elapsed().as_micros();
+        let path = cache.path(&source, false);
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = std::time::Instant::now();
+            let body = cache.read(&path, &source, false).unwrap();
+            let chunks = body
+                .iter()
+                .map(|stmt| {
+                    let Stmt::FuncDecl(f) = stmt else { panic!() };
+                    crate::bytecode::compile(f).unwrap()
+                })
+                .collect::<Vec<_>>();
+            times.push(start.elapsed().as_micros());
+            if times.len() == 1 {
+                println!("first read {} us", times[0]);
+            }
+            assert_eq!(chunks.len(), 2000);
+            std::hint::black_box(chunks);
+        }
+        times.sort_unstable();
+        println!(
+            "restore {} B, entry {} B, cold {cold} us, median {} us",
+            source.len(),
+            path.metadata().unwrap().len(),
+            times[7]
+        );
     }
 }

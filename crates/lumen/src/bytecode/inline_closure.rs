@@ -88,12 +88,12 @@ impl Guard {
         let Ok(scope) = user.env.try_borrow() else {
             return false;
         };
-        if scope.under_with {
-            return false;
-        }
+        let matched = !scope.under_with;
         #[cfg(test)]
-        HITS.with(|hits| hits.set(hits.get() + 1));
-        true
+        if matched {
+            HITS.with(|hits| hits.set(hits.get() + 1));
+        }
+        matched
     }
 }
 

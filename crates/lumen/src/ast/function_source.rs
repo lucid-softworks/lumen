@@ -1,11 +1,12 @@
 //! Exact source views share immutable storage instead of copying every nested function's text.
-use std::{borrow::Cow, ops::Deref, rc::Rc};
+use crate::snapshot::Bytes;
+use std::{ops::Deref, rc::Rc};
 
 #[derive(Debug)]
 enum Backing {
     Text(String),
     Snapshot {
-        bytes: Rc<Cow<'static, [u8]>>,
+        bytes: Rc<Bytes>,
         start: usize,
         end: usize,
     },
@@ -21,7 +22,7 @@ impl SharedSource {
 
     /// `text` is the validated UTF-8 view returned by the snapshot reader. Check that it names
     /// this exact immutable backing range without scanning its contents a second time.
-    pub(crate) fn snapshot(bytes: Rc<Cow<'static, [u8]>>, start: usize, text: &str) -> Self {
+    pub(crate) fn snapshot(bytes: Rc<Bytes>, start: usize, text: &str) -> Self {
         let end = start
             .checked_add(text.len())
             .expect("source range overflow");
@@ -31,7 +32,7 @@ impl SharedSource {
         Self(Rc::new(Backing::Snapshot { bytes, start, end }))
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         match &*self.0 {
             Backing::Text(text) => text.as_bytes(),
             Backing::Snapshot { bytes, start, end } => &bytes[*start..*end],

@@ -28,6 +28,7 @@ pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 pub(crate) mod array_search;
 mod async_inline;
+pub(crate) mod cache;
 mod call_site;
 mod call_spread;
 mod captured_objects;
@@ -2149,6 +2150,16 @@ impl CaptureScan {
 
 /// Compile `func` whole, or `None` if it uses anything outside the v0 subset.
 pub fn compile(func: &Function) -> Option<Rc<Chunk>> {
+    if let Some(image) = func.body.take_cold_image() {
+        if let Some(chunk) = cache::load(func, &image) {
+            return Some(chunk);
+        }
+    }
+    if let Some((bytes, range)) = func.body.bytecode_image() {
+        if let Some(chunk) = cache::load(func, &bytes[range]) {
+            return Some(chunk);
+        }
+    }
     compile_inner(func, &Default::default(), None)
 }
 
@@ -2292,6 +2303,18 @@ fn compile_inner(
     plan: &crate::fasthash::FastMap<u32, InlinePlanEntry>,
     hot: Option<&Chunk>,
 ) -> Option<Rc<Chunk>> {
+    let (c, hint) = compile_parts(func, plan, hot, false)?;
+    Some(Rc::new(finish_chunk(c, hint, func)))
+}
+
+// Disk images need the lowered instructions, not a second set of runtime
+// caches, JIT plans or per-op feedback cells.
+fn compile_parts(
+    func: &Function,
+    plan: &crate::fasthash::FastMap<u32, InlinePlanEntry>,
+    hot: Option<&Chunk>,
+    image_only: bool,
+) -> Option<(Compiler, u8)> {
     // Reject unsupported signatures before walking the body or analyzing nested captures.
     // These checks do not depend on either analysis.
     if func.is_generator && (func.is_async || !GENERATOR_COMPILE.with(|g| g.get())) {
@@ -2361,8 +2384,12 @@ fn compile_inner(
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
     // env), and whether an inner arrow chain reads `this`. `None` = unanalyzable — bail.
-    let Some((captured, env_this, block_lexicals, bind_self, loop_consts)) = CaptureScan::run(func)
-    else {
+    let capture = if image_only && cache::flat(func) {
+        Some(Default::default())
+    } else {
+        CaptureScan::run(func)
+    };
+    let Some((captured, env_this, block_lexicals, bind_self, loop_consts)) = capture else {
         if tier_logging() {
             let head: String = func
                 .source
@@ -2391,6 +2418,7 @@ fn compile_inner(
     }
 
     let mut c = Compiler {
+        image_only,
         loop_consts,
         // Arrows forward the enclosing binding through their scope chain. They must not
         // synthesize a new this binding for nested arrows, especially before super().
@@ -2409,6 +2437,10 @@ fn compile_inner(
             .unwrap_or_default(),
         ..Compiler::default()
     };
+    if image_only {
+        c.ops.reserve(8 * func.body.len());
+        c.slot_names.reserve(func.params.len() + 2);
+    }
     // Captured once-per-call block lexicals home in the activation (TDZ from entry, initialized
     // by the declaring block's own StoreCapInit); CaptureScan proved no enclosing same-name
     // declaration and block-resolved references only, so the function-flat env map is
@@ -2629,7 +2661,7 @@ fn compile_inner(
                 .any(|entry| entry.get().callee == *callee)
         })
     });
-    Some(Rc::new(finish_chunk(c, instance_capacity_hint, func)))
+    Some((c, instance_capacity_hint))
 }
 
 fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chunk {
@@ -2698,7 +2730,12 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chu
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
         #[cfg(lumen_jit)]
-        array_fold: array_fold::Plan::build(func).map(Box::new),
+        array_fold: if func.body.bytecode_image().is_some() {
+            // Keep lazy bodies deferred. Array folding is an optional AST optimization.
+            None
+        } else {
+            array_fold::Plan::build(func).map(Box::new)
+        },
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
         self_rec: std::cell::OnceCell::new(),
@@ -2850,6 +2887,9 @@ pub(crate) use inline_plan::plan_inlines;
 
 #[derive(Default)]
 struct Compiler {
+    // Serialization drops site indices. Never allocate feedback for these
+    // transient instructions or execute them without rebuilding the sites.
+    image_only: bool,
     statements: Option<Box<StatementMap>>,
     /// Root arrow bodies read this from the closure environment.
     lexical_this: bool,
@@ -3082,6 +3122,9 @@ impl Compiler {
     }
     /// Reserve a fresh inline-cache slot (starts empty) for a property-access op.
     fn new_cache(&mut self, name: u32) -> u32 {
+        if self.image_only {
+            return 0;
+        }
         // PROP_IC_WAYS consecutive ways per site: consumers address way 1; probes reach the
         // others at `cache_ptr + k` (see `Interp::ic_way`). Keeps every existing call site
         // untouched.
@@ -3130,6 +3173,9 @@ impl Compiler {
     }
     /// Reserve a fresh name-cache slot for a free-name op.
     fn new_name_cache(&mut self, name: u32) -> u32 {
+        if self.image_only {
+            return 0;
+        }
         let seed = self.name_seed_stack.last_mut().and_then(|(sites, cursor)| {
             let site = sites.get(*cursor);
             *cursor += 1;
@@ -3152,6 +3198,9 @@ impl Compiler {
     }
     /// Reserve a fresh call-cache slot for a `Call`/`CallWithThis` site.
     fn new_call_cache(&mut self) -> u32 {
+        if self.image_only {
+            return 0;
+        }
         // Every frame counts its own call-site ordinals (see `Compiler::plan_stack`).
         if let Some(top) = self.plan_stack.last_mut() {
             top.1 += 1;
@@ -3173,6 +3222,9 @@ impl Compiler {
         (self.call_caches.len() - 1) as u32
     }
     fn new_construct_cache(&mut self) -> u32 {
+        if self.image_only {
+            return 0;
+        }
         let cache = self.construct_caches.len() as u32;
         self.construct_caches
             .push(std::cell::Cell::new(ConstructSite::EMPTY));
