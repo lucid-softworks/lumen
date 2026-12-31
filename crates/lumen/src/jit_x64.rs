@@ -2450,6 +2450,9 @@ fn emit_code(
                 }
                 a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x87]);
                 a.bytes(&(off + 8).to_le_bytes()); // xmm0=old
+                // Legacy CVTSI2SD preserves the upper lane. Break its false
+                // dependency on the last expression before updating a loop index.
+                a.bytes(&[0x66, 0x0f, 0x57, 0xc9]); // xorpd xmm1,xmm1
                 a.bytes(&[0xb8, 1, 0, 0, 0, 0xf2, 0x0f, 0x2a, 0xc8]); // xmm1=1
                 a.bytes(&[
                     0xf2,
