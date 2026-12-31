@@ -18900,6 +18900,27 @@ fn pluralrules_cldr_operands_and_type() {
         select("en", "minimumSignificantDigits:2", "1, 2"),
         "other,other"
     );
+    assert_eq!(select("cy", "", "0, 1e21"), "zero,other");
+    assert_eq!(select("ro", "", "0, 1e21"), "few,other");
+    let ordinal = "type:'ordinal'";
+    assert_eq!(select("uk", ordinal, "3, 13, 23"), "few,other,few");
+    assert_eq!(select("ro", ordinal, "1, 2"), "one,other");
+    assert_eq!(
+        select("cy", ordinal, "0,1,2,3,4,5,6,7,8,9,10,1e21"),
+        "zero,one,two,few,few,many,many,zero,zero,zero,other,other"
+    );
+    for (locale, categories) in [
+        ("uk", "few,other"),
+        ("cy", "zero,one,two,few,many,other"),
+        ("ro", "one,other"),
+    ] {
+        assert_eq!(
+            run(&format!(
+                "new Intl.PluralRules('{locale}',{{{ordinal}}}).resolvedOptions().pluralCategories.join()"
+            )),
+            categories
+        );
+    }
     // Ordinal rules are separate from the cardinal ones (ru has only "other").
     assert_eq!(
         select("ru", "type:'ordinal'", "1, 2, 5"),

@@ -272,9 +272,10 @@ fn category(o: &Gc, x: &Operands) -> &'static str {
             2..=4 => "few",
             _ => "other",
         },
-        "ro" if n == 1 && !visible => "one",
-        "ro" if visible || n == 0 || matches!(n % 100, 1..=19) => "few",
+        "ro" if !op.i_truncated && n == 1 && !visible => "one",
+        "ro" if visible || (!op.i_truncated && n == 0) || matches!(n % 100, 1..=19) => "few",
         "ro" => "other",
+        "cy" if op.i_truncated => "other",
         "cy" | "ar" if op.f != 0 => "other",
         "cy" => match n {
             0 => "zero",

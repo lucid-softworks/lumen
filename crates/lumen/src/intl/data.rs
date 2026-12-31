@@ -503,7 +503,16 @@ pub fn plural_ordinal(lang: &str, op: &PluralOperands) -> &'static str {
             (3, r) if r != 13 => "few",
             _ => "other",
         },
-        "fr" if small && n == 1 => "one",
+        "uk" if n % 10 == 3 && n % 100 != 13 => "few",
+        "cy" if small => match n {
+            0 | 7..=9 => "zero",
+            1 => "one",
+            2 => "two",
+            3 | 4 => "few",
+            5 | 6 => "many",
+            _ => "other",
+        },
+        "fr" | "ro" if small && n == 1 => "one",
         "it" if small && matches!(n, 8 | 11 | 80 | 800) => "many",
         "sv" if matches!(n % 10, 1 | 2) && !matches!(n % 100, 11 | 12) => "one",
         "hi" if small => match n {
@@ -595,7 +604,9 @@ pub fn plural_categories(lang: &str) -> &'static [&'static str] {
 pub fn plural_ordinal_categories(lang: &str) -> &'static [&'static str] {
     match lang {
         "en" => &["one", "two", "few", "other"],
-        "fr" | "sv" => &["one", "other"],
+        "uk" => &["few", "other"],
+        "cy" => &["zero", "one", "two", "few", "many", "other"],
+        "fr" | "ro" | "sv" => &["one", "other"],
         "it" => &["many", "other"],
         "hi" => &["one", "two", "few", "many", "other"],
         _ => &["other"],
