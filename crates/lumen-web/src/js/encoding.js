@@ -238,9 +238,13 @@ function structuredClone(value, options = {}) {
       return s;
     }
     if (v instanceof Error) {
-      const ctor = typeof v.constructor === "function" ? v.constructor : Error;
-      const e = new ctor(v.message);
-      e.name = v.name;
+      let e;
+      if (v instanceof DOMException) e = new DOMException(v.message, v.name);
+      else {
+        const ctor = typeof v.constructor === "function" ? v.constructor : Error;
+        e = new ctor(v.message);
+        e.name = v.name;
+      }
       seen.set(v, e);
       const cause = Object.getOwnPropertyDescriptor(v, "cause");
       if (cause && Object.hasOwn(cause, "value")) {
