@@ -188,16 +188,19 @@ fn caches_do_not_confuse_functions_with_ordinary_objects() {
 fn arguments_reflect_the_running_activation_across_tiers() {
     check(
         r#"
-        function probe(x) {
-            if (x === 42) same(probe(7, 8), 7, 'recursive call');
-            var a = probe.arguments;
+        var innerCalls = 0;
+        function recursiveProbe(x) {
+            if (x !== 42) innerCalls++;
+            if (x === 42) same(recursiveProbe(7, 8), 7, 'recursive call');
+            var a = recursiveProbe.arguments;
             same(a.length, x === 42 ? 1 : 2, 'actual argument count');
-            same(a.callee, probe, 'callee');
+            same(a.callee, recursiveProbe, 'callee');
             return a[0];
         }
         var x = 99;
-        for (var i = 0; i < 50; i++) same(probe(42), 42, 'outer call');
-        same(probe.arguments, null, 'inactive');
+        for (var i = 0; i < 50; i++) same(recursiveProbe(42), 42, 'outer call');
+        same(innerCalls, 50, 'recursive calls executed');
+        same(recursiveProbe.arguments, null, 'inactive');
         function byKey(x) { return Reflect.get(byKey, 'arguments')[0]; }
         function rest(...xs) { return rest.arguments.length; }
         same(byKey(13), 13, 'literal key');
