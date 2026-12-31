@@ -37,13 +37,21 @@ struct Array {
 struct Buffers {
     arrays: Vec<Array>,
     tables: Vec<Vec<*const f64>>,
+    // A matrix may have thousands of distinct rows. Keep the small
+    // linear scan for plain vectors and index larger transactions.
+    owners: Option<crate::fasthash::FastMap<usize, usize>>,
     elements: usize,
 }
 impl Buffers {
     fn snapshot(&mut self, o: &Gc, write: bool) -> Option<*const f64> {
         // Reuse read-only rows. Reject writable aliases across distinct
         // roots. Reads and writes via one root use the same backing store.
-        if let Some(array) = self.arrays.iter().find(|a| Rc::ptr_eq(&a.owner, o)) {
+        let owner = Rc::as_ptr(o) as usize;
+        let existing = match &self.owners {
+            Some(ids) => ids.get(&owner).map(|&id| &self.arrays[id]),
+            None => self.arrays.iter().find(|a| Rc::ptr_eq(&a.owner, o)),
+        };
+        if let Some(array) = existing {
             return (!array.write && !write).then_some(array.base);
         }
         let len = length(o)?;
@@ -52,7 +60,7 @@ impl Buffers {
             return None;
         }
         // Preserve the exclusive-borrow guard for the later commit.
-        let b = o.try_borrow_mut().ok()?;
+        let mut b = o.try_borrow_mut().ok()?;
         let mut copy = Vec::new();
         let base = if let Some(input) = b.props.numeric_prefix(len) {
             if write {
@@ -80,8 +88,18 @@ impl Buffers {
             }) {
                 return None;
             }
-            copy.as_mut_ptr().cast_const()
+            // The input is already a snapshot of every indexed value.
+            // Reuse its allocation on future kernel entries. Writes
+            // always remain private until the transaction commits.
+            if !write && b.props.promote_numeric_input(&mut copy) {
+                b.props.numeric_prefix(len)?.as_ptr()
+            } else {
+                copy.as_mut_ptr().cast_const()
+            }
         };
+        if let Some(ids) = &mut self.owners {
+            ids.insert(owner, self.arrays.len());
+        }
         self.arrays.push(Array {
             owner: o.clone(),
             base,
@@ -96,6 +114,15 @@ impl Buffers {
             return None;
         }
         let b = o.try_borrow().ok()?;
+        if len > 16 && self.owners.is_none() {
+            let mut ids = crate::fasthash::FastMap::default();
+            ids.reserve(self.arrays.len() + len);
+            for (id, a) in self.arrays.iter().enumerate() {
+                ids.insert(Rc::as_ptr(&a.owner) as usize, id);
+            }
+            self.owners = Some(ids);
+            self.arrays.reserve(len);
+        }
         let mut table = Vec::with_capacity(len);
         for k in 0..len {
             let p = b.props.get_index(k as u32)?;
