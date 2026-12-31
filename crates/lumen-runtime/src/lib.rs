@@ -928,11 +928,11 @@ impl Runtime {
                     Err(_) => return,
                 },
             };
+            #[cfg(target_os = "linux")]
+            drop(permit);
             if self.stopped(stop) {
                 return;
             }
-            #[cfg(target_os = "linux")]
-            drop(permit);
             self.dispatch(done);
         }
     }

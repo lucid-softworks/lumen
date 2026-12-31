@@ -1,8 +1,8 @@
-//! Read-only inspection for host optimizers. Never evaluate a JS expression, invoke a
-//! property hook, or expose a reference to the interpreter in the resulting plan.
+//! Inspection and deferred lexical updates for host optimizers. Never evaluate a JS
+//! expression, invoke a property hook, or expose interpreter references in a plan.
 
 use crate::ast::{ArrayElem, DeclKind, Expr, Pattern, PropDef, PropKey, Stmt};
-use crate::interpreter::Interp;
+use crate::interpreter::{Env, Interp};
 use crate::value::{Callable, Exotic, Object, Value};
 use std::{cell::Ref, rc::Rc};
 
@@ -12,6 +12,9 @@ use std::{cell::Ref, rc::Rc};
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostFunctionPlan {
     pub is_async: bool,
+    /// Discarded numeric increments/decrements in source order, independent of
+    /// bindings and result. Apply only for fully successful native executions.
+    pub updates: Vec<(String, i8)>,
     pub bindings: Vec<HostExpr>,
     pub result: HostExpr,
 }
@@ -187,7 +190,41 @@ impl Interp {
         let (Stmt::Return(Some(result)), stmts) = func.body.split_last()? else {
             return None;
         };
+        let mut updates = Vec::new();
         for stmt in stmts {
+            if let Stmt::Expr(Expr::Update { op, arg, .. }) = stmt {
+                // Async continuations could interleave with other readers of the slot.
+                if func.is_async {
+                    return None;
+                }
+                let Expr::Ident(name) = &**arg else {
+                    return None;
+                };
+                let name = name.as_str();
+                if matches!(name, "arguments" | "eval") || func.name.as_deref() == Some(name) {
+                    return None;
+                }
+                builder.remaining = builder.remaining.checked_sub(1)?;
+                numeric_slot(&user.env, name)?;
+                updates.push((
+                    name.to_owned(),
+                    match **op {
+                        "++" => 1,
+                        "--" => -1,
+                        _ => return None,
+                    },
+                ));
+                continue;
+            }
+            if let Stmt::Expr(e @ Expr::Call { .. }) = stmt {
+                let call = builder.expr(e, 0)?;
+                if !matches!(&call, HostExpr::Call(callee, _) if matches!(&**callee, HostExpr::Member(..)))
+                {
+                    return None;
+                }
+                builder.bindings.push(call);
+                continue;
+            }
             let Stmt::VarDecl {
                 kind: DeclKind::Const,
                 decls,
@@ -220,13 +257,111 @@ impl Interp {
                 }
             }
         }
+        // Check the complete declaration list, including any later TDZ shadows.
+        // Updated captures are never entered into names, so reads cannot lower.
+        if updates
+            .iter()
+            .any(|(name, _)| builder.names.iter().any(|(n, _)| n == name))
+        {
+            return None;
+        }
         let result = builder.expr(result, 0)?;
         Some(HostFunctionPlan {
             is_async: func.is_async,
+            updates,
             bindings: builder.bindings,
             result,
         })
     }
+
+    /// Commit successful executions of a previously validated plan before JS resumes.
+    /// The caller must exclude JS execution between extraction and this call. Check
+    /// every target before writing anything, so a failed validation has no effects.
+    pub fn host_apply_updates(
+        &mut self,
+        handler: &Value,
+        updates: &[(String, i8)],
+        executions: u64,
+    ) -> bool {
+        if executions == 0 || updates.is_empty() {
+            return true;
+        }
+        let Some(object) = ordinary(handler) else {
+            return false;
+        };
+        let Callable::User(user) = &object.call else {
+            return false;
+        };
+        let mut slots: Vec<(&str, Env, f64, Vec<i8>)> = Vec::new();
+        for (name, step) in updates {
+            if !matches!(step, 1 | -1) {
+                return false;
+            }
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.0 == name) {
+                slot.3.push(*step);
+            } else {
+                let Some((env, value)) = numeric_slot(&user.env, name) else {
+                    return false;
+                };
+                slots.push((name, env, value, vec![*step]));
+            }
+        }
+        // Different names have distinct non-import slots. Retain each name's update
+        // order: even ++ followed by -- need not cancel at a rounding boundary.
+        for (name, env, value, steps) in slots {
+            let value = repeat_updates(value, &steps, executions);
+            // Name caches point at the live Binding. In-place writes also preserve
+            // the environment shared by ESM namespaces and importing modules.
+            env.borrow_mut().vars.get_mut(name).unwrap().value = Value::Num(value);
+        }
+        true
+    }
+}
+
+fn numeric_slot(env: &Env, name: &str) -> Option<(Env, f64)> {
+    let mut env = env.clone();
+    loop {
+        let scope = env.try_borrow_mut().ok()?;
+        if scope.under_with || scope.with_obj.is_some() {
+            return None;
+        }
+        if let Some(slot) = scope.vars.get(name) {
+            if !slot.lexical
+                || !slot.initialized
+                || !slot.mutable
+                || slot.deletable
+                || slot.import_ref.is_some()
+            {
+                return None;
+            }
+            return Some((env.clone(), slot.value.as_num_opt()?));
+        }
+        let parent = scope.parent.clone()?;
+        drop(scope);
+        env = parent;
+    }
+}
+
+fn repeat_updates(mut value: f64, steps: &[i8], executions: u64) -> f64 {
+    // A single integer counter advances exactly until +/-2^53, where another
+    // outward unit step rounds back to that same endpoint.
+    const LIMIT: i128 = 1 << 53;
+    if let [step] = steps {
+        if value.fract() == 0.0 && value.abs() <= LIMIT as f64 {
+            return (value as i128 + i128::from(*step) * i128::from(executions)).clamp(-LIMIT, LIMIT)
+                as f64;
+        }
+    }
+    for _ in 0..executions {
+        let old = value;
+        for &step in steps {
+            value += f64::from(step);
+        }
+        if value.to_bits() == old.to_bits() {
+            break;
+        }
+    }
+    value
 }
 
 // Avoid transporting the engine's internal surrogate encoding to native consumers.
@@ -422,6 +557,131 @@ mod tests {
             .is_none());
         eval(&mut engine, "let Object = globalThis.Object");
         assert!(engine.ctx().host_global_data("Object").is_none());
+    }
+
+    #[test]
+    fn batches_captured_updates_and_preserves_call_order() {
+        use HostExpr as H;
+        let mut engine = Engine::new();
+        let handler = eval(
+            &mut engine,
+            r#"
+            function factory() {
+                let left = 10, right = 0;
+                return [
+                    obj => {
+                        --left;
+                        const key = 'x';
+                        obj.set(key, 'y');
+                        right++;
+                        obj.append(key, 'z');
+                        const record = obj.get(key);
+                        return { record };
+                    },
+                    () => left * 100 + right
+                ];
+            }
+            for (let i = 0; i < 500; ++i) factory();
+            const [handler, read] = factory();
+            for (let i = 0; i < 1000; ++i) read();
+            handler
+        "#,
+        );
+        let plan = engine.ctx().host_function_plan(&handler, &[]).unwrap();
+        assert_eq!(plan.updates, [("left".into(), -1), ("right".into(), 1)]);
+        assert_eq!(plan.bindings.len(), 4);
+        for (call, expected) in plan.bindings[1..].iter().zip(["set", "append", "get"]) {
+            assert!(
+                matches!(call, H::Call(callee, _) if matches!(&**callee, H::Member(_, key) if key == expected))
+            );
+        }
+        assert_eq!(plan.result, H::Object(vec![("record".into(), H::Local(3))]));
+        assert!(engine.ctx().host_apply_updates(&handler, &plan.updates, 3));
+        assert!(matches!(eval(&mut engine, "read()"), Value::Num(703.0)));
+    }
+
+    #[test]
+    fn updates_reach_module_namespaces_and_live_imports() {
+        let mut engine = Engine::new();
+        engine.eval_module(
+            "import {n, tick} from 'state'; globalThis.tick=tick; globalThis.read=()=>n; globalThis.bad=()=>{n--;return 1};",
+            "main",
+            |_,_| Some(("state".into(), "export let n = 5; export function tick() { n++; return true }".into())),
+        ).unwrap();
+        let handler = eval(&mut engine, "tick");
+        let bad = eval(&mut engine, "bad");
+        assert!(engine.ctx().host_function_plan(&bad, &[]).is_none());
+        let plan = engine.ctx().host_function_plan(&handler, &[]).unwrap();
+        assert!(engine.ctx().host_apply_updates(&handler, &plan.updates, 12));
+        let ns = engine.module_namespace("state").ok().flatten().unwrap();
+        assert!(matches!(
+            engine.ctx().member_get(&ns, "n"),
+            Ok(Value::Num(17.0))
+        ));
+        assert!(matches!(eval(&mut engine, "read()"), Value::Num(17.0)));
+    }
+
+    #[test]
+    fn declines_unsafe_captures_and_never_partially_commits() {
+        let mut engine = Engine::new();
+        let handler = eval(
+            &mut engine,
+            "let n=0, m=0; const fixed=1; var globalVar=1; () => {n++; m--; return 0}",
+        );
+        let plan = engine.ctx().host_function_plan(&handler, &[]).unwrap();
+        eval(&mut engine, "m = {valueOf(){n = 99;return 0}}");
+        assert!(!engine.ctx().host_apply_updates(&handler, &plan.updates, 3));
+        assert!(engine.ctx().host_function_plan(&handler, &[]).is_none());
+        assert!(matches!(eval(&mut engine, "n"), Value::Num(0.0)));
+        for source in [
+            "()=>{n++;return n}",
+            "()=>{const a=n; n++;return a}",
+            "()=>{n++;const n=0;return 0}",
+            "n=>{n++;return 0}",
+            "async()=>{n++;return 0}",
+            "()=>{fixed++;return 0}",
+            "()=>{globalVar++;return 0}",
+            "(()=>{var x=0;return ()=>{x++;return 0}})()",
+            "((x)=>()=>{x++;return 0})(1)",
+            "(()=>{let n=1n;return ()=>{n++;return 0}})()",
+            "(()=>{return ()=>{n++;return 0};let n})()",
+            "(function n(){n++;return 0})",
+            "x=>{x.y++;return 0}",
+            "x=>{x();return 0}",
+        ] {
+            let f = eval(&mut engine, source);
+            assert!(
+                engine.ctx().host_function_plan(&f, &[]).is_none(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_updates_match_stepwise_js_rounding() {
+        for start in [
+            0.0,
+            -0.0,
+            0.1,
+            -3.125,
+            9007199254740991.0,
+            -9007199254740994.0,
+            f64::INFINITY,
+        ] {
+            for steps in [&[1][..], &[-1], &[1, -1], &[-1, 1, 1]] {
+                let mut expected = start;
+                for _ in 0..100 {
+                    for &step in steps {
+                        expected += f64::from(step);
+                    }
+                }
+                assert_eq!(
+                    repeat_updates(start, steps, 100).to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
+        assert_eq!(repeat_updates(0.0, &[1], u64::MAX), 9007199254740992.0);
     }
 
     #[test]

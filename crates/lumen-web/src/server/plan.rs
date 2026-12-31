@@ -1,13 +1,15 @@
-//! Lower pure Fetch handlers into an immutable expression tree. The reactor
+//! Lower restricted Fetch handlers into an immutable expression tree. The reactor
 //! may evaluate it only while the owning realm is asleep. Any operation that
 //! could call user code, throw, or require coercion deopts the entire request
 //! before committing anything to the socket.
 use super::{build_response, guards, reactor::Request, ServerRegistry};
 use lumen_host::{Ctx, HostExpr as E, HostFunctionPlan, Value};
 use std::borrow::Cow;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
-type Gate = Arc<RwLock<bool>>;
+// None disables native dispatch. A successful execution increments the count
+// under the same lock that closes the idle interval.
+type Gate = Arc<Mutex<Option<u64>>>;
 
 #[derive(Clone)]
 pub(super) struct Candidate {
@@ -19,43 +21,62 @@ pub fn prepare_server_guards(ctx: &mut Ctx) {
     guards::capture(ctx);
 }
 
-pub struct Permit(Vec<Gate>);
+pub struct Permit<'a> {
+    ctx: &'a mut Ctx,
+    active: Vec<(Candidate, Vec<(String, i8)>)>,
+}
 
-impl Drop for Permit {
+impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        for gate in &self.0 {
-            *gate.write().unwrap() = false;
+        for (candidate, updates) in &self.active {
+            let count = candidate.gate.lock().unwrap().take().unwrap();
+            if count != 0 && !updates.is_empty() {
+                // Nothing can access the realm between extraction and this
+                // point. Never silently lose an already acknowledged update.
+                assert!(self
+                    .ctx
+                    .host_apply_updates(&candidate.handler, updates, count));
+            }
         }
     }
 }
 
 fn extract(ctx: &mut Ctx, handler: &Value) -> Option<HostFunctionPlan> {
     let response = guards::response(ctx)?;
-    ctx.host_function_plan(handler, &[("Response", &response)])
+    let headers = ctx.host_global_data("Headers")?;
+    ctx.host_function_plan(handler, &[("Response", &response), ("Headers", &headers)])
 }
 
-/// Drop before resuming JS, including on timeout and termination. Taking the
-/// write lock waits for any in-progress evaluation to commit or deopt.
+/// Close the gates and publish captured writes before resuming JS, including
+/// when a timeout, worker cancellation or a fallback wakes the event loop.
 #[must_use]
-pub fn enable_idle_servers(ctx: &mut Ctx) -> Permit {
-    let mut permit = Permit(Vec::new());
-    let Some(reg) = ctx.host_mut::<ServerRegistry>() else {
-        return permit;
-    };
-    let candidates: Vec<_> = reg
-        .servers
-        .values()
+pub fn enable_idle_servers(ctx: &mut Ctx) -> Permit<'_> {
+    let mut active = Vec::new();
+    let candidates: Vec<_> = ctx
+        .host_mut::<ServerRegistry>()
+        .into_iter()
+        .flat_map(|reg| reg.servers.values())
         .filter_map(|s| s.candidate.clone())
         .collect();
     if !candidates.is_empty() && guards::valid(ctx) {
+        // Two closures can capture the same slot. Let only one reactor write
+        // per idle interval, so the ordering of updates is unambiguous.
+        let mut writing = false;
         for candidate in candidates {
-            if extract(ctx, &candidate.handler).is_some() {
-                *candidate.gate.write().unwrap() = true;
-                permit.0.push(candidate.gate);
+            let Some(plan) = extract(ctx, &candidate.handler) else {
+                continue;
+            };
+            if !plan.updates.is_empty() {
+                if writing {
+                    continue;
+                }
+                writing = true;
             }
+            *candidate.gate.lock().unwrap() = Some(0);
+            active.push((candidate, plan.updates));
         }
     }
-    permit
+    Permit { ctx, active }
 }
 
 pub(super) fn install(
@@ -67,7 +88,7 @@ pub(super) fn install(
     if !guards::valid(ctx) {
         return None;
     }
-    let gate = Arc::new(RwLock::new(false));
+    let gate = Arc::new(Mutex::new(None));
     let entry = ctx.host_mut::<ServerRegistry>()?.servers.get_mut(&id)?;
     entry.candidate = Some(Candidate {
         handler: handler.clone(),
@@ -76,10 +97,14 @@ pub(super) fn install(
     let trace = std::env::var_os("LUMEN_TRACE_HTTP").is_some();
     let first = std::sync::atomic::AtomicBool::new(true);
     Some(move |req: &Request<'_>, out: &mut Vec<u8>| {
-        let active = gate.read().unwrap();
-        if !*active || plan.execute(req, out).is_none() {
+        let mut active = gate.lock().unwrap();
+        let Some(count) = active.as_mut() else {
+            return false;
+        };
+        if *count == u64::MAX || plan.execute(req, out).is_none() {
             return false;
         }
+        *count += 1;
         if trace && first.swap(false, std::sync::atomic::Ordering::Relaxed) {
             eprintln!("Lumen.serve executed compiled handler");
         }
@@ -87,11 +112,56 @@ pub(super) fn install(
     })
 }
 
+// Mutable lists live only for this request. Atoms carry indices so aliases
+// share mutations, while a get() result remains a snapshot of the old value.
+#[derive(Default)]
+struct Fields(Vec<(String, String)>);
+
+impl Fields {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn write(&mut self, name: &str, value: &str, append: bool) -> Option<()> {
+        let value = value.trim_matches([' ', '\t', '\r', '\n']);
+        if value.len() > 65536 || !value.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~')) {
+            return None;
+        }
+        if let Some((key, old)) = self
+            .0
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            if append {
+                if old.len() + value.len() + 2 > 65536 {
+                    return None;
+                }
+                old.push_str(if name.eq_ignore_ascii_case("cookie") {
+                    "; "
+                } else {
+                    ", "
+                });
+                old.push_str(value);
+            } else {
+                name.clone_into(key);
+                value.clone_into(old);
+            }
+        } else {
+            self.0.push((name.into(), value.into()));
+        }
+        Some(())
+    }
+}
+
 struct Plan {
     bindings: Vec<E>,
     body: E,
     status: u16,
     headers: Vec<(String, String)>,
+    header_local: Option<usize>,
 }
 
 fn simple_key(key: &str) -> bool {
@@ -119,9 +189,31 @@ fn supported(e: &E) -> bool {
             supported(obj)
                 && (!matches!(**obj, E::Arg(0)) || matches!(name.as_str(), "method" | "headers"))
         }
+        E::New(c, args) => matches!(&**c, E::Global(name) if name=="Headers") && args.is_empty(),
         E::Call(c, args) => {
-            matches!(&**c, E::Member(obj, key) if key == "get" && supported(obj))
-                && matches!(args.as_slice(), [E::Str(key)] if simple_key(key))
+            let E::Member(obj, method) = &**c else {
+                return false;
+            };
+            if !supported(obj) {
+                return false;
+            }
+            match (method.as_str(), args.as_slice()) {
+                ("get", [E::Str(name)]) => crate::valid_header_name(name),
+                ("set" | "append", [E::Str(name), value]) => {
+                    crate::valid_header_name(name)
+                        && supported(value)
+                        && ![
+                            "connection",
+                            "content-length",
+                            "transfer-encoding",
+                            "upgrade",
+                            "set-cookie",
+                        ]
+                        .iter()
+                        .any(|field| name.eq_ignore_ascii_case(field))
+                }
+                _ => false,
+            }
         }
         E::Await(call) => matches!(&**call, E::Call(c,args) if args.is_empty()
             && matches!(&**c, E::Member(obj, key) if key == "json" && supported(obj))),
@@ -158,6 +250,7 @@ impl Plan {
         }
         let mut status = 200;
         let mut headers = Vec::new();
+        let mut header_local = None;
         if let Some(init) = args.next() {
             let E::Object(fields) = init else { return None };
             if args.next().is_some() || !fields_ok(&fields) {
@@ -165,6 +258,7 @@ impl Plan {
             }
             for (k, v) in fields {
                 match (k.as_str(), v) {
+                    ("headers", E::Local(i)) => header_local = Some(i),
                     ("status", E::Num(n))
                         if n.fract() == 0.
                             && (200. ..=599.).contains(&n)
@@ -203,6 +297,7 @@ impl Plan {
             headers.push(("content-type".into(), "text/plain;charset=UTF-8".into()));
         }
         Some(Self {
+            header_local,
             bindings: f.bindings,
             body,
             status,
@@ -212,6 +307,7 @@ impl Plan {
 
     fn execute(&self, req: &Request<'_>, out: &mut Vec<u8>) -> Option<()> {
         let mut env = Env {
+            fields: Vec::new(),
             req,
             locals: Vec::with_capacity(self.bindings.len()),
             json: None,
@@ -251,19 +347,27 @@ impl Plan {
             };
             s
         };
-        *out = build_response(
-            self.status,
-            "",
-            &self.headers,
-            body.as_bytes(),
-            req.keep_alive,
-        );
+        let headers = if let Some(local) = self.header_local {
+            let Atom::Fields(i) = env.locals.get(local)? else {
+                return None;
+            };
+            let fields = env.fields.get_mut(*i)?;
+            if fields.get("content-type").is_none() {
+                fields.0.extend_from_slice(&self.headers);
+            }
+            &fields.0
+        } else {
+            &self.headers
+        };
+        *out = build_response(self.status, "", headers, body.as_bytes(), req.keep_alive);
         Some(())
     }
 }
 
 #[derive(Clone)]
 enum Atom<'a> {
+    Fields(usize),
+    Undefined,
     Req,
     Headers,
     Json,
@@ -272,6 +376,7 @@ enum Atom<'a> {
     Null,
 }
 struct Env<'a> {
+    fields: Vec<Fields>,
     req: &'a Request<'a>,
     locals: Vec<Atom<'a>>,
     json: Option<Vec<(&'a str, &'a str)>>,
@@ -299,12 +404,38 @@ impl<'a> Env<'a> {
                 )),
                 _ => return None,
             },
+            E::New(c, args) if matches!(&**c,E::Global(n) if n=="Headers") && args.is_empty() => {
+                self.fields.push(Default::default());
+                Fields(self.fields.len() - 1)
+            }
             E::Call(c, args) => {
                 let E::Member(obj, k) = &**c else { return None };
+                let receiver = self.eval(obj)?;
+                if let Fields(i) = receiver {
+                    return match (k.as_str(), args.as_slice()) {
+                        ("get", [E::Str(key)]) => Some(
+                            self.fields[i]
+                                .get(key)
+                                .map(|v| Text(Cow::Owned(v.into())))
+                                .unwrap_or(Null),
+                        ),
+                        ("set" | "append", [E::Str(key), value]) => {
+                            let text = match self.eval(value)? {
+                                Text(s) => s,
+                                Null => Cow::Borrowed("null"),
+                                Bool(b) => Cow::Borrowed(if b { "true" } else { "false" }),
+                                _ => return None,
+                            };
+                            self.fields[i].write(key, &text, k == "append")?;
+                            Some(Undefined)
+                        }
+                        _ => None,
+                    };
+                }
                 let [E::Str(key)] = args.as_slice() else {
                     return None;
                 };
-                if k != "get" || !simple_key(key) || !matches!(self.eval(obj)?, Headers) {
+                if k != "get" || !matches!(receiver, Headers) {
                     return None;
                 }
                 let mut values = self
