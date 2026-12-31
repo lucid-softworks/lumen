@@ -7,12 +7,11 @@
 // with the exit code), worker.ref()/unref(), threadId, parentPort (postMessage/'message'/ref/
 // unref/close with Node's keep-alive-while-listening semantics), isMainThread, workerData,
 // get/setEnvironmentData (snapshot inherited by new workers), receiveMessageOnPort, and the
-// same-realm MessageChannel/MessagePort pair. process.exit(code) in a worker stops only that
+// MessageChannel/MessagePort pair with cross-thread transfers. process.exit(code) in a worker stops only that
 // worker; an uncaught exception emits 'error' on the parent and exits the worker with code 1.
 //
 // Honest throws (semantics lumen cannot honor): SHARE_ENV (realms snapshot the env; there is no
-// shared store), a non-empty transferList (messages are always copied — no SharedArrayBuffer or
-// port transfer), the stdin/stdout/stderr capture options (workers share the process stdio),
+// shared store), non-port transfers, the stdin/stdout/stderr capture options (workers share the process stdio),
 // moveMessagePortToContext, postMessageToThread. BroadcastChannel uses the runtime worker registry.
 {
   const EventEmitter = __builtins.get("events");
@@ -22,7 +21,6 @@
   const environmentData = new Map();
 
   const ser = (v) => globalThis.__serializeForClone(v);
-  const deser = (b) => globalThis.__deserializeClone(b);
 
   // The runtime's worker extension installs after this glue and stashes its ops in a hidden
   // global (see WORKER_JS in lumen-runtime/src/worker.rs); grab them lazily on first use.
@@ -35,14 +33,99 @@
     return workerOps;
   }
 
-  function checkTransferList(transfer) {
-    const list = Array.isArray(transfer)
-      ? transfer
-      : transfer && typeof transfer === "object" && Array.isArray(transfer.transfer)
-        ? transfer.transfer
-        : [];
-    if (list.length > 0) {
-      throw new Error("worker_threads transferList is not supported in lumen (messages are always copied)");
+  // Each Worker has a private duplex wire. Frame [0, value] carries a
+  // worker message, [id, value] a port message and [id] a port close.
+  // Allocate odd ids in the parent and even ids in the worker so both
+  // sides can transfer ports concurrently without negotiating ids.
+  class PortTransport {
+    #routes = new Map();
+    #next;
+    #send;
+    constructor(send, firstId) {
+      this.#send = send;
+      this.#next = firstId;
+    }
+
+    prepare(value, transfer) {
+      const list = Array.isArray(transfer) ? transfer : transfer?.transfer ?? [];
+      const ports = new Map();
+      for (const port of list) {
+        if (!(port instanceof globalThis.MessagePort) || port._closed || ports.has(port)) {
+          throw new DOMException("Invalid or duplicate port in transfer list", "DataCloneError");
+        }
+        ports.set(port, this.#next);
+        this.#next += 2;
+      }
+      // A getter or an uncloneable field can fail serialization. Leave all
+      // endpoints attached until the complete payload has been accepted.
+      const bytes = globalThis.__serializeForClone(value, ports);
+      for (const port of ports.keys()) {
+        if (port._closed) throw new DOMException("Port already detached", "DataCloneError");
+      }
+      const commit = () => {
+        for (const [port, id] of ports) {
+          const peer = port._other;
+          port._other = null;
+          port.close();
+          const route = this.#link(id, peer);
+          port._queue.length = 0;
+          if (!peer) route._otherClosed();
+        }
+      };
+      return { bytes, commit };
+    }
+
+    post(value, transfer, id = 0) {
+      const frame = this.prepare([id, value], transfer);
+      this.#send(frame.bytes);
+      frame.commit();
+    }
+
+    // Replace the endpoint on the other side of a local channel with a
+    // forwarding endpoint. The retained port keeps its normal queue, event
+    // listeners, synchronous reads and ref/unref behavior.
+    #link(id, peer) {
+      const route = {
+        _other: peer,
+        _post: (value, transfer) => this.post(value, transfer, id),
+        _enqueue: data => this.#send(ser([id, data])),
+        _otherClosed: () => {
+          if (this.#routes.delete(id)) this.#send(ser([id]));
+        },
+      };
+      if (peer) peer._other = route;
+      this.#routes.set(id, route);
+      return route;
+    }
+
+    decode(bytes) {
+      return globalThis.__deserializeClone(bytes, id => {
+        const { port1 } = new MessageChannel();
+        this.#link(id, port1);
+        return port1;
+      });
+    }
+
+    receive(bytes) {
+      const frame = this.decode(bytes);
+      const id = frame[0];
+      if (id === 0) return frame;
+      const peer = this.#routes.get(id)?._other;
+      if (frame.length === 1) this.#disconnect(id);
+      else if (peer) peer._enqueue(frame[1]);
+    }
+
+    #disconnect(id) {
+      const peer = this.#routes.get(id)?._other;
+      this.#routes.delete(id);
+      if (peer) {
+        peer._other = null;
+        peer._otherClosed();
+      }
+    }
+
+    close() {
+      for (const id of this.#routes.keys()) this.#disconnect(id);
     }
   }
 
@@ -125,6 +208,7 @@
 
   class Worker extends EventEmitter {
     #id;
+    #transport;
     #exited = false;
     #referenced = true;
     #exitCode = null;
@@ -189,20 +273,22 @@
       const argv = Array.isArray(options.argv) ? options.argv.map(String) : [];
       // One structured-clone payload carries everything the worker realm needs at boot; a
       // DataCloneError from workerData surfaces to the caller, like Node.
-      const init = ser({
+      this.#transport = new PortTransport(bytes => ops.post(this.#id, bytes), 1);
+      const init = this.#transport.prepare({
         workerData: options.workerData,
         execArgv: options.execArgv === undefined ? process.execArgv : options.execArgv,
         argv,
         env,
         envData: environmentData,
         entry: options.eval ? "[worker eval]" : entry,
-      });
+      }, options.transferList);
       const res = ops.spawn(entry, isModule, (kind, a) => this.#onEvent(kind, a), {
         node: true,
         eval: !!options.eval,
-        init,
+        init: init.bytes,
       });
       this.#id = res.id;
+      init.commit();
       // An unreferenced worker can acquire a separate message-port reference.
       // A once listener removes itself just before delivering the last message.
       this.on("newListener", event => {
@@ -226,7 +312,9 @@
       } else if (kind === "message") {
         let data;
         try {
-          data = deser(a);
+          const frame = this.#transport.receive(a);
+          if (!frame) return;
+          data = frame[1];
         } catch (e) {
           this.emit("messageerror", e);
           return;
@@ -236,15 +324,14 @@
         this.emit("error", reviveError(a));
       } else if (kind === "exit") {
         this.#exited = true;
+        this.#transport.close();
         this.#exitCode = a;
         for (const resolve of this.#exitResolvers.splice(0)) resolve(a);
         this.emit("exit", a);
       }
     }
     postMessage(value, transferList) {
-      checkTransferList(transferList);
-      if (this.#exited) return;
-      getWorkerOps().post(this.#id, ser(value));
+      if (!this.#exited) this.#transport.post(value, transferList);
     }
     terminate(callback) {
       // Legacy callback form, still honored by Node alongside the promise.
@@ -394,8 +481,6 @@
     SHARE_ENV,
     resourceLimits: {},
     Worker,
-    // The same-realm entangled pair from the web glue; transferring a port across threads is what
-    // the non-empty-transferList throw above refuses.
     MessageChannel,
     MessagePort,
     BroadcastChannel: globalThis.BroadcastChannel,
@@ -421,9 +506,10 @@
     enumerable: false,
     writable: false,
     value: function __lumenInitWorkerThread(wself, threadId, initBytes) {
+      const transport = new PortTransport(bytes => wself.post(bytes), 2);
       let init = {};
       try {
-        if (initBytes) init = deser(initBytes) || {};
+        if (initBytes) init = transport.decode(initBytes) || {};
       } catch {
         init = {};
       }
@@ -472,9 +558,7 @@
           });
         }
         postMessage(value, transferList) {
-          checkTransferList(transferList);
-          if (this.#closed) return;
-          wself.post(ser(value));
+          if (!this.#closed) transport.post(value, transferList);
         }
         // Node's MessagePort is also an EventTarget; alias the listener API.
         addEventListener(type, fn) {
@@ -531,7 +615,9 @@
         if (bytes === false) return; // channel-closed sentinel (terminate)
         let data;
         try {
-          data = deser(bytes);
+          const frame = transport.receive(bytes);
+          if (!frame) return;
+          data = frame[1];
         } catch (e) {
           parentPort.emit("messageerror", e);
           return;
