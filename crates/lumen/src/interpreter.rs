@@ -1106,7 +1106,7 @@ pub struct Interp {
     pub(crate) number_proto: Gc,
     pub(crate) boolean_proto: Gc,
     pub(crate) symbol_proto: Gc,
-    pub(crate) error_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub(crate) error_protos: PrototypeMap,
     /// Monotonic id source + registry for live symbols (so a symbol used as a property key can be
     /// recovered for `Object.getOwnPropertySymbols`). `sym_for` backs the `Symbol.for` registry.
     pub(crate) sym_counter: u64,
@@ -1269,7 +1269,7 @@ pub struct Interp {
         crate::fasthash::FastMap<usize, crate::builtins::collection_data::CollectionData>,
     /// Prototypes for builtins created after `new()` (Map/Set/Date/...), looked up by name so their
     /// native constructors can stamp the right `[[Prototype]]`.
-    pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub(crate) extra_protos: PrototypeMap,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
     pub(crate) array_buffers: buffers::Buffers,
     /// SharedArrayBuffer pointers → global shared-memory ids. The local buffer entry
@@ -1779,6 +1779,26 @@ pub const MAX_BUFFER_BYTES: usize = 1 << 28; // 256 MiB
                                              // string growth still dies as a RangeError rather than an OOM.
 pub const MAX_STR_LEN: usize = 1 << 26; // ~67M
 
+/// Realm switches copy the table handle, not every intrinsic. Installation
+/// and lazy additions still mutate only the current snapshot. Prototype
+/// objects themselves retain their identity, just as in a shallow map clone.
+#[derive(Clone, Default)]
+pub struct PrototypeMap(Rc<crate::fasthash::FastMap<&'static str, Gc>>);
+
+impl std::ops::Deref for PrototypeMap {
+    type Target = crate::fasthash::FastMap<&'static str, Gc>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PrototypeMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
 /// A realm's intrinsics: the global object, its environment, and the per-realm prototypes/constructors
 /// installed by `builtins::install`. Well-known symbols and the engine side tables are shared, not here.
 pub struct RealmState {
@@ -1792,9 +1812,9 @@ pub struct RealmState {
     pub number_proto: Gc,
     pub boolean_proto: Gc,
     pub symbol_proto: Gc,
-    pub error_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub error_protos: PrototypeMap,
     pub eval_fn: Option<Gc>,
-    pub extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub extra_protos: PrototypeMap,
 }
 
 impl Interp {
@@ -11096,6 +11116,31 @@ fn small_counted_loops_get_one_cold_call() {
 #[cfg(test)]
 mod gc_tests {
     use super::*;
+
+    #[test]
+    fn realm_snapshots_share_prototype_tables_until_a_write() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let child = i.create_realm();
+        let saved = i.snapshot_realm();
+        let copy = saved.snapshot_clone();
+        assert!(Rc::ptr_eq(&i.extra_protos.0, &copy.extra_protos.0));
+        assert!(Rc::ptr_eq(&i.error_protos.0, &copy.error_protos.0));
+        let main_error = i.error_protos["Error"].clone();
+        let main_promise = i.extra_protos["Promise"].clone();
+        let other = i.eval_in_realm(&child, "Error.prototype").ok().unwrap();
+        assert!(!Rc::ptr_eq(&main_error, other.as_obj().unwrap()));
+        assert!(Rc::ptr_eq(&i.extra_protos.0, &saved.extra_protos.0));
+        assert!(Rc::ptr_eq(&i.error_protos.0, &saved.error_protos.0));
+
+        i.extra_protos.remove("Promise");
+        i.error_protos.remove("Error");
+        assert!(!i.extra_protos.contains_key("Promise"));
+        assert!(!i.error_protos.contains_key("Error"));
+        i.restore_realm(&saved);
+        assert!(Rc::ptr_eq(&i.extra_protos["Promise"], &main_promise));
+        assert!(Rc::ptr_eq(&i.error_protos["Error"], &main_error));
+    }
 
     #[test]
     fn host_resources_follow_explicit_globals_types_and_replacement() {
