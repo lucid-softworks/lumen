@@ -194,6 +194,15 @@ impl Engine {
         self.eval_script(src, strict, None)
     }
 
+    /// Enable a private, build-specific disk cache for file and module loads.
+    /// Source text is stored in this directory. REPL and eval input stay transient.
+    pub fn enable_compile_cache(
+        &mut self,
+        directory: &std::path::Path,
+    ) -> std::io::Result<std::path::PathBuf> {
+        self.interp.enable_compile_cache(directory)
+    }
+
     /// Enable CLI diagnostics for subsequently loaded modules and CommonJS files.
     pub fn enable_file_diagnostics(&mut self) {
         self.interp.file_diagnostics = true;
@@ -211,14 +220,12 @@ impl Engine {
         strict: bool,
         mut locations: Option<&mut diagnostics::Locations>,
     ) -> Result<Completion, ParseError> {
-        let body = parser::parse_script_with_locations(
-            src,
-            strict,
-            false,
-            false,
-            &[],
-            locations.as_deref_mut(),
-        )
+        let body = match locations.as_deref_mut() {
+            Some(loc) if !strict => {
+                compile_cache::parse_file(self.interp.compile_cache.as_ref(), src, loc, None)
+            }
+            loc => parser::parse_script_with_locations(src, strict, false, false, &[], loc),
+        }
         .map_err(|e| ParseError {
             message: match &locations {
                 Some(locations) => format!("{}{}", e.message, locations.syntax(&e)),
@@ -252,6 +259,18 @@ impl Engine {
     /// is byte-for-byte the same.
     pub fn eval_snapshot(&mut self, bytes: &[u8], strict: bool) -> Result<Completion, ParseError> {
         self.run_snapshot(snapshot::decode_eager(bytes), strict)
+    }
+
+    /// Load a regular file produced by [`compile_snapshot`] (up to 64 MiB).
+    /// On Linux with reflink support, lazy bodies and source strings borrow
+    /// an immutable file mapping. Other filesystems use a shared owned buffer.
+    /// I/O and decoding errors leave the engine available for a source retry.
+    pub fn eval_snapshot_file(
+        &mut self,
+        path: &std::path::Path,
+        strict: bool,
+    ) -> Result<Completion, ParseError> {
+        self.run_snapshot(snapshot::decode_file(path), strict)
     }
 
     /// Execute embedded glue with the same validation and script semantics as

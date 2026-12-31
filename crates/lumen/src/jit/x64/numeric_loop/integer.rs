@@ -4,8 +4,9 @@
 //! speculation can restart in the double loop without replaying JS effects.
 use super::{Asm, Op, Plan, Source, UpdKind};
 
-// Volatile across both ABIs. Leave ecx for the shift count and guard scratch.
-const GP: [u8; 6] = [0, 2, 8, 9, 10, 11];
+// Leave ecx for the shift count and guard scratch. The last two
+// registers are volatile only on SysV (Win64 plans stop at six).
+const GP: [u8; 8] = [0, 2, 8, 9, 10, 11, 6, 7];
 
 fn rr(a: &mut Asm, opcode: &[u8], reg: u8, rm: u8) {
     let rex = 0x40 | (reg >> 3) << 2 | (rm >> 3);
@@ -25,8 +26,8 @@ fn as_i32(bits: u64) -> Option<i32> {
 /// truncate to 32 bits. A sum/difference of two i32s is exact in f64, so its
 /// low word is sufficient in that case. All locals are observable at exit.
 fn truncated_results(plan: &Plan, ops: &[Op]) -> u64 {
-    let mut exact = [true; 6];
-    let mut stack = Vec::with_capacity(6);
+    let mut exact = [true; GP.len()];
+    let mut stack = Vec::with_capacity(GP.len());
     let mut mask = 0;
     for (pc, &op) in ops.iter().enumerate().rev() {
         match op {
@@ -62,6 +63,9 @@ pub(super) fn emit(
     exit: usize,
     interrupted: usize,
 ) {
+    if plan.regs as usize > GP.len() {
+        return;
+    }
     let mut bitwise = false;
     for &op in ops {
         match op {
@@ -90,7 +94,8 @@ pub(super) fn emit(
     let finish = a.label();
     a.bind(start);
     let mut depth = 0;
-    for (pc, &op) in ops.iter().enumerate() {
+    let mut instructions = ops.iter().enumerate();
+    while let Some((pc, &op)) = instructions.next() {
         match op {
             Op::LoadLocal(s) => {
                 rr(a, &[0x89], local(s), GP[depth]);
@@ -101,16 +106,41 @@ pub(super) fn emit(
                 rr(a, &[0x89], GP[depth], local(s));
             }
             Op::Const(k) => {
+                let value = as_i32(source.jit_const_num(k).unwrap()).unwrap();
+                // Fold a literal RHS into the consuming instruction. All
+                // values are already i32 here, so x|0 needs no conversion.
+                match ops.get(pc + 1) {
+                    Some(Op::BitOr | Op::BitXor) if value == 0 => {
+                        instructions.next();
+                        continue;
+                    }
+                    Some(shift @ (Op::Shl | Op::Shr | Op::UShr)) => {
+                        let lhs = GP[depth - 1];
+                        let count = (value & 31) as u8;
+                        if count != 0 {
+                            let group = match shift {
+                                Op::Shl => 4,
+                                Op::Shr => 7,
+                                _ => 5,
+                            };
+                            rr(a, &[0xc1], group, lhs);
+                            a.bytes(&[count]);
+                        } else if matches!(shift, Op::UShr) && truncated & (1 << (pc + 1)) == 0 {
+                            // Only >>> 0 can produce a value above i32::MAX.
+                            rr(a, &[0x85], lhs, lhs);
+                            a.jcc(0x88, fallback);
+                        }
+                        instructions.next();
+                        continue;
+                    }
+                    _ => {}
+                }
                 let dst = GP[depth];
                 if dst >= 8 {
                     a.bytes(&[0x41]);
                 }
                 a.bytes(&[0xb8 + (dst & 7)]);
-                a.bytes(
-                    &as_i32(source.jit_const_num(k).unwrap())
-                        .unwrap()
-                        .to_le_bytes(),
-                );
+                a.bytes(&value.to_le_bytes());
                 depth += 1;
             }
             Op::UpdateLocal(s, kind) => {

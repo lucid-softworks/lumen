@@ -249,3 +249,57 @@ fn strided_reads_on_interior_and_boundary_paths() {
     .unwrap();
     assert!(HITS.get() > 0);
 }
+
+#[test]
+fn ordered_reductions_keep_rounding_bounds_and_dynamic_rows() {
+    let source = r#"
+    function project(rows,vec,out,n,m) {
+        for(var i=0;i<n;++i){
+            var total=0;
+            for(var j=0;j<m;++j)total+=rows[i][j]*vec[j];
+            out[i]=total;
+        }
+        return [i,j,total,out.join()].join('|');
+    }
+    function energy(a,out,n,m) {
+        for(var i=0;i<n;++i){
+            var total=0;
+            for(var j=0;j<m;++j)total+=a[i*m+j]*a[i*m+j];
+            out[i]=total;
+        }
+        return [i,j,total,out.join()].join('|');
+    }
+    var a=[],v=[],rows=[],out=[],log=[];
+    for(var i=0;i<5;i++)v.push(1);
+    for(var i=0;i<25;i++){
+        var row=[];
+        for(var k of [1e30,i,-1e30,2,7]){row.push(k);a.push(k);}
+        rows.push(row);
+        out.push(-1);
+    }
+    for(var n of [5,4,3,2,1,0,6]){
+        log.push(project(rows,v,out,25,n),energy(a,out,25,n));
+    }
+    rows[17]=rows[0];
+    rows[0][3]=13;
+    a[6]=-0;
+    log.push(project(rows,v,out,25,5),energy(a,out,25,5));
+    rows[18]=out;
+    log.push(project(rows,v,out,25,5));
+    delete a[7];
+    var hits=0;
+    Object.defineProperty(a,8,{get:function(){++hits;return 3;}});
+    log.push(energy(a,out,25,5),hits);
+    log.join(';')
+    "#;
+    let run = |tier| {
+        let mut e = engine();
+        e.set_tier(tier);
+        match e.eval(source, false).unwrap() {
+            crate::Completion::Value(v) => v,
+            crate::Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    };
+    let expected = run(Tier::Interp);
+    assert_eq!(run(Tier::Jit), expected);
+}

@@ -45,6 +45,7 @@ pub fn parse_script_eval(
         private_names,
         None,
         undefined_is_name,
+        0,
     )
     .map(|(body, _)| body)
 }
@@ -65,13 +66,26 @@ pub(crate) fn parse_script_with_locations(
         private_names,
         locations,
         false,
+        0,
     )
     .map(|(body, _)| body)
 }
 
 #[cfg(feature = "embed")]
 pub(crate) fn parse_classic_script(src: &str) -> Result<(Vec<Stmt>, bool), ParseError> {
-    parse_script_source(src, false, false, false, &[], None, false)
+    parse_script_source(src, false, false, false, &[], None, false, 0)
+}
+
+/// A complete group of ordinary script declarations. Tokens, source views
+/// and diagnostics use absolute byte positions in the original file.
+pub(crate) fn parse_declarations(
+    prefix: &str,
+    start: usize,
+    locations: Option<&mut Locations>,
+) -> Option<Vec<Stmt>> {
+    parse_script_source(prefix, false, false, false, &[], locations, false, start)
+        .ok()
+        .map(|(body, _)| body)
 }
 
 fn parse_script_source(
@@ -82,15 +96,23 @@ fn parse_script_source(
     private_names: &[String],
     mut locations: Option<&mut Locations>,
     undefined_is_name: bool,
+    start: usize,
 ) -> Result<(Vec<Stmt>, bool), ParseError> {
     #[cfg(target_pointer_width = "64")]
     let _allocation_scope = AllocationScope::for_source(src.len());
-    let (tokens, has_private_names) = tokenize_for_parser(src, true).map_err(|e| ParseError {
-        message: e.message,
-        line: e.line,
-        offset: e.offset,
-        at_eof: e.at_eof,
-    })?;
+    let (mut tokens, has_private_names) =
+        tokenize_for_parser(&src[start..], true).map_err(|e| ParseError {
+            message: e.message,
+            line: e.line,
+            offset: e.offset,
+            at_eof: e.at_eof,
+        })?;
+    if start != 0 {
+        for token in &mut tokens {
+            token.start += start as u32;
+            token.end += start as u32;
+        }
+    }
     let mut p = Parser {
         toks: tokens,
         has_private_names,
@@ -147,6 +169,7 @@ fn parse_script_source(
             private_names,
             locations,
             true,
+            start,
         );
     }
     let body = body?;
@@ -778,7 +801,7 @@ impl<'a> Parser<'a> {
     }
     fn eat_punct(&mut self, p: &str) -> bool {
         if self.is_punct(p) {
-            self.advance();
+            self.pos += 1;
             true
         } else {
             false
@@ -818,7 +841,7 @@ impl<'a> Parser<'a> {
     }
     fn eat_kw(&mut self, k: &str) -> bool {
         if self.is_kw(k) {
-            self.advance();
+            self.pos += 1;
             true
         } else {
             false
@@ -1381,6 +1404,19 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        // The common single identifier needs no temporary names vector.
+        if let [(Pattern::Ident(name), _)] = decls.as_slice() {
+            if kind != DeclKind::Var && name == "let" {
+                return self.err_semantic("'let' is disallowed as a lexically bound name");
+            }
+            match kind {
+                DeclKind::Var => self.declare_var(name, true),
+                _ => self.declare_lexical(name),
+            }
+            .map_err(|e| self.error_at(self.name_token(binding_start, name), e.message))?;
+            self.consume_semicolon()?;
+            return Ok(Stmt::VarDecl { kind, decls });
+        }
         // Track declared names to catch lexical redeclaration.
         let mut names = Vec::new();
         for (pat, _) in &decls {
@@ -1402,7 +1438,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_var_declarators(&mut self) -> Result<Vec<(Pattern, Option<Expr>)>, ParseError> {
-        let mut decls = Vec::new();
+        let mut decls = Vec::with_capacity(1);
         loop {
             let pat = self.parse_binding_pattern()?;
             let init = if self.eat_punct("=") {
@@ -1798,7 +1834,9 @@ impl<'a> Parser<'a> {
             }
             // The head's bound names live in the for statement's own scope: a lexical head name
             // redeclared by a `var` in the body is a SyntaxError.
-            {
+            if let (DeclKind::Var, [(Pattern::Ident(name), _)]) = (kind, decls.as_slice()) {
+                self.declare_var(name, true)?;
+            } else {
                 let mut names = Vec::new();
                 for (pat, _) in &decls {
                     pattern_names(pat, &mut names);
@@ -2500,6 +2538,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assign(&mut self) -> Result<Expr, ParseError> {
+        // A delimiter immediately after a literal or simple identifier
+        // rules out suffixes, operators and arrows. Keep all primary
+        // checks (including strict octal and reserved names).
+        if (matches!(self.cur(), Tok::Num(_) | Tok::Str(_))
+            || matches!(self.cur(), Tok::Ident(id) if id.len() == 1 && *id != "#"))
+            && matches!(self.peek_kind(1), Tok::Punct(";" | "," | ")" | "]" | "}"))
+            && self.depth < MAX_PARSE_DEPTH
+        {
+            return self.parse_primary();
+        }
         // `yield` / `yield*` (only a keyword inside a generator body).
         if self.in_generator && self.is_ident_word("yield") {
             return self.parse_yield();
@@ -2509,7 +2557,15 @@ impl<'a> Parser<'a> {
             return Ok(arrow);
         }
         let proto_mark = self.proto_dups.len();
-        let mut left = self.parse_cond()?;
+        // A bare assignment target has no conditional or binary tail.
+        let mut left = if matches!(self.cur(), Tok::Ident(id) if id.len() == 1 && *id != "#")
+            && matches!(self.peek_kind(1), Tok::Punct(op) if assignment_op(op).is_some())
+            && self.depth < MAX_PARSE_DEPTH
+        {
+            self.parse_primary()?
+        } else {
+            self.parse_cond()?
+        };
         let left_paren = self.last_paren;
         if let Tok::Punct(op) = self.cur() {
             let op = *op;
@@ -3071,6 +3127,14 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         let offset = self.continuation();
         self.last_paren = false;
+        // No reserved or contextual identifier is a single ASCII byte.
+        if let Tok::Ident(name) = self.cur() {
+            if name.len() == 1 && *name != "#" {
+                let name = *name;
+                self.pos += 1;
+                return Ok(Expr::Ident(IdentName::from(name).at(offset)));
+            }
+        }
         // Legacy octal numbers and octal/`\8`/`\9` string escapes are SyntaxErrors in strict mode.
         if self.strict && self.toks[self.pos].legacy_octal {
             return self.err("legacy octal literals are not allowed in strict mode");

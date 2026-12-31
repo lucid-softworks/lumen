@@ -5,6 +5,9 @@
 //! observable call or unsupported operation exits at the current statement.
 #[path = "integers.rs"]
 mod integers;
+#[cfg(not(windows))]
+#[path = "sweeps.rs"]
+mod sweeps;
 use super::{calls, owner, views::Views, Asm, Op, Source};
 use crate::{interpreter::InterpLayout, value::JitLayout};
 
@@ -164,6 +167,10 @@ pub(in super::super) fn emit(
     }
 
     region.views.limit(8 - region.promoted.len());
+    #[cfg(not(windows))]
+    if sweeps::emit(a, source, pcs, head, jump, interp, &region).is_some() {
+        return true;
+    }
     let entry = region.numbers.clone();
     let facts = numeric_facts(&ops[head..=jump], head);
     integers::emit(

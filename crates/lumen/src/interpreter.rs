@@ -8916,7 +8916,10 @@ impl Interp {
                 } else {
                     crate::ast::SCAN_HAS_LOOP
                 };
-                if n > self.tier_threshold || func.scan_flags() & eager != 0 {
+                if n > self.tier_threshold
+                    || func.scan_flags() & eager != 0
+                    || (n == 1 && func.body.bytecode_image().is_some())
+                {
                     let compiled = crate::bytecode::compile(func);
                     if compiled.is_none() && std::env::var_os("LUMEN_TIER_LOG").is_some() {
                         let src = func.source.as_deref().unwrap_or("<no source>");

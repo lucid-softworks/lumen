@@ -295,10 +295,13 @@ fn function(r: &mut Reader) -> R<()> {
             boolean(r)
         })?;
         super::dec_offsets(r, false)?;
-        let start = r.pos;
+        let source = r.source.expect("validation requires a deferred snapshot");
+        let index = source.nested.borrow().len();
+        source.nested.borrow_mut().push((r.pos, 0));
         statements(r)?;
-        r.record_body(start);
+        source.nested.borrow_mut()[index].1 = r.pos;
         r.u8()?; // Packed flags; the decoder ignores unused bits.
+        r.activation()?;
         super::dec_opt_source(r).map(|_| ())
     })
 }
