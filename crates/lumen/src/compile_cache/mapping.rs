@@ -10,7 +10,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::ptr::NonNull;
 
-const O_TMPFILE: i32 = 0o20200000;
+// O_TMPFILE includes O_DIRECTORY, which differs across Linux ABIs.
+const O_DIRECTORY: i32 = if cfg!(target_arch = "aarch64") {
+    1 << 14
+} else {
+    1 << 16
+};
+const O_TMPFILE: i32 = (1 << 22) | O_DIRECTORY;
 const FICLONE: c_ulong = 0x40049409;
 const PROT_READ: c_int = 1;
 const MAP_PRIVATE: c_int = 2;
@@ -44,6 +50,7 @@ fn identity(m: &std::fs::Metadata) -> (u64, u64, i64, i64, i64, i64) {
 #[derive(Debug)]
 pub(crate) struct Mapping {
     pub(super) file_end: Option<usize>,
+    pub(crate) proofs: crate::bytecode::cache::Proofs,
     pub(crate) bodies: crate::snapshot::BodyDirectory,
     identity: (u64, u64, i64, i64, i64, i64),
     ptr: NonNull<u8>,
@@ -106,6 +113,7 @@ impl Mapping {
             len,
             file_end,
             identity: identity(metadata),
+            proofs: Default::default(),
             bodies: Default::default(),
         })
     }

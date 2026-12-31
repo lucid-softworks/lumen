@@ -12,7 +12,7 @@ use std::{
 #[cfg(lumen_reflink)]
 pub(crate) mod mapping;
 
-const MAGIC: &[u8; 8] = b"LUMAST04";
+const MAGIC: &[u8; 8] = b"LUMAST05";
 pub(crate) const MAX_ENTRY: usize = 64 * 1024 * 1024;
 
 fn hash(value: impl Hash) -> u64 {
@@ -259,7 +259,17 @@ pub(crate) fn open_entry(path: &Path) -> Option<std::fs::File> {
         target_os = "linux",
         any(target_arch = "aarch64", target_arch = "x86_64")
     ))]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, 0x20000 | 0x800); // O_NOFOLLOW | O_NONBLOCK
+    {
+        // Linux arm64 uses the AArch32-compatible fcntl flag layout.
+        // On that ABI 1 << 17 is O_LARGEFILE, not O_NOFOLLOW.
+        const O_NOFOLLOW: i32 = if cfg!(target_arch = "aarch64") {
+            1 << 15
+        } else {
+            1 << 17
+        };
+        const O_NONBLOCK: i32 = 1 << 11;
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NOFOLLOW | O_NONBLOCK);
+    }
     #[cfg(target_vendor = "apple")]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, 0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
     #[cfg(not(any(
@@ -672,6 +682,11 @@ mod tests {
         let cache = CompileCache::new(&root.0).unwrap();
         for (source,expected) in [
             ("function f(x){var y=new Int32Array(5);y[2]=x; y[2]^=3; return Math.max(y[2],4);} f(8)",11.0),
+            ("function f(x){var a=[x,x+1], b=[2,3], r={x:x,t:b}; a[0]++;r.x++;return r.x+a[0]+r.t[0];} f(4)",12.0),
+            ("function f(x){var o={x:1,x:x}; return o.x + (/a+/i.test('AA')?2:0);} f(7)",9.0),
+            ("function f(x){return (x instanceof Array && 'length' in x) ? x.length**2 : 0;} f([1,2,3])",9.0),
+            ("function f(){var t=[1,true,null,'a']; t[0]++; return t[0];} f()+f()",4.0),
+            ("function f(){return ++counter;} var counter=3; f()+f()",9.0),
             ("function f(a,k){return a[k](5) + a.x(7);} f({x:Math.abs},'x')",12.0),
             ("function f(x){return (x ? 'abc' : 'abcd').length+(x??0);} f(4)+f(null)",11.0),
             ("function f(x){return (x && true) ? x++ : 0;} f(17)",17.0),
@@ -728,9 +743,12 @@ mod tests {
         let (_, range) = f.body.bytecode_image().unwrap();
         let start = 25 + source.len();
         let mut bytes = std::fs::read(&path).unwrap();
-        // Keep the outer checksum valid, so the bytecode verifier itself
-        // must reject an invalid return opcode.
-        bytes[start + range.end - 1] = 255;
+        // Warm the proof on the previous immutable clone. A new clone
+        // must not inherit it, even at the exact same offsets. Replace
+        // ReturnUndef with a legal Pop that underflows the empty stack.
+        assert!(crate::bytecode::compile(f).is_some());
+        assert!(!f.body.is_materialized());
+        bytes[start + range.end - 1] = 40;
         let checksum = hash(&bytes[start..]);
         bytes[17..25].copy_from_slice(&checksum.to_le_bytes());
         std::fs::write(&path, bytes).unwrap();

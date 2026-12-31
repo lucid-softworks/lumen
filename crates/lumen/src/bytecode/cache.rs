@@ -2,7 +2,49 @@
 //! inline-cache contents, addresses or Rust discriminants are serialized.
 //! An unsupported or invalid image leaves the ordinary compiler available.
 use super::{Chunk, Compiler, Function, Op, Pattern, Rc, StatementMap, UpdKind, Value};
-use crate::diagnostics::Locations;
+use crate::{diagnostics::Locations, value::Props};
+use std::cell::OnceCell;
+
+// Single-byte bindings are frequent loop counters and formal parameters.
+// Share only immutable ASCII atoms, never engine-specific feedback or values.
+thread_local! {
+    static ASCII: [OnceCell<Rc<str>>; 128] = const { [const { OnceCell::new() }; 128] };
+}
+
+fn atom(text: &str) -> Rc<str> {
+    match text.as_bytes() {
+        [ch] => ASCII.with(|a| a[*ch as usize].get_or_init(|| Rc::from(text)).clone()),
+        _ => Rc::from(text),
+    }
+}
+
+fn update_tag(kind: UpdKind) -> u8 {
+    match kind {
+        UpdKind::PreInc => 0,
+        UpdKind::PreDec => 1,
+        UpdKind::PostInc => 2,
+        UpdKind::PostDec => 3,
+        UpdKind::IncDiscard => 4,
+        UpdKind::DecDiscard => 5,
+    }
+}
+
+fn primitive(out: &mut Vec<u8>, value: &Value) -> Option<()> {
+    match value {
+        Value::Num(x) => {
+            out.push(6);
+            out.extend(x.to_le_bytes());
+        }
+        Value::Bool(v) => out.push(64 + u8::from(*v)),
+        Value::Null => out.push(66),
+        Value::Str(v) => {
+            out.extend([67, u8::try_from(v.len()).ok()?]);
+            out.extend(v.as_bytes());
+        }
+        _ => return None,
+    }
+    Some(())
+}
 
 const SLOTS: usize = 64;
 const OPS: usize = 256;
@@ -124,19 +166,23 @@ pub(crate) fn encode(f: &Function) -> Option<Vec<u8>> {
             UpdateLocal(i, UpdKind::DecDiscard) => out.extend([3, i as u8]),
             GetElemLocal(i) => out.extend([4, i as u8]),
             SetElemLocalDrop(i) => out.extend([5, i as u8]),
-            Const(k) => match &c.consts[k as usize] {
-                Value::Num(x) => {
-                    out.push(6);
-                    out.extend(x.to_le_bytes());
+            Const(k) => primitive(&mut out, &c.consts[k as usize])?,
+            MakeArray(n) if n <= 64 => out.extend([85, n as u8]),
+            MakeConstArray(i) => {
+                let template = c.array_templates.get(i as usize)?;
+                let len = template.length_property()?.value().as_num_opt()? as u8;
+                out.extend([86, len]);
+                for i in 0..len {
+                    primitive(&mut out, &template.get_index(i.into())?.value())?;
                 }
-                Value::Bool(v) => out.push(64 + u8::from(*v)),
-                Value::Null => out.push(66),
-                Value::Str(v) => {
-                    out.extend([67, u8::try_from(v.len()).ok()?]);
-                    out.extend(v.as_bytes());
-                }
-                _ => return None,
-            },
+            }
+            MakeObject(start, n, _) => out.extend([87, start as u8, n as u8]),
+            MakeRegExp(body, flags) => out.extend([88, body as u8, flags as u8]),
+            UpdateNameCached(n, _, kind) => out.extend([89, n as u8, update_tag(kind)]),
+            UpdateProp(n, _, kind) => out.extend([90, n as u8, update_tag(kind)]),
+            UpdateElem(kind) => out.extend([91, update_tag(kind)]),
+            InstanceOf(_) => out.push(92),
+            GenBin(n) if matches!(&*c.names[n as usize], "in" | "**") => out.extend([93, n as u8]),
             LoadNameForCall(n, _) => out.extend([68, n as u8]),
             Call(n, _) | CallWithThis(n, _) | New(n, _) if n <= 32 => out.extend([
                 match op {
@@ -207,8 +253,10 @@ fn verified(ops: &[Op]) -> bool {
     if ops.len() > OPS || !matches!(ops.last(), Some(ReturnUndef)) {
         return false;
     }
-    let mut incoming = [None; OPS];
-    let mut next = Some(0usize);
+    // Stack depth is bounded by 64. One byte per PC keeps the join
+    // table small, including when restoring thousands of short bodies.
+    let mut incoming = [None::<u8>; OPS];
+    let mut next = Some(0u8);
     let mut lexical = 0u64;
     let mut unchecked = 0u64;
     for (pc, &op) in ops.iter().enumerate() {
@@ -219,6 +267,7 @@ fn verified(ops: &[Op]) -> bool {
         }
         let depth = next.or(incoming[pc]).unwrap_or(0);
         incoming[pc] = Some(depth);
+        let depth = depth as usize;
         match op {
             Tdz(i) => lexical |= 1 << i,
             GetElemLocal(i) | SetElemLocalDrop(i) | SetElemLocal(i) | ToPropKeyLocal(i) => {
@@ -261,7 +310,20 @@ fn verified(ops: &[Op]) -> bool {
             | Tdz(_)
             | Jump(_)
             | ReturnUndef => (0, 0),
-            UpdateLocal(..) => (0, 1),
+            UpdateLocal(..) | MakeConstArray(_) | MakeRegExp(..) => (0, 1),
+            MakeArray(n) | MakeObject(_, n, _) => (n as usize, 1),
+            InstanceOf(_) | GenBin(_) => (2, 1),
+            UpdateNameCached(_, _, k) | UpdateProp(_, _, k) | UpdateElem(k) => {
+                let pop = match op {
+                    UpdateNameCached(..) => 0,
+                    UpdateProp(..) => 1,
+                    _ => 2,
+                };
+                (
+                    pop,
+                    usize::from(!matches!(k, UpdKind::IncDiscard | UpdKind::DecDiscard)),
+                )
+            }
             _ => return false,
         };
         if depth < pop {
@@ -271,6 +333,7 @@ fn verified(ops: &[Op]) -> bool {
         if after > 64 {
             return false;
         }
+        let after = after as u8;
         if let Jump(t)
         | JumpIfFalse(t)
         | JumpIfFalsePeek(t)
@@ -314,13 +377,67 @@ impl<'a> Reader<'a> {
         self.0 = rest;
         std::str::from_utf8(s).ok()
     }
+    fn primitive(&mut self, tag: u8) -> Option<Value> {
+        match tag {
+            6 => Some(Value::Num(f64::from_le_bytes(self.take()?))),
+            64 | 65 => Some(Value::Bool(tag == 65)),
+            66 => Some(Value::Null),
+            67 => Some(Value::Str(self.text()?.into())),
+            _ => None,
+        }
+    }
+
+    fn update(&mut self) -> Option<UpdKind> {
+        Some(match self.byte()? {
+            0 => UpdKind::PreInc,
+            1 => UpdKind::PreDec,
+            2 => UpdKind::PostInc,
+            3 => UpdKind::PostDec,
+            4 => UpdKind::IncDiscard,
+            5 => UpdKind::DecDiscard,
+            _ => return None,
+        })
+    }
+
     fn index(&mut self, bound: usize) -> Option<u16> {
         let i = self.byte()?;
         ((i as usize) < bound).then_some(i.into())
     }
 }
 
+// The proof belongs to one immutable cloned inode. Keys are exact byte
+// ranges within that clone. No proof survives replacement or a fallback
+// read. The value also records the capacity for *fresh* feedback cells.
+#[cfg(lumen_reflink)]
+#[derive(Default, Debug)]
+pub(crate) struct Proofs(std::cell::RefCell<crate::fasthash::FastMap<(u32, u32), usize>>);
+
+pub(super) fn restore(
+    f: &Function,
+    bytes: &crate::snapshot::Bytes,
+    range: std::ops::Range<usize>,
+) -> Option<Rc<Chunk>> {
+    let image = bytes.get(range.clone())?;
+    #[cfg(lumen_reflink)]
+    if let crate::snapshot::Bytes::Mapped(map, offset) = bytes {
+        // Mappings are bounded by MAX_ENTRY (64 MiB).
+        let key = ((offset + range.start) as u32, (offset + range.end) as u32);
+        let proofs = &map.proofs.0;
+        let known = proofs.borrow().get(&key).copied();
+        let chunk = decode(f, image, known)?;
+        if known.is_none() && proofs.borrow().len() < 4096 {
+            proofs.borrow_mut().insert(key, chunk.caches.len());
+        }
+        return Some(chunk);
+    }
+    load(f, image)
+}
+
 pub(super) fn load(f: &Function, image: &[u8]) -> Option<Rc<Chunk>> {
+    decode(f, image, None)
+}
+
+fn decode(f: &Function, image: &[u8], verified_capacity: Option<usize>) -> Option<Rc<Chunk>> {
     if !eligible(f) {
         return None;
     }
@@ -334,18 +451,22 @@ pub(super) fn load(f: &Function, image: &[u8]) -> Option<Rc<Chunk>> {
         n_params: f.params.len(),
         ..Compiler::default()
     };
-    c.slot_names.reserve(slots);
+    if let Some(capacity) = verified_capacity {
+        c.caches.reserve_exact(capacity);
+    }
+    c.slot_names.reserve_exact(slots);
     for i in 0..slots {
         let name = r.text()?;
         if i < c.n_params && !matches!(&f.params[i].pattern, Pattern::Ident(id) if id==name) {
             return None;
         }
-        c.fresh_slot(name);
+        c.slot_names.push(atom(name));
     }
-    for i in 0..names {
-        if c.name_idx(r.text()?) as usize != i {
-            return None;
-        }
+    // Literal keys occupy contiguous ranges, including duplicates.
+    // Preserve each index exactly as the compiler emitted it.
+    c.names.reserve_exact(names);
+    for _ in 0..names {
+        c.names.push(atom(r.text()?));
     }
     let count = r.word()? as usize;
     if count > OPS {
@@ -362,7 +483,7 @@ pub(super) fn load(f: &Function, image: &[u8]) -> Option<Rc<Chunk>> {
             3 => UpdateLocal(r.index(slots)?, UpdKind::DecDiscard),
             4 => GetElemLocal(r.index(slots)?),
             5 => SetElemLocalDrop(r.index(slots)?),
-            6 => Const(c.const_idx(Value::Num(f64::from_le_bytes(r.take()?)))),
+            6 | 64..=67 => Const(c.const_idx(r.primitive(tag)?)),
             7 => Jump(r.word()?.into()),
             8 => JumpIfFalse(r.word()?.into()),
             9..=13 => {
@@ -381,9 +502,53 @@ pub(super) fn load(f: &Function, image: &[u8]) -> Option<Rc<Chunk>> {
                 LoadName(n, c.new_name_cache(n))
             }
             15 => Tdz(r.index(slots)?),
-            64 | 65 => Const(c.const_idx(Value::Bool(tag == 65))),
-            66 => Const(c.const_idx(Value::Null)),
-            67 => Const(c.const_idx(Value::Str(r.text()?.into()))),
+            85 => MakeArray(r.index(65)?),
+            86 => {
+                let len = r.byte()? as usize;
+                if !(1..=Props::INLINE_CAPACITY).contains(&len) {
+                    return None;
+                }
+                let mut values = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let tag = r.byte()?;
+                    values.push(r.primitive(tag)?);
+                }
+                let index = c.array_templates.len() as u32;
+                c.array_templates
+                    .push(Props::packed_array_from_values(values.into_iter()));
+                MakeConstArray(index)
+            }
+            87 => {
+                let start = r.byte()? as usize;
+                let n = r.byte()? as usize;
+                let keys = c.names.get(start..start + n)?;
+                if keys.iter().any(|k| k.starts_with('#')) {
+                    return None;
+                }
+                // Every site gets a fresh template, or generic insertion
+                // for duplicate keys. Never deserialize a template ID.
+                let site = super::object_literal::template(&mut c.obj_maps, keys);
+                MakeObject(start as u32, n as u16, site)
+            }
+            88 => MakeRegExp(r.index(names)?.into(), r.index(names)?.into()),
+            89 | 90 => {
+                let n = r.index(names)?.into();
+                let kind = r.update()?;
+                if tag == 89 {
+                    UpdateNameCached(n, c.new_name_cache(n), kind)
+                } else {
+                    UpdateProp(n, c.new_cache(n), kind)
+                }
+            }
+            91 => UpdateElem(r.update()?),
+            92 => InstanceOf(c.new_single_cache()),
+            93 => {
+                let n = r.index(names)?;
+                if !matches!(&*c.names[n as usize], "in" | "**") {
+                    return None;
+                }
+                GenBin(n.into())
+            }
             68 | 81 => {
                 let n = u32::from(r.index(names)?);
                 let site = c.new_name_cache(n);
@@ -429,7 +594,9 @@ pub(super) fn load(f: &Function, image: &[u8]) -> Option<Rc<Chunk>> {
         };
         c.ops.push(op);
     }
-    if !verified(&c.ops) {
+    // Only stack/control-flow validation is invariant. Signature, operand
+    // ranges, source locations and allocation limits are always checked.
+    if verified_capacity.is_none() && !verified(&c.ops) {
         return None;
     }
     if let Some(loc) = &f.body.locations {
@@ -468,6 +635,34 @@ pub(super) fn load(f: &Function, image: &[u8]) -> Option<Rc<Chunk>> {
 mod tests {
     use super::*;
     use crate::ast::Stmt;
+    #[test]
+    fn rejects_bad_literal_shapes_and_update_tags() {
+        let body = crate::compile_cache::parse("function f(){}", false)
+            .ok()
+            .unwrap();
+        let Stmt::FuncDecl(f) = &body[0] else {
+            panic!()
+        };
+        // Zero slots and names. A literal, Return, ReturnUndef.
+        for op in [
+            &[85, 1][..],
+            &[86, 0],
+            &[86, 255],
+            &[86, 1, 68],
+            &[87, 1, 0],
+            &[87, 0, 1],
+            &[88, 0, 0],
+            &[89, 0, 0],
+            &[91, 6],
+            &[93, 0],
+        ] {
+            let mut image = vec![0, 0, 3, 0];
+            image.extend(op);
+            image.extend([42, 43]);
+            assert!(load(f, &image).is_none(), "{op:?}");
+        }
+    }
+
     #[test]
     fn rejects_invalid_instructions_and_control_flow() {
         let body = crate::compile_cache::parse("function f(x){return x;}", false)

@@ -2156,7 +2156,7 @@ pub fn compile(func: &Function) -> Option<Rc<Chunk>> {
         }
     }
     if let Some((bytes, range)) = func.body.bytecode_image() {
-        if let Some(chunk) = cache::load(func, &bytes[range]) {
+        if let Some(chunk) = cache::restore(func, &bytes, range) {
             return Some(chunk);
         }
     }
