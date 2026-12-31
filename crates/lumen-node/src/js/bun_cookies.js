@@ -86,10 +86,15 @@
   }
   Object.defineProperty(Cookie.prototype, Symbol.toStringTag, { value: "Cookie" });
 
-  class CookieMap {
-    constructor(input) {
-      this._values = new Map();
-      this._outgoing = null;
+  class CookieMapMethods {
+    // A get on a raw string can scan the header directly. Build the
+    // mutable Map once, on iteration, mutation or percent decoding.
+    get _values() {
+      if (typeof this._state.source === "string") this._init(this._state.source);
+      return this._state.source;
+    }
+    _init(input) {
+      this._state.source = new Map();
       if (input == null) return;
       if (typeof input === "string") {
         const fields = __node.cookieFields(input);
@@ -108,26 +113,27 @@
       }
     }
     get size() { return this._values.size; }
-    get(name) { return this._values.get(String(name)); }
+    _get(name) { return this._values.get(String(name)); }
     has(name) { return this._values.has(String(name)); }
     set(name, value, options) {
       const cookie = name && typeof name === "object" ? new Cookie(name) : new Cookie(name, value, options);
       this._values.set(cookie.name, cookie.value);
-      (this._outgoing ??= new Map()).set(cookie.name, cookie);
+      (this._state.outgoing ??= new Map()).set(cookie.name, cookie);
     }
     delete(name) {
       name = String(name);
       this._values.delete(name);
-      this._outgoing?.delete(name);
+      this._state.outgoing?.delete(name);
     }
     entries() { return this._values.entries(); }
     keys() { return this._values.keys(); }
     values() { return this._values.values(); }
     [Symbol.iterator]() { return this.entries(); }
     forEach(callback, thisArg) { this._values.forEach((value, key) => callback.call(thisArg, value, key, this)); }
-    toSetCookieHeaders() { return this._outgoing ? [...this._outgoing.values()].map(cookie => cookie.toString()) : []; }
+    toSetCookieHeaders() { return this._state.outgoing ? [...this._state.outgoing.values()].map(cookie => cookie.toString()) : []; }
     toJSON() { return Object.fromEntries(this._values); }
   }
+  const CookieMap = __node.cookieIndex(CookieMapMethods.prototype);
   Object.defineProperty(CookieMap.prototype, Symbol.toStringTag, { value: "CookieMap" });
 
   Object.defineProperty(globalThis, "__lumenBunCookies", {
