@@ -258,6 +258,51 @@ fn jit_constructor_after_large_function_body() {
 }
 
 #[test]
+fn jit_constructor_rechecks_every_conditional_and_retains_store_order() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function Item(o,v) {
+                this.value=v;
+                this.copy=v;
+                if(o.opts.first) this.a=1;
+                if(o.opts.second!==null) this.b=o.opts.second;
+                if(o.other.enabled) this.c=3;
+            }
+            function make(o,v) {return new Item(o,v)}
+            const base={first:false,second:null};
+            const input={opts:base,other:{enabled:false}};
+            for(let i=0;i<2000;++i) make(input,{n:i});
+            const log=[], v={};
+            const item=make(input,v);
+            log.push(item.value===v,item.copy===v,Object.keys(item));
+            base.second=7;
+            log.push(make(input,0).b);
+            input.other.enabled=true;
+            log.push(make(input,0).c);
+            input.other.enabled=false;
+            input.opts={second:null,first:true};
+            log.push(make(input,0).a);
+            input.opts=Object.create({first:true,second:null});
+            log.push(make(input,0).a);
+            input.opts=new Proxy(base,{get(t,k){log.push(k);return t[k]}});
+            log.push(make(input,0).b);
+            input.opts=base;
+            base.second=null;
+            for(let i=0;i<1000;++i) make(input,v);
+            Object.defineProperty(Item.prototype,"value",{set(x){log.push("set");base.first=true}});
+            Object.defineProperty(input,"opts",{get(){log.push("opts");return base}});
+            log.push(make(input,v).a);
+            Object.defineProperty(base,"first",{get(){throw Error("stop")}});
+            try {make(input,v)} catch(e) {log.push(e.message)}
+            log.join("/")
+            "#,
+        ),
+        "true/true/value,copy/7/3/1/1/first/second/second/7/set/opts/opts/1/set/opts/stop"
+    );
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(

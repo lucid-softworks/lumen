@@ -8,9 +8,9 @@ use std::cell::Cell;
 
 pub(crate) struct InitializerPlan {
     fields: Vec<Field>,
-    // A trailing conditional can be skipped only after checking the live
-    // argument on each direct construction. Forwarders require an unconditional plan.
-    guard: Option<TailGuard>,
+    // Follow only the false edges of trailing conditionals. Forwarders
+    // require an unconditional plan because their arguments differ.
+    guards: Box<[TailGuard]>,
     positional: bool,
     shape: Cell<Option<CreationShape>>,
 }
@@ -26,6 +26,7 @@ struct TailGuard {
     slot: u16,
     cache: u32,
     name: u32,
+    child: Option<(u32, u32)>,
     comparison: Option<(u32, bool)>,
 }
 
@@ -151,7 +152,7 @@ impl Chunk {
         self.initializer_plan
             .get_or_init(|| self.parse_initializer_plan())
             .as_ref()
-            .filter(|plan| plan.guard.is_none())
+            .filter(|plan| plan.guards.is_empty())
     }
 
     pub(crate) fn direct_initializer(
@@ -163,37 +164,75 @@ impl Chunk {
             .initializer_plan
             .get_or_init(|| self.parse_initializer_plan())
             .as_ref()?;
-        if let Some(guard) = &plan.guard {
-            let Value::Obj(obj) = args.get(guard.slot as usize)? else {
-                return None;
-            };
-            // Probe only a previously observed own data property. Never run a
-            // getter before the prefix stores, including on a failed shape proof.
-            let state = self.caches[guard.cache as usize].get();
-            if state.depth != 0 {
-                return None;
-            }
-            let obj = obj.borrow();
-            if !obj.ic_plain.get()
-                || !matches!(obj.exotic, crate::value::Exotic::None)
-                || obj.props.shape() != state.recv_shape
-            {
-                return None;
-            }
-            let (key, prop) = obj.props.entry_at(state.slot as usize)?;
-            if prop.accessor() || key != &self.names[guard.name as usize] {
-                return None;
-            }
-            let value = prop.value();
-            let taken = match guard.comparison {
-                Some((k, equal)) => interp.strict_equals(&value, &self.consts[k as usize]) == equal,
-                None => interp.to_boolean(&value),
-            };
-            if taken {
-                return None;
+        let mut guards = plan.guards.as_ref();
+        while let Some((guard, rest)) = guards.split_first() {
+            let obj = args.get(guard.slot as usize)?.as_obj()?;
+            let base = obj.try_borrow().ok()?;
+            let value = self.guard_field(&base, guard.name, guard.cache)?;
+            if guard.child.is_some() {
+                // Consecutive tests on the same plain field can share its
+                // read. No JS or writes occur between successful checks.
+                let value = value.value();
+                let nested = value.as_obj()?.try_borrow().ok()?;
+                while let Some((test, tail)) = guards.split_first() {
+                    let Some((name, cache)) = test.child else {
+                        break;
+                    };
+                    if guard.slot != test.slot || guard.name != test.name {
+                        break;
+                    }
+                    let field = self.guard_field(&nested, name, cache)?;
+                    self.require_false(interp, test, field)?;
+                    guards = tail;
+                }
+            } else {
+                self.require_false(interp, guard, value)?;
+                guards = rest;
             }
         }
         Some(plan)
+    }
+
+    #[inline]
+    fn require_false(&self, interp: &Interp, guard: &TailGuard, prop: &Property) -> Option<()> {
+        use crate::value::{PACK_BOOL, PACK_NULL, PACK_UNDEFINED};
+        let taken = match guard.comparison {
+            Some((k, equal)) => {
+                interp.strict_equals(&prop.value(), &self.consts[k as usize]) == equal
+            }
+            None => match prop.packed_bits() {
+                PACK_BOOL | PACK_NULL | PACK_UNDEFINED | 0 => false,
+                n if n == PACK_BOOL | 1 => true,
+                _ => interp.to_boolean(&prop.value()),
+            },
+        };
+        (!taken).then_some(())
+    }
+
+    // Only ordinary own data can be read ahead of the stores. A matching
+    // ordinary shape pins the name, just as on the property IC fast path.
+    // If other keys changed, prove the complete live key instead.
+    #[inline]
+    fn guard_field<'a>(
+        &self,
+        obj: &'a crate::value::Object,
+        name: u32,
+        cache: u32,
+    ) -> Option<&'a Property> {
+        let state = self.caches[cache as usize].get();
+        if state.depth != 0
+            || !obj.ic_plain.get()
+            || !matches!(obj.exotic, crate::value::Exotic::None)
+        {
+            return None;
+        }
+        let (key, prop) = obj.props.entry_at(state.slot as usize)?;
+        if prop.accessor()
+            || (obj.props.shape() != state.recv_shape && key != &self.names[name as usize])
+        {
+            return None;
+        }
+        Some(prop)
     }
 
     pub(crate) fn initializer_caches<'a>(
@@ -228,14 +267,19 @@ impl Chunk {
         }
 
         let mut fields = Vec::new();
-        let mut guard = None;
+        let mut guards = Vec::new();
         while !matches!(&self.ops[pc..], [Op::ReturnUndef]) {
-            // Only a false test that jumps directly to the final return
-            // leaves the proven prefix as the whole executed body.
+            // Each false edge must lead to another checked condition or
+            // the final return. Nothing after the prefix may be executed
+            // unconditionally, even if a later test is also false.
             if let [Op::GetPropLocal(slot, name, cache), rest @ ..] = &self.ops[pc..] {
                 if *slot as usize >= self.n_params || defaults[*slot as usize].is_some() {
                     return None;
                 }
+                let (child, rest) = match rest {
+                    [Op::GetProp(n, c), tail @ ..] => (Some((*n, *c)), tail),
+                    _ => (None, rest),
+                };
                 let (end, comparison) = match rest {
                     [Op::JumpIfFalse(end), ..] => (*end, None),
                     [Op::Const(k), op @ (Op::StrictEq | Op::StrictNotEq), Op::JumpIfFalse(end), ..] => {
@@ -243,16 +287,21 @@ impl Chunk {
                     }
                     _ => return None,
                 };
-                if !matches!(self.ops.get(end as usize..), Some([Op::ReturnUndef])) {
+                if end as usize <= pc || end as usize >= self.ops.len() {
                     return None;
                 }
-                guard = Some(TailGuard {
+                guards.push(TailGuard {
+                    child,
                     slot: *slot,
                     name: *name,
                     cache: *cache,
                     comparison,
                 });
-                break;
+                pc = end as usize;
+                continue;
+            }
+            if !guards.is_empty() {
+                return None;
             }
             // Above the small-map limit stores must also build a key index.
             if fields.len() == crate::value::Props::PLAIN_FIELD_LIMIT {
@@ -308,7 +357,7 @@ impl Chunk {
         });
         Some(InitializerPlan {
             positional,
-            guard,
+            guards: guards.into_boxed_slice(),
             fields,
             shape: Cell::new(None),
         })
@@ -329,7 +378,23 @@ fn plans_require_a_complete_body_and_preserve_argument_ownership() {
 
     let guarded = compile("function Item(o,x){this.a=x;this.b=0;if(o.flag!==null)this.c=o.flag;}");
     assert!(guarded.jit_initializer_plan().is_none());
-    assert!(guarded.parse_initializer_plan().unwrap().guard.is_some());
+    assert_eq!(guarded.parse_initializer_plan().unwrap().guards.len(), 1);
+    let chain = compile(
+        "function Item(o,x){this.a=x;if(o.extra.trace)this.b=x;if(o.extra.label!==null)this.c=x;}",
+    );
+    assert!(chain.jit_initializer_plan().is_none());
+    assert_eq!(chain.parse_initializer_plan().unwrap().guards.len(), 2);
+    for source in [
+        "function Item(o,x){this.a=x;if(o.extra.trace)this.b=x;this.c=x;}",
+        "function Item(o,x){this.a=x;if(o.extra.trace)this.b=x;else this.c=x;}",
+        "function Item(o,x){this.a=x;if(o.a)this.b=x;if(o.b)this.c=x;return o;}",
+        "function Item(o,x){this.a=x;if(o.a)this.b=x;if(o.b())this.c=x;}",
+    ] {
+        assert!(
+            compile(source).parse_initializer_plan().is_none(),
+            "{source}"
+        );
+    }
     let chunk = compile("function Item(x){this.a=x;this.b=null;this.c=x?x:1;}");
     let plan = chunk.jit_initializer_plan().unwrap();
     assert!(matches!(
