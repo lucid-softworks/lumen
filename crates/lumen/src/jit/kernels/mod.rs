@@ -29,6 +29,8 @@ pub(in crate::jit) mod math_expr;
 pub(in crate::jit) mod pair;
 pub(in crate::jit) mod range_fill;
 pub(in crate::jit) mod search;
+#[cfg(lumen_x64)]
+pub(in crate::jit) mod word_calls;
 pub(crate) mod trace;
 
 #[cfg(lumen_arm64)]
