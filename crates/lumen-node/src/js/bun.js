@@ -587,9 +587,16 @@ class BunFile {
   async formData() {
     return new Response(new Uint8Array(nodeFs.readFileSync(this._path)), { headers: { "content-type": this.type } }).formData();
   }
-  stream() {
-    const bytes = new Uint8Array(nodeFs.readFileSync(this._path));
-    return new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
+  stream(chunkSize) {
+    const read = __node.bunReader(this._path, chunkSize);
+    return new ReadableStream({
+      pull(controller) {
+        const chunk = read();
+        if (chunk === null) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel() { read(true); },
+    });
   }
   slice(start, end, type) {
     const bytes = new Uint8Array(nodeFs.readFileSync(this._path));
@@ -610,7 +617,14 @@ async function write(dest, data) {
   const path = dest instanceof BunFile ? dest._path : resolvePathArg(dest);
   let bytes;
   if (typeof data === "string") bytes = Buffer.from(data, "utf8");
-  else if (data instanceof BunFile) bytes = Buffer.from(nodeFs.readFileSync(data._path));
+  else if (data instanceof BunFile) {
+    if (path.includes("\0") || data._path.includes("\0")) {
+      throw Object.assign(new TypeError("Path must not contain null bytes"), {code: "ERR_INVALID_ARG_VALUE"});
+    }
+    return new Promise((resolve, reject) => {
+      __node.bunCopy(data._path, path, (error, count) => error ? reject(error) : resolve(count));
+    });
+  }
   else if (typeof Blob !== "undefined" && data instanceof Blob) bytes = Buffer.from(new Uint8Array(await data.arrayBuffer()));
   else if (typeof Response !== "undefined" && data instanceof Response) bytes = Buffer.from(new Uint8Array(await data.arrayBuffer()));
   else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) bytes = Buffer.from(toU8(data));

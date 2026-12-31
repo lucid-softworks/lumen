@@ -27,6 +27,7 @@ use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 use lumen_fs::dispatch;
 mod async_context;
 mod buffer;
+mod bun_file;
 mod bunhash;
 mod child;
 mod crypto;
@@ -124,6 +125,8 @@ pub fn extension() -> Extension {
                 ops![
                     "captureBuiltinExports" (3) => capture_builtin_exports,
                     "vmTimeout" (2) => op_vm_timeout,
+                    "bunReader" (2) => bun_file::reader,
+                    "bunCopy" (3) => bun_file::copy,
                     "cookieFields" (1) => op_cookie_fields,
                     "setPortRef" (1) => |ctx, _, args| {
                         ctx.op_state().put(PortRef(matches!(args.first(), Some(Value::Bool(true)))));
