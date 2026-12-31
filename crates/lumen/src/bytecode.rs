@@ -28,6 +28,7 @@ pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 pub(crate) mod array_search;
 mod async_inline;
+pub(crate) mod reductions;
 #[cfg(feature = "embed")]
 pub(crate) mod text_index;
 pub(crate) mod cache;
@@ -6212,9 +6213,8 @@ fn run_vm(
                     i.check_interrupt()?;
                     // A loop that allocates cycles without a call has no other safe point.
                     i.gc_check_amortized()?;
-                    #[cfg(feature = "embed")]
                     if *pc >= 12 && matches!(chunk.ops[*pc - 2], Op::UpdateLocal(_, UpdKind::IncDiscard)) {
-                        let _ = text_index::reduce(i, chunk, env, slots, t as usize, *pc - 1);
+                        reductions::advance(i, chunk, Some(env), slots, t as usize, *pc - 1);
                     }
                 }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)

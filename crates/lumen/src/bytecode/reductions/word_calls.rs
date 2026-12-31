@@ -2,37 +2,12 @@
 //! operations for a counted loop. Recheck every target and receiver field
 //! on entry. A conditional update ends the interval *before* that iteration:
 //! the ordinary body executes it and subsequent entry sees the new table.
-use super::{Asm, Chunk, Op, Source, UpdKind};
+use super::{Chunk, Op, UpdKind};
 use crate::{
     interpreter::{Interp, MAX_EVAL_DEPTH},
-    jit::JitCtx,
     value::{Callable, Exotic, Object, Value},
 };
 use std::rc::Rc;
-
-pub(in crate::jit) fn emit(a: &mut Asm, src: &Source<'_>, head: usize, jump: usize) {
-    use Op::*;
-    let Some(
-        [LoadLocal(index), LoadLocal(_), Lt, JumpIfFalse(_), body @ .., CallWithThis(1, _), StoreLocal(_), UpdateLocal(i, UpdKind::IncDiscard)],
-    ) = src.jit_ops().get(head..jump)
-    else {
-        return;
-    };
-    if index != i || body.len() > 96 || !body.iter().any(|o| matches!(o, GetMethodElem)) {
-        return;
-    }
-    // Sample at the latch to let call sites warm up and limit retry
-    // overhead on loops that never become eligible.
-    let skip = a.label();
-    a.mem(&[0x41, 0x80], 0xbf, i32::from(*index) * 16);
-    a.bytes(&[4]);
-    a.jcc(0x85, skip);
-    a.mem(&[0xf2, 0x41, 0x0f, 0x2c], 0x87, i32::from(*index) * 16 + 8);
-    a.bytes(&[0xa8, 63]);
-    a.jcc(0x85, skip);
-    super::call_loop(a, run as *const () as usize, head as u64, jump as u32);
-    a.bind(skip);
-}
 
 fn word(n: f64) -> Option<i32> {
     let x = n as i32;
@@ -146,7 +121,7 @@ impl Expr {
     }
 }
 
-fn advance(
+pub(super) fn advance(
     interp: &Interp,
     c: &Chunk,
     slots: &mut [Value],
@@ -239,14 +214,4 @@ fn advance(
     slots[*index as usize] = Value::Num(at as f64);
     slots[*state as usize] = Value::Num(acc as f64);
     Some(())
-}
-
-kernel! {
-unsafe fn run(ctx:&JitCtx,head:u32,jump:u32) {
-    if ctx.slots_packed || ctx.opstat_enabled || ctx.callstat_enabled {return;}
-    // The executing chunk owns the slot window. No JS or allocation of
-    // JS objects is permitted while it is borrowed.
-    let slots=std::slice::from_raw_parts_mut(ctx.slots,ctx.n_slots);
-    let _=advance(&*ctx.interp,&*ctx.chunk,slots,head as usize,jump as usize);
-}
 }

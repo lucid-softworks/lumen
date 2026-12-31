@@ -3,59 +3,12 @@
 //! remainders. Simulate one period with a write overlay, recording the
 //! linear terms contributed to the reduction. No JS or writes until every
 //! operation, descriptor, alias and arithmetic bound has been checked.
-use super::{Asm, Chunk, Op, Source, UpdKind};
+use super::{Chunk, Op, UpdKind};
 use crate::{
     interpreter::{Env, Interp, MAX_EVAL_DEPTH},
-    jit::JitCtx,
     value::{canonical_index, Callable, Exotic, Gc, Value},
 };
-use std::{mem::ManuallyDrop, rc::Rc};
-
-pub(in crate::jit) fn emit(a: &mut Asm, src: &Source<'_>, head: usize, jump: usize) {
-    use Op::*;
-    #[cfg(feature = "embed")]
-    if let Some(
-        [LoadLocal(index), ops @ .., Add, StoreLocal(_), UpdateLocal(k, UpdKind::IncDiscard)],
-    ) = src.jit_ops().get(head..jump)
-    {
-        if index == k && ops.len() <= 128 && ops.iter().any(|op| matches!(op, New(1, _))) {
-            let skip = a.label();
-            a.mem(&[0x41, 0x80], 0xbf, i32::from(*index) * 16);
-            a.bytes(&[4]);
-            a.jcc(0x85, skip);
-            a.mem(&[0xf2, 0x41, 0x0f, 0x2c], 0x87, i32::from(*index) * 16 + 8);
-            a.bytes(&[0x24, 31, 0x3c, 1]);
-            a.jcc(0x85, skip);
-            super::call_loop(a, run as *const () as usize, head as u64, jump as u32);
-            a.bind(skip);
-            return;
-        }
-    }
-    let Some(
-        [LoadLocal(index), Const(_) | LoadLocal(_), Lt, JumpIfFalse(_), body @ .., Add, StoreLocal(_), UpdateLocal(i, UpdKind::IncDiscard)],
-    ) = src.jit_ops().get(head..jump)
-    else {
-        return;
-    };
-    if index != i
-        || body.len() > 192
-        || !body.iter().any(|o| matches!(o, GetElem))
-        || !body
-            .iter()
-            .any(|o| matches!(o, CallWithThis(..) | GetPropLocal(..)))
-    {
-        return;
-    }
-    let skip = a.label();
-    a.mem(&[0x41, 0x80], 0xbf, i32::from(*index) * 16);
-    a.bytes(&[4]);
-    a.jcc(0x85, skip);
-    a.mem(&[0xf2, 0x41, 0x0f, 0x2c], 0x87, i32::from(*index) * 16 + 8);
-    a.bytes(&[0xa8, 255]);
-    a.jcc(0x85, skip);
-    super::call_loop(a, run as *const () as usize, head as u64, jump as u32);
-    a.bind(skip);
-}
+use std::rc::Rc;
 
 const MAX: u64 = (1 << 53) - 1;
 fn natural(n: f64) -> Option<u64> {
@@ -389,7 +342,7 @@ impl Frame<'_> {
     }
 }
 
-fn advance(
+pub(super) fn advance(
     interp: &Interp,
     env: &Env,
     c: &Chunk,
@@ -413,10 +366,10 @@ fn advance(
         return None;
     }
     let num = |s: u16| natural(slots.get(s as usize)?.as_num_opt()?);
-    let at = num(*index)? as usize;
+    let at = usize::try_from(num(*index)?).ok()?;
     let initial = num(*total)?;
     let end = match bound {
-        Const(k) => literal(c, *k)? as usize,
+        Const(k) => usize::try_from(literal(c, *k)?).ok()?,
         LoadLocal(s)
             if s != index
                 && s != total
@@ -424,7 +377,7 @@ fn advance(
                     .iter()
                     .any(|op| matches!(op,StoreLocal(k)|Tdz(k) if k==s)) =>
         {
-            num(*s)? as usize
+            usize::try_from(num(*s)?).ok()?
         }
         _ => return None,
     };
@@ -525,15 +478,4 @@ fn advance(
     slots[*total as usize] = Value::Num(sum as f64);
     slots[*index as usize] = Value::Num((at + count * repetitions as usize) as f64);
     Some(())
-}
-kernel! {
-unsafe fn run(ctx:&JitCtx,head:u32,jump:u32) {
-    if ctx.env_raw.is_null() || ctx.slots_packed || ctx.opstat_enabled || ctx.callstat_enabled {return;}
-    // The executing activation owns both this environment and the frame.
-    let env=ManuallyDrop::new(Rc::from_raw(ctx.env_raw.cast()));
-    let slots=std::slice::from_raw_parts_mut(ctx.slots,ctx.n_slots);
-    #[cfg(feature = "embed")]
-    if crate::bytecode::text_index::reduce(&*ctx.interp,&*ctx.chunk,&env,slots,head as usize,jump as usize).is_some(){return;}
-    let _=advance(&*ctx.interp,&env,&*ctx.chunk,slots,head as usize,jump as usize);
-}
 }
