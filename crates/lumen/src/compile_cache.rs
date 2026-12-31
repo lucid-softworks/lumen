@@ -547,6 +547,94 @@ mod tests {
         assert!(path.symlink_metadata().unwrap().is_file());
     }
 
+    /// Count declarations equally. A stored image alone doesn't count.
+    /// The compiler must accept it without forcing the deferred AST.
+    #[test]
+    #[ignore = "manual bytecode coverage over repository benchmarks"]
+    fn cache_verified_coverage() {
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+        let mut files: Vec<_> = std::fs::read_dir(scripts)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        files.sort();
+        let (mut declarations, mut verified) = (0, 0);
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy();
+            if !name.starts_with("bench-js-") || !name.ends_with(".js") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let root = Directory::new();
+            let cache = CompileCache::new(&root.0).unwrap();
+            assert!(cache.parse(&source, false).is_ok(), "{name}");
+            // Parse independently, without a write that could install
+            // cold images on the supposedly uncached reference functions.
+            let reference = parse(&source, false).unwrap_or_else(|e| panic!("{}", e.message));
+            let mut first = Vec::new();
+            for pass in 0..2 {
+                let body = cache
+                    .read(&cache.path(&source, false), &source, false)
+                    .unwrap();
+                #[cfg(lumen_reflink)]
+                if pass == 0 {
+                    let mapped = cache.recent.borrow().is_some();
+                    println!("MAPPED {name} {mapped}");
+                    if std::env::var_os("LUMEN_REQUIRE_MMAP").is_some() {
+                        assert!(mapped, "{name}");
+                    }
+                }
+                assert_eq!(body.len(), reference.len(), "{name}");
+                let mut count = 0;
+                let mut hits = Vec::new();
+                for (original, restored) in reference.iter().zip(&body) {
+                    let (Stmt::FuncDecl(before), Stmt::FuncDecl(f)) = (original, restored) else {
+                        assert!(!matches!(original, Stmt::FuncDecl(_)));
+                        assert!(!matches!(restored, Stmt::FuncDecl(_)));
+                        continue;
+                    };
+                    count += 1;
+                    assert_eq!(before.name, f.name);
+                    let function = f.name.as_deref().unwrap_or_default();
+                    let expected = crate::bytecode::compile(before);
+                    let actual = crate::bytecode::compile(f);
+                    let result = match (expected, actual) {
+                        (Some(a), Some(b)) => {
+                            assert_eq!(a.jit_slot_names(), b.jit_slot_names(), "{name} {function}");
+                            assert_eq!(
+                                format!("{:?}", a.jit_ops()),
+                                format!("{:?}", b.jit_ops()),
+                                "{name} {function}"
+                            );
+                            if f.body.bytecode_image().is_some() && !f.body.is_materialized() {
+                                hits.push(function);
+                                "verified"
+                            } else {
+                                "compiled"
+                            }
+                        }
+                        (None, None) => "interpreter",
+                        _ => panic!("compiler eligibility changed for {name} {function}"),
+                    };
+                    if pass == 0 {
+                        first.push(result);
+                    } else {
+                        assert_eq!(first[count - 1], result, "{name} {function}");
+                        println!("CHECK {name} {count} {function} {result}");
+                    }
+                }
+                if pass == 0 {
+                    continue;
+                }
+                declarations += count;
+                verified += hits.len();
+                println!("COVER {name} {count} {} {}", hits.len(), hits.join(","));
+            }
+        }
+        assert!(declarations > 0);
+        println!("Verified {verified} of {declarations} top-level functions");
+    }
+
     #[test]
     #[ignore = "manual disk cache benchmark"]
     fn cache_hit_benchmark() {

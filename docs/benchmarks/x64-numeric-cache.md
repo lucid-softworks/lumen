@@ -2,20 +2,15 @@
 
 These results compare commit `e32c348a5ab29231667d3236007c218b5c565762`
 with the cumulative patch on an AMD Ryzen 9 7950X running x86-64 Linux.
-Previous is the prior JIT and cache patch (LUMAST03). Current includes the
-scatter, packed maps, conditional sweeps and LUMAST04 changes.
+Previous is PR head `4ff182c` (LUMAST04). Current includes the dense loop
+changes and the LUMAST05 reader. The earlier LUMAST03 development build
+is included for the two workloads that regressed in `4ff182c`.
 All shells used rustc 1.101.0, Lumen's release profile with fat LTO, the
 default engine features and the built-in allocator. The isolated offline
 workspace contained the engine and its local differential test driver.
 It omitted optional dependencies and unrelated workspace members.
 The engine changes use Rust std and system calls. No third-party Rust
 crates were linked.
-
-Compared with the previous patch, the standard typed-array script went
-from 60 to 19 ms and the 100× run went from 4,921 to 795 ms. Extended
-scatter accounted for about 75% of the time saved. The mapped cold write
-for 2,000 functions took 8.1% less time. Repeated restores of the same
-functions took 4.8% longer. The extended dense-array run took 6.6% longer.
 
 ## Using the new paths
 
@@ -49,19 +44,33 @@ The existing byte-slice and embedded snapshot APIs remain available.
   permissions, header and the full source. Validated body offsets stay with
   the immutable mapping. Eviction or engine teardown releases that lease.
   A live source view or deferred body can still own the mapping.
-* Disk format `LUMAST04` stores the source once, plus scan flags and optional
+* Disk format `LUMAST05` stores the source once, plus scan flags and optional
   portable VM images. These cover synchronous functions with simple
   parameters, up to 64 slots, 64 names and 256 instructions, including
   arithmetic, named fields, indexed and compound writes, scalar literals,
   method and ordinary calls, constructors, short-circuiting and ternaries.
+  The reader also supports array, object and RegExp literals, name,
+  property and element updates, `instanceof`, `in` and exponentiation.
   Calls accept up to 32 arguments. String literals use up to 255 UTF-8 bytes.
   Images contain no machine code or live pointers. Before installation
-  the loader checks the parameter names, operand ranges, allowed opcodes,
+  the loader checks the signature, operand ranges, allowed opcodes,
   stack depth at joins, empty-stack backedges and location records.
   Runtime caches are rebuilt. Unsupported functions and failed image
   verification use the validated AST. File corruption or version mismatch
   can fall back to source parsing. The checksum detects corruption.
   Keep cache directories private and trusted.
+* Up to 4,096 verified instruction ranges per immutable Linux mapping
+  can reuse stack and branch proofs and the feedback allocation size.
+  Each load still checks arguments, operands, bounds and locations and
+  creates fresh mutable state. Replaced files get new proofs. The owned
+  fallback verifies every image from scratch. Linux file opening uses
+  architecture-specific flags on arm64 and x86-64.
+* Dense arrays grown from empty literals can reuse a numeric snapshot
+  when their indexed properties pass the full mirror checks. This can
+  retain an extra eight bytes per element. Large matrices use a lookup
+  table for row aliases. Writable outputs stay private until commit.
+  On x86-64 System V, guarded unit-stride dot products use SSE2 pairs
+  and a scalar tail. Each product is added in source order.
 * The disk writer skips feedback allocation and avoids capture analysis
   for simple scopes without nested functions or activation use. It retains
   a compact image for an eager loop until first compilation or body mutation.
@@ -86,27 +95,26 @@ The existing byte-slice and embedded snapshot APIs remain available.
   descriptors, getters and unsafe packed values take the ordinary path.
   Nested loops in medium-sized x64 chunks enter native code synchronously
   so a one-shot invocation can benefit from compilation.
-* The previous changes keep more local values in registers, hoist
+* The x64 paths keep more local values in registers, hoist
   constants, fold integer operations and let dense kernels borrow numeric
   input mirrors. Win64 retains its smaller volatile register set.
 
 ## Script timings
 
-Each run uses a fresh process pinned to CPU 4. The three builds rotate
-order. A ratio above 1 means the current build was faster. Tables report
-medians. The targeted script
+Each run uses a fresh process pinned to CPU 4. The builds rotate
+order. A ratio above 1 means the current build was faster. Tables report medians. The targeted script
 timings use the sum of each run's printed milliseconds, excluding startup.
 The output values and checksums were compared across builds. The total is
 the median of sums, which can differ from a sum of row medians.
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| numeric-locals | 612 | 107 | 107 | 1.00× | 5.72× |
-| motion | 814 | 122 | 121 | 1.01× | 6.73× |
-| typed-arrays | 94 | 60 | 19 | 3.16× | 4.95× |
-| dense-loops | 18 | 9 | 10 | 0.90× | 1.80× |
-| dense-long | 337 | 167 | 178 | 0.94× | 1.89× |
-| typed-long | 8305 | 4921 | 795 | 6.19× | 10.45× |
+| numeric-locals | 617 | 109 | 109 | 1.00× | 5.66× |
+| motion | 810 | 120 | 120 | 1.00× | 6.75× |
+| typed-arrays | 92 | 18 | 18 | 1.00× | 5.11× |
+| dense-loops | 16 | 9 | 4 | 2.25× | 4.00× |
+| dense-long | 331 | 184 | 85 | 2.16× | 3.89× |
+| typed-long | 8604 | 830 | 822 | 1.01× | 10.47× |
 
 Numeric locals uses 13 runs with 15 warmups and 20 million timed
 iterations per case. Motion, typed arrays and dense loops use seven runs.
@@ -118,60 +126,103 @@ by 100. This reduces the effect of the 1 ms clock resolution.
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Diffusion | 3441 | 40 | 40 | 1.00× | 86.03× |
-| Scatter | 3250 | 3257 | 183 | 17.80× | 17.76× |
-| Limited | 836 | 838 | 251 | 3.34× | 3.33× |
-| Transport | 362 | 363 | 256 | 1.42× | 1.41× |
-| Audio | 412 | 409 | 65 | 6.29× | 6.34× |
-| Total | 8305 | 4921 | 795 | 6.19× | 10.45× |
+| Diffusion | 3531 | 41 | 41 | 1.00× | 86.12× |
+| Scatter | 3410 | 187 | 187 | 1.00× | 18.24× |
+| Limited | 872 | 266 | 259 | 1.03× | 3.37× |
+| Transport | 373 | 262 | 265 | 0.99× | 1.41× |
+| Audio | 415 | 67 | 68 | 0.99× | 6.10× |
+| Total | 8604 | 830 | 822 | 1.01× | 10.47× |
 
 ### Standard scripts by stage
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Oscillator | 230 | 45 | 45 | 1.00× | 5.11× |
-| Filter | 168 | 33 | 33 | 1.00× | 5.09× |
-| Mix | 199 | 14 | 14 | 1.00× | 14.21× |
+| Oscillator | 230 | 46 | 45 | 1.02× | 5.11× |
+| Filter | 171 | 34 | 34 | 1.00× | 5.03× |
+| Mix | 202 | 14 | 14 | 1.00× | 14.43× |
 | Sum | 15 | 15 | 15 | 1.00× | 1.00× |
-| Motion | 234 | 38 | 38 | 1.00× | 6.16× |
-| Game | 327 | 48 | 49 | 0.98× | 6.67× |
-| Transform | 256 | 35 | 36 | 0.97× | 7.11× |
+| Motion | 230 | 37 | 37 | 1.00× | 6.22× |
+| Game | 325 | 48 | 48 | 1.00× | 6.77× |
+| Transform | 254 | 35 | 35 | 1.00× | 7.26× |
 | Diffusion | 35 | 1 | 1 | 1.00× | 35.00× |
-| Scatter | 37 | 37 | 6 | 6.17× | 6.17× |
-| Limited | 11 | 11 | 6 | 1.83× | 1.83× |
-| Transport | 6 | 6 | 5 | 1.20× | 1.20× |
-| Audio | 5 | 5 | 1 | 5.00× | 5.00× |
+| Scatter | 36 | 6 | 6 | 1.00× | 6.00× |
+| Limited | 11 | 5 | 5 | 1.00× | 2.20× |
+| Transport | 6 | 5 | 5 | 1.00× | 1.20× |
+| Audio | 5 | 1 | 1 | 1.00× | 5.00× |
 
-The largest gain came from preserving the scatter loop's unsigned state in
-registers. Diffusion already used the previous vector path. The extended
-dense-array test was slower than the previous build, particularly projection
-and energy, while retaining a substantial gain over the original.
+### Extended dense loops
+
+| Stage | Original ms | Earlier ms | Previous ms | Current ms |
+| --- | ---: | ---: | ---: | ---: |
+| movingAverage | 49 | 48 | 48 | 47 |
+| project | 150 | 70 | 77 | 22 |
+| energy | 131 | 53 | 58 | 16 |
+| total | 331 | 173 | 184 | 85 |
+
+The longer run separates the projection and energy improvements from
+millisecond timer rounding. Moving average changed little.
 
 ## Disk cache
 
-Across the 25 benchmark files as stored in this checkout, the previous reader restored
-7 of 140 top-level function declarations without building an AST for the body.
-The current reader restored 62. On the typed-array script the count rose
-from 2 to 12 of 12. These counts give each declaration equal weight.
-A separate instrumented test parsed each file, reloaded its entry, compiled
-each declaration with an image and checked that its body stayed deferred.
+### Function coverage
+
+The `cache_verified_coverage` test found 140 top-level declarations in the
+25 unmodified scripts. The previous build restored 62 directly. The current
+build restored 91 (65%), including all 12 typed-array and all five RegExp
+functions. The other 49 compiled from cached syntax trees.
+
+All 140 matched the instruction sequence and local slot names produced by
+an independent parse and compile. This held on both the first and repeated
+read on each filesystem. Each declaration counts once regardless of call
+frequency. The separate end-to-end runs compared script outputs across
+builds and with cold and warm caches.
+
+<details>
+<summary>All declarations by script and compilation path</summary>
+
+| Script | Verified image | Compiled from cached tree |
+| --- | --- | --- |
+| dense-loops | `movingAverage`, `project`, `energy` | `runDenseLoops` |
+| dependencies | `workbook`, `timetable`, `queue`, `check` | `Units`, `Retail`, `Wholesale`, `Stop`, `Route`, `Express`, `Job`, `Upload`, `Index` |
+| fields | `gravity`, `warp`, `normals`, `distances`, `next`, `dump`, `measure` | `Sample`, `Gravity`, `Lens`, `Surface` |
+| fresh-text | `totals`, `identifiers`, `sitemap` | — |
+| graphs | `revision`, `edit`, `measure` | `layout` |
+| indexed | `noise`, `sharpen`, `relax`, `gate`, `run`, `checksum` | — |
+| numeric-locals | `oscillator`, `filter`, `mix`, `sum`, `measure` | — |
+| pipelines | `randomByte`, `measure` | `Pixels`, `Packet`, `Filter`, `boundaries` |
+| private-graphs | `visit`, `hashUnit`, `indexText`, `measureGraph` | `ledger`, `routing`, `cache` |
+| queues | `appendSamples`, `telemetry`, `schedule`, `measure` | `Workers` |
+| recalculation | `invoice`, `reconcile`, `schedule`, `check`, `differential` | `Cell`, `Batch`, `Line`, `Credit`, `Debit`, `Stage` |
+| records | `records`, `edits`, `hash`, `measure` | `Entry`, `Row`, `Stats`, `aggregate`, `Particle`, `particles` |
+| regexp | `totals`, `identifiers`, `sitemap`, `measure`, `runStream` | — |
+| region | `configure`, `parse`, `evaluate`, `parseBatch`, `split`, `transform`, `extent`, `reconcile`, `measure` | `Pair`, `expressions`, `rebase`, `ledger` |
+| stages | — | `Raster`, `Archive`, `Matrix`, `exercise`, `shiftChecks` |
+| text-registers | `counters`, `references`, `redact`, `next`, `measure`, `digest` | — |
+| trees | `blank`, `populated`, `pane`, `inspectPane`, `inspectAll`, `measure` | `edit` |
+| typed-arrays | `diffusion`, `scatter`, `checksum`, `compress`, `measure`, `magnitude`, `sweep`, `limitedDiffusion`, `transportStep`, `transport`, `encodeSamples`, `audioFrames` | — |
+| typed-dispatch | `binary`, `vm`, `stream` | `dispatch` |
+| typed-streams | — | `stereo`, `telemetry`, `counters` |
+
+</details>
+
+### Restore and write costs
 
 | Operation | Original µs | Previous µs | Current µs | vs previous |
 | --- | ---: | ---: | ---: | ---: |
-| Mapped, handlers first read | 3139 | 4176 | 4312 | 0.97× |
-| Mapped, handlers repeat | 3040 | 1051 | 1049 | 1.00× |
-| Mapped, functions cold write | 9966 | 14216 | 13061 | 1.09× |
-| Mapped, functions first restore | 10383 | 4373 | 4227 | 1.03× |
-| Mapped, functions repeat restore | 6983 | 1891 | 1981 | 0.95× |
-| Fallback, handlers first read | 3250 | 2992 | 2990 | 1.00× |
-| Fallback, handlers repeat | 3089 | 2882 | 2907 | 0.99× |
-| Fallback, functions cold write | 9838 | 14208 | 12788 | 1.11× |
-| Fallback, functions first restore | 10011 | 3972 | 3850 | 1.03× |
-| Fallback, functions repeat restore | 6933 | 2468 | 2561 | 0.96× |
+| Mapped, handlers first read | 3047 | 4239 | 4373 | 0.97× |
+| Mapped, handlers repeat | 2996 | 1047 | 1054 | 0.99× |
+| Mapped, functions cold write | 9756 | 12824 | 13144 | 0.98× |
+| Mapped, functions first restore | 10183 | 4230 | 3859 | 1.10× |
+| Mapped, functions repeat restore | 6930 | 2003 | 1631 | 1.23× |
+| Fallback, handlers first read | 3239 | 2913 | 2953 | 0.99× |
+| Fallback, handlers repeat | 3047 | 2849 | 2864 | 0.99× |
+| Fallback, functions cold write | 10007 | 12979 | 13271 | 0.98× |
+| Fallback, functions first restore | 10164 | 3793 | 3444 | 1.10× |
+| Fallback, functions repeat restore | 6901 | 2572 | 2444 | 1.05× |
 
 The handler fixture contains 4,000 declarations and 703,560 source bytes.
-Its entry was 2,384,553 bytes originally, 1,696,990 previously and
-1,791,880 now. The extra bytes cover the inner predicate images. This test times path
+Its entry was 2,384,553 bytes originally, 1,791,880 for both the
+previous and current builds. This test times path
 hashing, open, validation and top-level decoding. The second fixture
 contains 2,000 functions with loops and field writes, with 169,780 source
 bytes. Its entry shrank from 594,097 to 576,314 bytes. The restore test
@@ -181,20 +232,24 @@ Both use optimized Rust tests with seven fresh processes. First reads are
 the first access after writing, with warm filesystem caches. Repeat figures
 use the median of 31 or 15 reads per process. The fallback runs use tmpfs.
 
+For the 2,000-function mapped fixture, the earlier development build
+took 1,884 µs per repeated restore. The previous head took
+2,003 µs and the current build took 1,631 µs.
+
 The private clone adds first-read work and the first write pays for
 bytecode generation. For single-use files these costs can outweigh reuse.
 Keeping the cache opt-in lets the caller choose.
 
 ### Standalone .snap files
 
-This test loads a standalone 852,292-byte snapshot with 4,000 declarations.
+Loading a standalone 852,292-byte snapshot with 4,000 function declarations.
 Each value is the median of seven process medians, with 21 rotating trials
 per process. The benchmark excludes function execution.
 
 | Filesystem | Eager read µs | Owned lazy µs | File API µs |
 | --- | ---: | ---: | ---: |
-| reflink | 4139 | 2026 | 2421 |
-| tmpfs | 4115 | 2032 | 2095 |
+| reflink | 4131 | 2027 | 2381 |
+| tmpfs | 4145 | 2042 | 2059 |
 
 ### End-to-end file runs
 
@@ -204,10 +259,10 @@ shares a new cache directory. The warm process still builds native code.
 
 | Fixture | Original | Previous | Current | Previous cold | Current cold | Previous warm | Current warm |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Loops, bytecode | 22.24 | 21.93 | 21.54 | 26.24 | 23.30 | 14.18 | 14.09 |
-| Loops, jit | 59.42 | 58.39 | 58.04 | 63.32 | 58.08 | 50.32 | 48.35 |
-| Calls, bytecode | 16.09 | 15.66 | 15.36 | 18.65 | 17.54 | 13.66 | 10.74 |
-| Calls, jit | 34.32 | 33.05 | 33.15 | 36.00 | 34.89 | 30.84 | 27.79 |
+| Loops, bytecode | 21.84 | 21.18 | 21.29 | 22.74 | 22.24 | 13.41 | 13.23 |
+| Loops, jit | 59.25 | 57.30 | 57.69 | 57.83 | 56.64 | 49.52 | 48.38 |
+| Calls, bytecode | 14.80 | 14.28 | 14.14 | 16.52 | 16.29 | 9.47 | 9.56 |
+| Calls, jit | 32.20 | 31.29 | 31.71 | 33.44 | 33.83 | 26.21 | 26.53 |
 
 Loops declares the 2,000 functions from the restore fixture and calls
 each once with a three-element Float64Array and shared record. The checksum
@@ -226,42 +281,40 @@ third-party library cases were omitted.
 
 | Workload | Original ms | Previous ms | Current ms | vs previous | vs original |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| dependencies | 4.81 | 4.69 | 4.61 | 1.02× | 1.04× |
-| dispatch | 27.66 | 28.01 | 27.45 | 1.02× | 1.01× |
-| fields | 18.02 | 17.42 | 17.57 | 0.99× | 1.03× |
-| fresh-text | 60.93 | 60.60 | 62.06 | 0.98× | 0.98× |
-| graphs | 925.88 | 524.77 | 540.41 | 0.97× | 1.71× |
-| indexed | 77.89 | 76.32 | 75.82 | 1.01× | 1.03× |
-| indexed-mutation | 105.82 | 105.23 | 104.78 | 1.00× | 1.01× |
-| payloads | 168.58 | 168.04 | 173.70 | 0.97× | 0.97× |
-| pipelines | 90.62 | 88.36 | 88.86 | 0.99× | 1.02× |
-| private-graphs | 43.25 | 42.82 | 43.00 | 1.00× | 1.01× |
-| queues | 71.33 | 71.28 | 72.53 | 0.98× | 0.98× |
-| recalculation | 8.10 | 6.86 | 6.74 | 1.02× | 1.20× |
-| records | 883.29 | 889.88 | 888.18 | 1.00× | 0.99× |
-| regexp | 56.22 | 49.33 | 49.94 | 0.99× | 1.13× |
-| region | 361.84 | 361.44 | 359.53 | 1.01× | 1.01× |
-| simulation | 241.88 | 241.15 | 241.98 | 1.00× | 1.00× |
-| stages | 97.31 | 96.70 | 97.49 | 0.99× | 1.00× |
-| text-registers | 1971.68 | 1969.02 | 1988.83 | 0.99× | 0.99× |
-| trees | 610.88 | 604.18 | 607.25 | 0.99× | 1.01× |
-| typed-dispatch | 402.83 | 407.82 | 406.32 | 1.00× | 0.99× |
-| typed-streams | 51.06 | 51.75 | 51.41 | 1.01× | 0.99× |
+| dependencies | 10.58 | 9.62 | 8.91 | 1.08× | 1.19× |
+| dispatch | 31.07 | 30.21 | 30.11 | 1.00× | 1.03× |
+| fields | 20.91 | 22.76 | 19.98 | 1.14× | 1.05× |
+| fresh-text | 73.62 | 76.46 | 69.17 | 1.11× | 1.06× |
+| graphs | 1001.22 | 568.60 | 578.58 | 0.98× | 1.73× |
+| indexed | 77.62 | 75.94 | 75.92 | 1.00× | 1.02× |
+| indexed-mutation | 106.44 | 105.09 | 105.36 | 1.00× | 1.01× |
+| payloads | 171.76 | 176.29 | 173.62 | 1.02× | 0.99× |
+| pipelines | 90.80 | 88.86 | 89.00 | 1.00× | 1.02× |
+| private-graphs | 43.13 | 43.16 | 43.13 | 1.00× | 1.00× |
+| queues | 71.20 | 72.15 | 71.21 | 1.01× | 1.00× |
+| recalculation | 7.67 | 6.45 | 6.47 | 1.00× | 1.19× |
+| records | 904.18 | 905.95 | 892.59 | 1.01× | 1.01× |
+| regexp | 56.09 | 49.95 | 49.01 | 1.02× | 1.14× |
+| region | 369.35 | 363.65 | 363.86 | 1.00× | 1.02× |
+| simulation | 243.27 | 240.94 | 245.17 | 0.98× | 0.99× |
+| stages | 98.07 | 97.21 | 96.94 | 1.00× | 1.01× |
+| text-registers | 2008.75 | 2001.55 | 1938.89 | 1.03× | 1.04× |
+| trees | 639.36 | 618.51 | 620.39 | 1.00× | 1.03× |
+| typed-dispatch | 422.27 | 412.94 | 415.31 | 0.99× | 1.02× |
+| typed-streams | 52.06 | 51.35 | 52.15 | 0.98× | 1.00× |
 
 ## Verification and reproduction
 
-* The engine suite with the embed feature passed 1,819 tests, with four
-  ignored by default. The three cache benchmarks were run separately.
-* All 25 shell scripts also produced matching results with the current
-  JIT in separate cold and warm cache processes, using the same seeds.
+* The engine suite with the embed feature passed 1,822 tests, with five
+  ignored by default. The three cache benchmarks and coverage check were run separately.
 * Clippy passed with warnings denied for the engine library and shell.
 * The built-in differential driver agreed on 935 seeds and skipped 65
   under its budget, starting at seed 731. Another 600 generated numeric
   loops agreed across the interpreter, VM and JIT. An additional 320
   generated stencils and record updates agreed with and without file
   caching, including fresh and repeat process loads. Another 340 generated
-  scatter, packed-map and call cases matched the interpreter on cold
-  JIT runs and warm JIT, VM and interpreter runs.
+  scatter, packed-map and call cases agreed across all three tiers on
+  cold and warm paths.
 * Mapped-cache tests required the mapped variant on the workspace filesystem.
   They exercised in-place truncation, deferred source views, invalid VM
   instructions with a valid outer checksum and file location rebinding.
@@ -283,6 +336,8 @@ cargo test -p lumen --features embed --lib --tests
 cargo run -p lumen-difftest -- --count 1000 --seed 731
 mkdir -p work/tmp
 TMPDIR="$PWD/work/tmp" LUMEN_REQUIRE_MMAP=1 cargo test -p lumen --lib compile_cache
+TMPDIR="$PWD/work/tmp" LUMEN_REQUIRE_MMAP=1 cargo test -p lumen --lib cache_verified_coverage -- --ignored --nocapture
+TMPDIR=/tmp cargo test -p lumen --lib cache_verified_coverage -- --ignored --nocapture
 TMPDIR="$PWD/work/tmp" CARGO_PROFILE_TEST_OPT_LEVEL=3 CARGO_PROFILE_TEST_DEBUG=0 \
   cargo test -p lumen --lib compile_cache -- --ignored --nocapture --test-threads=1
 ```
