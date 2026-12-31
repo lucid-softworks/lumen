@@ -18783,7 +18783,7 @@ fn cldr_unit_patterns_correct_ids() {
 fn unit_plural_follows_notation_exponent() {
     let hours = |n: u8| {
         run(&format!(
-            "new Intl.NumberFormat('ar',{{style:'unit',unit:'hour',unitDisplay:'long'}})\
+            "new Intl.NumberFormat('ar-u-nu-arab',{{style:'unit',unit:'hour',unitDisplay:'long'}})\
              .formatToParts({n}).map(p => p.type + ':' + p.value).join()"
         ))
     };
