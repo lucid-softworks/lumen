@@ -198,3 +198,57 @@ fn buffer_transcode_replaces_characters_the_target_cannot_hold() {
         "#,
     );
 }
+
+#[test]
+fn buffer_codecs_and_lengths_follow_js_code_units() {
+    check(
+        r#"
+        const text = 'é😀\ud800';
+        same(Buffer.byteLength(text), 9, 'UTF-8 replacement');
+        same(Buffer.byteLength(text, 'unknown'), 9, 'unknown encoding defaults to UTF-8');
+        same(Buffer.byteLength(text, 'binary'), 4, 'one byte per unit');
+        same(Buffer.byteLength(text, 'ucs-2'), 8, 'two bytes per unit');
+        same(Buffer.byteLength('Y Q==', 'base64url'), 2, 'estimate includes whitespace');
+        same(Buffer.byteLength(new DataView(new ArrayBuffer(8), 2, 3)), 3, 'view length');
+        throws(() => Buffer.byteLength({ length: 1 }), 'ERR_INVALID_ARG_TYPE');
+        same(Buffer.from(text, 'ascii').toString('hex'), 'e93d0000', 'low bytes');
+        same(Buffer.from(text, 'utf16le').toString('ucs2'), text, 'preserve lone surrogate');
+        same(Buffer.from([65, 0, 66]).toString('utf16le'), 'A', 'odd trailing byte');
+        same(Buffer.from('ŁB', 'hex')[0], 171, 'hex low bytes');
+        const view = Buffer.from([0, 251, 255, 0]).subarray(1, 3);
+        same(view.toString('base64'), '+/8=', 'standard padding');
+        same(view.toString('base64url'), '-_8', 'URL alphabet');
+        same(view.toString('ascii'), '{\x7f', 'ASCII mask');
+        same(view.toString('binary'), 'ûÿ', 'Latin-1');
+        "#,
+    );
+}
+
+#[test]
+fn buffer_validation_and_search_respect_view_boundaries() {
+    check(
+        r#"
+        const { isAscii, isUtf8 } = require('node:buffer');
+        const bytes = Buffer.from([255, 255, 65, 0, 65, 0, 66, 255]);
+        const view = bytes.subarray(2, 7);
+        same(isAscii(view), true, 'ASCII subarray');
+        same(isUtf8(view), true, 'UTF-8 subarray');
+        same(isUtf8(bytes.buffer), false, 'whole backing store');
+        same(isUtf8(new Uint16Array([0x8080])), false, 'raw bytes');
+        throws(() => isAscii(new DataView(bytes.buffer)), 'ERR_INVALID_ARG_TYPE');
+        for (const hex of ['c080', 'eda080', 'f4908080', 'e282']) {
+            same(isUtf8(Buffer.from(hex, 'hex')), false, hex);
+        }
+        same(isUtf8(Buffer.from('😀')), true, 'four byte scalar');
+        same(view.indexOf('A', 1, 'ucs2'), 0, 'round offset down');
+        same(view.indexOf('A', 3, 'ucs2'), -1, 'not enough bytes');
+        same(view.lastIndexOf('A', -2, 'ucs2'), 2, 'negative offset');
+        same(view.indexOf('', Infinity, 'ucs2'), 4, 'empty needle');
+        same(view.indexOf(Buffer.from([65]), 0, 'ucs2'), -1, 'incomplete needle');
+        same(view.subarray(0, 2).lastIndexOf(view.subarray(0, 3), 0, 'ucs2'), -1, 'oversized odd needle');
+        same(view.lastIndexOf(bytes.subarray(2, 4)), 2, 'overlapping views');
+        same(view.compare(bytes, 2, 6, 0, 4), 0, 'relative ranges');
+        throws(() => view.indexOf({}), 'ERR_INVALID_ARG_TYPE');
+        "#,
+    );
+}
