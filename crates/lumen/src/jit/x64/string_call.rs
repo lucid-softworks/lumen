@@ -307,19 +307,22 @@ pub(super) fn guard_builtin(
 // A numeric wrapper may return a code unit immediately or send wide
 // characters through an arbitrary slow path. Prove that the first arm
 // returns the unmodified result for the entire ASCII range.
-pub(super) fn ascii_return(source: &Source<'_>) -> bool {
+pub(super) fn ascii_return(source: &Source<'_>) -> Option<[usize; 3]> {
     use Op::*;
+    // A lexical result temporary starts in the TDZ. It is not the
+    // parameter and cannot be captured in an activation-free leaf.
+    let start = usize::from(matches!(source.jit_ops(), [Tdz(s), ..] if *s != 0));
     let [GetPropThis(..), GetMethod(..), LoadLocal(0), CallWithThis(1, _), tail @ ..] =
-        source.jit_ops()
+        &source.jit_ops()[start..]
     else {
-        return false;
+        return None;
     };
-    let method = source.site(1);
-    if !method.code_unit || method.char_at || [0, 1, 3].iter().any(|&pc| source.site(pc).cache == 0)
-    {
-        return false;
+    let method = source.site(start + 1);
+    let caches = [0, 1, 3].map(|pc| source.site(start + pc).cache);
+    if !method.code_unit || method.char_at || caches.contains(&0) {
+        return None;
     }
-    match tail {
+    let accepted = match tail {
         [Return, ..] => true,
         [StoreLocal(s), LoadLocal(t), Const(k), Le, JumpIfTruePeek(to), ..] if s == t => {
             source
@@ -328,37 +331,33 @@ pub(super) fn ascii_return(source: &Source<'_>) -> bool {
                 && matches!(source.jit_ops().get(*to as usize..),Some([JumpIfFalse(_),LoadLocal(v),Return,..]) if v==s)
         }
         _ => false,
-    }
+    };
+    accepted.then_some(caches)
 }
 
 // Numeric call entry. r8, r10 and ecx are live across a miss. The
 // receiver and argument are already tagged Object and Number.
 pub(super) fn borrowed_ascii(
     a: &mut Asm,
-    source: &Source<'_>,
+    caches: [usize; 3],
     layout: &JitLayout,
     interp: &InterpLayout,
     offsets: [i32; 11],
-    receiver: i32,
+    receiver: Option<i32>,
     miss: usize,
 ) {
     let retry = a.label();
     let done = a.label();
     a.bytes(&[0x41, 0x50, 0x41, 0x52, 0x51]); // push r8,r10,rcx
-    numeric_call::own_entry(
-        a,
-        layout,
-        offsets,
-        source.site(0).cache,
-        Some(receiver),
-        retry,
-    );
+    numeric_call::own_entry(a, layout, offsets, caches[0], receiver, retry);
     pointer(a, offsets[9], PACK_STR, retry);
     a.bytes(&[0x49, 0x89, 0xd2]); // r10 = string
-    a.mem(&[0x41, 0xf7], 0x82, lstr::CAP_OFF as i32);
-    a.bytes(&lstr::ASCII_HINT.to_le_bytes());
-    a.jcc(0x84, retry);
-    a.mem(&[0xf2, 0x49, 0x0f, 0x2c], 0x8d, -8); // rcx = trunc(argument)
+    if receiver.is_some() {
+        a.mem(&[0xf2, 0x49, 0x0f, 0x2c], 0x8d, -8); // rcx = trunc(argument)
+    } else {
+        a.bytes(&[0xf2, 0x48, 0x0f, 0x2c, 0xc8]); // rcx = trunc(xmm0)
+    }
+    // Byte length is an upper bound even when the source is UTF-8.
     a.mem(&[0x41, 0x8b], 0x82, lstr::LEN_OFF as i32);
     a.bytes(&[0x48, 0x39, 0xc1]);
     a.jcc(0x83, retry);
@@ -368,7 +367,7 @@ pub(super) fn borrowed_ascii(
         a,
         layout,
         offsets,
-        source.site(1).cache,
+        caches[1],
         layout.exotic_strwrap_tag,
         retry,
     );
@@ -376,12 +375,24 @@ pub(super) fn borrowed_ascii(
         a,
         offsets[9],
         layout.gc_data_off as i32,
-        source.site(3).cache,
+        caches[2],
         INTRINSIC_ASCII_CODE_UNIT,
         retry,
     );
+    let cached = a.label();
+    let loaded = a.label();
+    a.mem(&[0x41, 0xf7], 0x82, lstr::CAP_OFF as i32);
+    a.bytes(&lstr::ASCII_HINT.to_le_bytes());
+    a.jcc(0x84, cached);
     a.bytes(&[0x41, 0x0f, 0xb6, 0x8c, 0x0a]);
     a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
+    a.jmp(loaded);
+    a.bind(cached);
+    // The proven return arm only covers ASCII. A cached unit beyond
+    // that range must still run the wrapper's own conditional logic.
+    a.bytes(&[0x4d, 0x89, 0xd1]); // r9 = r10
+    super::fast_paths::cached_unit(a, interp, 127, retry);
+    a.bind(loaded);
     a.bytes(&[0xf2, 0x0f, 0x2a, 0xc1]); // xmm0 = code unit
     a.bytes(&[0x59, 0x41, 0x5a, 0x41, 0x58]);
     a.jmp(done);
