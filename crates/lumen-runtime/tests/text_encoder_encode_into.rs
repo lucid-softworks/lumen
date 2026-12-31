@@ -30,10 +30,22 @@ fn encode_into_stops_before_a_character_that_does_not_fit() {
         const whole = new Uint8Array(4).fill(9);
         check(encoder.encodeInto("xyz", whole.subarray(1, 3)), '{"read":2,"written":2}');
         check([...whole], "[9,120,121,9]");
+        // A plane-16 scalar and an unpaired surrogate have distinct encodings.
+        check(into("\u{10ffff}", 4), "[2,4,244,143,191,191]");
+        check(into("a\udfffz", 4), "[2,4,97,239,191,189]");
+        const shared = new Uint8Array(new SharedArrayBuffer(4));
+        Object.defineProperty(shared, "byteLength", {value: 99});
+        check(encoder.encodeInto("é€", shared), '{"read":1,"written":2}');
+        check([...shared], "[195,169,0,0]");
 
         const code = (...args) => {
             try { encoder.encodeInto(...args); } catch (e) { return e.name + " " + e.code; }
         };
+        const detached = new Uint8Array(4);
+        detached.buffer.transfer();
+        check(code("x", detached), '"TypeError undefined"');
+        const immutable = new Uint8Array(new ArrayBuffer(4).transferToImmutable());
+        check(code("x", immutable), '"TypeError undefined"');
         for (const args of [[5, new Uint8Array(2)], ["a"], ["a", []], ["a", new ArrayBuffer(2)],
                             ["a", new Uint8ClampedArray(2)], ["a", new DataView(new ArrayBuffer(2))]]) {
             check(code(...args), '"TypeError ERR_INVALID_ARG_TYPE"');

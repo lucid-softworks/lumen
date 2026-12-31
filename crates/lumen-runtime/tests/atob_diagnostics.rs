@@ -16,3 +16,31 @@ fn atob_diagnostics() {
         )
         .unwrap();
 }
+
+#[test]
+fn web_base64_preserves_binary_strings_and_rejects_misplaced_padding() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import assert from "node:assert/strict";
+            let bytes = "";
+            for (let i = 0; i < 256; i++) bytes += String.fromCharCode(i);
+            assert.equal(atob(btoa(bytes)), bytes);
+            assert.equal(btoa("\x00\xff"), "AP8=");
+            assert.equal(btoa(""), "");
+            assert.equal(atob(" \r\n\t\f"), "");
+            assert.equal(atob(" T\tR=\n= "), "M");
+            assert.equal(atob("TWE"), "Ma");
+            assert.equal(atob("TWF="), "Ma");
+            assert.equal(atob({toString() { return "AA=="; }}), "\x00");
+            for (const input of ["A=", "AA=", "=AAA", "AA=A", "A===", "AAAA=", "AA-_", "T\vQ==", "TQ\u00a0"]) {
+                assert.throws(() => atob(input), { name: "InvalidCharacterError", message: "Invalid character" });
+            }
+            for (const input of ["\u0100", "\ud800", "😀"]) {
+                assert.throws(() => btoa(input), { name: "InvalidCharacterError", code: 5 });
+            }
+            "#,
+            "web_base64.mjs",
+        )
+        .unwrap();
+}

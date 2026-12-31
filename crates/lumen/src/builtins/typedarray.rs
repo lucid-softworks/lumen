@@ -2452,6 +2452,43 @@ fn u8_validate(i: &mut Interp, this: &Value) -> Result<TaInfo, Value> {
     Ok(info)
 }
 
+impl Interp {
+    /// Write the largest complete UTF-8 prefix that fits, reporting UTF-16 units read.
+    pub fn write_utf8_prefix(&mut self, dest: &Value, source: &str) -> Result<Value, Value> {
+        let info = u8_validate_writable(self, dest)?;
+        let room = self
+            .ta_len(&info)
+            .ok_or_else(|| self.make_error("TypeError", "detached or out-of-bounds buffer"))?;
+        let mut end = room.min(source.len());
+        while !source.is_char_boundary(end) {
+            end -= 1;
+        }
+        // An escaped lone surrogate occupies four storage bytes but needs only
+        // three output bytes. Include the first excluded scalar in this check.
+        if !source.as_bytes()[..source.len().min(end + 1)].contains(&0xf4) {
+            let prefix = &source[..end];
+            let read = if prefix.is_ascii() {
+                end
+            } else {
+                prefix.encode_utf16().count()
+            };
+            return u8_set_bytes(self, &info, read, prefix.as_bytes());
+        }
+
+        let mut bytes = String::with_capacity(end);
+        let mut read = 0;
+        for scalar in char::decode_utf16(crate::jstr::UnitIter::new(source)) {
+            let c = scalar.unwrap_or(char::REPLACEMENT_CHARACTER);
+            if bytes.len() + c.len_utf8() > room {
+                break;
+            }
+            bytes.push(c);
+            read += c.len_utf16();
+        }
+        u8_set_bytes(self, &info, read, bytes.as_bytes())
+    }
+}
+
 /// SetUint8ArrayBytes + result object: write decoded `bytes` into the view, report `{read, written}`.
 fn u8_set_bytes(i: &mut Interp, info: &TaInfo, read: usize, bytes: &[u8]) -> Result<Value, Value> {
     if !bytes.is_empty() && i.immutable_buffers.contains(&info.buffer) {
