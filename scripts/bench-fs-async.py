@@ -21,6 +21,14 @@ CASES = {
     "callback read": '''await new Promise((resolve, reject) =>
         fs.readFile("pipe", "utf8", (e, value) => e ? reject(e) : resolve(value)))''',
     "handle read": '(await handle.read(Buffer.alloc(1))).buffer.toString()',
+    "stream read": '''await new Promise((resolve, reject) => {
+        let text = "";
+        fs.createReadStream("pipe").on("data", c => { text += c.toString(); })
+          .on("error", reject).on("close", () => resolve(text));
+    })''',
+    "stream write": '''await new Promise((resolve, reject) => {
+        fs.createWriteStream("pipe").on("error", reject).on("close", resolve).end("x");
+    })''',
     "promise write": 'await fs.promises.writeFile("pipe", "x")',
 }
 
@@ -29,7 +37,7 @@ def sample(binary, case):
     with tempfile.TemporaryDirectory() as root:
         fifo = Path(root) / "pipe"
         os.mkfifo(fifo)
-        writing = case == "promise write"
+        writing = case.endswith(" write")
         handle = case == "handle read"
         source = f'''
             import fs from "node:fs";

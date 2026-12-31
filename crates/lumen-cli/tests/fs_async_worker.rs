@@ -136,3 +136,128 @@ fn directory_walks_preserve_nested_matches_and_async_filters() {
         false,
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn stream_workers_allow_timers_to_unblock_fifo_io() {
+    run_fixture(
+        "fs-stream-fifo",
+        r#"
+        import fs from "node:fs";
+        const fd = fs.openSync("pipe", "r+");
+        const input = fs.createReadStream(null, { fd, end: 0 });
+        let text = "";
+        input.on("ready", () => setTimeout(() => fs.writeSync(fd, "x"), 10));
+        input.on("data", chunk => { text += chunk.toString(); });
+        await new Promise(resolve => input.once("close", resolve));
+        if (text !== "x") throw Error("blocked read");
+        fs.closeSync(fd);
+
+        let reader;
+        setTimeout(() => { reader = fs.openSync("pipe", "r"); }, 10);
+        const output = fs.createWriteStream("pipe");
+        await new Promise(resolve => output.once("close", resolve).end("y"));
+        if (fs.readFileSync(reader, "utf8") !== "y") throw Error("blocked open");
+        fs.closeSync(reader);
+
+        // Exceed the pipe capacity. Cancellation must wait for the dispatched
+        // write, while the queued write and end callbacks settle exactly once.
+        const peer = fs.openSync("pipe", "r+");
+        const blocked = fs.createWriteStream(null, { fd: peer });
+        const events = [];
+        const canceled = err => events.push(err?.code);
+        const size = 2 * 1024 * 1024;
+        blocked.write(Buffer.alloc(size), canceled);
+        blocked.write("never", canceled);
+        blocked.end(canceled);
+        blocked.once("ready", () => setTimeout(() => {
+          blocked.destroy();
+          const buf = Buffer.alloc(65536);
+          let count = 0;
+          while (count < size) count += fs.readSync(peer, buf, 0, buf.length, null);
+        }, 10));
+        await new Promise(resolve => blocked.once("close", resolve));
+        if (events.length !== 3 || events.some(e => e !== "ERR_STREAM_DESTROYED") ||
+            blocked.bytesWritten !== size) throw Error("cancel order " + events);
+        fs.closeSync(peer);
+        console.log("ok");
+    "#,
+        true,
+    );
+}
+
+#[test]
+fn streams_obey_backpressure_and_cancel_pending_opens() {
+    run_fixture(
+        "fs-stream-order",
+        r#"
+        import fs from "node:fs";
+        const closed = stream => new Promise(resolve => stream.once("close", resolve));
+        const events = [];
+        const output = fs.createWriteStream("file", { highWaterMark: 2 });
+        const done = closed(output);
+        for (const name of ["open", "ready", "drain", "finish"])
+          output.on(name, () => events.push(name));
+        if (output.write("ab", () => events.push("write"))) throw Error("no backpressure");
+        output.end("cd", () => events.push("end"));
+        await done;
+        if (events.join() !== "open,ready,write,drain,end,finish" || output.bytesWritten !== 4)
+          throw Error("write order " + events);
+
+        const input = fs.createReadStream("file", { highWaterMark: 1 });
+        let text = "";
+        input.on("data", chunk => {
+          text += chunk.toString();
+          if (text === "a") {
+            input.pause();
+            setTimeout(() => {
+              if (input.bytesRead !== 1) throw Error("read while paused");
+              input.resume();
+            }, 10);
+          }
+        });
+        await closed(input);
+        if (text !== "abcd") throw Error("read order " + text);
+
+        for (const stream of [fs.createReadStream("file"), fs.createWriteStream("empty")]) {
+          const close = closed(stream);
+          stream.on("open", () => { throw Error("late open"); });
+          stream.on("data", () => { throw Error("late data"); });
+          stream.destroy();
+          await close;
+          if (stream.fd !== null) throw Error("leaked descriptor");
+        }
+        console.log("ok");
+    "#,
+        false,
+    );
+}
+
+#[test]
+fn watch_file_polls_once_per_change_and_removes_listeners() {
+    run_fixture(
+        "fs-watch-worker",
+        r#"
+        import fs from "node:fs";
+        const path = "watched";
+        const stale = () => { throw Error("removed listener"); };
+        fs.watchFile(path, { interval: 5 }, stale);
+        fs.unwatchFile(path);
+        const watcher = fs.watchFile(path, { interval: 5 }, stale);
+        let calls = 0;
+        const changed = (cur, prev) => {
+          if (prev.size !== calls || cur.size !== calls + 1) throw Error("wrong snapshot");
+          if (++calls === 1) fs.writeFileSync(path, "ab");
+          else fs.unwatchFile(path);
+        };
+        fs.watchFile(path, changed);
+        fs.unwatchFile(path, stale);
+        setTimeout(() => fs.writeFileSync(path, "a"), 50);
+        setTimeout(() => {
+          if (calls !== 2 || watcher.listenerCount("change")) throw Error("calls " + calls);
+          console.log("ok");
+        }, 250);
+    "#,
+        false,
+    );
+}

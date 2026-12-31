@@ -1188,8 +1188,8 @@ function zeroStats(kind) {
     blksize: 0, blocks: 0, atimeMs: 0, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0, kind,
   });
 }
-function pollStat(p) {
-  try { return nodeFs.statSync(p); } catch { return zeroStats("other"); }
+async function pollStat(p) {
+  try { return await asyncStat("stat", p); } catch { return zeroStats("other"); }
 }
 class StatWatcher extends __builtins.get("events") {
   constructor() { super(); this._handle = null; }
@@ -1205,28 +1205,42 @@ nodeFs.watchFile = function (filename, options, listener) {
   let entry = fileWatchers.get(p);
   if (!entry) {
     const watcher = new StatWatcher();
-    entry = { watcher, listeners: new Set(), prev: pollStat(p) };
-    entry.timer = setInterval(() => {
-      const cur = pollStat(p);
-      if (cur.mtimeMs !== entry.prev.mtimeMs || cur.size !== entry.prev.size) {
-        const prev = entry.prev;
-        entry.prev = cur;
-        for (const l of entry.listeners) l(cur, prev);
-        entry.watcher.emit("change", cur, prev);
-      }
-    }, interval);
-    if (entry.timer && entry.timer.unref) entry.timer.unref();
+    entry = { watcher, listeners: new Set(), polling: false };
     fileWatchers.set(p, entry);
+    const poll = () => {
+      if (entry.polling) return;
+      entry.polling = true;
+      deliverFs(pollStat(p), (_, cur) => {
+        entry.polling = false;
+        // An unwatch followed by a new watch must discard the old result.
+        if (fileWatchers.get(p) !== entry) return;
+        const prev = entry.prev;
+        if (!prev || cur.mtimeMs !== prev.mtimeMs || cur.size !== prev.size) {
+          entry.prev = cur;
+          if (prev) watcher.emit("change", cur, prev);
+        }
+      });
+    };
+    poll();
+    entry.timer = setInterval(poll, interval);
+    if (entry.timer && entry.timer.unref) entry.timer.unref();
   }
-  if (listener) { entry.listeners.add(listener); entry.watcher.on("change", listener); }
+  if (listener && !entry.listeners.has(listener)) {
+    entry.listeners.add(listener);
+    entry.watcher.on("change", listener);
+  }
   return entry.watcher;
 };
 nodeFs.unwatchFile = function (filename, listener) {
   const p = toPath(filename);
   const entry = fileWatchers.get(p);
   if (!entry) return;
-  if (listener) entry.listeners.delete(listener);
-  else entry.listeners.clear();
+  for (const registered of entry.listeners) {
+    if (!listener || registered === listener) {
+      entry.watcher.removeListener("change", registered);
+      entry.listeners.delete(registered);
+    }
+  }
   if (entry.listeners.size === 0) {
     if (entry.timer) clearInterval(entry.timer);
     fileWatchers.delete(p);
@@ -1244,6 +1258,40 @@ function normalizeStreamOpts(options) {
   return options || {};
 }
 
+// Open and announce the descriptor before dispatching even an empty end().
+// A destroy during open still needs the resulting descriptor for cleanup.
+function openStream(stream, options, state) {
+  stream._ownFd = options.fd == null;
+  stream._autoClose = options.autoClose !== false;
+  stream.fd = options.fd ?? null;
+  const opening = stream._ownFd ? openAsync(stream.path, stream.flags, options.mode)
+    : Promise.resolve(stream.fd);
+  stream._opening = new Promise(resolve => {
+    deliverFs(opening, (error, fd) => {
+      if (error) stream.destroy(error);
+      else {
+        stream.fd = fd;
+        if (!state.destroyed) stream.emit("open", fd);
+        if (!state.destroyed) stream.emit("ready");
+      }
+      resolve();
+    });
+  });
+}
+
+async function closeStream(stream) {
+  await stream._opening;
+  // A worker may still be using a duplicate with a shared cursor. Even for
+  // borrowed descriptors, wait until the caller can safely reuse it.
+  if (stream._io) {
+    try { await stream._io; } catch {} // reported by the operation
+  }
+  if (!stream._ownFd || !stream._autoClose || stream.fd == null) return;
+  const fd = stream.fd;
+  stream.fd = null;
+  await fileOp("close", fd);
+}
+
 function ReadStream(path, options) {
   if (!(this instanceof ReadStream)) return new ReadStream(path, options);
   const o = normalizeStreamOpts(options);
@@ -1254,107 +1302,103 @@ function ReadStream(path, options) {
   this.pos = o.start;
   this._end = o.end == null ? Infinity : o.end;
   this._chunk = o.highWaterMark || 65536;
-  this._autoClose = o.autoClose !== false;
-  this._ownFd = o.fd == null;
-  try {
-    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-  } catch (e) {
-    this.fd = null;
-    process.nextTick(() => this.emit("error", e));
-    return;
-  }
-  process.nextTick(() => {
-    if (this.fd == null) return;
-    this.emit("open", this.fd);
-    this.emit("ready");
+  this._wanted = 0;
+  openStream(this, o, this._readableState);
+  this._opening.then(() => {
+    this._ready = true;
     this._pump();
   });
+  this.once("end", () => this.destroy());
 }
 defineMethods(ReadStream, class extends StreamMod.Readable {
-  _pump() {
-    try {
-      // Without start, use the shared cursor and count end from the first byte read.
-      while ((this.pos ?? this.bytesRead) <= this._end) {
-        let want = this._chunk;
-        if (this._end !== Infinity) want = Math.min(want, this._end - (this.pos ?? this.bytesRead) + 1);
-        const bytes = __fs_native.preadBufferSync(this.fd, want, this.pos ?? -1, Buffer.prototype);
-        if (bytes.length === 0) break;
-        if (this.pos != null) this.pos += bytes.length;
-        this.bytesRead += bytes.length;
-        this.push(bytes);
-      }
-      this.push(null);
-      this._closeStream(null);
-    } catch (e) {
-      this._closeStream(e);
-    }
+  resume() {
+    super.resume();
+    // Let Readable drain any buffered data first.
+    queueMicrotask(() => this._pump());
+    return this;
   }
-  _closeStream(err) {
-    if (this._ownFd && this._autoClose && this.fd != null) {
-      try { nodeFs.closeSync(this.fd); } catch {}
+  read(size) {
+    const chunk = super.read(size);
+    this._wanted = chunk === null ? Number(size || 0) : 0;
+    this._pump();
+    return chunk;
+  }
+  _pump() {
+    const state = this._readableState;
+    if (!this._ready || this._io || state.destroyed || state.ended) return;
+    if (!state.flowing && state.length >= this._wanted) {
+      if (state.flowing === false || state.length >= this._chunk) return;
     }
-    this.fd = null;
-    if (err) process.nextTick(() => this.emit("error", err));
-    process.nextTick(() => this.emit("close"));
+    // Without start, use the shared cursor and count end from the first byte read.
+    const remaining = this._end - (this.pos ?? this.bytesRead) + 1;
+    if (remaining <= 0) { this.push(null); return; }
+    this._io = fileOp("read", this.fd, Math.min(this._chunk, remaining), this.pos ?? -1);
+    deliverFs(this._io, (error, bytes) => {
+      this._io = null;
+      if (state.destroyed) return;
+      if (error) { this.destroy(error); return; }
+      if (!bytes.length) { this.push(null); return; }
+      if (this.pos != null) this.pos += bytes.length;
+      this.bytesRead += bytes.length;
+      this.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length));
+      this._pump();
+    });
+  }
+  destroy(error) {
+    const state = this._readableState;
+    if (state.destroyed) return this;
+    state.destroyed = true;
+    this.readable = false;
+    if (error) state.errored = error;
+    deliverFs(closeStream(this), closeError => {
+      const reason = error || closeError;
+      if (reason) this.emit("error", reason);
+      this.emit("close");
+    });
+    return this;
   }
   close(cb) {
     if (cb) this.once("close", cb);
-    if (this.fd != null && this._ownFd) { try { nodeFs.closeSync(this.fd); } catch {} this.fd = null; }
+    this._autoClose = true;
+    this.destroy();
   }
 });
 
 function WriteStream(path, options) {
   if (!(this instanceof WriteStream)) return new WriteStream(path, options);
   const o = normalizeStreamOpts(options);
-  StreamMod.Writable.call(this, { defaultEncoding: o.encoding });
+  StreamMod.Writable.call(this, { defaultEncoding: o.encoding, highWaterMark: o.highWaterMark });
   this._writableState.cancelFileWrites = true;
   this.path = path;
   this.flags = o.flags || "w";
   this.bytesWritten = 0;
   this.pos = o.start;
-  this._autoClose = o.autoClose !== false;
-  this._ownFd = o.fd == null;
-  try {
-    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-  } catch (e) {
-    this.fd = null;
-    process.nextTick(() => this.emit("error", e));
-    return;
-  }
+  openStream(this, o, this._writableState);
   this.on("finish", () => {
     if (this._autoClose) this.destroy();
-  });
-  process.nextTick(() => {
-    if (this.fd == null || this._writableState.destroyed) return;
-    this.emit("open", this.fd);
-    if (!this._writableState.destroyed) this.emit("ready");
   });
 }
 defineMethods(WriteStream, class extends StreamMod.Writable {
   _write(chunk, encoding, cb) {
-    try {
-      const buf = toBuffer(chunk, encoding);
-      if (this._writableState.destroyed) {
-        cb(this._destroyedWriteError());
-        return;
-      }
-      const pos = this.pos == null ? -1 : this.pos;
-      const n = __fs_native.pwriteSync(this.fd, buf, pos);
-      this.bytesWritten += n;
-      if (this.pos != null) this.pos += n;
-      cb();
-    } catch (e) { cb(e); }
+    const buf = toBuffer(chunk, encoding);
+    this._opening.then(() => {
+      if (this._writableState.destroyed) return;
+      this._io = fileOp("write", this.fd, buf, this.pos ?? -1).then(n => {
+        this.bytesWritten += n;
+        if (this.pos != null) this.pos += n;
+      });
+      deliverFs(this._io, error => {
+        this._io = null;
+        // File destruction owns the active and queued callbacks after cancellation.
+        if (!this._writableState.destroyed) cb(error);
+      });
+    });
   }
   _closeOwnedFd() {
-    if (!this._ownFd || !this._autoClose || this.fd == null) return;
-    const fd = this.fd;
-    this.fd = null;
-    nodeFs.closeSync(fd);
+    return this._closing ??= closeStream(this);
   }
   _final(cb) {
-    let error;
-    try { this._closeOwnedFd(); } catch (e) { error = e; }
-    cb(error);
+    deliverFs(this._closeOwnedFd(), cb);
   }
   close(cb) {
     if (cb) this.once("close", cb);
