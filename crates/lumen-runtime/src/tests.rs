@@ -4601,6 +4601,27 @@ fn static_import_cache_expires_before_module_evaluation() {
 }
 
 #[test]
+fn esm_array_exports_keep_a_matching_legacy_entry_loadable() {
+    use std::fs;
+    let dir = TempDir::new("esm-array-legacy-entry");
+    let pkg = dir.0.join("node_modules/arr");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","main":"./entry.js","exports":["./entry.js"]}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("entry.js"), "export default 42;").unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"import x from "arr"; console.log(x);"#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(out.lines(), ["42"]);
+}
+
+#[test]
 fn esm_exhausted_export_conditions_block_competing_files() {
     use std::fs;
     let dir = TempDir::new("esm-exhausted-exports");

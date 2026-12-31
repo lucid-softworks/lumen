@@ -1214,7 +1214,7 @@ fn exports_entry(pkg_json: &str) -> Option<ExportTarget> {
         } else {
             exports
         };
-        Some(export_target(target))
+        export_target(target)
     })
 }
 
@@ -1245,20 +1245,26 @@ enum ExportTarget {
 
 fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
     let exports = json_field(pkg_json, "exports").filter(|value| value.starts_with('{'))?;
-    json_field(exports, &format!("./{subpath}")).map(export_target)
+    json_field(exports, &format!("./{subpath}")).and_then(export_target)
 }
 
 /// Walk active conditions in declaration order. An unmatched nested object
 /// resumes at its next sibling. Explicit null or exhaustion of the entire
 /// search blocks legacy resolution.
-fn export_target(target: &str) -> ExportTarget {
+fn export_target(target: &str) -> Option<ExportTarget> {
+    // Arrays are not yet interpreted here. Preserve their existing fallback
+    // instead of treating unvisited alternatives as exhausted conditions.
+    let mut saw_array = false;
     let mut pending = vec![target];
     while let Some(target) = pending.pop() {
         if target.starts_with("null") {
-            return ExportTarget::Blocked;
+            return Some(ExportTarget::Blocked);
         }
         if let Some(path) = parse_string(target) {
-            return ExportTarget::Path(path);
+            return Some(ExportTarget::Path(path));
+        }
+        if target.starts_with('[') {
+            saw_array = true;
         }
         if target.starts_with('{') {
             let start = pending.len();
@@ -1272,7 +1278,7 @@ fn export_target(target: &str) -> ExportTarget {
             pending[start..].sort_unstable_by_key(|value| value.len());
         }
     }
-    ExportTarget::Blocked
+    (!saw_array).then_some(ExportTarget::Blocked)
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
