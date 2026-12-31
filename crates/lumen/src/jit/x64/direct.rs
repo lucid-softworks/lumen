@@ -176,25 +176,27 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
         count: replace(&mut ctx.n_slots, count),
         floor: replace(&mut ctx.handler_floor, ctx.handlers.len()),
     };
-    let mut cf_node = crate::interpreter::CompiledFrame {
-        frame_index,
-        chunk: ic.chunk_raw,
-        slots,
-        slots_packed: std::cell::Cell::new(ptr::null()),
-        n_slots: count,
-        raw_args: None,
-        argc,
-        surplus: (ptr::null(), 0),
-        prev: ptr::null(),
-    };
-    let _cf_guard = if (*ic.chunk_raw).needs_compiled_frame() {
-        crate::interpreter::CompiledFrameGuard::push(i as *mut _, &mut cf_node)
-    } else {
-        crate::interpreter::CompiledFrameGuard::inactive()
-    };
     let entry: crate::jit::Entry = std::mem::transmute(ic.code_mem);
-    let ok = entry(raw);
-    drop(_cf_guard);
+    // Only functions with observable activation state need this stack
+    // record. In the common case skip touching the callee chunk entirely.
+    debug_assert_eq!(ic.compiled_frame, (*ic.chunk_raw).needs_compiled_frame());
+    let ok = if ic.compiled_frame {
+        let mut cf_node = crate::interpreter::CompiledFrame {
+            frame_index,
+            chunk: ic.chunk_raw,
+            slots,
+            slots_packed: std::cell::Cell::new(ptr::null()),
+            n_slots: count,
+            raw_args: None,
+            argc,
+            surplus: (ptr::null(), 0),
+            prev: ptr::null(),
+        };
+        let _guard = crate::interpreter::CompiledFrameGuard::push(i as *mut _, &mut cf_node);
+        entry(raw)
+    } else {
+        entry(raw)
+    };
     (*raw).this_raw = s.this;
     // Release the receiver before a pending tail call can re-enter JS.
     if method && !matches!(*receiver, Value::Undefined) {
@@ -229,7 +231,7 @@ unsafe fn enter<const METHOD: bool, const BORROWED: bool>(
     let Value::Obj(function) = &mut *callee else {
         unreachable!()
     };
-    ptr::drop_in_place(function);
+    drop(ptr::read(function));
     let result = callee.sub(usize::from(method));
     if threw {
         return result as usize | 1;

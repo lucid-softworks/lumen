@@ -343,6 +343,10 @@ pub struct CallIc {
     /// bit 1 = the chunk needs the realm's
     /// global body pointer (the sequence requires the caller's `ctx.global_body` to be live).
     pub direct: u8,
+    /// The callee's immutable compiled-frame requirement. Occupies byte 47,
+    /// padding before the function pointer in the x64 call-cache layout.
+    #[cfg(lumen_x64)]
+    pub(crate) compiled_frame: bool,
     /// `Rc::as_ptr` of the callee's `ast::Function` (alive while the callee object is: `call`
     /// is never reassigned) — the inline-recompile trigger needs the AST.
     pub func: *const crate::ast::Function,
@@ -522,6 +526,8 @@ impl CallIc {
         n_params: 0,
         n_slots: 0,
         direct: 0,
+        #[cfg(lumen_x64)]
+        compiled_frame: false,
         func: std::ptr::null(),
         epoch: 0,
         max_stack: 0,

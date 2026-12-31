@@ -8593,6 +8593,8 @@ impl Interp {
             func: Rc::as_ptr(&func),
             epoch,
             max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
+            #[cfg(lumen_x64)]
+            compiled_frame: chunk.needs_compiled_frame(),
             chunk_raw: Rc::as_ptr(chunk),
             code_mem: code.mem_ptr(),
             #[cfg(not(target_arch = "x86_64"))]
@@ -8786,6 +8788,8 @@ impl Interp {
                         epoch: crate::bytecode::CALL_IC_EPOCH
                             .load(std::sync::atomic::Ordering::Relaxed),
                         max_stack: code.max_stack.try_into().unwrap_or(u32::MAX),
+                        #[cfg(lumen_x64)]
+                        compiled_frame: chunk.needs_compiled_frame(),
                         chunk_raw: Rc::as_ptr(chunk),
                         code_mem: code.mem_ptr(),
                         #[cfg(not(target_arch = "x86_64"))]
