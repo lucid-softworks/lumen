@@ -3941,10 +3941,11 @@ impl Interp {
         // exotic-provided and never live in `entries`, and StrWrap maps are NOT `elem_mode`,
         // so named entries stay shape-pinned — a named non-index IC over one is as sound as
         // over an ordinary object.
-        // Iterator slots are not properties, so those objects read like ordinary ones.
+        // Iterator slots and opaque embedder tokens do not intercept named reads.
         matches!(
             b.exotic,
             Exotic::None
+                | Exotic::HostHandle { .. }
                 | Exotic::Array
                 | Exotic::StrWrap(_)
                 | Exotic::IteratorHelper(_)
@@ -4064,9 +4065,7 @@ impl Interp {
             let mut cur = head;
             for (k, &shape) in shapes.iter().take(levels).enumerate() {
                 let b = unsafe { (*cur).borrow() };
-                if !(matches!(b.exotic, Exotic::None)
-                    && b.ic_plain.get()
-                    && b.props.shape() == shape)
+                if !(b.exotic.ordinary_read_slots() && b.ic_plain.get() && b.props.shape() == shape)
                 {
                     return None;
                 }
@@ -4107,7 +4106,7 @@ impl Interp {
             // (element entries occupy slots without transitioning the shape, so two
             // same-shape arrays can hold `length` at different slots).
             let non_digit = !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
-            let recv_shape_ok = matches!(rb.exotic, Exotic::None)
+            let recv_shape_ok = rb.exotic.ordinary_read_slots()
                 || (matches!(rb.exotic, Exotic::Array) && (depth >= 1 || keychk) && non_digit)
                 // StrWrap named entries are shape-pinned (not elem_mode); index/length reads
                 // are exotic-provided and never fill states at this site's name.
@@ -4129,7 +4128,7 @@ impl Interp {
                         .take(depth.saturating_sub(1) as usize)
                     {
                         let mb = (*hp).borrow();
-                        if !(matches!(mb.exotic, Exotic::None | Exotic::StrWrap(_))
+                        if !(mb.exotic.shape_pinned_named_slots()
                             && mb.ic_plain.get()
                             && mb.props.shape() == mid_shape)
                         {
@@ -4138,7 +4137,7 @@ impl Interp {
                         hp = Rc::as_ptr(mb.proto.as_ref()?);
                     }
                     let hb = (*hp).borrow();
-                    let holder_exotic_ok = matches!(hb.exotic, Exotic::None | Exotic::StrWrap(_))
+                    let holder_exotic_ok = hb.exotic.shape_pinned_named_slots()
                         || (keychk && matches!(hb.exotic, Exotic::Array));
                     if holder_exotic_ok && hb.ic_plain.get() && hb.props.shape() == st.holder_shape
                     {
@@ -4193,7 +4192,7 @@ impl Interp {
                     return None;
                 }
                 shapes[depth as usize] = b.props.shape();
-                plain_chain = plain_chain && matches!(b.exotic, Exotic::None);
+                plain_chain = plain_chain && b.exotic.ordinary_read_slots();
                 if let Some(slot) = b.props.slot_of(name) {
                     let (_, p) = b.props.entry_at(slot).unwrap();
                     if p.accessor() {
@@ -4220,7 +4219,7 @@ impl Interp {
                     // (`IC_ARR_KEYCHK`): hits re-verify the entry's key, and the JIT templates
                     // (exact depth compares, no bounds check) route it to the helper. Digit
                     // names stay uncached (element reads have their own paths).
-                    let keychk = !matches!(b.exotic, Exotic::None | Exotic::StrWrap(_));
+                    let keychk = !b.exotic.shape_pinned_named_slots();
                     if keychk && name.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
                         return Some(v);
                     }
@@ -4248,10 +4247,10 @@ impl Interp {
                     publish(st);
                     return Some(v);
                 }
-                if depth == 1 && matches!(b.exotic, Exotic::None | Exotic::StrWrap(_)) {
+                if depth == 1 && b.exotic.shape_pinned_named_slots() {
                     mid = Some(b.props.shape());
                 }
-                if depth == 2 && matches!(b.exotic, Exotic::None | Exotic::StrWrap(_)) {
+                if depth == 2 && b.exotic.shape_pinned_named_slots() {
                     mid2 = Some(b.props.shape());
                 }
                 match b.proto.as_ref() {
