@@ -16,7 +16,7 @@ published = nightly["published"]
 sha = "a" * 40
 assets = [dict(name=name, size=1, state="uploaded", digest="sha256:" + "0" * 64)
           for name in nightly["asset_names"]()]
-assert len(assets) == 9
+assert len(assets) == 10
 release = dict(target_commitish=sha, prerelease=True, assets=assets,
                name="nightly (aaaaaaa)", body=f"Automated nightly build of {sha}.")
 
@@ -32,6 +32,7 @@ def check(metadata, tag=sha):
 
 
 assert check(release)
+assert not check(release | dict(assets=[a for a in assets if a["name"] != "SHA256SUMS"]))
 assert not check(None)
 assert not check(release, "old")
 assert not check(release, "")
