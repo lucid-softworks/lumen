@@ -11,7 +11,7 @@ thread_local! {
     static ASCII: [OnceCell<Rc<str>>; 128] = const { [const { OnceCell::new() }; 128] };
 }
 
-fn atom(text: &str) -> Rc<str> {
+pub(super) fn atom(text: &str) -> Rc<str> {
     match text.as_bytes() {
         [ch] => ASCII.with(|a| a[*ch as usize].get_or_init(|| Rc::from(text)).clone()),
         _ => Rc::from(text),
@@ -99,36 +99,65 @@ fn eligible(f: &Function) -> bool {
             .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)))
 }
 
-// Only called during disk serialization, after the writer excluded all
-// nested functions and eligible() excluded direct eval and activation use.
-// No inner bindings, dynamic scopes or private self-name to analyze.
-pub(super) fn flat(f: &Function) -> bool {
+// Disk serialization has already ruled out nested functions and
+// activation use. Collect var bindings in source order while proving
+// there is no capture, Annex B or destructuring work left to do.
+pub(super) fn flat_vars(f: &Function) -> Option<Vec<&str>> {
     use crate::ast::{DeclKind, ForInit, Stmt};
-    fn simple(s: &Stmt) -> bool {
+    fn visit<'a>(s: &'a Stmt, vars: &mut Vec<&'a str>) -> Option<()> {
         match s {
             Stmt::VarDecl {
-                kind: DeclKind::Var | DeclKind::Let | DeclKind::Const,
+                kind: kind @ (DeclKind::Var | DeclKind::Let | DeclKind::Const),
                 decls,
-            } => decls.iter().all(|(p, _)| matches!(p, Pattern::Ident(_))),
-            Stmt::Expr(_) | Stmt::Return(_) | Stmt::Break(None) | Stmt::Continue(None) => true,
-            Stmt::If { cons, alt, .. } => simple(cons) && alt.as_deref().is_none_or(simple),
-            Stmt::Block(b) => b.iter().all(simple),
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => simple(body),
-            Stmt::For { init, body, .. } => {
-                simple(body)
-                    && match init.as_deref() {
-                        Some(ForInit::VarDecl {
-                            kind: DeclKind::Var,
-                            decls,
-                        }) => decls.iter().all(|(p, _)| matches!(p, Pattern::Ident(_))),
-                        Some(ForInit::Expr(_)) | None => true,
-                        _ => false,
+            } => {
+                for (p, _) in decls {
+                    let Pattern::Ident(name) = p else { return None };
+                    if *kind == DeclKind::Var {
+                        vars.push(name);
                     }
+                }
             }
-            _ => false,
+            Stmt::Expr(_) | Stmt::Return(_) | Stmt::Break(None) | Stmt::Continue(None) => {}
+            Stmt::If { cons, alt, .. } => {
+                visit(cons, vars)?;
+                if let Some(other) = alt {
+                    visit(other, vars)?;
+                }
+            }
+            Stmt::Block(b) => {
+                for stmt in b {
+                    visit(stmt, vars)?;
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => visit(body, vars)?,
+            Stmt::For { init, body, .. } => {
+                match init.as_deref() {
+                    Some(ForInit::VarDecl {
+                        kind: DeclKind::Var,
+                        decls,
+                    }) => {
+                        for (p, _) in decls {
+                            let Pattern::Ident(name) = p else { return None };
+                            vars.push(name);
+                        }
+                    }
+                    Some(ForInit::Expr(_)) | None => {}
+                    _ => return None,
+                }
+                visit(body, vars)?;
+            }
+            _ => return None,
         }
+        Some(())
     }
-    !f.is_fn_expr && f.body.iter().all(simple)
+    if f.is_fn_expr {
+        return None;
+    }
+    let mut vars = Vec::new();
+    for stmt in f.body.iter() {
+        visit(stmt, &mut vars)?;
+    }
+    Some(vars)
 }
 
 pub(crate) fn encode(f: &Function) -> Option<Vec<u8>> {

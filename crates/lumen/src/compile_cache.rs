@@ -11,6 +11,7 @@ use std::{
 
 #[cfg(lumen_reflink)]
 pub(crate) mod mapping;
+mod parallel;
 
 const MAGIC: &[u8; 8] = b"LUMAST05";
 pub(crate) const MAX_ENTRY: usize = 64 * 1024 * 1024;
@@ -73,6 +74,11 @@ impl CompileCache {
         let path = self.path(source, module);
         if let Some(body) = self.read(&path, source, module) {
             return Ok(body);
+        }
+        if !module {
+            if let Some(body) = self.build_bundle(&path, source, None) {
+                return Ok(body);
+            }
         }
         let body = parse(source, module)?;
         self.write(&path, source, module, &body, None);
@@ -177,6 +183,10 @@ impl CompileCache {
         let Some(payload) = crate::snapshot::encode_cache(body, limit, locations, source) else {
             return;
         };
+        self.publish(path, source, module, locations.is_some(), &payload);
+    }
+
+    fn publish(&self, path: &Path, source: &str, module: bool, located: bool, payload: &[u8]) {
         // Exclusive private temp files plus rename avoid truncated entries and following a
         // pre-existing cache-file symlink on writes; readers retain the opened inode.
         let temp = self
@@ -186,12 +196,12 @@ impl CompileCache {
             let mut file = private_create(&temp)?;
             let mut header = [0; 25];
             header[..8].copy_from_slice(MAGIC);
-            header[8] = entry_kind(module, locations.is_some());
+            header[8] = entry_kind(module, located);
             header[9..17].copy_from_slice(&(source.len() as u64).to_le_bytes());
-            header[17..].copy_from_slice(&hash(&payload[..]).to_le_bytes());
+            header[17..].copy_from_slice(&hash(payload).to_le_bytes());
             file.write_all(&header)?;
             file.write_all(source.as_bytes())?;
-            file.write_all(&payload)?;
+            file.write_all(payload)?;
             drop(file);
             std::fs::rename(&temp, path)
         })();
@@ -226,6 +236,11 @@ pub(crate) fn parse_file(
                 );
             }
             return Ok(body);
+        }
+        if !module {
+            if let Some(body) = cache.build_bundle(path, source, Some(locations)) {
+                return Ok(body);
+            }
         }
     }
     let body = match module_lines {

@@ -2384,7 +2384,12 @@ fn compile_parts(
     }
     // Capture analysis: which locals inner functions can name (they live in a real activation
     // env), and whether an inner arrow chain reads `this`. `None` = unanalyzable — bail.
-    let capture = if image_only && cache::flat(func) {
+    let flat = if image_only {
+        cache::flat_vars(func)
+    } else {
+        None
+    };
+    let capture = if flat.is_some() {
         Some(Default::default())
     } else {
         CaptureScan::run(func)
@@ -2439,7 +2444,11 @@ fn compile_parts(
     };
     if image_only {
         c.ops.reserve(8 * func.body.len());
-        c.slot_names.reserve(func.params.len() + 2);
+        let bindings = func.params.len() + flat.as_ref().map_or(2, Vec::len);
+        c.slot_names.reserve(bindings);
+        if bindings > 0 {
+            c.scopes.push(Vec::with_capacity(bindings));
+        }
     }
     // Captured once-per-call block lexicals home in the activation (TDZ from entry, initialized
     // by the declaring block's own StoreCapInit); CaptureScan proved no enclosing same-name
@@ -2551,7 +2560,18 @@ fn compile_parts(
         c.parameter_default(slot, d, cap).ok()?;
     }
     // Function-scoped `var`s and hoisted function declarations from the shared hoist plan.
-    for op in crate::interpreter::collect_hoist_ops(&func.body, func.is_strict, &[]) {
+    let hoisted = if let Some(vars) = flat {
+        for name in vars {
+            if c.lookup(name).is_none() {
+                let slot = c.fresh_slot(name);
+                c.scope_bind(name, slot, false);
+            }
+        }
+        Vec::new()
+    } else {
+        crate::interpreter::collect_hoist_ops(&func.body, func.is_strict, &[])
+    };
+    for op in hoisted {
         match op {
             HoistOp::Var(name) => {
                 if captured.contains(&name) {
@@ -2618,6 +2638,9 @@ fn compile_parts(
         }
     }
     c.emit(Op::ReturnUndef);
+    if image_only {
+        return Some((c, 0));
+    }
     // Constructors in OO workloads overwhelmingly initialize a short, straight-line list of
     // fields. Count distinct names only until control flow can make the estimate speculative,
     // and decline large reservations: this is an allocation/memory optimization, not metadata
@@ -2908,7 +2931,7 @@ struct Compiler {
     rest_exclusions: Vec<Box<[String]>>,
     names: Vec<Rc<str>>,
     /// Lexical scopes for slot resolution: (name, slot, is_const), innermost last.
-    scopes: Vec<Vec<(String, u16, bool)>>,
+    scopes: Vec<Vec<(Rc<str>, u16, bool)>>,
     slot_names: Vec<Rc<str>>,
     n_params: usize,
     rest_slot: Option<u16>,
@@ -3623,7 +3646,7 @@ impl Compiler {
     }
     fn fresh_slot(&mut self, name: &str) -> u16 {
         let slot = self.slot_names.len() as u16;
-        self.slot_names.push(Rc::from(name));
+        self.slot_names.push(cache::atom(name));
         slot
     }
     fn scope_bind(&mut self, name: &str, slot: u16, is_const: bool) {
@@ -3631,15 +3654,23 @@ impl Compiler {
             self.scopes.push(Vec::new());
         }
         let top = self.scopes.last_mut().unwrap();
-        if let Some(e) = top.iter_mut().find(|(n, ..)| n == name) {
-            *e = (name.to_string(), slot, is_const);
+        if let Some((_, id, constant)) = top.iter_mut().find(|(n, ..)| &**n == name) {
+            *id = slot;
+            *constant = is_const;
         } else {
-            top.push((name.to_string(), slot, is_const));
+            // Inline expansions can give a slot a different debug name.
+            let binding = self
+                .slot_names
+                .get(slot as usize)
+                .filter(|n| &***n == name)
+                .cloned()
+                .unwrap_or_else(|| cache::atom(name));
+            top.push((binding, slot, is_const));
         }
     }
     fn lookup(&self, name: &str) -> Option<(u16, bool)> {
         for scope in self.scopes.iter().rev() {
-            if let Some((_, slot, k)) = scope.iter().rev().find(|(n, ..)| n == name) {
+            if let Some((_, slot, k)) = scope.iter().rev().find(|(n, ..)| &**n == name) {
                 return Some((*slot, *k));
             }
         }
@@ -3667,7 +3698,7 @@ impl Compiler {
         if let Some(i) = self.names.iter().position(|n| &**n == name) {
             return i as u32;
         }
-        self.names.push(Rc::from(name));
+        self.names.push(cache::atom(name));
         (self.names.len() - 1) as u32
     }
     fn patch(&mut self, at: usize) {

@@ -412,6 +412,16 @@ pub(crate) fn encode_cache(
     write_program(Writer::new(Some(limit)), body, locations, Some(source)).map(|w| w.buf)
 }
 
+pub(crate) mod bundle;
+
+fn write_header(w: &mut Writer) -> usize {
+    w.uv(MAGIC as u64);
+    w.uv(VERSION as u64);
+    let at = w.buf.len();
+    w.bytes(&0u64.to_le_bytes());
+    at
+}
+
 fn write_program(
     mut w: Writer,
     body: &[Stmt],
@@ -424,10 +434,7 @@ fn write_program(
     }
     w.disk = disk.is_some();
     w.file = locations.is_some();
-    w.uv(MAGIC as u64);
-    w.uv(VERSION as u64);
-    let offset_position = w.buf.len();
-    w.bytes(&0u64.to_le_bytes());
+    let offset_position = write_header(&mut w);
     enc_locations(&mut w, locations);
     enc_stmts(&mut w, body);
     if w.failed {
@@ -611,7 +618,16 @@ fn decode_indexed(
     locations: Option<&mut Locations>,
     disk: Option<&str>,
 ) -> R<Vec<Stmt>> {
-    let bytes = Rc::new(bytes);
+    decode_backing(Rc::new(bytes), index, locations, disk, None)
+}
+
+fn decode_backing(
+    bytes: Rc<Bytes>,
+    index: &'static [(u32, u32, u8)],
+    locations: Option<&mut Locations>,
+    disk: Option<&str>,
+    fresh: Option<BodyDirectory>,
+) -> R<Vec<Stmt>> {
     let (body_start, body_end, roots) = read_header(
         &bytes,
         Some(&bytes),
@@ -620,7 +636,7 @@ fn decode_indexed(
     let nested = match &*bytes {
         #[cfg(lumen_reflink)]
         Bytes::Mapped(map, _) => map.bodies.clone(),
-        _ => BodyDirectory::default(),
+        _ => fresh.unwrap_or_default(),
     };
     let source = Rc::new(DecodedSource {
         file: locations.as_ref().map(|loc| loc.file.clone()),
