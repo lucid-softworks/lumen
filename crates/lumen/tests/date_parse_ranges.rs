@@ -23,7 +23,14 @@ fn dates_that_do_not_exist_are_invalid() {
 
         const ten = Date.UTC(2026, 0, 1, 10);
         same('2026-01-01T10:00:00Z', ten);
+        same('1970-01-01T00:00:00.000Z', 0);
+        same('1969-12-31T23:59:59.999Z', -1);
+        same('2024-02-29T23:59:59.123Z', Date.UTC(2024, 1, 29, 23, 59, 59, 123));
+        same('2023-02-29T00:00:00.007Z', Date.UTC(2023, 2, 1, 0, 0, 0, 7));
         same('2026-01-01T24:00:00Z', Date.UTC(2026, 0, 2));
+        same('2026-01-01T24:00:00.000Z', Date.UTC(2026, 0, 2));
+        same('2026-01-01T24:00:00.001Z', NaN);
+        same('2026-01-01T10:00:00.0x1Z', NaN);
         same('2026-01-01T10:00:00+23:59', ten - (23 * 60 + 59) * 60000);
         'passed'
     "#;
@@ -105,6 +112,44 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
             const date = new Date(text);
             same(date.toUTCString(), date.getTime());
             same(date.toString(), date.getTime());
+        }
+        'passed'
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}
+
+#[test]
+fn slash_dates_use_month_day_year_and_optional_local_time() {
+    let source = r#"
+        for (const [text, expected] of [
+            ['3/01/2026 00:00:00', new Date(2026, 2, 1).getTime()],
+            ['11/01/2026 00:00:00', new Date(2026, 10, 1).getTime()],
+            ['1/2/2026 3:04:05', new Date(2026, 0, 2, 3, 4, 5).getTime()],
+            [' 2/29/2024  23:59 ', new Date(2024, 1, 29, 23, 59).getTime()],
+            ['1/2/2026 24:00', new Date(2026, 0, 3).getTime()],
+            ['1/2/2026 24:01', NaN], ['1/2/2026 12:60', NaN],
+            ['1/2/2026 00:00:60', NaN], ['1/2/2026 01:02:03:04', NaN],
+            ['1/2/2026 00:00 junk', NaN], ['1/2/2026 12:', NaN],
+            ['07/01/2020', new Date(2020, 6, 1).getTime()],
+            [' 1/2/2026 ', new Date(2026, 0, 2).getTime()],
+            ['2/29/2024', new Date(2024, 1, 29).getTime()],
+            ['1/2/0049', new Date(2049, 0, 2).getTime()],
+            ['1/2/0050', new Date(1950, 0, 2).getTime()],
+            ['13/01/2020', NaN], ['0/1/2020', NaN], ['1/0/2020', NaN],
+            ['01/32/2020', NaN], ['1//2020', NaN], ['1/1/2020/', NaN],
+            ['1/1/2020x', NaN], ['1/1/+020', NaN]
+        ]) {
+            for (const actual of [Date.parse(text), new Date(text).getTime()]) {
+                if (!Object.is(actual, expected)) throw new Error(text + ': ' + actual);
+            }
         }
         'passed'
     "#;

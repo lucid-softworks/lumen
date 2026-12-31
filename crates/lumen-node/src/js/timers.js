@@ -102,19 +102,20 @@
   }
 
   // --- timers/promises -------------------------------------------------------------------------
-  const abortReason = (signal) => {
-    if (signal && signal.reason !== undefined) return signal.reason;
-    const e = new Error("The operation was aborted");
+  const timerAbortError = (signal) => {
+    const e = new Error("The operation was aborted", { cause: signal.reason });
     e.name = "AbortError";
     e.code = "ABORT_ERR";
     return e;
   };
 
   function setTimeoutP(delay = 1, value, options = {}) {
+    try { options = timerOptions(options); }
+    catch (error) { return Promise.reject(error); }
     const signal = options.signal;
     return new Promise((resolve, reject) => {
-      if (signal && signal.aborted) { reject(abortReason(signal)); return; }
-      const onAbort = () => { clearTimer(id); reject(abortReason(signal)); };
+      if (signal && signal.aborted) { reject(timerAbortError(signal)); return; }
+      const onAbort = () => { clearTimer(id); reject(timerAbortError(signal)); };
       const id = gSetTimeout(() => {
         if (signal) signal.removeEventListener("abort", onAbort);
         resolve(value);
@@ -125,26 +126,45 @@
   }
 
   function setImmediateP(value, options = {}) {
+    try { options = timerOptions(options); }
+    catch (error) { return Promise.reject(error); }
     const signal = options.signal;
     return new Promise((resolve, reject) => {
-      if (signal && signal.aborted) { reject(abortReason(signal)); return; }
+      if (signal && signal.aborted) { reject(timerAbortError(signal)); return; }
       const handle = setImmediate(() => {
         if (signal) signal.removeEventListener("abort", onAbort);
         resolve(value);
       });
       if (options.ref === false) handle.unref();
-      const onAbort = () => { globalThis.clearImmediate(handle); reject(abortReason(signal)); };
+      const onAbort = () => { globalThis.clearImmediate(handle); reject(timerAbortError(signal)); };
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
     });
   }
 
   async function* setIntervalP(delay = 1, value, options = {}) {
+    options = timerOptions(options);
     const signal = options.signal;
-    if (signal && signal.aborted) throw abortReason(signal);
+    if (signal && signal.aborted) throw timerAbortError(signal);
     while (true) {
       await setTimeoutP(delay, undefined, { signal, ref: options.ref });
       yield value;
     }
+  }
+
+  function timerOptions(options) {
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      throw Object.assign(new TypeError('The "options" argument must be of type object'), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    const { signal, ref } = options;
+    if (signal !== undefined && (signal === null || typeof signal !== "object" || !("aborted" in signal))) {
+      throw Object.assign(new TypeError('The "options.signal" property must be an instance of AbortSignal'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    if (ref !== undefined && typeof ref !== "boolean") {
+      throw Object.assign(new TypeError('The "options.ref" property must be of type boolean'), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    return { signal, ref };
   }
 
   const scheduler = {

@@ -6,11 +6,13 @@
 
 const kDefaultMaxListeners = 10;
 
-class EventEmitter {
-  constructor(opts) {
-    EventEmitter.init.call(this, opts);
-  }
+// A function, not a class: older packages run it on their own instance with
+// `EventEmitter.call(this)`, which a class constructor rejects.
+function EventEmitter(opts) {
+  EventEmitter.init.call(this, opts);
+}
 
+EventEmitter.prototype = class {
   setMaxListeners(n) {
     if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
       throw new RangeError(`The value of "n" is out of range. Received ${n}`);
@@ -71,9 +73,6 @@ class EventEmitter {
     if (events.removeListener) this.emit("removeListener", type, removed.listener || removed);
     return this;
   }
-  off(type, listener) {
-    return this.removeListener(type, listener);
-  }
 
   removeAllListeners(type) {
     const events = this._events;
@@ -129,7 +128,8 @@ class EventEmitter {
   eventNames() {
     return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : [];
   }
-}
+}.prototype;
+Object.defineProperty(EventEmitter.prototype, "constructor", { value: EventEmitter });
 
 // Native dispatch forwards the original argument slice to each listener.
 function lookupEvent(type) { return this[type]; }
@@ -141,8 +141,15 @@ function unhandledError(err) {
 }
 Object.defineProperty(EventEmitter.prototype, "emit", {
   value: __node.makeEmit(lookupEvent, unhandledError, captureResult),
-  writable: true, configurable: true
+  enumerable: true, writable: true, configurable: true
 });
+EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
+// Node defines EventEmitter.prototype methods as enumerable data properties so
+// Object.assign({}, EventEmitter.prototype) copies them onto plain objects.
+for (const key of Object.getOwnPropertyNames(EventEmitter.prototype)) {
+  if (key === "constructor") continue;
+  Object.defineProperty(EventEmitter.prototype, key, { enumerable: true });
+}
 
 EventEmitter.defaultMaxListeners = kDefaultMaxListeners;
 EventEmitter.EventEmitter = EventEmitter;
@@ -252,7 +259,7 @@ function once(emitter, name, options) {
     const signal = options && options.signal;
     if (signal && signal.aborted) return reject(abortErr(signal));
     const onEvent = (...args) => {
-      emitter.removeListener("error", onError);
+      if (typeof emitter.removeListener === "function") emitter.removeListener("error", onError);
       if (signal) signal.removeEventListener("abort", onAbort);
       resolve(args);
     };

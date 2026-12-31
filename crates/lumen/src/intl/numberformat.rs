@@ -1,5 +1,6 @@
 //! `Intl.NumberFormat` (standard notation; decimal/percent/currency/unit; English grouping).
 
+use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_matching_locales, instance_proto, number_format_language,
     read_locale_matcher,
@@ -8,7 +9,7 @@ use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::bigint::JsBigInt;
 use crate::eval::Hint;
 use crate::interpreter::Interp;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 pub fn install(it: &mut Interp, ns: &Gc) {
     let (ctor, proto) = make_service(it, ns, "NumberFormat", 0, construct);
@@ -52,16 +53,33 @@ fn range_endpoints(
     Ok((o, a, b))
 }
 
+fn approximate_sign(o: &Gc) -> &'static str {
+    match o_lang(o) {
+        "de" => "≈",
+        "fr" => "≃",
+        "ja" => "約",
+        _ => "~",
+    }
+}
+
 fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Value, Value> {
     let (o, a, b) = range_endpoints(i, this, x, y)?;
     let sa = assemble_number_exact(i, &o, a.value, a.exact);
     let sb = assemble_number_exact(i, &o, b.value, b.exact);
+    let nu = get_str(&o, "__nf_nu");
     // Endpoints that FORMAT identically collapse to a single approximate value.
     if sa == sb {
-        return Ok(Value::from_string(format!("~{sa}")));
+        return Ok(Value::from_string(format!(
+            "{}{}",
+            approximate_sign(&o),
+            xlate_digits(&sa, &nu)
+        )));
     }
     let (start, sep, end) = range_join(&o, &sa, &sb);
-    Ok(Value::from_string(format!("{start}{sep}{end}")))
+    Ok(Value::from_string(xlate_digits(
+        &format!("{start}{sep}{end}"),
+        &nu,
+    )))
 }
 
 /// The locale's range join: separator plus the ICU affix-collapsing rules (a prefix-sign start
@@ -70,6 +88,13 @@ fn range_join(o: &Gc, sa: &str, sb: &str) -> (String, &'static str, String) {
     let lang = get_str(o, "__nf_locale");
     let lang = lang.split('-').next().unwrap_or("en").to_string();
     let currency = get_str(o, "__nf_style") == "currency";
+    if matches!(lang.as_str(), "ja" | "ko") {
+        return (
+            sa.to_string(),
+            if lang == "ja" { "～" } else { "~" },
+            sb.to_string(),
+        );
+    }
     if lang == "pt" {
         // Suffix-currency: the start keeps only its digits ("3 - 5 €").
         let start = if currency {
@@ -107,11 +132,19 @@ fn format_range_to_parts(
 ) -> Result<Value, Value> {
     let (o, a, b) = range_endpoints(i, this, x, y)?;
     let stype = suffix_type_of(&o);
-    let (dec, grp) = loc_seps(&o);
-    let nan = loc_nan(&o);
     let mut out: Vec<Value> = Vec::new();
+    let nu = get_str(&o, "__nf_nu");
     let push_parts = |i: &mut Interp, whole: &str, source: &str, out: &mut Vec<Value>| {
-        for (t, v) in decompose_parts(whole, &stype, dec, grp, nan) {
+        for (t, v) in decompose_parts(whole, &stype, &o) {
+            // Digits are translated per part, after decompose_parts has split on ASCII digits.
+            let v = if matches!(
+                t,
+                "integer" | "fraction" | "exponentSeparator" | "exponentInteger"
+            ) {
+                xlate_digits(&v, &nu)
+            } else {
+                v
+            };
             let ob = i.new_object();
             set_data(&ob, "type", Value::str(t));
             set_data(&ob, "value", Value::from_string(v));
@@ -124,7 +157,7 @@ fn format_range_to_parts(
     if sa == sb {
         let approx = i.new_object();
         set_data(&approx, "type", Value::str("approximatelySign"));
-        set_data(&approx, "value", Value::str("~"));
+        set_data(&approx, "value", Value::str(approximate_sign(&o)));
         set_data(&approx, "source", Value::str("shared"));
         out.push(Value::Obj(approx));
         push_parts(i, &sa, "shared", &mut out);
@@ -145,13 +178,13 @@ fn install_format_getter(it: &mut Interp, proto: &Gc) {
     let g = it.make_native("get format", 0, |i, this, _| {
         let o = instance_unwrap(i, &this)?;
         // Cache a bound function on the instance so repeated reads return the same object.
-        if let Some(f) = o.borrow().props.get("__nf_boundformat").map(|p| p.value()) {
+        if let Some(f) = o.borrow().builtin_slot("__nf_boundformat") {
             return Ok(f);
         }
         let f = i.make_native("", 1, |i, that, a| format_number(i, &that, &arg(a, 0)));
         // Bind `this` = the (possibly unwrapped) NumberFormat instance.
         let bound = crate::intl::numberformat::bind_this(i, Value::Obj(f), Value::Obj(o.clone()));
-        set_builtin(&o, "__nf_boundformat", bound.clone());
+        set_slot(&o, "__nf_boundformat", bound.clone());
         Ok(bound)
     });
     proto.borrow_mut().props.insert(
@@ -191,10 +224,10 @@ pub(super) struct DigitOpts {
 /// The raw significant/fraction-digit options, read in spec order before the rounding options.
 pub(super) struct RawDigits {
     min_int: u32,
-    mnfd: Option<u32>,
-    mxfd: Option<u32>,
-    mnsd: Option<u32>,
-    mxsd: Option<u32>,
+    mnfd: Value,
+    mxfd: Value,
+    mnsd: Value,
+    mxsd: Value,
 }
 
 fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
@@ -203,8 +236,8 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     let options = coerce_options(i, &arg(a, 1))?;
     read_locale_matcher(i, &options)?;
     // numberingSystem is read right after localeMatcher, and must be a valid type identifier.
-    let numbering = get_option(i, &options, "numberingSystem", &[], None)?;
-    if let Some(ns) = &numbering {
+    let nu_option = get_option(i, &options, "numberingSystem", &[], None)?;
+    if let Some(ns) = &nu_option {
         if !ns
             .split('-')
             .all(|p| p.len() >= 3 && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_alphanumeric()))
@@ -212,12 +245,8 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
             return Err(i.make_error("RangeError", format!("invalid numberingSystem: {ns}")));
         }
     }
-    let (resolved_locale, numbering) = super::service::resolve_matching_nu(
-        &requested,
-        numbering.as_deref(),
-        number_format_language,
-    );
-
+    let (resolved_locale, numbering) =
+        super::service::resolve_number_nu(&requested, nu_option.as_deref(), number_format_language);
     let style = get_option(
         i,
         &options,
@@ -359,53 +388,53 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     if let Some(proto) = instance_proto(i, "Intl.NumberFormat")? {
         obj.borrow_mut().proto = Some(proto);
     }
-    set_builtin(&obj, "__nf", Value::Bool(true));
-    set_builtin(&obj, "__nf_locale", Value::from_string(resolved_locale));
-    set_builtin(&obj, "__nf_nu", Value::from_string(numbering));
-    set_builtin(
+    set_slot(&obj, "__nf", Value::Bool(true));
+    set_slot(&obj, "__nf_locale", Value::from_string(resolved_locale));
+    set_slot(&obj, "__nf_nu", Value::from_string(numbering));
+    set_slot(
         &obj,
         "__nf_roundingincrement",
         Value::Num(rounding_increment as f64),
     );
-    set_builtin(
+    set_slot(
         &obj,
         "__nf_roundingpriority",
         Value::from_string(rounding_priority),
     );
-    set_builtin(&obj, "__nf_trailingzero", Value::from_string(trailing_zero));
-    set_builtin(&obj, "__nf_style", Value::from_string(style));
+    set_slot(&obj, "__nf_trailingzero", Value::from_string(trailing_zero));
+    set_slot(&obj, "__nf_style", Value::from_string(style));
     if let Some(c) = currency.filter(|_| get_str(&obj, "__nf_style") == "currency") {
-        set_builtin(&obj, "__nf_currency", Value::from_string(c.to_uppercase()));
-        set_builtin(
+        set_slot(&obj, "__nf_currency", Value::from_string(c.to_uppercase()));
+        set_slot(
             &obj,
             "__nf_currencydisplay",
             Value::from_string(currency_display),
         );
-        set_builtin(&obj, "__nf_currencysign", Value::from_string(currency_sign));
+        set_slot(&obj, "__nf_currencysign", Value::from_string(currency_sign));
     }
     if let Some(u) = unit {
-        set_builtin(&obj, "__nf_unit", Value::from_string(u));
-        set_builtin(&obj, "__nf_unitdisplay", Value::from_string(unit_display));
+        set_slot(&obj, "__nf_unit", Value::from_string(u));
+        set_slot(&obj, "__nf_unitdisplay", Value::from_string(unit_display));
     }
-    set_builtin(&obj, "__nf_minint", Value::Num(digits.min_int as f64));
-    set_builtin(&obj, "__nf_minfrac", Value::Num(digits.min_frac as f64));
-    set_builtin(&obj, "__nf_maxfrac", Value::Num(digits.max_frac as f64));
+    set_slot(&obj, "__nf_minint", Value::Num(digits.min_int as f64));
+    set_slot(&obj, "__nf_minfrac", Value::Num(digits.min_frac as f64));
+    set_slot(&obj, "__nf_maxfrac", Value::Num(digits.max_frac as f64));
     if let Some(v) = digits.min_sig {
-        set_builtin(&obj, "__nf_minsig", Value::Num(v as f64));
+        set_slot(&obj, "__nf_minsig", Value::Num(v as f64));
     }
     if let Some(v) = digits.max_sig {
-        set_builtin(&obj, "__nf_maxsig", Value::Num(v as f64));
+        set_slot(&obj, "__nf_maxsig", Value::Num(v as f64));
     }
-    set_builtin(&obj, "__nf_notation", Value::from_string(notation));
-    set_builtin(
+    set_slot(&obj, "__nf_notation", Value::from_string(notation));
+    set_slot(
         &obj,
         "__nf_compactdisplay",
         Value::from_string(compact_display),
     );
-    set_builtin(&obj, "__nf_grouping", use_grouping);
-    set_builtin(&obj, "__nf_signdisplay", Value::from_string(sign_display));
-    set_builtin(&obj, "__nf_roundingmode", Value::from_string(rounding_mode));
-    set_builtin(&obj, "__nf_roundingtype", Value::str(digits.rounding_type));
+    set_slot(&obj, "__nf_grouping", use_grouping);
+    set_slot(&obj, "__nf_signdisplay", Value::from_string(sign_display));
+    set_slot(&obj, "__nf_roundingmode", Value::from_string(rounding_mode));
+    set_slot(&obj, "__nf_roundingtype", Value::str(digits.rounding_type));
     // Legacy "ChainNumberFormat" (see datetimeformat.rs).
     if !i.constructing {
         if let Some(chained) = crate::intl::legacy_chain(i, &t, "Intl.NumberFormat", &obj) {
@@ -418,8 +447,9 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
 /// The CLDR default fraction-digit count for a currency (ISO 4217 minor units).
 fn currency_fraction_digits(code: &str) -> u32 {
     match code {
-        "JPY" | "KRW" | "CLP" | "ISK" | "HUF" | "VND" | "TWD" | "UGX" | "XOF" | "XAF" | "XPF"
-        | "PYG" | "RWF" | "DJF" | "GNF" | "KMF" | "VUV" | "AFN" => 0,
+        "JPY" | "KRW" | "CLP" | "ISK" | "HUF" | "VND" | "BIF" | "UYI" | "UGX" | "XOF" | "XAF"
+        | "XPF" | "PYG" | "RWF" | "DJF" | "GNF" | "KMF" | "VUV" | "AFN" => 0,
+        "CLF" | "UYW" => 4,
         "BHD" | "IQD" | "JOD" | "KWD" | "LYD" | "OMR" | "TND" => 3,
         _ => 2,
     }
@@ -429,17 +459,16 @@ fn currency_fraction_digits(code: &str) -> u32 {
 /// maxFrac, minSig, maxSig). The rounding options are read by the caller afterwards; interpretation
 /// happens in `interpret_digits` once the rounding priority is known.
 pub(super) fn read_raw_digits(i: &mut Interp, options: &Value) -> Result<RawDigits, Value> {
-    let min_int = read_range(i, options, "minimumIntegerDigits", 1, 21, 1)?;
-    let mnfd = read_range_opt(i, options, "minimumFractionDigits", 0, 100)?;
-    let mxfd = read_range_opt(i, options, "maximumFractionDigits", 0, 100)?;
-    let mnsd = read_range_opt(i, options, "minimumSignificantDigits", 1, 21)?;
-    let mxsd = read_range_opt(i, options, "maximumSignificantDigits", 1, 21)?;
+    // Only minimumIntegerDigits is converted immediately. The remaining getters
+    // run now, but their results may never be used under automatic priority.
+    let integer = ab(i.get_member(options, "minimumIntegerDigits"))?;
+    let min_int = digit_in_range(i, &integer, "minimumIntegerDigits", 1, 21)?.unwrap_or(1);
     Ok(RawDigits {
         min_int,
-        mnfd,
-        mxfd,
-        mnsd,
-        mxsd,
+        mnfd: ab(i.get_member(options, "minimumFractionDigits"))?,
+        mxfd: ab(i.get_member(options, "maximumFractionDigits"))?,
+        mnsd: ab(i.get_member(options, "minimumSignificantDigits"))?,
+        mxsd: ab(i.get_member(options, "maximumSignificantDigits"))?,
     })
 }
 
@@ -512,8 +541,8 @@ pub(super) fn interpret_digits(
     if rounding_increment != 1 {
         mxfd_default = mnfd_default;
     }
-    let has_sd = raw.mnsd.is_some() || raw.mxsd.is_some();
-    let has_fd = raw.mnfd.is_some() || raw.mxfd.is_some();
+    let has_sd = !matches!(raw.mnsd, Value::Undefined) || !matches!(raw.mxsd, Value::Undefined);
+    let has_fd = !matches!(raw.mnfd, Value::Undefined) || !matches!(raw.mxfd, Value::Undefined);
     let mut need_sd = true;
     let mut need_fd = true;
     if priority == "auto" {
@@ -526,8 +555,8 @@ pub(super) fn interpret_digits(
     let (mut min_sig, mut max_sig) = (None, None);
     if need_sd {
         if has_sd {
-            let mn = raw.mnsd.unwrap_or(1);
-            let mx = raw.mxsd.unwrap_or(21);
+            let mn = digit_in_range(i, &raw.mnsd, "minimumSignificantDigits", 1, 21)?.unwrap_or(1);
+            let mx = digit_in_range(i, &raw.mxsd, "maximumSignificantDigits", 1, 21)?.unwrap_or(21);
             if mn > mx {
                 return Err(i.make_error(
                     "RangeError",
@@ -545,7 +574,9 @@ pub(super) fn interpret_digits(
     let (mut min_frac, mut max_frac) = (0u32, 0u32);
     if need_fd {
         let (mn, mx) = if has_fd {
-            match (raw.mnfd, raw.mxfd) {
+            let min = digit_in_range(i, &raw.mnfd, "minimumFractionDigits", 0, 100)?;
+            let max = digit_in_range(i, &raw.mxfd, "maximumFractionDigits", 0, 100)?;
+            match (min, max) {
                 (None, Some(mx)) => (mnfd_default.min(mx), mx),
                 (Some(mn), None) => (mn, mxfd_default.max(mn)),
                 (Some(mn), Some(mx)) => {
@@ -594,36 +625,24 @@ pub(super) fn interpret_digits(
     })
 }
 
-fn read_range(
+fn digit_in_range(
     i: &mut Interp,
-    options: &Value,
-    prop: &str,
-    lo: u32,
-    hi: u32,
-    fallback: u32,
-) -> Result<u32, Value> {
-    Ok(read_range_opt(i, options, prop, lo, hi)?.unwrap_or(fallback))
-}
-fn read_range_opt(
-    i: &mut Interp,
-    options: &Value,
+    v: &Value,
     prop: &str,
     lo: u32,
     hi: u32,
 ) -> Result<Option<u32>, Value> {
-    let v = ab(i.get_member(options, prop))?;
     if matches!(v, Value::Undefined) {
         return Ok(None);
     }
-    let n = ab(i.to_number(&v))?;
+    let n = ab(i.to_number(v))?;
     if n.is_nan() {
         return Err(i.make_error("RangeError", format!("{prop} is NaN")));
     }
-    let f = n.floor();
-    if f < lo as f64 || f > hi as f64 {
+    if n < lo as f64 || n > hi as f64 {
         return Err(i.make_error("RangeError", format!("{prop} out of range")));
     }
-    Ok(Some(f as u32))
+    Ok(Some(n.floor() as u32))
 }
 
 fn read_use_grouping(i: &mut Interp, options: &Value, notation: &str) -> Result<Value, Value> {
@@ -680,14 +699,14 @@ fn instance_unwrap(i: &mut Interp, this: &Value) -> Result<Gc, Value> {
     crate::intl::brand_slot_legacy(i, this, "__nf", "Intl.NumberFormat")
 }
 
-fn get_str(o: &Gc, k: &str) -> String {
-    match o.borrow().props.get(k).map(|p| p.value()) {
+pub(super) fn get_str(o: &Gc, k: &str) -> String {
+    match o.borrow().builtin_slot(k) {
         Some(Value::Str(s)) => s.to_string(),
         _ => String::new(),
     }
 }
 fn get_num(o: &Gc, k: &str) -> Option<u32> {
-    match o.borrow().props.get(k).map(|p| p.value()) {
+    match o.borrow().builtin_slot(k) {
         Some(Value::Num(n)) => Some(n as u32),
         _ => None,
     }
@@ -1105,17 +1124,17 @@ impl ExactDec {
 
 /// `exact` carries a BigInt or decimal-string input whose digits must not round through f64.
 fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> String {
-    assemble_with_unit_pattern(i, o, x, exact).0
+    assemble_with_affixes(i, o, x, exact).0
 }
 
 // Keep the selected pattern with the rendered number. Re-selecting it from the raw input
 // in formatToParts can pick a different plural after compact scaling or rounding.
-fn assemble_with_unit_pattern(
+fn assemble_with_affixes(
     i: &mut Interp,
     o: &Gc,
     x: f64,
     exact: Option<ExactDec>,
-) -> (String, Option<&'static str>) {
+) -> (String, Option<&'static str>, Option<&'static str>) {
     let style = get_str(o, "__nf_style");
     // Scaling and rounding work on the decimal digits. `value` follows along for the sign and the
     // plural category: a BigInt past the f64 range is infinite there but still has finite digits.
@@ -1248,20 +1267,12 @@ fn assemble_with_unit_pattern(
         && frac_part.as_deref().unwrap_or("").chars().all(|c| c == '0');
     let grouping = o
         .borrow()
-        .props
-        .get("__nf_grouping")
-        .map(|p| p.value())
+        .builtin_slot("__nf_grouping")
         .unwrap_or(Value::str("auto"));
     // Locale number symbols (decimal separator, grouping separator + sizes).
     let locale = get_str(o, "__nf_locale");
-    let mut lparts = locale.split('-');
-    let lang = lparts.next().unwrap_or("en");
-    let region = lparts
-        .find(|p| {
-            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .unwrap_or("");
+    let lang = locale.split('-').next().unwrap_or("en");
+    let region = symbol_region(&locale);
     let (dec_sep, grp_sep, sizes) = number_symbols(o, lang, region);
     // Grouping is suppressed in scientific/engineering notation.
     let grouped = if exponent.is_some() || !finite {
@@ -1273,7 +1284,7 @@ fn assemble_with_unit_pattern(
     let unit_pattern = if style == "unit" {
         // Swahili has one iff the rounded amount is an integer 1 with no visible fraction.
         // A compact or scientific mantissa of 1 is not one unit when its exponent is nonzero.
-        let category = if lang == "sw" {
+        let category = if lang == "sw" || (lang == "ar" && compact.is_some()) {
             if finite
                 && int_part.trim_start_matches('0') == "1"
                 && frac_part.is_none()
@@ -1284,25 +1295,48 @@ fn assemble_with_unit_pattern(
             } else {
                 "other"
             }
+        } else if matches!(lang, "da" | "tr") && exponent.is_none() {
+            // A scaled compact value represents at least a thousand units.
+            if !finite || compact.is_some_and(|(_, scale)| scale != 0) {
+                "other"
+            } else {
+                crate::intl::data::plural_cardinal(
+                    lang,
+                    int_part.parse().unwrap_or(u64::MAX),
+                    frac_part
+                        .as_deref()
+                        .is_some_and(|f| f.bytes().any(|b| b != b'0')),
+                    0,
+                )
+            }
         } else {
-            crate::intl::data::plural_cardinal(
+            let scaled = exponent.unwrap_or(0) != 0 || compact.map_or(0, |(_, scale)| scale) != 0;
+            let cat = crate::intl::data::plural_cardinal(
                 o_lang(o),
                 value.abs().trunc() as u64,
                 value.is_finite() && value.fract() != 0.0,
                 0,
-            )
+            );
+            // Danish selects singular `one` for fractional magnitudes below 1 (e.g. 1E-1 time).
+            let keep_locale_singular = lang == "da" && exponent.is_some_and(|e| e < 0);
+            if scaled && cat == "one" && !keep_locale_singular {
+                "other"
+            } else {
+                cat
+            }
         };
         unit_pattern_of(o, category)
     } else {
         None
     };
-    let mut num = match frac_part {
+    let mut num = match &frac_part {
         Some(f) => format!("{grouped}{dec_sep}{f}"),
         None => grouped,
     };
     if let Some(e) = exponent {
-        // CLDR: "E" then the exponent with its sign ("E-6", "E6").
-        num = format!("{num}E{e}");
+        let separator = exponent_separator(o, lang);
+        let sign = if e < 0 { minus_sign(lang) } else { "" };
+        num = format!("{num}{separator}{sign}{}", e.unsigned_abs());
     }
     // Sign display. `auto`/`always` key off the sign bit (so -0 and values rounding to zero still
     // show "-0"); `exceptZero`/`negative` suppress the sign when the displayed value is zero or NaN.
@@ -1312,7 +1346,7 @@ fn assemble_with_unit_pattern(
         "never" => "",
         "always" => {
             if negative {
-                "-"
+                minus_sign(lang)
             } else {
                 "+"
             }
@@ -1321,21 +1355,21 @@ fn assemble_with_unit_pattern(
             if zeroish {
                 ""
             } else if negative {
-                "-"
+                minus_sign(lang)
             } else {
                 "+"
             }
         }
         "negative" => {
             if negative && !zeroish {
-                "-"
+                minus_sign(lang)
             } else {
                 ""
             }
         }
         _ => {
             if negative {
-                "-"
+                minus_sign(lang)
             } else {
                 ""
             }
@@ -1389,31 +1423,74 @@ fn assemble_with_unit_pattern(
             } else {
                 ""
             };
-            num = format!("{sign}{num}{sep}%");
+            num = match (lang, get_str(o, "__nf_nu").as_str()) {
+                ("tr", _) => format!("{sign}%{num}"),
+                ("eu", _) => format!("{sign}%\u{a0}{num}"),
+                (_, "arab") => format!("{sign}{num}٪\u{61c}"),
+                (_, "arabext") => format!("{sign}{num}٪"),
+                ("de", _) if notation == "compact" => format!("{sign}{num} %"),
+                _ => format!("{sign}{num}{sep}%"),
+            };
         }
         "currency" => {
             let code = get_str(o, "__nf_currency");
             let disp = get_str(o, "__nf_currencydisplay");
-            let loc = get_str(o, "__nf_locale");
-            let lang = loc.split('-').next().unwrap_or("en");
-            let sym = currency_symbol_loc(lang, &code, &disp);
+            if disp == "name" {
+                // Count visible fraction digits after rounding, including trailing zeros.
+                let one = finite
+                    && exponent.unwrap_or(0) == 0
+                    && compact.map_or(0, |(_, scale)| scale) == 0
+                    && crate::intl::data::plural_cardinal(
+                        lang,
+                        int_part.parse().unwrap_or(u64::MAX),
+                        frac_part.is_some(),
+                        0,
+                    ) == "one";
+                if let Some(name) = currency_name(lang, &code, one) {
+                    return (format!("{sign}{num} {name}"), None, Some(name));
+                }
+            }
+            let sym = currency_symbol_loc(lang, region, &code, &disp);
             // Symbol placement is locale-specific (de puts it after with a NBSP).
-            let after = crate::intl::data::currency_symbol_after(lang, region);
-            let body = if after {
-                // A code carries the space that separates it from a number after it.
-                format!("{num}\u{a0}{}", sym.trim_end_matches('\u{a0}'))
+            // Scaled compact amounts use the language's compact currency placement.
+            let scaled = compact_pattern.is_some();
+            let after = match (lang, region) {
+                ("en", "CZ" | "DK" | "HU" | "NO" | "PL" | "RO" | "SE" | "UA") => {
+                    !scaled && code != "EUR"
+                }
+                ("de", "AT") => scaled,
+                _ => crate::intl::data::currency_symbol_after(lang, region),
+            };
+            // Swiss English places the sign between the non-euro symbol and digits.
+            let body = if !scaled && (lang, region) == ("en", "CH") && code != "EUR" {
+                let sep = if sign.is_empty() { "\u{a0}" } else { sign };
+                sign = "";
+                format!("{}{sep}{num}", sym.trim_end_matches(is_space))
+            } else if after {
+                let mark = if lang == "ar" { "\u{200f}" } else { "" };
+                format!("{mark}{num}\u{a0}{}", sym.trim_end_matches(is_space))
             } else {
-                let space = if lang == "sw" && !sym.ends_with(is_space) {
+                let space = if (matches!(lang, "sw" | "nl")
+                    || matches!((lang, region), ("de", "CH" | "AT") | ("en", "AT"))
+                    || (lang == "pt" && matches!(region, "" | "BR")))
+                    && !sym.ends_with(is_space)
+                {
                     "\u{a0}"
                 } else {
                     ""
                 };
                 format!("{sym}{space}{num}")
             };
-            // Accounting wraps a negative in parentheses in symbol-before locales; symbol-after
-            // locales (de) keep the minus sign. Swahili uses its standard pattern for accounting.
-            let accounting = get_str(o, "__nf_currencysign") == "accounting";
-            if accounting && sign == "-" && !after && lang != "sw" {
+            let parentheses = match (lang, region) {
+                ("sw", _) | ("de", "AT") | ("en", "AT" | "CH") => false,
+                ("en", "PL" | "RO") => !scaled && code != "EUR",
+                ("en", "CZ" | "DK" | "HU" | "NO" | "SE" | "UA") => false,
+                _ => !after,
+            };
+            if sign == minus_sign(lang)
+                && parentheses
+                && get_str(o, "__nf_currencysign") == "accounting"
+            {
                 num = format!("({body})");
             } else {
                 num = format!("{sign}{body}");
@@ -1441,17 +1518,39 @@ fn assemble_with_unit_pattern(
         }
     }
     let _ = i;
-    (num, unit_pattern)
+    (num, unit_pattern, None)
 }
 
-/// The locale-aware currency symbol. For USD the default "symbol" form is "$" in en/de but "US$"
-/// elsewhere; "narrowSymbol" is always the plain "$".
-fn currency_symbol_loc(lang: &str, code: &str, display: &str) -> String {
-    if code == "USD" && (display == "symbol" || display.is_empty()) {
-        return if matches!(lang, "en" | "de" | "ja") {
-            "$"
-        } else {
-            "US$"
+fn currency_name(lang: &str, code: &str, one: bool) -> Option<&'static str> {
+    let (singular, plural) = match (lang, code) {
+        ("en", "USD") => ("US dollar", "US dollars"),
+        ("en" | "fr", "EUR") => ("euro", "euros"),
+        ("en", "JPY") => ("Japanese yen", "Japanese yen"),
+        ("en", "KWD") => ("Kuwaiti dinar", "Kuwaiti dinars"),
+        ("en", "GBP") => ("British pound", "British pounds"),
+        ("en", "CNY") => ("Chinese yuan", "Chinese yuan"),
+        ("en", "CAD") => ("Canadian dollar", "Canadian dollars"),
+        ("en", "AUD") => ("Australian dollar", "Australian dollars"),
+        ("de", "USD") => ("US-Dollar", "US-Dollar"),
+        ("de", "EUR") => ("Euro", "Euro"),
+        ("fr", "USD") => ("dollar des États-Unis", "dollars des États-Unis"),
+        _ => return None,
+    };
+    Some(if one { singular } else { plural })
+}
+
+fn currency_symbol_loc(lang: &str, region: &str, code: &str, display: &str) -> String {
+    if display == "symbol" || display.is_empty() {
+        return match (lang, region, code) {
+            ("en", "GB" | "SG", "USD") => "US$",
+            ("en" | "de" | "ja", _, "USD") => "$",
+            (_, _, "USD") => "US$",
+            ("en", "SG", "SGD") => "$",
+            ("zh", "" | "CN", "CNY") => "¥",
+            ("en" | "ko", _, "KRW") => "₩",
+            ("en", _, "HKD") => "HK$",
+            ("de", "CH", "EUR") => "EUR",
+            _ => return currency_symbol(code, display),
         }
         .to_string();
     }
@@ -1665,20 +1764,19 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
     let o = instance(i, this)?;
     let IntlNumber { value: n, exact } = to_intl_number(i, x)?;
     let finite = n.is_finite() || exact.is_some();
-    let (whole, unit_pattern) = assemble_with_unit_pattern(i, &o, n, exact);
+    let (whole, unit_pattern, currency_name) = assemble_with_affixes(i, &o, n, exact);
     let nu = get_str(&o, "__nf_nu");
-    let (dec, grp) = loc_seps(&o);
     let style = get_str(&o, "__nf_style");
     let locale = get_str(&o, "__nf_locale");
-    let mut lparts = locale.split('-');
-    let lang = lparts.next().unwrap_or("en");
-    let region = lparts
-        .find(|p| {
-            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .unwrap_or("");
-    let parts = if style == "currency"
+    let lang = locale.split('-').next().unwrap_or("en");
+    let region = symbol_region(&locale);
+    let parts = if let Some(name) = currency_name {
+        let number = &whole[..whole.len() - name.len() - 1];
+        let mut parts = decompose_parts(number, "compact", &o);
+        parts.push(("literal", " ".to_string()));
+        parts.push(("currency", name.to_string()));
+        parts
+    } else if style == "currency"
         && get_str(&o, "__nf_notation") == "compact"
         && finite
         && !whole.starts_with('(')
@@ -1686,29 +1784,28 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
         // Separate the currency before parsing the compact affixes, which can hold a sign.
         let symbol = currency_symbol_loc(
             lang,
+            region,
             &get_str(&o, "__nf_currency"),
             &get_str(&o, "__nf_currencydisplay"),
         );
         let mut p = Vec::new();
         let mut rest = whole.as_str();
-        if let Some(unsigned) = rest.strip_prefix(['-', '+']) {
-            let sign = &rest[..1];
+        if let Some(unsigned) = rest.strip_prefix(['-', '−', '+']) {
+            let sign = &rest[..rest.len() - unsigned.len()];
             p.push((
-                if sign == "-" { "minusSign" } else { "plusSign" },
+                if sign == "+" { "plusSign" } else { "minusSign" },
                 sign.to_string(),
             ));
             rest = unsigned;
         }
         let currency = symbol.trim_end_matches(is_space);
         let mut after = Vec::new();
-        if crate::intl::data::currency_symbol_after(lang, region) {
-            if let Some(body) = rest.strip_suffix(currency) {
-                rest = body.trim_end_matches(is_space);
-                if body.len() > rest.len() {
-                    after.push(("literal", body[rest.len()..].to_string()));
-                }
-                after.push(("currency", currency.to_string()));
+        if let Some(body) = rest.strip_suffix(currency) {
+            rest = body.trim_end_matches(is_space);
+            if body.len() > rest.len() {
+                after.push(("literal", body[rest.len()..].to_string()));
             }
+            after.push(("currency", currency.to_string()));
         } else if let Some(body) = rest.strip_prefix(currency) {
             p.push(("currency", currency.to_string()));
             rest = body.trim_start_matches(is_space);
@@ -1716,32 +1813,35 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
                 p.push(("literal", body[..body.len() - rest.len()].to_string()));
             }
         }
-        p.extend(decompose_parts(rest, "compact", dec, grp, loc_nan(&o)));
+        p.extend(decompose_parts(rest, "compact", &o));
         p.extend(after);
         p
     } else if style == "unit" && (finite || lang == "sw") {
         // Rebuild the unit affixes around the number using the CLDR pattern.
         if let Some(pat) = unit_pattern {
-            let (pre, post) = pat.split_once("{0}").unwrap_or(("", ""));
-            let num_only = whole
-                .strip_prefix(pre)
-                .and_then(|s| s.strip_suffix(post))
-                .unwrap_or(&whole);
-            let mut p = unit_affix_parts(pre, true);
-            // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
-            let affix = if get_str(&o, "__nf_notation") == "compact" {
-                "compact"
+            if let Some((pre, post)) = pat.split_once("{0}") {
+                let num_only = whole
+                    .strip_prefix(pre)
+                    .and_then(|s| s.strip_suffix(post))
+                    .unwrap_or(&whole);
+                let mut p = unit_affix_parts(pre, true);
+                // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
+                let affix = if get_str(&o, "__nf_notation") == "compact" {
+                    "compact"
+                } else {
+                    "literal"
+                };
+                p.extend(decompose_parts(num_only, affix, &o));
+                p.extend(unit_affix_parts(post, false));
+                p
             } else {
-                "literal"
-            };
-            p.extend(decompose_parts(num_only, affix, dec, grp, loc_nan(&o)));
-            p.extend(unit_affix_parts(post, false));
-            p
+                vec![("unit", whole.clone())]
+            }
         } else {
-            decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
+            decompose_parts(&whole, &suffix_type_of(&o), &o)
         }
     } else {
-        decompose_parts(&whole, &suffix_type_of(&o), dec, grp, loc_nan(&o))
+        decompose_parts(&whole, &suffix_type_of(&o), &o)
     };
     let arr: Vec<Value> = parts
         .into_iter()
@@ -1749,7 +1849,10 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
             let ob = i.new_object();
             set_data(&ob, "type", Value::str(t));
             // Localize the digits of numeric parts to the numbering system.
-            let v = if matches!(t, "integer" | "fraction") {
+            let v = if matches!(
+                t,
+                "integer" | "fraction" | "exponentSeparator" | "exponentInteger"
+            ) {
                 xlate_digits(&v, &nu)
             } else {
                 v
@@ -1768,6 +1871,8 @@ fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Val
 fn o_lang(o: &Gc) -> &'static str {
     let loc = get_str(o, "__nf_locale");
     match loc.split('-').next().unwrap_or("en") {
+        "da" => "da",
+        "tr" => "tr",
         "de" => "de",
         "fr" => "fr",
         "es" => "es",
@@ -1830,10 +1935,9 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
     if text.is_empty() {
         return Vec::new();
     }
-    let sp = |c: char| c == ' ' || c == '\u{a0}';
     let mut v = Vec::new();
     if is_pre {
-        let unit = text.trim_end_matches(sp);
+        let unit = text.trim_end_matches(is_space);
         if !unit.is_empty() {
             v.push(("unit", unit.to_string()));
         }
@@ -1842,7 +1946,7 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
             v.push(("literal", tail.to_string()));
         }
     } else {
-        let unit = text.trim_start_matches(sp);
+        let unit = text.trim_start_matches(is_space);
         let lead = &text[..text.len() - unit.len()];
         if !lead.is_empty() {
             v.push(("literal", lead.to_string()));
@@ -1854,30 +1958,74 @@ fn unit_affix_parts(text: &str, is_pre: bool) -> Vec<(&'static str, String)> {
     v
 }
 
+/// The region whose number symbols apply. A script subtag (es-Latn-MX) makes CLDR fall back to the
+/// language, so the region is ignored there.
+fn symbol_region(locale: &str) -> &str {
+    let subtags = || locale.split('-').skip(1).take_while(|p| p.len() != 1);
+    if subtags().any(|p| p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic())) {
+        return "";
+    }
+    subtags()
+        .find(|p| {
+            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .unwrap_or("")
+}
+
+fn minus_sign(lang: &str) -> &'static str {
+    match lang {
+        "sv" | "sl" => "−",
+        _ => "-",
+    }
+}
+
+fn exponent_separator(o: &Gc, lang: &str) -> &'static str {
+    match (lang, get_str(o, "__nf_nu").as_str()) {
+        ("ar", "arab") => "أس",
+        ("sv", "arab") | (_, "arabext") => "×۱۰^",
+        (_, "arab") => "اس",
+        ("sv", _) => "×10^",
+        ("sl", _) => "e",
+        _ => "E",
+    }
+}
+
 fn number_symbols(
     o: &Gc,
     lang: &str,
     region: &str,
 ) -> (&'static str, &'static str, (usize, usize)) {
-    if lang == "ckb" && get_str(o, "__nf_nu") == "arab" {
-        ("٫", "٬", (3, 3))
-    } else {
-        crate::intl::data::number_symbols(lang, region)
+    if matches!(get_str(o, "__nf_nu").as_str(), "arab" | "arabext") {
+        return ("٫", "٬", (3, 3));
+    }
+    // Currency patterns may override either separator. Keep formatting and
+    // formatToParts on the same pair, including the Cape Verde dollar decimal.
+    let currency = get_str(o, "__nf_style") == "currency";
+    match (lang, region, currency) {
+        ("en", "CH" | "CZ" | "DK" | "HU" | "NO" | "PL" | "RO" | "SE" | "UA", true)
+            if get_str(o, "__nf_currency") == "EUR" =>
+        {
+            (".", ",", (3, 3))
+        }
+        ("en", "CH", _) | ("fr", "CH", true) => (".", "'", (3, 3)),
+        ("de", "AT", false) => (",", "\u{a0}", (3, 3)),
+        ("pt", "CV", true) => ("$", "\u{a0}", (3, 3)),
+        ("en", "DK" | "PL" | "RO", _) | ("en", "BE" | "DE" | "ES" | "IT" | "NL" | "SI", false) => {
+            (",", ".", (3, 3))
+        }
+        ("en", "CZ" | "HU" | "NO" | "SE" | "UA", _)
+        | ("en", "EE" | "FI" | "LT" | "LV" | "PT" | "SK", false) => (",", "\u{a0}", (3, 3)),
+        ("en", "FR", false) => (",", "\u{202f}", (3, 3)),
+        _ => crate::intl::data::number_symbols(lang, region),
     }
 }
 
 /// The (decimal, group) separator chars for a formatter's locale.
 fn loc_seps(o: &Gc) -> (char, char) {
     let loc = get_str(o, "__nf_locale");
-    let mut lp = loc.split('-');
-    let lang = lp.next().unwrap_or("en");
-    let region = lp
-        .find(|p| {
-            (p.len() == 2 && p.bytes().all(|b| b.is_ascii_uppercase()))
-                || (p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .unwrap_or("");
-    let (dec, grp, _) = number_symbols(o, lang, region);
+    let lang = loc.split('-').next().unwrap_or("en");
+    let (dec, grp, _) = number_symbols(o, lang, symbol_region(&loc));
     (
         dec.chars().next().unwrap_or('.'),
         grp.chars().next().unwrap_or(','),
@@ -1903,25 +2051,24 @@ fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\u{a0}' | '\u{202f}')
 }
 
-fn decompose_parts(
-    s: &str,
-    suffix_type: &str,
-    dec: char,
-    grp: char,
-    nan_sym: &str,
-) -> Vec<(&'static str, String)> {
+fn decompose_parts(s: &str, suffix_type: &str, o: &Gc) -> Vec<(&'static str, String)> {
+    let (dec, grp) = loc_seps(o);
+    let nan_sym = loc_nan(o);
+    let locale = get_str(o, "__nf_locale");
+    let lang = locale.split('-').next().unwrap_or("en");
+    let separator = exponent_separator(o, lang);
     let mut parts: Vec<(&'static str, String)> = Vec::new();
-    // Split off the exponent, if any: an E right after a digit. Any other E belongs to a currency
-    // code or a unit. What follows the exponent is the trailing affix.
+    // Split off the exponent, if any: its separator right after a digit. Any other match belongs
+    // to a currency code or a unit. What follows the exponent is the trailing affix.
     let exponent = s
-        .match_indices('E')
+        .match_indices(separator)
         .map(|(at, _)| at)
         .find(|&at| s[..at].ends_with(|c: char| c.is_ascii_digit()));
     let (main, exp, tail) = match exponent {
         Some(at) => {
-            let rest = &s[at + 1..];
+            let rest = &s[at + separator.len()..];
             let end = rest
-                .find(|c: char| c != '-' && !c.is_ascii_digit())
+                .find(|c: char| !matches!(c, '-' | '−') && !c.is_ascii_digit())
                 .unwrap_or(rest.len());
             (&s[..at], Some(&rest[..end]), &rest[end..])
         }
@@ -1931,9 +2078,9 @@ fn decompose_parts(
     let nan_chars: Vec<char> = nan_sym.chars().collect();
     let mut idx = 0;
     // Leading affix: a sign, then any non-digit prefix (currency symbol).
-    if idx < bytes.len() && (bytes[idx] == '-' || bytes[idx] == '+') {
+    if idx < bytes.len() && matches!(bytes[idx], '-' | '−' | '+') {
         parts.push((
-            if bytes[idx] == '-' {
+            if bytes[idx] != '+' {
                 "minusSign"
             } else {
                 "plusSign"
@@ -1961,23 +2108,38 @@ fn decompose_parts(
         prefix.push(bytes[idx]);
         idx += 1;
     }
-    if !prefix.is_empty() && suffix_type == "compact" {
+    if let Some(rest) = prefix.strip_prefix('%') {
+        parts.push(("percentSign", "%".to_string()));
+        if !rest.is_empty() {
+            parts.push(("literal", rest.to_string()));
+        }
+    } else if prefix == "\u{200f}" {
+        parts.push(("literal", prefix));
+    } else if !prefix.is_empty() && matches!(suffix_type, "compact" | "currency") {
+        // Currency (en-CH "CHF-1") and compact prefixes can contain a sign.
         // A compact prefix (si "දහස 1") or a pattern with no digits (it "mille"); the space
         // before the number is its own literal, and a sign placed inside the pattern (sw
         // "elfu -1") follows it.
-        let (body, sign) = match prefix.strip_suffix(['-', '+']) {
+        let (body, sign) = match prefix.strip_suffix(['-', '−', '+']) {
             Some(body) => (body, &prefix[body.len()..]),
             None => (prefix.as_str(), ""),
         };
         let word = body.trim_end_matches(is_space);
         if !word.is_empty() {
-            parts.push(("compact", word.to_string()));
+            parts.push((
+                if suffix_type == "compact" {
+                    "compact"
+                } else {
+                    "currency"
+                },
+                word.to_string(),
+            ));
         }
         if word.len() < body.len() {
             parts.push(("literal", body[word.len()..].to_string()));
         }
         match sign {
-            "-" => parts.push(("minusSign", "-".to_string())),
+            "-" | "−" => parts.push(("minusSign", sign.to_string())),
             "+" => parts.push(("plusSign", "+".to_string())),
             _ => {}
         }
@@ -2025,18 +2187,30 @@ fn decompose_parts(
     }
     // Exponent group.
     if let Some(e) = exp {
-        parts.push(("exponentSeparator", "E".to_string()));
-        let mut ec = e.chars().peekable();
-        if ec.peek() == Some(&'-') {
-            parts.push(("exponentMinusSign", "-".to_string()));
-            ec.next();
-        }
-        let digits: String = ec.collect();
-        parts.push(("exponentInteger", digits));
+        parts.push(("exponentSeparator", separator.to_string()));
+        let digits = if let Some(digits) = e.strip_prefix(minus_sign(lang)) {
+            parts.push(("exponentMinusSign", minus_sign(lang).to_string()));
+            digits
+        } else {
+            e
+        };
+        parts.push(("exponentInteger", digits.to_string()));
     }
     // Trailing affix (percent sign, unit, compact suffix, or literal).
     let mut suffix: String = bytes[idx..].iter().collect();
     suffix.push_str(tail);
+    // A percent sign is its own part, typed as a unit in compact notation as CLDR's pattern does.
+    // The affix before it is labelled below like any other affix.
+    let percent = matches!(suffix_type, "literal" | "compact")
+        .then(|| suffix.find(['%', '٪']))
+        .flatten()
+        .map(|at| suffix.split_off(at));
+    let percent_tag = if suffix_type == "compact" {
+        "unit"
+    } else {
+        "percentSign"
+    };
+
     if !suffix.is_empty() {
         if suffix_type == "unit" || suffix_type == "currency" {
             // The leading separator space(s) are a literal; the rest is the unit/currency symbol
@@ -2059,8 +2233,6 @@ fn decompose_parts(
             } else if !trimmed.is_empty() {
                 parts.push((tag, trimmed.to_string()));
             }
-        } else if suffix.contains('%') {
-            parts.push(("percentSign", suffix));
         } else if suffix_type == "compact" {
             // A leading space (regular, NBSP as in de "988 Mio.", or narrow NBSP as in en-IN
             // "10 lakh") separates the number from the compact word and is its own literal.
@@ -2069,13 +2241,27 @@ fn decompose_parts(
             if !lead.is_empty() {
                 parts.push(("literal", lead.to_string()));
             }
+            // A space after the compact word (CLDR's "1,2 Mio. %") is a literal too.
+            let word = trimmed.trim_end_matches(is_space);
             if trimmed == ")" {
                 parts.push(("literal", ")".to_string()));
-            } else if !trimmed.is_empty() {
-                parts.push(("compact", trimmed.to_string()));
+            } else if !word.is_empty() {
+                parts.push(("compact", word.to_string()));
+            }
+            if word.len() < trimmed.len() {
+                parts.push(("literal", trimmed[word.len()..].to_string()));
             }
         } else {
             parts.push(("literal", suffix));
+        }
+    }
+    if let Some(percent) = percent {
+        let mut chars = percent.chars();
+        if let Some(sign) = chars.next() {
+            parts.push((percent_tag, sign.to_string()));
+        }
+        if !chars.as_str().is_empty() {
+            parts.push(("literal", chars.as_str().to_string()));
         }
     }
     parts
@@ -2105,7 +2291,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
     let o = instance_unwrap(i, &this)?;
     let res = i.new_object();
     let put = |i: &mut Interp, res: &Gc, k: &str, slot: &str| {
-        if let Some(v) = o.borrow().props.get(slot).map(|p| p.value()) {
+        if let Some(v) = o.borrow().builtin_slot(slot) {
             set_data(res, k, v);
         }
         let _ = i;
@@ -2123,7 +2309,7 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         // Spec key order: fraction digits, then significant digits. Under a *Precision rounding
         // type (e.g. the compact-notation default) BOTH pairs are present.
         let rtype = get_str(&o, "__nf_roundingtype");
-        let has_sig = o.borrow().props.contains("__nf_minsig");
+        let has_sig = o.borrow().has_builtin_slot("__nf_minsig");
         if !has_sig || rtype.contains("Precision") {
             put(i, &res, "minimumFractionDigits", "__nf_minfrac");
             put(i, &res, "maximumFractionDigits", "__nf_maxfrac");
@@ -2138,15 +2324,12 @@ fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         &res,
         "useGrouping",
         o.borrow()
-            .props
-            .get("__nf_grouping")
-            .map(|p| p.value())
+            .builtin_slot("__nf_grouping")
             .unwrap_or(Value::str("auto")),
     );
     put(i, &res, "notation", "__nf_notation");
     // compactDisplay only appears when notation is compact.
-    if matches!(o.borrow().props.get("__nf_notation").map(|p| p.value()), Some(Value::Str(s)) if &*s == "compact")
-    {
+    if matches!(o.borrow().builtin_slot("__nf_notation"), Some(Value::Str(s)) if &*s == "compact") {
         put(i, &res, "compactDisplay", "__nf_compactdisplay");
     }
     put(i, &res, "signDisplay", "__nf_signdisplay");

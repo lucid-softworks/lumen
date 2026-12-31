@@ -99,7 +99,7 @@ pub enum NsBinding {
 /// evaluation status. Keyed by canonical specifier in `Interp::module_recs`.
 pub(crate) struct ModuleRec {
     statement_lines: Vec<u32>,
-    locations: Option<crate::diagnostics::Locations>,
+    pub(crate) locations: Option<crate::diagnostics::Locations>,
     importer: Option<String>,
     pub(crate) native: Option<crate::snapshot::aot::Body>,
     pub(crate) body: Rc<Vec<Stmt>>,
@@ -189,7 +189,19 @@ enum Resolution {
 #[cfg(feature = "embed")]
 struct ImportMetaResolver(fn(&mut Interp, &str, &[Value]) -> Result<Value, Value>);
 
+#[cfg(feature = "embed")]
+struct ModuleLoadError(Rc<std::cell::Cell<Option<(&'static str, String)>>>);
+
 impl Interp {
+    /// Let a synchronous host loader report a specific failure when returning None.
+    #[cfg(feature = "embed")]
+    pub fn set_module_load_error_for_host(
+        &mut self,
+        error: Rc<std::cell::Cell<Option<(&'static str, String)>>>,
+    ) {
+        self.op_state().put(ModuleLoadError(error));
+    }
+
     /// Install a native `import.meta.resolve` for subsequently created module metadata.
     /// Register before loading modules. Each function retains its original module URL,
     /// even when detached or after script changes `import.meta.url`. The host handles
@@ -305,6 +317,11 @@ impl Interp {
     pub(crate) fn load_module(&mut self, key: &str, src: &str) -> Result<Value, Abrupt> {
         // Phase 1: parse the whole graph (so every module's export tables exist before any linking).
         self.parse_and_register(key, Some(src.to_string()))?;
+        self.link_and_evaluate(key)
+    }
+
+    /// The complete graph must already have been parsed and registered.
+    pub(crate) fn link_and_evaluate(&mut self, key: &str) -> Result<Value, Abrupt> {
         // Phase 2: link (hoist bindings, wire live imports, build namespaces) depth-first.
         self.link_module(key)?;
         // Phase 3: evaluate module bodies depth-first. A graph containing top-level await
@@ -749,7 +766,20 @@ impl Interp {
             Some(l) => l.clone(),
             None => return Err(self.throw("TypeError", "no module loader configured")),
         };
-        match loader(specifier, referrer, attr_type) {
+        let result = loader(specifier, referrer, attr_type);
+        #[cfg(feature = "embed")]
+        if result.is_none() {
+            if let Some((code, message)) = self
+                .op_state()
+                .get::<ModuleLoadError>()
+                .and_then(|e| e.0.take())
+            {
+                let error = self.make_error("Error", format!("[{code}] {message}"));
+                self.set_member(&error, "code", Value::str(code))?;
+                return Err(Abrupt::Throw(error));
+            }
+        }
+        match result {
             Some(pair) => Ok(pair),
             // Dot segments in a file URL refer to the containing directory
             // or its parent. Preserve successful custom loader resolutions.
@@ -846,6 +876,7 @@ impl Interp {
                         value: Value::Undefined,
                         mutable: false,
                         strict_immutable: true,
+                        lexical: false,
                         initialized: false,
                         import_ref: None,
                         deletable: false,
@@ -905,6 +936,7 @@ impl Interp {
                         value: Value::Undefined,
                         mutable: false,
                         strict_immutable: true,
+                        lexical: false,
                         initialized: true,
                         import_ref: Some(Box::new((src_env, src_local.into()))),
                         deletable: false,
@@ -1693,21 +1725,22 @@ impl Interp {
                         }
                     }
                 });
-            let ptr = self as *mut Interp;
             let top = match top {
                 Some(t) => t,
                 None => self.new_promise(),
             };
-            let coro =
-                match crate::coroutine::spawn_coroutine(ptr, crate::coroutine::SendBody(closure)) {
-                    Ok(c) => c,
-                    Err(_) => {
-                        let e = self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG);
-                        self.finish_dynamic_module(key, Some(e.clone()));
-                        self.reject_promise(&top, e);
-                        return;
-                    }
-                };
+            let coro = match crate::coroutine::spawn_coroutine(
+                self,
+                crate::coroutine::SendBody(closure),
+            ) {
+                Ok(c) => c,
+                Err(_) => {
+                    let e = self.make_error("Error", crate::coroutine::UNSUPPORTED_MSG);
+                    self.finish_dynamic_module(key, Some(e.clone()));
+                    self.reject_promise(&top, e);
+                    return;
+                }
+            };
             if let Value::Obj(o) = &top {
                 self.generators.insert(Rc::as_ptr(o) as usize, coro);
             }
@@ -1929,7 +1962,7 @@ impl Interp {
             .find(|(key, _)| key == "type")
             .map(|(_, value)| value.as_str());
         let fetched = self.fetch_module(specifier, &referrer, attr_type);
-        self.finish_import(fetched, attr_type, defer)
+        self.finish_import(fetched, attr_type, defer, false)
     }
 
     #[cfg(feature = "embed")]
@@ -1974,7 +2007,20 @@ impl Interp {
         source: String,
         kind: Option<&str>,
     ) -> Value {
-        self.finish_import(Ok((key, source)), kind, false)
+        self.finish_import(Ok((key, source)), kind, false, false)
+    }
+
+    /// Import source supplied by an existing JavaScript string (e.g. a JS load hook).
+    /// Unlike the native loader's scalar text, JSON content here already uses the
+    /// engine's UTF-16 representation and must not re-encode surrogate escapes.
+    #[cfg(feature = "embed")]
+    pub fn import_engine_typed_source(
+        &mut self,
+        key: String,
+        source: String,
+        kind: Option<&str>,
+    ) -> Value {
+        self.finish_import(Ok((key, source)), kind, false, true)
     }
 
     fn finish_import(
@@ -1982,6 +2028,7 @@ impl Interp {
         fetched: Result<(String, String), Abrupt>,
         attr_type: Option<&str>,
         defer: bool,
+        engine_source: bool,
     ) -> Value {
         let promise = self.new_promise();
         let result = (|| {
@@ -1990,9 +2037,17 @@ impl Interp {
                 Some(t @ ("json" | "text" | "bytes")) => format!("{canon}#{t}"),
                 _ => canon,
             };
-            let src = typed_module_source(src, attr_type);
-            self.parse_and_register(&canon, Some(src))?;
-            self.link_module(&canon)?;
+            // A linked leaf has no dependency whose preparation could have
+            // failed later in a cycle. Keep fetching through the host and
+            // settling through the usual evaluation promise on every import.
+            let linked_leaf = self.module_recs.get(&canon).is_some_and(|rec| {
+                rec.linked && rec.preparation_error.is_none() && rec.dep_keys.is_empty()
+            });
+            if !linked_leaf {
+                let src = typed_module_source_impl(src, attr_type, engine_source);
+                self.parse_and_register(&canon, Some(src))?;
+                self.link_module(&canon)?;
+            }
             Ok(canon)
         })();
         match result {
@@ -2171,6 +2226,17 @@ fn dynamic_import_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 
 /// The source text as a JS string literal (escaped).
 pub(crate) fn js_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, false)
+}
+
+// JSON text is data, not compiler source or native-path metadata. Escape
+// real scalars in the engine's surrogate-escape range in this synthetic
+// string literal so the JS lexer canonicalizes them before JSON.parse.
+fn json_string_literal(text: &str) -> String {
+    js_string_literal_impl(text, true)
+}
+
+fn js_string_literal_impl(text: &str, json: bool) -> String {
     let mut lit = String::with_capacity(text.len() + 2);
     lit.push('"');
     for c in text.chars() {
@@ -2184,6 +2250,9 @@ pub(crate) fn js_string_literal(text: &str) -> String {
             c if (c as u32) < 0x20 => {
                 lit.push_str(&format!("\\u{:04x}", c as u32));
             }
+            c if json && (c as u32) >= 0x10F800 => {
+                lit.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             c => lit.push(c),
         }
     }
@@ -2195,8 +2264,19 @@ pub(crate) fn js_string_literal(text: &str) -> String {
 /// exports it verbatim, bytes exports it as a Uint8Array of its UTF-8 bytes. An unknown type keeps
 /// the source as-is (an ordinary module).
 pub(crate) fn typed_module_source(text: String, attr_type: Option<&str>) -> String {
+    typed_module_source_impl(text, attr_type, false)
+}
+
+fn typed_module_source_impl(text: String, attr_type: Option<&str>, engine_source: bool) -> String {
     match attr_type {
-        Some("json") => format!("export default JSON.parse({});", js_string_literal(&text)),
+        Some("json") => format!(
+            "export default JSON.parse({});",
+            if engine_source {
+                js_string_literal(&text)
+            } else {
+                json_string_literal(&text)
+            }
+        ),
         Some("text") => format!("export default {};", js_string_literal(&text)),
         Some("bytes") => {
             // The text was decoded latin-1 style (char == byte) when non-UTF-8; a UTF-8 source

@@ -5,6 +5,8 @@ fn cookie_map_scan() {
     Runtime::new()
         .eval_module(
             r#"
+            const plain = new Bun.CookieMap("a=1; b=; bad; a=last; c=x=y");
+            if (JSON.stringify([...plain]) !== '[["a","last"],["b",""],["c","x=y"]]') throw Error("plain scan");
             const map = new Bun.CookieMap("bad; ; a=b=c ; x=%20; a=last; y=%zz; z=; trailing");
             if (JSON.stringify([...map]) !== '[["a","last"],["x"," "],["y","%zz"],["z",""]]') throw Error("scan");
             const pairs = new Bun.CookieMap("\uFEFFa = b=c ; =empty; ü=🍪; q=%3B%3D; bad; ;");

@@ -17,6 +17,7 @@
 //! immediately). Selectable via the `LUMEN_TIER` / `LUMEN_TIER_THRESHOLD` env vars, the CLI's
 //! `--tier`, or `Engine::set_tier`.
 
+mod accessor;
 mod activation;
 mod affine_loop;
 pub(crate) mod aot;
@@ -36,6 +37,7 @@ pub(crate) mod closure_loop;
 pub(crate) mod closure_sum;
 pub(crate) mod local_class;
 pub(crate) mod promise_arrow;
+pub(crate) mod self_rec;
 pub use call_site::CallSite;
 pub(crate) mod collection_insert;
 pub(crate) mod collection_lookup;
@@ -406,6 +408,7 @@ pub const INTRINSIC_CHAR_AT: u8 = 12;
 pub const INTRINSIC_FROM_CHAR_CODE: u8 = 19;
 pub const INTRINSIC_STRING_CONCAT: u8 = 20;
 pub const INTRINSIC_MATH_RANDOM: u8 = 21;
+pub const INTRINSIC_STRING_SUBSTRING: u8 = 22;
 
 // IDs 13..=17 are collection operations. The JIT also reserves 18
 // for virtual arguments and 32 and above for scalar built-ins.
@@ -432,6 +435,9 @@ fn native_intrinsic(native: usize) -> u8 {
         p if p == crate::builtins::nf_math_random as *const () as usize => INTRINSIC_MATH_RANDOM,
         p if p == crate::builtins::nf_string_concat as *const () as usize => {
             INTRINSIC_STRING_CONCAT
+        }
+        p if p == crate::builtins::nf_string_substring as *const () as usize => {
+            INTRINSIC_STRING_SUBSTRING
         }
         p if p == crate::builtins::nf_array_push as *const () as usize => INTRINSIC_ARRAY_PUSH,
         p if p == crate::builtins::nf_array_pop as *const () as usize => INTRINSIC_ARRAY_POP,
@@ -858,6 +864,8 @@ struct Handler {
 pub(crate) enum CapInit {
     /// A captured parameter: seed from argument `k`.
     Param(u16, Rc<str>),
+    /// A destructured parameter initialized by the function prologue, not a body lexical.
+    PatternParam(Rc<str>),
     /// A captured function-scoped `var`: undefined, unless already bound (a same-named param).
     Var(Rc<str>),
     /// A hoisted function declaration: a closure over the activation itself (self-recursion).
@@ -889,6 +897,7 @@ pub struct Chunk {
     pub(crate) aot_native: Option<aot::Native>,
     affine_loops: Box<[affine_loop::Plan]>,
     text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
+    self_rec: std::cell::OnceCell<Option<Box<self_rec::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
     ops: Vec<Op>,
     consts: Vec<Value>,
@@ -906,6 +915,12 @@ pub struct Chunk {
     /// Unmapped arguments, after the positional parameter slots.
     arguments_slot: Option<u16>,
     uses_this: bool,
+    /// Ordinary sloppy function that exposes own `arguments` / `caller` activation properties.
+    has_activation_properties: bool,
+    /// Parameter list has no rest, default, or destructuring patterns.
+    simple_params: bool,
+    /// True when this chunk or any inlined sloppy callee inside it may be inspected via `fn.arguments`.
+    needs_compiled_frame: bool,
     /// Distinct `this.name = …` stores before the body's first control-flow split, capped small.
     /// `new` uses this to reserve the instance property vector exactly once; it costs no bytes
     /// per object and avoids retaining geometric-growth slack.
@@ -1041,6 +1056,23 @@ struct ForwarderRuntime {
 }
 
 impl Chunk {
+    #[inline(always)]
+    pub(crate) fn has_activation_properties(&self) -> bool {
+        self.has_activation_properties
+    }
+    #[inline(always)]
+    pub(crate) fn simple_params(&self) -> bool {
+        self.simple_params
+    }
+    #[inline(always)]
+    pub(crate) fn needs_compiled_frame(&self) -> bool {
+        self.needs_compiled_frame
+    }
+    #[inline(always)]
+    pub(crate) fn n_params(&self) -> usize {
+        self.n_params
+    }
+
     pub(crate) fn compiled_regexp_literal(
         &self,
         i: &mut Interp,
@@ -1847,20 +1879,26 @@ impl CaptureScan {
             } => {
                 self.block(block)?;
                 if let Some((param, body)) = handler.as_deref() {
-                    let mut names = FastSet::default();
+                    let mut param_names = FastSet::default();
                     if let Some(p) = param {
-                        pat_idents(p, &mut names);
+                        pat_idents(p, &mut param_names);
                     }
-                    self.declare_lexicals(body, &mut names);
-                    self.push_scope(names);
+                    self.push_scope(param_names);
                     let r = (|| {
                         if let Some(p) = param {
                             self.pat_decl_exprs(p)?;
                         }
-                        for s in body {
-                            self.stmt(s)?;
-                        }
-                        Some(())
+                        let mut body_names = FastSet::default();
+                        self.declare_lexicals(body, &mut body_names);
+                        self.push_scope(body_names);
+                        let br = (|| {
+                            for s in body {
+                                self.stmt(s)?;
+                            }
+                            Some(())
+                        })();
+                        self.scopes.pop();
+                        br
                     })();
                     self.scopes.pop();
                     r?;
@@ -1910,13 +1948,11 @@ impl CaptureScan {
     }
 
     fn class(&mut self, c: &Class) -> Option<()> {
-        // Heritage, decorators, and computed keys evaluate at definition time (current depth);
-        // method bodies / field initializers / static blocks run later (inner-function depth).
+        // Decorators evaluate in the enclosing scope; the class's own binding scope opens
+        // before evaluating heritage (`extends ...`) and computed keys (at current depth),
+        // while method bodies / field initializers / static blocks run at inner-function depth.
         for d in &c.decorators {
             self.expr(d)?;
-        }
-        if let Some(sc) = &c.superclass {
-            self.expr(sc)?;
         }
         let mut names = FastSet::default();
         if let Some(n) = &c.name {
@@ -1924,6 +1960,9 @@ impl CaptureScan {
         }
         self.push_scope(names);
         let r = (|| {
+            if let Some(sc) = &c.superclass {
+                self.expr(sc)?;
+            }
             for m in &c.members {
                 for d in &m.decorators {
                     self.expr(d)?;
@@ -2439,7 +2478,7 @@ fn compile_inner(
                 };
                 if captured.contains(name) {
                     c.cap_inits
-                        .push(CapInit::Lexical(Rc::from(name.as_str()), false));
+                        .push(CapInit::PatternParam(Rc::from(name.as_str())));
                     c.env_bind(name, false);
                 } else {
                     let slot = c.fresh_slot(name);
@@ -2593,11 +2632,19 @@ fn compile_inner(
     Some(Rc::new(finish_chunk(c, instance_capacity_hint, func)))
 }
 
-fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Chunk {
+fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chunk {
     let cap_cache_len = c.names.len();
     let op_count = c.ops.len();
     let activation_layout =
         activation::ActivationLayout::new(&c.cap_inits, c.env_this, &c.names, &c.funcs);
+    let inline_frames = c.inline_frames.finish(&c.inline_targets);
+    let has_activation_properties = func.has_activation_properties();
+    let simple_params = func
+        .params
+        .iter()
+        .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
+    let needs_compiled_frame =
+        has_activation_properties || inline_frames.as_ref().is_some_and(|f| f.has_sloppy);
     Chunk {
         statements: c.statements,
         #[cfg(lumen_jit)]
@@ -2617,6 +2664,9 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         rest_slot: c.rest_slot,
         arguments_slot: c.arguments_slot,
         uses_this: c.uses_this,
+        has_activation_properties,
+        simple_params,
+        needs_compiled_frame,
         instance_capacity_hint,
         forwarded_capacity_hint: std::cell::Cell::new(0),
         funcs: c.funcs,
@@ -2648,9 +2698,10 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         #[cfg(any(target_arch = "x86_64", lumen_arm64))]
         literal_program: Default::default(),
         #[cfg(lumen_jit)]
-        array_fold: array_fold::Plan::build(_func).map(Box::new),
+        array_fold: array_fold::Plan::build(func).map(Box::new),
         #[cfg(lumen_jit)]
         closure_loop: Default::default(),
+        self_rec: std::cell::OnceCell::new(),
         #[cfg(lumen_arm64)]
         closure_sum: Default::default(),
         #[cfg(lumen_jit)]
@@ -2668,7 +2719,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, _func: &Function) -> Ch
         call_refresh_pins: Default::default(),
         construct_caches: c.construct_caches,
         call_pins: std::cell::RefCell::new(c.call_pins),
-        inline_frames: c.inline_frames.finish(&c.inline_targets),
+        inline_frames,
         inline_targets: c.inline_targets,
         #[cfg(lumen_x64)]
         field_warmup: Default::default(),
@@ -5353,6 +5404,7 @@ pub fn run(
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Abrupt> {
+    let orig_args = args;
     let params = chunk.prepare_parameters(i, args);
     let args = params.as_ref();
     // Captured locals (and a lexically-read `this`) live in a per-call activation env; slots
@@ -5366,6 +5418,22 @@ pub fn run(
         slots[s as usize] = Value::Obj(i.make_compiled_arguments_object(args, &env));
     }
     drop(params);
+    let mut cf_node = crate::interpreter::CompiledFrame {
+        frame_index: i.fn_frames.len().saturating_sub(1),
+        chunk: chunk as *const Chunk,
+        slots: slots.as_ptr(),
+        slots_packed: std::cell::Cell::new(std::ptr::null()),
+        n_slots: slots.len(),
+        raw_args: Some((orig_args.as_ptr(), orig_args.len())),
+        argc: orig_args.len(),
+        surplus: (std::ptr::null(), 0),
+        prev: std::ptr::null(),
+    };
+    let _cf_guard = if chunk.needs_compiled_frame {
+        unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+    } else {
+        crate::interpreter::CompiledFrameGuard::inactive()
+    };
     let mut pc = 0usize;
     let mut handlers: Vec<Handler> = Vec::new();
     let r = drive_vm(
@@ -5380,6 +5448,7 @@ pub fn run(
         false,
         None,
     );
+    drop(_cf_guard);
     slots.clear();
     stack.clear();
     if i.vm_pool.len() < 64 {
@@ -6397,6 +6466,22 @@ impl VmCoro {
         };
         self.started = true;
         let saved_strict = std::mem::replace(&mut i.strict, self.strict);
+        let mut cf_node = crate::interpreter::CompiledFrame {
+            frame_index: i.fn_frames.len().saturating_sub(1),
+            chunk: Rc::as_ptr(&self.chunk),
+            slots: self.slots.as_ptr(),
+            slots_packed: std::cell::Cell::new(std::ptr::null()),
+            n_slots: self.slots.len(),
+            raw_args: None,
+            argc: 0,
+            surplus: (std::ptr::null(), 0),
+            prev: std::ptr::null(),
+        };
+        let _cf_guard = if self.chunk.needs_compiled_frame {
+            unsafe { crate::interpreter::CompiledFrameGuard::push(i as *mut Interp, &mut cf_node) }
+        } else {
+            crate::interpreter::CompiledFrameGuard::inactive()
+        };
         let step = drive_vm(
             i,
             &self.chunk,
@@ -6409,6 +6494,7 @@ impl VmCoro {
             draining,
             pending_throw,
         );
+        drop(_cf_guard);
         i.strict = saved_strict;
         match step {
             Ok(VmStep::Await(a)) => Suspend::Await(a),
@@ -7303,12 +7389,21 @@ impl Chunk {
         if self.array_fold.is_some() {
             return 0;
         }
-        if self.rest_slot.is_some() {
+        if self.rest_slot.is_some() || (self.has_activation_properties && !self.simple_params) {
             return 0;
         }
         #[cfg(lumen_arm64)]
         if code.has_direct_array() {
+            // Direct array kernels take `&Interp` and run no JavaScript, so
+            // returning `CALL_IC_ARRAY_LOOP` (with bits 0 and 3 clear) keeps
+            // the kernel entry in `H_CALL_HIT` while skipping `emit_direct_call`.
+            // Any guard miss falls through to `run_moved`, which links a
+            // `CompiledFrameGuard` when `self.needs_compiled_frame` is true.
             return CALL_IC_ARRAY_LOOP;
+        }
+        #[cfg(lumen_arm64)]
+        if self.needs_compiled_frame {
+            return 0;
         }
         #[cfg(lumen_arm64)]
         if self.closure_loop().is_some()
@@ -8194,6 +8289,29 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
             };
         }
     }
+    if intrinsic == INTRINSIC_STRING_SUBSTRING {
+        // The call probe established builtin identity, a string receiver and
+        // Number bounds. An ASCII slice cannot run JS or throw.
+        let tick = i.gc_tick.wrapping_add(1);
+        if let (Value::Str(s), Value::Num(start), Value::Num(end)) =
+            (&*base, &*base.add(2), &*base.add(3))
+        {
+            if tick & crate::interpreter::GC_CALL_POLL_MASK != 0
+                && i.depth < crate::interpreter::MAX_EVAL_DEPTH
+                && s.ascii_hint()
+            {
+                if let Some(part) = crate::builtins::ascii_substring(s, *start, *end) {
+                    *base = Value::Str(part);
+                }
+                i.gc_tick = tick;
+                std::ptr::drop_in_place(base.add(1));
+                return crate::jit::SpFlag {
+                    sp: base.add(1),
+                    flag: 0,
+                };
+            }
+        }
+    }
     let mut this_moved = false;
     let mut push_arg_moved = false;
     let mut call_args_moved = 0usize;
@@ -8219,6 +8337,12 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                     )
                     .map_err(Abrupt::Throw)
                 }
+                INTRINSIC_STRING_SUBSTRING => crate::builtins::nf_string_substring(
+                    i,
+                    base.replace(Value::Undefined),
+                    std::slice::from_raw_parts(base.add(2), 2),
+                )
+                .map_err(Abrupt::Throw),
                 INTRINSIC_CHAR_AT => {
                     let Value::Str(s) = &*base else {
                         unreachable!("charAt intrinsic receiver guard")

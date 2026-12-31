@@ -11,5 +11,17 @@ const primordials = (() => {
     SetPrototypeDelete: uncurry(Set.prototype.delete),
     SetPrototypeForEach: uncurry(Set.prototype.forEach),
     TypeError,
+    WeakMap,
+    WeakMapPrototypeGet: uncurry(WeakMap.prototype.get),
+    WeakMapPrototypeSet: uncurry(WeakMap.prototype.set),
   });
 })();
+
+// Gives a constructor function the parent, methods and accessors of a class body. Older packages
+// run the Node constructors on their own instance with `Base.call(this)` and `util.inherits`,
+// which a class constructor rejects.
+function defineMethods(constructor, methods) {
+  constructor.prototype = methods.prototype;
+  Object.defineProperty(constructor.prototype, "constructor", { value: constructor });
+  Object.setPrototypeOf(constructor, Object.getPrototypeOf(methods));
+}

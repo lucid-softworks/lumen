@@ -140,131 +140,14 @@ pub(crate) fn extension() -> Extension {
             state.put(LoopMetrics::default());
         }),
         js_init: Some(JS_INIT),
-        js_init_snapshot: None,
+        js_init_snapshot: Some(crate::bootstrap::PROCESS.0),
     }
 }
 
 /// Shapes `process.stdout`/`stderr` (over the raw write ops) and `process.hrtime` (over the
 /// monotonic op), and stamps `version`/`versions`. We report a Node version string because the
 /// ecosystem branches on it for feature detection; `versions.lumen` records the real engine.
-const JS_INIT: &str = r#"(() => {
-  const proc = globalThis.__proc;
-  const readStdin = proc.readStdin;
-  const rawExecve = proc.execve;
-  const metrics = proc.metrics;
-  const rss = proc.rss;
-  delete globalThis.__proc;
-  const process = globalThis.process;
-  process[Symbol.for("lumen.loopMetrics")] = proc.loopMetrics;
-
-  // Wrap the populated snapshot so startup never writes inherited values back.
-  process.env = new Proxy(proc.envSnapshot(), {
-    set(target, key, value) {
-      if (typeof key === "symbol") return Reflect.set(target, key, value);
-      const text = String(value);
-      if (!Reflect.set(target, key, text)) return false;
-      proc.updateEnv(key, text);
-      return true;
-    },
-    deleteProperty(target, key) {
-      if (!Reflect.deleteProperty(target, key)) return false;
-      if (typeof key === "string") proc.updateEnv(key);
-      return true;
-    },
-  });
-
-  const makeStream = (writeFn, fd) => ({
-    get bytesWritten() { return proc.bytesWritten(fd === 2); },
-    // Output descriptors have no buffered input to return.
-    read() { return null; },
-    write(chunk) { writeFn(chunk); return true; },
-    end(chunk) { if (chunk != null) writeFn(chunk); return this; },
-    ...(proc.isTerminal(fd === 2) ? { isTTY: true } : {}),
-    fd,
-    columns: 80,
-    rows: 24,
-    cork() {},
-    uncork() {},
-  });
-  Object.defineProperty(process, "stdout", { value: makeStream(proc.writeStdout, 1), enumerable: true, configurable: true });
-  Object.defineProperty(process, "stderr", { value: makeStream(proc.writeStderr, 2), enumerable: true, configurable: true });
-  Object.defineProperty(process, "_readStdin", { value: readStdin, configurable: true });
-  Object.defineProperty(process, "_nativeRss", { value: rss, configurable: true });
-  Object.defineProperty(process, "_nativeMetrics", { value: metrics, configurable: true });
-
-  proc.onOutputError(toErr => {
-    const stream = toErr ? process.stderr : process.stdout;
-    if (!stream.listenerCount?.("error")) return;
-    const error = new Error("write EPIPE");
-    error.code = "EPIPE";
-    error.syscall = "write";
-    stream.emit("error", error);
-  });
-
-  const raw = proc.hrtime;
-  const hrtime = (prev) => {
-    const t = raw();
-    if (prev) {
-      let s = t[0] - prev[0], n = t[1] - prev[1];
-      if (n < 0) { s -= 1; n += 1e9; }
-      return [s, n];
-    }
-    return t;
-  };
-  hrtime.bigint = () => { const t = raw(); return BigInt(t[0]) * 1000000000n + BigInt(t[1]); };
-  process.hrtime = hrtime;
-
-  // Seconds (fractional) since process start, from the same monotonic clock hrtime uses.
-  process.uptime = () => { const t = raw(true); return t[0] + t[1] / 1e9; };
-
-  process.version = "v20.11.0";
-  process.versions = { node: "20.11.0", lumen: "0.1.1", v8: "0.0.0" };
-
-  // Real OS-identity / control surface over the native ops. These need the (about-to-be-deleted)
-  // `__proc` namespace, so they are wired here rather than in the lumen-node JS glue.
-  process.chdir = proc.chdir;
-  process.abort = proc.abort;
-  process.umask = proc.umask;
-  process.ppid = proc.getppid();
-  process.execve = (file, args, env) => {
-    if (typeof file !== "string") throw new TypeError('The "file" argument must be of type string');
-    if (!Array.isArray(args)) throw new TypeError('The "args" argument must be an Array');
-    if (env === null || typeof env !== "object" || Array.isArray(env)) throw new TypeError('The "env" argument must be an object');
-    const argv = args.map(value => String(value));
-    const entries = Object.keys(env).filter(key => env[key] !== undefined).map(key => `${key}=${String(env[key])}`);
-    if ([file, ...argv, ...entries].some(value => value.includes("\0"))) throw new TypeError("execve arguments may not contain null bytes");
-    return rawExecve(file, argv.join("\0"), entries.join("\0"));
-  };
-  // getuid/getgid/geteuid/getegid are POSIX-only; the ops return undefined off unix (where Node
-  // omits these entirely). We keep them defined but honest — `undefined` when the OS can't answer.
-  const uid = proc.getuid(), gid = proc.getgid();
-  if (uid !== undefined) {
-    process.getuid = proc.getuid;
-    process.geteuid = proc.geteuid;
-    process.getgid = proc.getgid;
-    process.getegid = proc.getegid;
-    process.setuid = proc.setuid;
-    process.seteuid = proc.seteuid;
-    process.setgid = proc.setgid;
-    process.setegid = proc.setegid;
-    process.getgroups = proc.getgroups;
-    process.setgroups = groups => {
-      if (!Array.isArray(groups)) throw new TypeError('The "groups" argument must be an Array');
-      return proc.setgroups(groups.map(group => Number(group)).join(","));
-    };
-    process.initgroups = (user, extraGroup) => proc.initgroups(String(user), Number(extraGroup));
-  }
-  // Portable signal numbers (identical on Linux/macOS); named signals outside this set fall back
-  // to SIGTERM's number so `process.kill(pid)` still delivers a terminating signal.
-  const SIGNALS = { SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGILL: 4, SIGABRT: 6, SIGFPE: 8,
-    SIGKILL: 9, SIGSEGV: 11, SIGPIPE: 13, SIGALRM: 14, SIGTERM: 15 };
-  const rawKill = proc.kill;
-  process.kill = (pid, sig = "SIGTERM") => {
-    const n = typeof sig === "number" ? sig : (SIGNALS[sig] ?? 15);
-    rawKill(pid | 0, n);
-    return true;
-  };
-})();"#;
+const JS_INIT: &str = include_str!("process.js");
 
 /// The data properties (`argv`, `platform`) — snapshots taken at startup, like Node's.
 /// Runs after `install` because it needs the `process` object that install created.
@@ -423,8 +306,7 @@ fn write_raw(ctx: &mut Ctx, args: &[Value], to_err: bool) -> Result<Value, Value
         Some(b) => b,
         None => ctx.coerce_string(arg)?.as_bytes().to_vec(),
     };
-    write_output(ctx, &bytes, to_err);
-    Ok(Value::Undefined)
+    Ok(write_output(ctx, &bytes, to_err))
 }
 
 /// `[seconds, nanoseconds]` from a monotonic clock (Node's
@@ -640,18 +522,20 @@ fn op_abort(_ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Valu
     std::process::abort();
 }
 
-/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)`. Real on unix; a no-op that
-/// reports failure elsewhere (lumen ships unix-first). The JS wrapper maps signal names to numbers.
+/// `(pid, signal)` — deliver `signal` to `pid` via libc `kill(2)` and return its errno, or 0. Real
+/// on unix; a no-op that reports failure elsewhere (lumen ships unix-first). The JS wrapper maps
+/// signal names to numbers.
 #[cfg(unix)]
 fn op_kill(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let pid = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))? as i32;
     let sig = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))? as i32;
     let rc = unsafe { ffi::kill(pid, sig) };
-    if rc == 0 {
-        Ok(Value::Undefined)
+    let errno = if rc == 0 {
+        0
     } else {
-        Err(ctx.make_error("Error", format!("kill {pid} failed (errno set)")))
-    }
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    };
+    Ok(Value::Num(errno.into()))
 }
 #[cfg(not(unix))]
 fn op_kill(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {

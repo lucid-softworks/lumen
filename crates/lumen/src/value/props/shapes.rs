@@ -173,11 +173,13 @@ thread_local! {
     static DENSE_KEYS: RefCell<Vec<Rc<str>>> = const { RefCell::new(Vec::new()) };
     /// Interned keys for the properties every function object carries — closure creation in a
     /// hot loop would otherwise allocate each key string per closure.
-    static FN_KEYS: [Rc<str>; 4] = [
+    static FN_KEYS: [Rc<str>; 6] = [
         Rc::from("length"),
         Rc::from("name"),
         Rc::from("prototype"),
         Rc::from("constructor"),
+        Rc::from("arguments"),
+        Rc::from("caller"),
     ];
     /// Shape reached by adding the intrinsic `"length"` key to an empty map. Array literals
     /// create this same one-property named map constantly.
@@ -205,7 +207,8 @@ pub(crate) fn index_key(n: usize) -> Rc<str> {
     }
 }
 
-/// Interned `"length"` / `"name"` / `"prototype"` / `"constructor"` keys (see `FN_KEYS`).
+/// Interned `"length"` / `"name"` / `"prototype"` / `"constructor"` / `"arguments"` / `"caller"`
+/// keys (see `FN_KEYS`).
 pub(crate) fn fn_key(i: usize) -> Rc<str> {
     FN_KEYS.with(|k| k[i].clone())
 }

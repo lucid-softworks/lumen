@@ -438,7 +438,7 @@ operations! {
             let this = self.get_var("this", env)?;
             let idx = self.eval(index, env)?;
             let home = self.super_base(env)?;
-            let key = self.to_property_key(&idx)?;
+            let key = self.property_key_view(&idx)?;
             if matches!(home, Value::Undefined | Value::Null) {
                 return Err(self.throw(
                     "TypeError",
@@ -685,8 +685,34 @@ impl Interp {
         if let Some(code) = entry {
             result = code(self, env, body);
         } else {
+            let compiled_tier = matches!(
+                self.tier,
+                crate::bytecode::Tier::Bytecode | crate::bytecode::Tier::Jit
+            );
+            let last_expr = (compiled_tier && module.is_none())
+                .then(|| body.iter().rposition(|s| matches!(s, Stmt::Expr(_))))
+                .flatten();
             for (index, stmt) in body.iter().enumerate() {
-                match self.exec_stmt(stmt, env) {
+                let outcome = if compiled_tier
+                    && (module.is_some() || last_expr.is_some_and(|pos| pos > index))
+                {
+                    let loc = matches!(
+                        stmt,
+                        Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
+                    )
+                    .then(|| {
+                        module
+                            .and_then(|key| self.module_recs.get(key))
+                            .and_then(|rec| rec.locations.as_ref())
+                            .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                    })
+                    .flatten();
+                    self.try_run_top_loop(stmt, env, loc)
+                        .unwrap_or_else(|| self.exec_stmt(stmt, env))
+                } else {
+                    self.exec_stmt(stmt, env)
+                };
+                match outcome {
                     Ok(v) => {
                         if !matches!(v, Value::Empty) {
                             last = v;
@@ -972,7 +998,7 @@ impl Interp {
                             if scope.var_boundary {
                                 scope.lexical_names.push(name.to_owned());
                             }
-                            let tdz = Binding::data(Value::Undefined, true, false);
+                            let tdz = Binding::lexical(Value::Undefined, true, false);
                             if let Some(slot) = scope.vars.get_mut(name) {
                                 *slot = tdz;
                             } else {
@@ -999,6 +1025,7 @@ impl Interp {
                                 value: f,
                                 mutable: true,
                                 strict_immutable: false,
+                                lexical: false,
                                 initialized: true,
                                 import_ref: None,
                                 deletable: false,
@@ -1016,6 +1043,7 @@ impl Interp {
                                 value: Value::Undefined,
                                 mutable: true,
                                 strict_immutable: false,
+                                lexical: false,
                                 initialized: false,
                                 import_ref: None,
                                 deletable: false,
@@ -1275,6 +1303,7 @@ impl Interp {
                                         value: Value::Undefined,
                                         mutable: true,
                                         strict_immutable: false,
+                                        lexical: false,
                                         initialized: false,
                                         import_ref: None,
                                         deletable: false,
@@ -1400,6 +1429,7 @@ impl Interp {
                         value: Value::Undefined,
                         mutable: true,
                         strict_immutable: false,
+                        lexical: false,
                         initialized: false,
                         import_ref: None,
                         deletable: false,
@@ -2192,9 +2222,11 @@ impl Interp {
 
     fn init_lexical(&mut self, name: &str, value: Value, is_const: bool, env: &Env) {
         let mut scope = env.borrow_mut();
-        let binding = Binding::data(value, !is_const, true);
+        let mut binding = Binding::data(value, !is_const, true);
         // Initializing a TDZ binding leaves its slot and name resolution intact.
         if let Some(slot) = scope.vars.get_mut(name) {
+            // Parameters use this initializer too, but have no lexical declaration.
+            binding.lexical = slot.lexical;
             *slot = binding;
         } else {
             scope.vars.insert(name, binding);
@@ -3038,7 +3070,7 @@ impl Interp {
         }
     }
 
-    fn property_key_view<'a>(
+    pub(crate) fn property_key_view<'a>(
         &mut self,
         key: &'a Value,
     ) -> Result<std::borrow::Cow<'a, str>, Abrupt> {
@@ -3160,7 +3192,7 @@ impl Interp {
                 let this = self.get_var("this", env)?;
                 let idx = self.eval(index, env)?;
                 let home = self.super_base(env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member_recv(&home, &key, this.clone())?;
                 Ok((f, this))
             }
@@ -3178,7 +3210,7 @@ impl Interp {
                     return Ok((Value::Undefined, Value::Undefined));
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&base, &key)?;
                 Ok((f, base))
             }
@@ -3499,7 +3531,7 @@ impl Interp {
             if matches!(**obj, Expr::Super) {
                 let home = self.super_base(env)?;
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&home, &key)?;
                 let this = self.get_var("this", env)?;
                 let argv = self.eval_args(args, env)?;
@@ -3564,7 +3596,7 @@ impl Interp {
                     return Ok(Value::Undefined);
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 let f = self.get_member(&base, &key)?;
                 (f, base)
             }
@@ -4729,6 +4761,7 @@ impl Interp {
                     value: Value::Undefined,
                     mutable: false,
                     strict_immutable: true,
+                    lexical: false,
                     initialized: false,
                     import_ref: None,
                     deletable: false,
@@ -5479,6 +5512,7 @@ impl Interp {
             // A bound-function parent constructs through its target with the bound arguments
             // prepended (BoundFunction [[Construct]]).
             Callable::Bound(bound) => {
+                self.poll_execution()?;
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
                 self.run_constructor_on(&Value::Obj(bound.target), this, &all)
@@ -5560,6 +5594,9 @@ impl Interp {
                         }
                         if let Some(v) = self.array_buffers.remove(&sp) {
                             self.array_buffers.insert(dp, v);
+                        }
+                        if let Some(v) = self.shared_buffers.remove(&sp) {
+                            self.shared_buffers.insert(dp, v);
                         }
                         if let Some(v) = self.regexps.remove(&sp) {
                             self.regexps.insert(dp, v);
@@ -6004,7 +6041,7 @@ impl Interp {
                     return Ok(Value::Bool(true));
                 }
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.delete_prop_on(base, &key)
             }
             Expr::Member { obj, prop, .. } => {
@@ -6043,7 +6080,7 @@ impl Interp {
                 if matches!(base, Value::Undefined | Value::Null) {
                     return Err(self.delete_nullish_elem_error(&idx));
                 }
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.delete_prop_on(base, &key)
             }
             // A parenthesized reference still deletes.
@@ -6459,13 +6496,13 @@ impl Interp {
                 if matches!(**obj, Expr::Super) {
                     self.super_base(env)?;
                     let idx = self.eval(index, env)?;
-                    let key = self.to_property_key(&idx)?;
+                    let key = self.property_key_view(&idx)?;
                     let this = self.get_var("this", env)?;
                     return self.set_member(&this, &key, value);
                 }
                 let base = self.eval(obj, env)?;
                 let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
+                let key = self.property_key_view(&idx)?;
                 self.set_member(&base, &key, value)
             }
             // Destructuring assignment: an array/object literal reinterpreted as a target.
@@ -6882,7 +6919,7 @@ impl Interp {
             "instanceof" => self.instanceof(&l, &r),
             "in" => {
                 if matches!(&r, Value::Obj(_)) {
-                    let key = self.to_property_key(&l)?;
+                    let key = self.property_key_view(&l)?;
                     Ok(Value::Bool(self.js_has_property(&r, &key)?))
                 } else {
                     Err(self.throw("TypeError", "'in' requires an object on the right"))
@@ -7200,6 +7237,7 @@ impl Interp {
             _ => None,
         };
         if let Some(target) = bound_target {
+            self.poll_execution()?;
             // OrdinaryHasInstance unwraps to InstanceofOperator(O, BC), not back into
             // OrdinaryHasInstance: a custom @@hasInstance on the target must still be observed.
             let target = Value::Obj(target);
@@ -7618,6 +7656,7 @@ pub(crate) fn bind(env: &Env, name: &str, value: Value) {
             value,
             mutable: true,
             strict_immutable: false,
+            lexical: false,
             initialized: true,
             import_ref: None,
             deletable: false,
@@ -8122,9 +8161,30 @@ pub(crate) fn parse_power_of_two_radix(digits: &str, radix: u32) -> f64 {
     }
 }
 
+/// Decimal digit strings through 15 places are exact in binary64. Leave
+/// signs (especially -0), prefixes and partial matches to the caller.
+#[inline]
+pub(crate) fn short_decimal(s: &str) -> Option<f64> {
+    if s.is_empty() || s.len() > 15 {
+        return None;
+    }
+    let mut n = 0u64;
+    for b in s.bytes() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return None;
+        }
+        n = n * 10 + u64::from(digit);
+    }
+    Some(n as f64)
+}
+
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
 fn parse_number(s: &str) -> f64 {
+    if let Some(n) = short_decimal(s) {
+        return n;
+    }
     // StrWhiteSpace includes U+FEFF (which Rust's char::is_whitespace omits).
     let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
     if t.is_empty() {

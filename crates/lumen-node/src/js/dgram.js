@@ -36,24 +36,23 @@ function toBytes(msg, offset, length) {
   return buf;
 }
 
-class Socket extends EventEmitter {
-  constructor(type, listener) {
-    super();
-    let options = type;
-    if (typeof type === "string") options = { type };
-    if (!options || (options.type !== "udp4" && options.type !== "udp6")) {
-      const e = new Error("Bad socket type specified. Valid types are: udp4, udp6");
-      e.code = "ERR_SOCKET_BAD_TYPE";
-      throw e;
-    }
-    this.type = options.type;
-    this._id = null;
-    this._bindState = 0; // 0 unbound, 1 binding, 2 bound
-    this._closed = false;
-    this._remote = null;
-    if (listener) this.on("message", listener);
+function Socket(type, listener) {
+  EventEmitter.init.call(this);
+  let options = type;
+  if (typeof type === "string") options = { type };
+  if (!options || (options.type !== "udp4" && options.type !== "udp6")) {
+    const e = new Error("Bad socket type specified. Valid types are: udp4, udp6");
+    e.code = "ERR_SOCKET_BAD_TYPE";
+    throw e;
   }
-
+  this.type = options.type;
+  this._id = null;
+  this._bindState = 0; // 0 unbound, 1 binding, 2 bound
+  this._closed = false;
+  this._remote = null;
+  if (listener) this.on("message", listener);
+}
+defineMethods(Socket, class extends EventEmitter {
   bind(...args) {
     if (this._bindState !== 0) {
       const e = new Error("Socket is already bound");
@@ -275,7 +274,7 @@ class Socket extends EventEmitter {
     this._ensureBound();
     this._op("setBufferSize", receive, size);
   }
-}
+});
 
 function createSocket(type, listener) {
   return new Socket(type, listener);

@@ -91,6 +91,24 @@ impl crate::interpreter::Interp {
     }
     #[inline]
     pub(crate) fn poll_execution(&mut self) -> Result<(), crate::interpreter::Abrupt> {
+        // The interpreter's logical depth limit assumes a large host stack.
+        // Dedicated workers have smaller downward-growing stacks. Also check
+        // actual stack usage on paths such as proxy forwarding with no JS call.
+        if self.worker_stack_floor != 0 {
+            let marker = 0u8;
+            let here = (&raw const marker) as usize;
+            if self.worker_stack_floor == usize::MAX {
+                // Win64 ARM runners use the default 1 MiB executable stack.
+                let budget = if cfg!(all(windows, target_arch = "aarch64")) {
+                    512 * 1024
+                } else {
+                    3 * 1024 * 1024
+                };
+                self.worker_stack_floor = here.saturating_sub(budget);
+            } else if here < self.worker_stack_floor {
+                return Err(self.throw("RangeError", "Maximum call stack size exceeded"));
+            }
+        }
         #[cfg(feature = "embed")]
         if let Some(sample) = &self.sample_hook {
             self.sample_tick = self.sample_tick.wrapping_add(1);
@@ -146,6 +164,66 @@ mod tests {
         ));
     }
 
+    #[cfg(lumen_x64)]
+    #[test]
+    fn controlled_numeric_batches_revisit_header_with_live_locals() {
+        let control = ExecutionControl::default();
+        let mut engine = Engine::new();
+        engine.interp.set_execution_control(control.clone());
+        engine.set_tier(crate::bytecode::Tier::Jit);
+        engine.set_tier_threshold(0);
+        let _guard = control.enter(Duration::from_secs(60));
+        let result = engine
+            .eval(
+                r#"
+                function sum(n) {
+                    var s = 0;
+                    for (var i = 0; i < n; i++) s += i;
+                    return s;
+                }
+                sum(8192)
+                "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s == "33550336"));
+        let polls = control.0.native_polls.load(Ordering::Relaxed);
+        // Bounds catch both missing polls and accidentally disabling fusion.
+        assert!((128..256).contains(&polls), "got {polls} polls");
+        let result = engine
+            .eval(
+                r#"
+                function bits(n) {
+                    var s = 0;
+                    for (var i = 0; i < n; i++) s ^= i;
+                    return s;
+                }
+                if (bits(63) !== 63 || bits(64) !== 0 || bits(65) !== 64 ||
+                    bits(8193) !== 8192 || sum(65.5) !== 2145) throw "batch";
+                // Coercion must resume ordinary code when a local fails its guard.
+                sum("67")
+                "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s == "2211"));
+        control.0.native_polls.store(0, Ordering::Relaxed);
+        let result = engine
+            .eval(
+                r#"
+                function affine(x, n) {
+                    for (var i = 0; i < n; i++) x = (x + 3) | 0;
+                    return x;
+                }
+                affine(7, 100000)
+                "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s == "300007"));
+        assert!((1..10).contains(&control.0.native_polls.load(Ordering::Relaxed)));
+    }
+
     /// Run with --release --ignored --nocapture on each native backend.
     #[test]
     #[ignore = "throughput measurement"]
@@ -192,6 +270,10 @@ mod tests {
     #[test]
     fn native_interrupt_deadline_and_external_cancel() {
         for source in [
+            // Adding one at 2^53 rounds back to the same value. Polling must
+            // remain bounded even when the induction variable never changes.
+            "function stuck(i,n) { var s=0; for (; i<n; i++) s+=i; return s; }
+             stuck(9007199254740992, Infinity)",
             "function spin(n) { try { for (var i=0; i<n; i++) {} }
               catch(e) { return 1; } } spin(Infinity)",
             "function search(a,x) {

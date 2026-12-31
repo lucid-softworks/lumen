@@ -22,8 +22,29 @@ pub use lumen::bytecode::Tier;
 pub use lumen::embed::{string_from_utf16, string_utf16_units};
 pub use lumen::embed::{
     Ctx, HostHandle, NativeClosure, NativeFn, OpState, PromiseHooks, ResourceId, ResourceTable,
-    Value,
+    SharedBufferHandle, Value,
 };
+pub use lumen::embed::{HostExpr, HostFunctionPlan};
+
+/// Convert native Unicode scalar text into the engine's UTF-16 string encoding.
+/// The engine reserves part of plane 16 for escaped surrogate units.
+pub fn scalar_to_engine_string(text: String) -> String {
+    if text.as_bytes().contains(&0xf4) {
+        let units: Vec<_> = text.encode_utf16().collect();
+        string_from_utf16(&units)
+    } else {
+        text
+    }
+}
+
+/// Convert an engine string to native scalar text, replacing isolated surrogate units.
+pub fn engine_to_scalar_string(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.as_bytes().contains(&0xf4) {
+        std::borrow::Cow::Owned(String::from_utf16_lossy(&string_utf16_units(text)))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
 
 mod async_scope;
 pub use async_scope::{AsyncLifecycle, AsyncScope, MicrotaskReporter};
@@ -398,6 +419,11 @@ impl CompletionSender {
     pub fn new(tx: mpsc::Sender<TaskCompletion>) -> CompletionSender {
         CompletionSender { tx }
     }
+    /// Deliver one result from a long-lived worker. False means the loop has exited.
+    pub fn complete(&self, task: TaskId, result: Box<dyn Any + Send>) -> bool {
+        self.tx.send(TaskCompletion { task, result }).is_ok()
+    }
+
     /// Run `work` on a new dedicated thread; its result comes back to the loop as a
     /// [`TaskCompletion`] tagged with `id` (settled through the [`TaskRegistry`], like pool work).
     pub fn run_blocking(
@@ -405,10 +431,9 @@ impl CompletionSender {
         id: TaskId,
         work: impl FnOnce() -> Box<dyn Any + Send> + Send + 'static,
     ) {
-        let tx = self.tx.clone();
+        let sender = self.clone();
         std::thread::spawn(move || {
-            let result = work();
-            let _ = tx.send(TaskCompletion { task: id, result });
+            sender.complete(id, work());
         });
     }
 }

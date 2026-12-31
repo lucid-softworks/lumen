@@ -1,9 +1,10 @@
 //! `Intl.Locale` and the shared locale-support predicate.
 
+use super::set_slot;
 use super::{ab, coerce_options, def_getter, make_service};
 use crate::interpreter::Interp;
 use crate::intl::tags;
-use crate::value::{set_builtin, set_data, Gc, Value};
+use crate::value::{set_data, Gc, Value};
 
 /// Whether a canonical tag is serviced by our (minimal) locale data.
 #[allow(dead_code)]
@@ -90,12 +91,12 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         let o = this
             .as_obj()
             .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-        if !o.borrow().props.contains("__locale_tag") {
+        if !o.borrow().has_builtin_slot("__locale_tag") {
             return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
         }
-        let present = o.borrow().props.contains("__locale_kn");
+        let present = o.borrow().has_builtin_slot("__locale_kn");
         let is_false = matches!(
-            o.borrow().props.get("__locale_kn").map(|p| p.value()),
+            o.borrow().builtin_slot("__locale_kn"),
             Some(Value::Str(s)) if &*s == "false"
         );
         Ok(Value::Bool(present && !is_false))
@@ -144,10 +145,10 @@ pub fn install(it: &mut Interp, ns: &Gc) {
         // Defined only for a locale with a region; otherwise `undefined`.
         let region = {
             let o = this.as_obj().ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-            if !o.borrow().props.contains("__locale_tag") {
+            if !o.borrow().has_builtin_slot("__locale_tag") {
                 return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
             }
-            matches!(o.borrow().props.get("__locale_region").map(|p| p.value()), Some(Value::Str(s)) if !s.is_empty())
+            matches!(o.borrow().builtin_slot("__locale_region"), Some(Value::Str(s)) if !s.is_empty())
         };
         if region {
             Ok(i.make_array(vec![Value::str("UTC")]))
@@ -281,10 +282,10 @@ fn info_list(
     let o = this
         .as_obj()
         .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-    if !o.borrow().props.contains("__locale_tag") {
+    if !o.borrow().has_builtin_slot("__locale_tag") {
         return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
     }
-    let kw = match o.borrow().props.get(slot_name).map(|p| p.value()) {
+    let kw = match o.borrow().builtin_slot(slot_name) {
         Some(Value::Str(s)) => Some(s.to_string()),
         _ => None,
     };
@@ -299,7 +300,7 @@ fn slot(i: &mut Interp, this: &Value, name: &str) -> Result<String, Value> {
     let o = this
         .as_obj()
         .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-    match o.borrow().props.get(name).map(|p| p.value()) {
+    match o.borrow().builtin_slot(name) {
         Some(Value::Str(s)) => Ok(s.to_string()),
         _ => Err(i.make_error("TypeError", "receiver is not an Intl.Locale")),
     }
@@ -310,10 +311,10 @@ fn opt_slot(i: &mut Interp, this: &Value, name: &str) -> Result<Value, Value> {
     let o = this
         .as_obj()
         .ok_or_else(|| i.make_error("TypeError", "not a Locale"))?;
-    if !o.borrow().props.contains("__locale_tag") {
+    if !o.borrow().has_builtin_slot("__locale_tag") {
         return Err(i.make_error("TypeError", "receiver is not an Intl.Locale"));
     }
-    match o.borrow().props.get(name).map(|p| p.value()) {
+    match o.borrow().builtin_slot(name) {
         Some(Value::Str(s)) => Ok(Value::Str(s)),
         _ => Ok(Value::Undefined),
     }
@@ -347,8 +348,8 @@ fn locale_construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Val
     let tag_arg = super::arg(a, 0);
     let mut base = match &tag_arg {
         Value::Str(s) => s.to_string(),
-        Value::Obj(o) if o.borrow().props.contains("__locale_tag") => {
-            match o.borrow().props.get("__locale_tag").map(|p| p.value()) {
+        Value::Obj(o) if o.borrow().has_builtin_slot("__locale_tag") => {
+            match o.borrow().builtin_slot("__locale_tag") {
                 Some(Value::Str(s)) => s.to_string(),
                 _ => String::new(),
             }
@@ -560,29 +561,29 @@ fn build_locale_object(i: &mut Interp, tag: &str) -> Result<Value, Value> {
         b.private.clear();
         tags::render(&b)
     };
-    set_builtin(&obj, "__locale_tag", Value::from_string(tag.to_string()));
-    set_builtin(&obj, "__locale_basename", Value::from_string(base));
-    set_builtin(
+    set_slot(&obj, "__locale_tag", Value::from_string(tag.to_string()));
+    set_slot(&obj, "__locale_basename", Value::from_string(base));
+    set_slot(
         &obj,
         "__locale_language",
         Value::from_string(p.language.clone()),
     );
     if !p.script.is_empty() {
-        set_builtin(
+        set_slot(
             &obj,
             "__locale_script",
             Value::from_string(p.script.clone()),
         );
     }
     if !p.region.is_empty() {
-        set_builtin(
+        set_slot(
             &obj,
             "__locale_region",
             Value::from_string(p.region.clone()),
         );
     }
     if !p.variants.is_empty() {
-        set_builtin(
+        set_slot(
             &obj,
             "__locale_variants",
             Value::from_string(p.variants.join("-")),
@@ -591,11 +592,7 @@ fn build_locale_object(i: &mut Interp, tag: &str) -> Result<Value, Value> {
     if let Some((_a, keywords)) = &p.unicode {
         for (k, types) in keywords {
             let slot = format!("__locale_{k}");
-            set_builtin(
-                &obj,
-                Box::leak(slot.into_boxed_str()),
-                Value::from_string(types.join("-")),
-            );
+            set_slot(&obj, &slot, Value::from_string(types.join("-")));
         }
     }
     Ok(Value::Obj(obj))

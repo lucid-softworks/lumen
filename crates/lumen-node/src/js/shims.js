@@ -297,15 +297,38 @@
   }
   const qsEscape = (s) => encodeURIComponent(s);
 
-  function parse(str, sep = "&", eq = "=") {
+  // A custom decoder sees every key and value that isn't empty, with '+' already turned into %20.
+  function customDecoder(decode) {
+    return (s) => {
+      if (s === "") return s;
+      s = s.replace(/\+/g, "%20");
+      try {
+        return decode(s);
+      } catch {
+        return querystring.unescape(s, true);
+      }
+    };
+  }
+
+  function parse(str, sep, eq, options) {
     const obj = Object.create(null);
     if (typeof str !== "string" || str.length === 0) return obj;
-    for (const part of str.split(sep)) {
+    sep = sep ? String(sep) : "&";
+    eq = eq ? String(eq) : "=";
+    const custom = options?.decodeURIComponent;
+    const unescape = typeof custom === "function" ? custom : querystring.unescape;
+    const decode = unescape === qsUnescape ? decodeFormComponent : customDecoder(unescape);
+    // Empty parts count towards the limit, and a value that isn't a positive integer lifts it.
+    const maxKeys = typeof options?.maxKeys === "number" ? options.maxKeys : 1000;
+    const limit = maxKeys > 0 && Number.isInteger(maxKeys) ? maxKeys : Infinity;
+    const parts = str.split(sep);
+    if (parts.length > limit) parts.length = limit;
+    for (const part of parts) {
       if (part === "") continue;
       const idx = part.indexOf(eq);
       let k, v;
-      if (idx < 0) { k = decodeFormComponent(part); v = ""; }
-      else { k = decodeFormComponent(part.slice(0, idx)); v = decodeFormComponent(part.slice(idx + eq.length), true); }
+      if (idx < 0) { k = decode(part); v = ""; }
+      else { k = decode(part.slice(0, idx)); v = decode(part.slice(idx + eq.length), true); }
       if (k in obj) {
         if (Array.isArray(obj[k])) obj[k].push(v);
         else obj[k] = [obj[k], v];
@@ -325,14 +348,21 @@
     }
   }
 
-  function stringify(obj, sep = "&", eq = "=") {
+  function stringify(obj, sep, eq, options) {
     if (obj === null || typeof obj !== "object") return "";
+    sep = sep || "&";
+    eq = eq || "=";
+    const custom = options?.encodeURIComponent;
+    const encode = typeof custom === "function" ? custom : querystring.escape;
     const pairs = [];
     for (const k of Object.keys(obj)) {
-      const ek = qsEscape(k);
+      const ek = encode(k);
       const v = obj[k];
-      if (Array.isArray(v)) for (const item of v) pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(item))}`);
-      else pairs.push(`${ek}${eq}${qsEscape(stringifyPrimitive(v))}`);
+      if (Array.isArray(v)) {
+        // A custom encoder can change the array while we read it.
+        const length = v.length;
+        for (let i = 0; i < length; i++) pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v[i]))}`);
+      } else pairs.push(`${ek}${eq}${encode(stringifyPrimitive(v))}`);
     }
     return pairs.join(sep);
   }
@@ -358,7 +388,8 @@
     return out.slice(0, n);
   }
 
-  __builtins.set("querystring", { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer });
+  const querystring = { parse, stringify, decode: parse, encode: stringify, escape: qsEscape, unescape: qsUnescape, unescapeBuffer };
+  __builtins.set("querystring", querystring);
 }
 
 // ---- node:url ---------------------------------------------------------------------------------
@@ -371,8 +402,38 @@
   const punycode = __builtins.get("punycode");
 
   function legacyParse(urlStr, parseQueryString = false, slashesDenoteHost = false) {
-    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: urlStr };
-    let rest = String(urlStr);
+    const url = { protocol: null, slashes: null, auth: null, host: null, port: null, hostname: null, hash: null, search: null, query: null, pathname: null, path: null, href: "" };
+    let rest = String(urlStr).trim();
+    // Backslashes are path separators only before the query or fragment.
+    const boundary = rest.search(/[?#]/);
+    const end = boundary < 0 ? rest.length : boundary;
+    rest = rest.slice(0, end).replace(/\\/g, "/") + rest.slice(end);
+    if (!/^javascript:/i.test(rest)) {
+      // A character that cannot belong to the authority starts the path. Preserve it there so
+      // escaping does not accidentally turn it into a valid hostname character.
+      const protocol = /^([a-z0-9.+-]+:)/i.exec(rest);
+      const authorityStart = protocol && rest.startsWith("//", protocol[1].length)
+        ? protocol[1].length + 2
+        : -1;
+      if (authorityStart >= 0) {
+        const authoritySuffix = rest.slice(authorityStart);
+        const authorityBoundary = authoritySuffix.search(/[/?#]/);
+        const authorityEnd = authorityBoundary < 0 ? rest.length : authorityStart + authorityBoundary;
+        // Node discards ASCII tabs and newlines in the authority instead of treating them as a
+        // path boundary. Remove them before looking for characters that really end the host.
+        const authority = rest.slice(authorityStart, authorityEnd).replace(/[\t\n\r]/g, "");
+        rest = rest.slice(0, authorityStart) + authority + rest.slice(authorityEnd);
+        const at = authority.lastIndexOf("@");
+        const hostStart = at >= 0 ? at + 1 : 0;
+        const unsafe = authority.slice(hostStart).search(/[ "'<>`^{}|]/);
+        if (unsafe >= 0) {
+          const pathStart = authorityStart + hostStart + unsafe;
+          rest = rest.slice(0, pathStart) + "/" + rest.slice(pathStart);
+        }
+      }
+      // Escape only the unsafe legacy URL characters, preserving existing escapes.
+      rest = rest.replace(/[\t\n\r "'<>`\\^{}|]/g, ch => ch === "'" ? "%27" : encodeURIComponent(ch));
+    }
 
     const hashIdx = rest.indexOf("#");
     if (hashIdx >= 0) { url.hash = rest.slice(hashIdx); rest = rest.slice(0, hashIdx); }
@@ -393,7 +454,7 @@
       const bracketed = host.startsWith("[");
       const endBracket = bracketed ? host.indexOf("]") : -1;
       const colon = bracketed ? endBracket + 1 : host.indexOf(":");
-      const name = colon < 0 ? host : host.slice(0, colon);
+      const name = (colon < 0 ? host : host.slice(0, colon)).toLowerCase();
       const suffix = colon < 0 ? "" : host.slice(colon);
       if ((bracketed && endBracket < 0) || (suffix && !/^:[0-9]*$/.test(suffix))) {
         const error = new TypeError("Invalid port in url");
@@ -402,7 +463,8 @@
       }
       url.port = suffix.length > 1 ? suffix.slice(1) : null;
       url.hostname = bracketed ? name.slice(1, -1) : name;
-      url.host = name + (url.port === null ? "" : suffix);
+      if (!bracketed) url.hostname = punycode.toASCII(url.hostname);
+      url.host = (bracketed ? name : url.hostname) + (url.port === null ? "" : suffix);
     }
 
     const qIdx = rest.indexOf("?");
@@ -410,8 +472,9 @@
     else url.pathname = rest;
     if (url.search) url.query = parseQueryString ? querystring.parse(url.search.slice(1)) : url.search.slice(1);
     else url.query = parseQueryString ? Object.create(null) : null;
-    if (url.pathname === "" && url.host) url.pathname = "/";
+    if (url.pathname === "" && url.host && slashedProtocol.test(url.protocol)) url.pathname = "/";
     url.path = url.pathname + (url.search || "");
+    url.href = format(url);
     return url;
   }
 
@@ -435,7 +498,7 @@
   }
 
   function format(urlObj, options) {
-    if (typeof urlObj === "string") return urlObj;
+    if (typeof urlObj === "string") urlObj = legacyParse(urlObj);
     if (typeof urlObj !== "object" || urlObj === null) throw invalidArgType('The "urlObject" argument must be one of type object or string.');
     if (urlObj instanceof URL) return formatURL(urlObj, options);
     let protocol = String(urlObj.protocol || "");
@@ -567,6 +630,56 @@
     throw new AssertionError({ message: typeof message === "string" ? message : "Failed", operator: "fail" });
   };
 
+  function enumerableKeys(value, strict) {
+    if (!strict) return Object.keys(value);
+    return Reflect.ownKeys(value).filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
+  }
+
+  function collectionEqual(a, b, isMap, strict, seen) {
+    if (a.size !== b.size) return false;
+    let remaining;
+    for (const key of a.keys()) {
+      // Primitive keys retain the collection's native SameValueZero lookup.
+      if (key === null || typeof key !== "object") {
+        if (!b.has(key) || (isMap && !deepEq(a.get(key), b.get(key), strict, seen))) return false;
+        continue;
+      }
+      // Equal-looking keys can have different values. Match the entire entry
+      // and consume each candidate once, even when the key identity is shared.
+      remaining ??= new Set(b.keys());
+      let matched = false;
+      for (const candidate of remaining) {
+        if (candidate === null || typeof candidate !== "object") continue;
+        if (!deepEq(key, candidate, strict, seen)) continue;
+        if (isMap && !deepEq(a.get(key), b.get(candidate), strict, seen)) continue;
+        remaining.delete(candidate);
+        matched = true;
+        break;
+      }
+      if (!matched) return false;
+    }
+    return true;
+  }
+
+  // Buffers, DataViews and boxed primitives hold their value outside their enumerable keys.
+  const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
+  const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer"]);
+  const BOXED_TAGS = new Set(["Number", "String", "Boolean", "Symbol", "BigInt"]);
+  function sameHiddenValue(a, b) {
+    const tag = tagOf(a), other = tagOf(b);
+    const left = dataViewBytes(a), right = dataViewBytes(b);
+    if (left || right || BYTE_TAGS.has(tag) || BYTE_TAGS.has(other)) {
+      if ((left === undefined) !== (right === undefined)) return false;
+      if (tag !== other || a.byteLength !== b.byteLength) return false;
+      const x = left || new Uint8Array(a), y = right || new Uint8Array(b);
+      // An own `byteLength` can hide a difference in the real lengths.
+      return bytesEqual(x, y);
+    }
+    if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
+    // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
+    return (tag === "Object" && other === "Object") || Object.is(boxedValue(a), boxedValue(b));
+  }
+
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
   const { getTime: dateGetTime } = Date.prototype;
@@ -576,30 +689,44 @@
       return strict ? Object.is(a, b) : a == b;
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date && b instanceof Date) return dateGetTime.call(a) === dateGetTime.call(b);
-    if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
-    seen = seen || new Map();
-    if (seen.get(a) === b) return true;
-    seen.set(a, b);
+    if (a instanceof Date || b instanceof Date) {
+      if (!(a instanceof Date && b instanceof Date)) return false;
+      if (!Object.is(dateGetTime.call(a), dateGetTime.call(b))) return false;
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+      if (!(a instanceof RegExp && b instanceof RegExp)) return false;
+      if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
+    }
+    // Track only active pairs. A rejected candidate must leave no matches
+    // behind, and a cycle must return to the same pair on both sides.
+    seen ??= { left: new Map(), right: new Map() };
+    if (seen.left.has(a) || seen.right.has(b)) return seen.left.get(a) === b;
+    seen.left.set(a, b);
+    seen.right.set(b, a);
+    const equal = deepObjectEq(a, b, strict, seen);
+    seen.left.delete(a);
+    seen.right.delete(b);
+    return equal;
+  }
+
+  function deepObjectEq(a, b, strict, seen) {
+    if (isNativeError(a) || isNativeError(b)) {
+      if (!sameErrorFields(a, b, (x, y) => deepEq(x, y, strict, seen))) return false;
+    }
+    if (!sameHiddenValue(a, b)) return false;
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     }
-    if (a instanceof Map && b instanceof Map) {
-      if (a.size !== b.size) return false;
-      for (const [k, v] of a) { if (!b.has(k) || !deepEq(v, b.get(k), strict, seen)) return false; }
-    }
-    if (a instanceof Set && b instanceof Set) {
-      if (a.size !== b.size) return false;
-      for (const v of a) { if (!b.has(v)) return false; }
-    }
+    if (a instanceof Map && b instanceof Map && !collectionEqual(a, b, true, strict, seen)) return false;
+    if (a instanceof Set && b instanceof Set && !collectionEqual(a, b, false, strict, seen)) return false;
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView)) {
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
     }
-    const ka = Object.keys(a), kb = Object.keys(b);
+    const ka = enumerableKeys(a, strict), kb = enumerableKeys(b, strict);
     if (ka.length !== kb.length) return false;
     for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!Object.prototype.propertyIsEnumerable.call(b, k)) return false;
       if (!deepEq(a[k], b[k], strict, seen)) return false;
     }
     return true;
@@ -660,8 +787,20 @@
   const notDeepStrictEqual = (a, b, m) => { if (deepEq(a, b, true)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepStrictEqual" }); };
   const partialDeepStrictEqual = (a, b, m) => { if (!partialMatch(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "partialDeepStrictEqual" }); };
 
-  const match = (str, re, m) => { if (!re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "match" }); };
-  const doesNotMatch = (str, re, m) => { if (re.test(str)) throw new AssertionError({ message: m, actual: str, expected: re, operator: "doesNotMatch" }); };
+  const regexpTest = Function.prototype.call.bind(RegExp.prototype.test);
+  function checkMatch(str, re, message, operator) {
+    if (!(re instanceof RegExp)) {
+      throw Object.assign(new TypeError('The "regexp" argument must be an instance of RegExp'), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    if (typeof str === "string" && regexpTest(re, str) === (operator === "match")) return;
+    if (message instanceof Error) throw message;
+    if (message === undefined && typeof str !== "string") message = 'The "string" argument must be of type string';
+    throw new AssertionError({ message, actual: str, expected: re, operator });
+  }
+  const match = (str, re, m) => checkMatch(str, re, m, "match");
+  const doesNotMatch = (str, re, m) => checkMatch(str, re, m, "doesNotMatch");
 
   // Does a caught error satisfy `expected` (a constructor, RegExp, validation fn, or object of
   // properties to deep-match)?
@@ -689,6 +828,19 @@
     return deepEq(actual, expected, true);
   }
 
+  // doesNotThrow/doesNotReject accept only a constructor, a validation function or a RegExp.
+  function matchUnwantedError(err, expected) {
+    if (!expected) return true;
+    if (typeof expected === "function" || expected instanceof RegExp) return matchError(err, expected);
+    const received = typeof expected === "bigint" ? `type bigint (${expected}n)`
+      : typeof expected !== "object" ? `type ${typeof expected} (${String(expected)})`
+      : expected.constructor?.name ? `an instance of ${expected.constructor.name}`
+      : __builtins.get("util").inspect(expected, { depth: -1 });
+    const error = new TypeError(`The "expected" argument must be of type function or an instance of RegExp. Received ${received}`);
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+
   function throws(fn, expected, message) {
     if (typeof expected === "string") { message = expected; expected = undefined; }
     let err, thrown = false;
@@ -701,7 +853,7 @@
   function doesNotThrow(fn, expected, message) {
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { fn(); } catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted exception.${message ? " " + message : ""}`, actual: e, operator: "doesNotThrow" }));
       }
       throw e;
@@ -721,7 +873,7 @@
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn); }
     catch (e) {
-      if (expected === undefined || matchError(e, expected)) {
+      if (matchUnwantedError(e, expected)) {
         fail(new AssertionError({ message: `Got unwanted rejection.${message ? " " + message : ""}`, actual: e, operator: "doesNotReject" }));
       }
       throw e;
@@ -787,17 +939,35 @@
   // A function constructor, NOT a class: iconv-lite inherits via `StringDecoder.call(this, enc)`
   // + `Child.prototype = StringDecoder.prototype`, which a class constructor rejects ("cannot be
   // invoked without new").
+  const encodingNames = new Map([
+    ["utf8", "utf8"], ["utf-8", "utf8"],
+    ["utf16le", "utf16le"], ["utf-16le", "utf16le"], ["ucs2", "utf16le"], ["ucs-2", "utf16le"],
+    ["latin1", "latin1"], ["binary", "latin1"], ["ascii", "ascii"],
+    ["hex", "hex"], ["base64", "base64"], ["base64url", "base64url"],
+  ]);
   function StringDecoder(encoding) {
-    this.encoding = String(encoding || "utf8").toLowerCase().replace("-", "");
+    // Only a missing or empty encoding means UTF-8. Other falsy values are unknown encodings.
+    const name = encoding == null || encoding === "" ? "utf8" : String(encoding);
+    this.encoding = encodingNames.get(name.toLowerCase());
+    if (this.encoding === undefined) {
+      throw Object.assign(new TypeError(`Unknown encoding: ${name}`), { code: "ERR_UNKNOWN_ENCODING" });
+    }
     this._utf8 = this.encoding === "utf8";
     if (this._utf8) this._dec = new TextDecoder("utf-8", { ignoreBOM: true });
-    this._utf16 = ["utf16le", "ucs2"].includes(this.encoding);
+    this._utf16 = this.encoding === "utf16le";
     this._unit = this._utf16 ? 2 : this.encoding.startsWith("base64") ? 3 : 1;
     this._pending = Buffer.alloc(0);
   }
   StringDecoder.prototype.write = function (buffer) {
+    // A string is already decoded.
+    if (typeof buffer === "string") return buffer;
+    if (!ArrayBuffer.isView(buffer)) {
+      throw Object.assign(new TypeError(
+        `The "buf" argument must be an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(buffer)}`
+      ), { code: "ERR_INVALID_ARG_TYPE" });
+    }
     if (this._utf8) return this._dec.decode(buffer, { stream: true });
-    const bytes = Buffer.from(buffer);
+    const bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
     if (this._unit === 1) return bytes.toString(this.encoding);
     const data = this._pending.length ? Buffer.concat([this._pending, bytes]) : bytes;
     let end = data.length - (data.length % this._unit);
@@ -807,8 +977,7 @@
     return data.toString(this.encoding, 0, end);
   };
   StringDecoder.prototype.end = function (buffer) {
-    let out = "";
-    if (buffer && buffer.length) out += this.write(buffer);
+    const out = buffer === undefined ? "" : this.write(buffer);
     if (this._utf8) return out + this._dec.decode();
     // Base64 pads what is left; half of a UTF-16 code unit can't be decoded and is dropped.
     const left = this._pending;
@@ -869,11 +1038,34 @@ __builtins.set("tty", {
       configurable: true,
       get() {
         const Transform = __builtins.get("stream").Transform;
-        const cls = class extends Transform {
-          constructor(options) {
-            super(options);
-            this._chunks = [];
-            this._codecOptions = options;
+        // minizlib temporarily replaces Buffer.concat while processing a chunk.
+        const concat = Buffer.concat;
+        function Codec(options) {
+          if (!(this instanceof Codec)) return new Codec(options);
+          Transform.call(this, options);
+          this._chunks = [];
+          this._codecOptions = options;
+          this._handle = { close: () => { this._chunks.length = 0; } };
+        }
+        defineMethods(Codec, class extends Transform {
+          close() {
+            this._handle?.close();
+            this._handle = null;
+          }
+          // The native codecs are one-shot. Keep owned input until the final
+          // chunk so tar writers produce one complete gzip member.
+          _processChunk(chunk, flushFlag) {
+            if (!this._handle) throw new Error("zlib binding closed");
+            if (flushFlag !== zlib.constants.Z_NO_FLUSH && flushFlag !== zlib.constants.Z_FINISH) {
+              throw new Error("Intermediate synchronous zlib flushes are not supported");
+            }
+            if (chunk.length) this._chunks.push(Buffer.from(chunk));
+            if (flushFlag === zlib.constants.Z_NO_FLUSH) return Buffer.alloc(0);
+            try {
+              return syncFn(concat(this._chunks), this._codecOptions);
+            } finally {
+              this.close();
+            }
           }
           _transform(chunk, enc, next) {
             this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, enc));
@@ -887,7 +1079,10 @@ __builtins.set("tty", {
               done(e);
             }
           }
-        };
+        });
+        // Node's Zstd streams are classes, which reject a call without `new`.
+        const cls = className.startsWith("Zstd") ? class extends Codec {} : Codec;
+        Object.defineProperty(cls, "name", { value: className });
         Object.defineProperty(zlib, className, {
           value: cls,
           enumerable: true,

@@ -1,6 +1,44 @@
 use lumen_runtime::Runtime;
 
 #[test]
+fn raw_headers_preserve_spelling_on_both_sides() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import http from "node:http";
+            import assert from "node:assert";
+            let incoming;
+            const server = http.createServer((req, res) => {
+                incoming = req;
+                res.setHeader("X-Zeta-ID", "1");
+                res.end();
+            });
+            await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+            try {
+                const res = await new Promise((resolve, reject) => {
+                    const req = http.get({
+                        host: "127.0.0.1", port: server.address().port,
+                        headers: { "X-Mixed-Case": "a", Connection: "close" },
+                    }, res => res.resume().on("end", () => resolve(res)));
+                    req.on("error", reject);
+                });
+                assert.strictEqual(incoming.headers["x-mixed-case"], "a");
+                assert.strictEqual(res.headers["x-zeta-id"], "1");
+                assert.ok(incoming.rawHeaders.includes("X-Mixed-Case"));
+                assert.ok(res.rawHeaders.includes("X-Zeta-ID"));
+                const out = new http.ServerResponse({ method: "GET" });
+                out.setHeader("X-Test", "first");
+                out.setHeader("x-TEST", "second");
+                assert.deepStrictEqual(out.getRawHeaderNames(), ["x-TEST"]);
+                assert.deepStrictEqual(out.getHeaderNames(), ["x-test"]);
+            } finally { server.close(); }
+            "#,
+            "raw_headers.mjs",
+        )
+        .unwrap();
+}
+
+#[test]
 fn outgoing_header_methods_and_distinct_fields() {
     Runtime::new()
         .eval_module(

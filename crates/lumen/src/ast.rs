@@ -504,12 +504,9 @@ pub struct Function {
     /// `bytecode::plan_inlines`). Preferred over `code` wherever a chunk is fetched; `code`
     /// stays alive because filled call ICs hold raw pointers into it.
     pub code2: std::cell::OnceCell<Option<Rc<crate::bytecode::Chunk>>>,
-    /// Lazily-built object-map templates for closures of this function (see
-    /// `Interp::make_function`): the function object's `Props` (length/name and a `prototype`
-    /// placeholder) and, for prototype-bearing kinds, the fresh `.prototype`'s `Props` — cloned
-    /// per closure instance instead of rebuilt insert by insert, so key hashing and shape
-    /// transitions are paid once per FUNCTION rather than once per closure.
-    pub fn_maps: std::cell::OnceCell<(crate::value::Props, Option<crate::value::Props>)>,
+    /// Shared initial function descriptors, including the prototype slot when needed.
+    /// The prototype object's own constructor backlink is built on materialization.
+    pub fn_maps: std::cell::OnceCell<crate::value::Props>,
 }
 
 /// One pre-scanned hoisting action for a statement list, replayed against a scope at function
@@ -539,6 +536,18 @@ pub(crate) const SCAN_EAGER_LOOP: u8 = 64;
 pub(crate) const SCAN_HOME: u8 = 32;
 
 impl Function {
+    /// Web engines give these functions own `arguments` and `caller` properties. The
+    /// specification forbids both on every other kind (ECMA-262, Forbidden Extensions).
+    pub(crate) fn has_activation_properties(&self) -> bool {
+        !(self.is_strict || self.is_arrow || self.is_method || self.is_generator || self.is_async)
+    }
+
+    /// An arrow can share ordinary call machinery only when nothing in it
+    /// observes the surrounding function's lexical call state.
+    pub(crate) fn observes_lexical_call_state(&self) -> bool {
+        self.scan_flags() & (SCAN_NEW_TARGET | SCAN_THIS | SCAN_ARGUMENTS | SCAN_HOME) != 0
+    }
+
     /// What this function's own activation must provide: whether the body (or a nested arrow, or a
     /// possible direct `eval`) can observe `arguments`, `new.target`, or `this`. Ordinary nested
     /// functions are opaque (they get their own); arrows are transparent. Conservative on the

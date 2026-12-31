@@ -179,35 +179,35 @@ function pumpSocket(socket) {
   });
 }
 
-class Socket extends Duplex {
-  constructor(options = {}) {
-    if (options === null || typeof options !== "object") options = {};
-    if (options.fd !== undefined) fdNotSupported("new Socket({ fd })");
-    super({});
-    this._id = null;
-    this.connecting = false;
-    this.pending = true;
-    this.destroyed = false;
-    this.allowHalfOpen = !!options.allowHalfOpen;
-    this.remoteAddress = undefined;
-    this.remotePort = undefined;
-    this.remoteFamily = undefined;
-    this.localAddress = undefined;
-    this.localPort = undefined;
-    this.localFamily = undefined;
-    this.bytesRead = 0;
-    this.bytesWritten = 0;
-    this._sawEof = false;
-    this._closeEmitted = false;
-    this._hadError = false;
-    this._timeoutMs = 0;
-    this._timeoutTimer = null;
-    this._pendingNoDelay = undefined;
-    this._pendingKeepAlive = undefined;
-    this._attempt = 0;
-    this._deferRead = !!options._deferRead;
-  }
-
+function Socket(options) {
+  if (!(this instanceof Socket)) return new Socket(options);
+  if (options === null || typeof options !== "object") options = {};
+  if (options.fd !== undefined) fdNotSupported("new Socket({ fd })");
+  Duplex.call(this, {});
+  this._id = null;
+  this.connecting = false;
+  this.pending = true;
+  this.destroyed = false;
+  this.allowHalfOpen = !!options.allowHalfOpen;
+  this.remoteAddress = undefined;
+  this.remotePort = undefined;
+  this.remoteFamily = undefined;
+  this.localAddress = undefined;
+  this.localPort = undefined;
+  this.localFamily = undefined;
+  this.bytesRead = 0;
+  this.bytesWritten = 0;
+  this._sawEof = false;
+  this._closeEmitted = false;
+  this._hadError = false;
+  this._timeoutMs = 0;
+  this._timeoutTimer = null;
+  this._pendingNoDelay = undefined;
+  this._pendingKeepAlive = undefined;
+  this._attempt = 0;
+  this._deferRead = !!options._deferRead;
+}
+defineMethods(Socket, class extends Duplex {
   // Adopt an already-connected native descriptor (server accept / finished connect).
   _adopt(desc) {
     this._id = desc[0];
@@ -408,21 +408,21 @@ class Socket extends Duplex {
     return r && w ? "open" : r ? "readOnly" : w ? "writeOnly" : "closed";
   }
   get bufferSize() { return 0; }
+});
+
+function Server(options, connectionListener) {
+  if (!(this instanceof Server)) return new Server(options, connectionListener);
+  EventEmitter.init.call(this);
+  if (typeof options === "function") { connectionListener = options; options = {}; }
+  options = options || {};
+  this._id = null;
+  this.listening = false;
+  this._connections = new Set();
+  this._closing = false;
+  this.allowHalfOpen = !!options.allowHalfOpen;
+  if (connectionListener) this.on("connection", connectionListener);
 }
-
-class Server extends EventEmitter {
-  constructor(options, connectionListener) {
-    super();
-    if (typeof options === "function") { connectionListener = options; options = {}; }
-    options = options || {};
-    this._id = null;
-    this.listening = false;
-    this._connections = new Set();
-    this._closing = false;
-    this.allowHalfOpen = !!options.allowHalfOpen;
-    if (connectionListener) this.on("connection", connectionListener);
-  }
-
+defineMethods(Server, class extends EventEmitter {
   listen(...args) {
     let options = {}, cb = null;
     if (args.length && typeof args[0] === "object" && args[0] !== null) {
@@ -510,7 +510,7 @@ class Server extends EventEmitter {
   }
   ref() { if (this._id !== null) __net.serverRef(this._id, false); return this; }
   unref() { if (this._id !== null) __net.serverRef(this._id, true); return this; }
-}
+});
 
 function connect(...args) {
   let options, cb;
