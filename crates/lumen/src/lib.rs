@@ -448,12 +448,16 @@ impl Engine {
     }
 }
 
+#[cfg(feature = "embed")]
+mod host_plan;
+
 /// The curated embedder surface (`feature = "embed"`), for runtime layers (event loop, host
 /// APIs) built on top of the engine. Gated because everything here is a semver commitment on a
 /// published crate; it stabilizes together with the `lumen-host`/`lumen-runtime` crates.
 #[cfg(feature = "embed")]
 pub mod embed {
     pub use crate::host::{OpState, ResourceId, ResourceTable};
+    pub use crate::host_plan::{HostExpr, HostFunctionPlan};
     /// The context a [`NativeFn`] receives: a curated view of the interpreter. Only the
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.
     pub use crate::interpreter::{Interp as Ctx, PromiseHooks, SharedBufferHandle};

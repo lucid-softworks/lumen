@@ -24,6 +24,7 @@ pub use lumen::embed::{
     Ctx, HostHandle, NativeClosure, NativeFn, OpState, PromiseHooks, ResourceId, ResourceTable,
     SharedBufferHandle, Value,
 };
+pub use lumen::embed::{HostExpr, HostFunctionPlan};
 
 /// Convert native Unicode scalar text into the engine's UTF-16 string encoding.
 /// The engine reserves part of plane 16 for escaped surrogate units.
@@ -418,6 +419,11 @@ impl CompletionSender {
     pub fn new(tx: mpsc::Sender<TaskCompletion>) -> CompletionSender {
         CompletionSender { tx }
     }
+    /// Deliver one result from a long-lived worker. False means the loop has exited.
+    pub fn complete(&self, task: TaskId, result: Box<dyn Any + Send>) -> bool {
+        self.tx.send(TaskCompletion { task, result }).is_ok()
+    }
+
     /// Run `work` on a new dedicated thread; its result comes back to the loop as a
     /// [`TaskCompletion`] tagged with `id` (settled through the [`TaskRegistry`], like pool work).
     pub fn run_blocking(
@@ -425,10 +431,9 @@ impl CompletionSender {
         id: TaskId,
         work: impl FnOnce() -> Box<dyn Any + Send> + Send + 'static,
     ) {
-        let tx = self.tx.clone();
+        let sender = self.clone();
         std::thread::spawn(move || {
-            let result = work();
-            let _ = tx.send(TaskCompletion { task: id, result });
+            sender.complete(id, work());
         });
     }
 }

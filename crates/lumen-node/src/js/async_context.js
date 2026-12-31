@@ -23,6 +23,10 @@ const __asyncContext = (() => {
   let domainErrorHandler;
   let resourceBefore;
   let resourceAfter;
+  // Host tasks always manage their own destruction. Keep allocating real
+  // resources and IDs even when nobody subscribes to lifecycle events.
+  const hostOptions = { __proto__: null, requireManualDestroy: true };
+  let hooksEverEnabled = false;
   const managedResourceKey = Symbol("managedResource");
 
   function executionInfo() {
@@ -191,6 +195,7 @@ const __asyncContext = (() => {
   };
 
   function updatePromiseHooks() {
+    if (hooks.size || promiseHooks.size) hooksEverEnabled = true;
     // Keep the matching after hook installed until an executing resource has unwound.
     if (activeDepth !== 0) {
       pendingHookUpdate = true;
@@ -302,7 +307,9 @@ const __asyncContext = (() => {
   }
 
   function checkpoint() {
-    if (deliveringDestroy) return;
+    // A disabled observer can leave work queued. Only skip the checkpoint
+    // before the first observer, when neither destruction nor errors can exist.
+    if (!hooksEverEnabled || deliveringDestroy) return;
     deliveringDestroy = true;
     try {
       for (const token of ops.takeDestroyed()) {
@@ -336,6 +343,12 @@ const __asyncContext = (() => {
     #info;
 
     constructor(type, options = {}) {
+      if (options === hostOptions && hooks.size === 0) {
+        const trigger = executionInfo().id;
+        this.#context = ops.capture();
+        this.#info = { id: ++nextId, trigger, resource: this };
+        return;
+      }
       if (typeof type !== "string") throw argumentError("type", "of type string");
       if (type.length === 0 && hasInitHook()) {
         const error = new TypeError("The type must not be an empty string");
@@ -372,12 +385,13 @@ const __asyncContext = (() => {
     }
 
     #before() {
-      const next = { ...this.#info, job: ops.currentJob() };
+      const info = this.#info;
+      const next = { id: info.id, trigger: info.trigger, resource: info.resource, job: ops.currentJob() };
       stack.push(current);
       current = next;
       activeDepth++;
       try {
-        emit("before", current.id);
+        if (hooks.size) emit("before", current.id);
       } catch (error) {
         // Host callers do not invoke after when entry fails.
         restoreResource();
@@ -387,7 +401,7 @@ const __asyncContext = (() => {
 
     #after() {
       try {
-        emit("after", current.id);
+        if (hooks.size) emit("after", current.id);
       } finally {
         restoreResource();
       }
@@ -440,7 +454,8 @@ const __asyncContext = (() => {
     }
 
     emitDestroy() {
-      queueDestroy(this.#info.id);
+      const id = this.#info.id;
+      if (hooks.size || trackedDestroy.size) queueDestroy(id);
       return this;
     }
 
@@ -590,7 +605,7 @@ const __asyncContext = (() => {
   };
 
   ops.setLifecycle({
-    init: (type) => new AsyncResource(type, { requireManualDestroy: true }),
+    init: (type) => new AsyncResource(type, hostOptions),
     before: resourceBefore,
     after: resourceAfter,
     destroy: (resource) => resource.emitDestroy(),
