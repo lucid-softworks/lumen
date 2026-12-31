@@ -186,6 +186,12 @@ fn write_json_quote(out: &mut String, s: &str) {
     loop {
         let index = scan::span::<true>(rest.as_bytes());
         if index == rest.len() {
+            // Leave room for quotes and closing delimiters. Otherwise
+            // a large last value can trigger another full-size growth
+            // on the very next byte.
+            if index >= 4096 {
+                out.reserve(index + 64);
+            }
             out.push_str(rest);
             out.push('"');
             return;
