@@ -505,18 +505,28 @@ class Buffer extends Uint8Array {
     if (!enc && enc !== undefined) throw unknownEncoding(enc);
     return stringFromBytes(this, enc, start, end);
   }
+  // Writes whole characters only, so the count can be lower than the space available.
   write(string, offset, length, enc) {
-    if (typeof offset === "string") {
+    const size = typedArrayLength.call(this);
+    if (offset === undefined) {
+      // Node ignores the other arguments here.
+      length = enc = undefined;
+    } else if (length === undefined && typeof offset === "string") {
       enc = offset;
-      offset = 0;
-      length = this.length;
-    } else if (typeof length === "string") {
-      enc = length;
-      length = this.length - offset;
+      offset = undefined;
     }
-    offset = offset || 0;
+    offset = offset === undefined ? 0 : checkIndex(offset, "offset", size);
+    if (typeof length === "string") {
+      enc = length;
+      length = undefined;
+    }
+    let n = size - offset;
+    if (length !== undefined) n = Math.min(checkIndex(length, "length", size), n);
+    if (typeof string !== "string") throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", "argument must be a string");
     const src = bytesFromString(string, enc);
-    const n = Math.min(src.length, length === undefined ? this.length - offset : length, this.length - offset);
+    if (src.length <= n) n = src.length;
+    else if (normEncoding(enc) === "utf8") while (n > 0 && (src[n] & 0xc0) === 0x80) n--;
+    else if (normEncoding(enc) === "utf16le") n -= n % 2;
     this.set(src.subarray(0, n), offset);
     return n;
   }

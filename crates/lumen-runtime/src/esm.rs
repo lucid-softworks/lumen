@@ -1262,12 +1262,12 @@ enum ExportTarget {
 
 /// Exact keys win. For patterns, prefer the longest prefix, then longest suffix.
 fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
-    let exports = json_field(pkg_json, "exports")?;
+    let exports = json_field(pkg_json, "exports").filter(|value| value.starts_with('{'))?;
     let request = format!("./{subpath}");
     if let Some(target) = json_field(exports, &request) {
         return export_target(target, None);
     }
-    if !exports.starts_with('{') || !exports.contains('*') {
+    if !exports.contains('*') {
         return None;
     }
     let (_, capture, target) = json_members(exports)

@@ -874,6 +874,34 @@ fn network_callbacks_keep_server_and_client_contexts() {
 }
 
 #[test]
+fn promise_hook_errors_use_the_embedder_reporter_synchronously() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let (mut runtime, output, errors) = test_runtime();
+        runtime.engine().set_tier(tier);
+        runtime.engine().set_tier_threshold(0);
+        eval_ok(
+            &mut runtime,
+            r#"
+            const { promiseHooks } = require("node:v8");
+            const error = new Error("init");
+            globalThis.onerror = (_message, _file, _line, _column, reported) => {
+                console.log("reported", reported === error);
+                return true;
+            };
+            const stop = promiseHooks.onInit(() => {
+                stop();
+                throw error;
+            });
+            Promise.resolve();
+            console.log("returned");
+            "#,
+        );
+        assert_eq!(output.lines(), ["reported true", "returned"], "{tier:?}");
+        assert!(errors.lines().is_empty(), "{tier:?}: {:?}", errors.lines());
+    }
+}
+
+#[test]
 fn promise_execution_ids_and_hook_disable_restore_the_parent() {
     assert_matches_node(
         r#"
@@ -1231,4 +1259,23 @@ fn tick_queue_preserves_context_through_nested_callbacks() {
             assert!(errors.lines().is_empty(), "{:?}", errors.lines());
         }
     }
+}
+
+#[test]
+fn promise_hook_errors_in_onerror_do_not_reenter_reporting() {
+    let (mut runtime, output, _) = test_runtime();
+    eval_ok(
+        &mut runtime,
+        r#"
+        const { promiseHooks } = require("node:v8");
+        let count = 0;
+        globalThis.onerror = () => { count++; Promise.resolve(); return true; };
+        const stop = promiseHooks.onInit(() => { throw Error("hook"); });
+        Promise.resolve(1);
+        Promise.resolve(2);
+        stop();
+        console.log(count);
+        "#,
+    );
+    assert_eq!(output.lines(), ["2"]);
 }
