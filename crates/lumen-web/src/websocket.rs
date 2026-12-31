@@ -26,8 +26,8 @@ use std::time::Duration;
 
 use lumen_host::{Ctx, SpawnHandle, TaskRegistry, Value};
 
-use crate::sha1::sha1;
 use crate::url;
+use lumen_host::sha1::sha1;
 
 const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// Bound reads/writes so a dead peer can't pin a pool worker (reads) or a writer thread.

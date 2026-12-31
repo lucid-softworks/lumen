@@ -57,7 +57,8 @@ pub use lumen::{is_qualified_name, Completion, EmbeddedIndex, Engine, ParseError
 /// DEFLATE/zlib/gzip codec (std-only), shared by web CompressionStream and node:zlib.
 pub mod deflate;
 
-/// SHA-256 shared by Web Crypto and node:crypto.
+pub mod blocks;
+pub mod sha1;
 pub mod sha256;
 /// SHA-512 family shared by fetch integrity checks and node:crypto.
 pub mod sha512;

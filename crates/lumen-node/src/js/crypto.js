@@ -1,6 +1,6 @@
 // node:crypto — the subset that has a real, verifiable backing in lumen. Randomness bridges to the
-// native web-crypto source. Rust handles SHA-256, the SHA-512 family and
-// Ed25519. JS handles HMAC, PBKDF2, HKDF, X25519 and ASN.1 DER/PEM/JWK key
+// native web-crypto source. Rust handles streaming hashes, HMAC, KDFs,
+// byte comparisons and Ed25519. JS handles ASN.1 DER/PEM/JWK key
 // plumbing (createPublicKey/createPrivateKey, KeyObject.export as pkcs1/sec1/pkcs8/spki ×
 // pem/der/jwk) for RSA, Ed25519, X25519 and EC P-256 — all cross-verified against Node v22 in
 // both directions. Not constant-time (correctness-first, not an HSM). Native code adds the
@@ -28,112 +28,22 @@ function concatBytes(a, b) {
   return out;
 }
 
-// ---- SHA-1 (pure JS) --------------------------------------------------------------------------
-
-function sha1(bytes) {
-  const ml = bytes.length * 8;
-  const withOne = bytes.length + 1;
-  const total = withOne + ((56 - (withOne % 64) + 64) % 64) + 8;
-  const msg = new Uint8Array(total);
-  msg.set(bytes);
-  msg[bytes.length] = 0x80;
-  const dv = new DataView(msg.buffer);
-  dv.setUint32(total - 4, ml >>> 0);
-  dv.setUint32(total - 8, Math.floor(ml / 0x100000000));
-
-  let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
-  const w = new Uint32Array(80);
-  const rotl = (n, b) => (n << b) | (n >>> (32 - b));
-  for (let i = 0; i < total; i += 64) {
-    for (let j = 0; j < 16; j++) w[j] = dv.getUint32(i + j * 4);
-    for (let j = 16; j < 80; j++) w[j] = rotl(w[j - 3] ^ w[j - 8] ^ w[j - 14] ^ w[j - 16], 1);
-    let a = h0, b = h1, c = h2, d = h3, e = h4;
-    for (let j = 0; j < 80; j++) {
-      let f, k;
-      if (j < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
-      else if (j < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
-      else if (j < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
-      else { f = b ^ c ^ d; k = 0xca62c1d6; }
-      const t = (rotl(a, 5) + f + e + k + w[j]) >>> 0;
-      e = d; d = c; c = rotl(b, 30); b = a; a = t;
-    }
-    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
-  }
-  const out = new Uint8Array(20);
-  new DataView(out.buffer).setUint32(0, h0);
-  new DataView(out.buffer).setUint32(4, h1);
-  new DataView(out.buffer).setUint32(8, h2);
-  new DataView(out.buffer).setUint32(12, h3);
-  new DataView(out.buffer).setUint32(16, h4);
-  return out;
+// IDs match the Rust digest dispatch.
+function digestEntry(id, outLen) {
+  return { id, outLen, fn(bytes) {
+    const state = __crypto.digest(id);
+    state(bytes);
+    return state(null, Buffer.prototype);
+  } };
 }
-
-function sha256(bytes) {
-  const hash = __crypto.sha256();
-  hash(bytes);
-  return hash(null, Uint8Array.prototype);
-}
-
-// ---- MD5 (pure JS, RFC 1321) ------------------------------------------------------------------
-
-const MD5_S = [
-  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-];
-const MD5_K = new Uint32Array(64);
-for (let i = 0; i < 64; i++) MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
-
-function md5(bytes) {
-  const ml = bytes.length * 8;
-  const withOne = bytes.length + 1;
-  const total = withOne + ((56 - (withOne % 64) + 64) % 64) + 8;
-  const msg = new Uint8Array(total);
-  msg.set(bytes);
-  msg[bytes.length] = 0x80;
-  const dv = new DataView(msg.buffer);
-  dv.setUint32(total - 8, ml >>> 0, true);
-  dv.setUint32(total - 4, Math.floor(ml / 0x100000000), true);
-
-  let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
-  const M = new Uint32Array(16);
-  const rotl = (x, c) => ((x << c) | (x >>> (32 - c))) >>> 0;
-  for (let i = 0; i < total; i += 64) {
-    for (let j = 0; j < 16; j++) M[j] = dv.getUint32(i + j * 4, true);
-    let A = a0, B = b0, C = c0, D = d0;
-    for (let j = 0; j < 64; j++) {
-      let F, g;
-      if (j < 16) { F = (B & C) | (~B & D); g = j; }
-      else if (j < 32) { F = (D & B) | (~D & C); g = (5 * j + 1) % 16; }
-      else if (j < 48) { F = B ^ C ^ D; g = (3 * j + 5) % 16; }
-      else { F = C ^ (B | ~D); g = (7 * j) % 16; }
-      F = (F + A + MD5_K[j] + M[g]) >>> 0;
-      A = D; D = C; C = B;
-      B = (B + rotl(F, MD5_S[j])) >>> 0;
-    }
-    a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
-  }
-  const out = new Uint8Array(16);
-  const odv = new DataView(out.buffer);
-  odv.setUint32(0, a0, true); odv.setUint32(4, b0, true);
-  odv.setUint32(8, c0, true); odv.setUint32(12, d0, true);
-  return out;
-}
-
-// ---- hash registry ----------------------------------------------------------------------------
-// Every algorithm here is bit-exact with Node (verified in the probe). blockSize is the HMAC block
-// size (64 bytes for md5/sha1/sha256; 128 for the SHA-512 family, which is native — see
-// lumen-node/src/crypto.rs).
-
 const HASH_REG = {
-  md5: { fn: md5, outLen: 16, blockSize: 64 },
-  sha1: { fn: sha1, outLen: 20, blockSize: 64 },
-  sha256: { fn: sha256, outLen: 32, blockSize: 64 },
-  sha512: { fn: (b) => __crypto.sha512(0, b), outLen: 64, blockSize: 128 },
-  sha384: { fn: (b) => __crypto.sha512(1, b), outLen: 48, blockSize: 128 },
-  "sha512-224": { fn: (b) => __crypto.sha512(2, b), outLen: 28, blockSize: 128 },
-  "sha512-256": { fn: (b) => __crypto.sha512(3, b), outLen: 32, blockSize: 128 },
+  md5: digestEntry(0, 16),
+  sha1: digestEntry(1, 20),
+  sha256: digestEntry(2, 32),
+  sha512: digestEntry(3, 64),
+  sha384: digestEntry(4, 48),
+  "sha512-224": digestEntry(5, 28),
+  "sha512-256": digestEntry(6, 32),
 };
 HASH_REG["sha-1"] = HASH_REG.sha1;
 HASH_REG["sha-256"] = HASH_REG.sha256;
@@ -152,20 +62,11 @@ function resolveHash(algorithm) {
   return reg;
 }
 
-// Raw HMAC over Uint8Array inputs — the shared core for the Hmac class, PBKDF2 and HKDF.
-function hmacRaw(reg, keyBytes, dataBytes) {
-  const bs = reg.blockSize;
-  let k = keyBytes;
-  if (k.length > bs) k = reg.fn(k);
-  const ipad = new Uint8Array(bs);
-  const opad = new Uint8Array(bs);
-  for (let i = 0; i < bs; i++) {
-    const kb = i < k.length ? k[i] : 0;
-    ipad[i] = kb ^ 0x36;
-    opad[i] = kb ^ 0x5c;
-  }
-  const inner = reg.fn(concatBytes(ipad, dataBytes));
-  return reg.fn(concatBytes(opad, inner));
+function updateDigest(owner, data, encoding) {
+  assertNotFinalized(owner);
+  const utf8 = typeof data === "string" && (!encoding || encoding === "utf8" || encoding === "utf-8");
+  owner._state(utf8 ? data : toBytes(data, encoding));
+  return owner;
 }
 
 // ---- Hash / Hmac classes ----------------------------------------------------------------------
@@ -178,73 +79,38 @@ function Hash(algorithm) {
   // Node's Hash always constructs a new object when called without new,
   // even when the receiver already inherits Hash.prototype.
   if (!new.target) return new Hash(algorithm);
-  this._reg = resolveHash(algorithm);
-  this._state = this._reg === HASH_REG.sha256 ? __crypto.sha256() : null;
-  this._chunks = this._state ? null : [];
+  this._state = __crypto.digest(resolveHash(algorithm).id);
   this._used = false;
 }
 defineMethods(Hash, class {
-  update(data, encoding) {
-    assertNotFinalized(this);
-    if (this._state) {
-      const utf8 = typeof data === "string" && (!encoding || encoding === "utf8" || encoding === "utf-8");
-      this._state(utf8 ? data : toBytes(data, encoding));
-    } else {
-      this._chunks.push(toBytes(data, encoding));
-    }
-    return this;
-  }
-  _bytes() {
-    let total = 0;
-    for (const c of this._chunks) total += c.length;
-    const all = new Uint8Array(total);
-    let off = 0;
-    for (const c of this._chunks) { all.set(c, off); off += c.length; }
-    return all;
-  }
+  update(data, encoding) { return updateDigest(this, data, encoding); }
   digest(encoding) {
     assertNotFinalized(this);
     this._used = true;
-    const digest = this._state ? this._state(null, Buffer.prototype) : Buffer.from(this._reg.fn(this._bytes()));
+    const digest = this._state(null, Buffer.prototype);
     return encoding && encoding !== "buffer" ? digest.toString(encoding) : digest;
   }
   copy() {
     assertNotFinalized(this);
-    const h = new Hash("md5");
-    h._reg = this._reg;
-    if (this._state) {
-      h._state = this._state();
-      h._chunks = null;
-    } else {
-      h._chunks = this._chunks.slice();
-    }
+    const h = Object.create(Hash.prototype);
+    h._state = this._state();
+    h._used = false;
     return h;
   }
 });
 
 function Hmac(algorithm, key) {
   if (!(this instanceof Hmac)) return new Hmac(algorithm, key);
-  this._reg = resolveHash(algorithm);
-  this._key = key instanceof KeyObject ? key._material : toBytes(key);
-  this._chunks = [];
+  this._state = __crypto.digest(resolveHash(algorithm).id, toBytes(key));
   this._used = false;
 }
 defineMethods(Hmac, class {
-  update(data, encoding) {
-    assertNotFinalized(this);
-    this._chunks.push(toBytes(data, encoding));
-    return this;
-  }
+  update(data, encoding) { return updateDigest(this, data, encoding); }
   digest(encoding) {
     // Unlike Hash, a second digest() is an empty result in Node, not an error.
     if (this._used) return encoding && encoding !== "buffer" ? "" : Buffer.alloc(0);
     this._used = true;
-    let total = 0;
-    for (const c of this._chunks) total += c.length;
-    const all = new Uint8Array(total);
-    let off = 0;
-    for (const c of this._chunks) { all.set(c, off); off += c.length; }
-    const digest = Buffer.from(hmacRaw(this._reg, this._key, all));
+    const digest = this._state(null, Buffer.prototype);
     return encoding && encoding !== "buffer" ? digest.toString(encoding) : digest;
   }
 });
@@ -253,33 +119,23 @@ defineMethods(Hmac, class {
 
 function hash(algorithm, data, outputEncoding) {
   const enc = outputEncoding === undefined ? "hex" : outputEncoding;
-  const h = new Hash(algorithm);
-  h.update(data);
-  return enc === "buffer" ? h.digest() : h.digest(enc);
+  const digest = resolveHash(algorithm).fn(typeof data === "string" ? data : toBytes(data));
+  return enc && enc !== "buffer" ? digest.toString(enc) : digest;
 }
 
-// ---- KDFs (pure JS, bit-exact with Node) ------------------------------------------------------
+function kdfInteger(value, name, min) {
+  if (typeof value !== "number") throw codedError(TypeError, name + " must be a number", "ERR_INVALID_ARG_TYPE");
+  if (!Number.isInteger(value) || value < min || value > 0x7fffffff) {
+    throw codedError(RangeError, name + " is out of range", "ERR_OUT_OF_RANGE");
+  }
+  return value;
+}
 
 function pbkdf2Sync(password, salt, iterations, keylen, digest) {
   if (digest === undefined) throw new TypeError("The \"digest\" argument is required");
   const reg = resolveHash(digest);
-  const pw = toBytes(password);
-  const saltBytes = toBytes(salt);
-  const hLen = reg.outLen;
-  const numBlocks = Math.ceil(keylen / hLen);
-  const out = Buffer.alloc(numBlocks * hLen);
-  const idx = new Uint8Array(4);
-  for (let i = 1; i <= numBlocks; i++) {
-    idx[0] = (i >>> 24) & 0xff; idx[1] = (i >>> 16) & 0xff; idx[2] = (i >>> 8) & 0xff; idx[3] = i & 0xff;
-    let u = hmacRaw(reg, pw, concatBytes(saltBytes, idx));
-    const t = Uint8Array.from(u);
-    for (let j = 1; j < iterations; j++) {
-      u = hmacRaw(reg, pw, u);
-      for (let k = 0; k < t.length; k++) t[k] ^= u[k];
-    }
-    out.set(t, (i - 1) * hLen);
-  }
-  return out.subarray(0, keylen);
+  return __crypto.kdf(reg.id, toBytes(password), toBytes(salt),
+    kdfInteger(iterations, "iterations", 1), kdfInteger(keylen, "keylen", 0), Buffer.prototype);
 }
 
 function pbkdf2(password, salt, iterations, keylen, digest, cb) {
@@ -293,23 +149,11 @@ function pbkdf2(password, salt, iterations, keylen, digest, cb) {
 
 function hkdfSync(digest, ikm, salt, info, keylen) {
   const reg = resolveHash(digest);
-  const ikmB = toBytes(ikm);
-  const saltB = toBytes(salt);
-  const infoB = toBytes(info);
-  const hLen = reg.outLen;
-  // RFC 5869: an empty salt is replaced by HashLen zero bytes.
-  const saltFinal = saltB.length ? saltB : new Uint8Array(hLen);
-  const prk = hmacRaw(reg, saltFinal, ikmB); // extract
-  const n = Math.ceil(keylen / hLen);
-  if (n > 255) throw new RangeError("hkdf: requested key length is too large");
-  const okm = new Uint8Array(n * hLen);
-  let prev = new Uint8Array(0);
-  for (let i = 1; i <= n; i++) {
-    const input = concatBytes(concatBytes(prev, infoB), new Uint8Array([i]));
-    prev = hmacRaw(reg, prk, input);
-    okm.set(prev, (i - 1) * hLen);
-  }
-  return okm.slice(0, keylen).buffer; // Node returns an ArrayBuffer
+  const context = toBytes(info);
+  if (context.length > 1024) throw codedError(RangeError, "info is too long", "ERR_OUT_OF_RANGE");
+  kdfInteger(keylen, "keylen", 0);
+  if (keylen > 255 * reg.outLen) throw codedError(RangeError, "Invalid key length", "ERR_CRYPTO_INVALID_KEYLEN");
+  return __crypto.kdf(reg.id, toBytes(ikm), toBytes(salt), context, keylen).buffer;
 }
 
 function hkdf(digest, ikm, salt, info, keylen, cb) {
@@ -419,14 +263,15 @@ function randomInt(min, max, cb) {
 }
 
 function timingSafeEqual(a, b) {
+  if (!(ArrayBuffer.isView(a) || a instanceof ArrayBuffer) || !(ArrayBuffer.isView(b) || b instanceof ArrayBuffer)) {
+    throw codedError(TypeError, "Expected a BufferSource", "ERR_INVALID_ARG_TYPE");
+  }
   const ab = toBytes(a);
   const bb = toBytes(b);
   if (ab.length !== bb.length) {
-    throw new RangeError("Input buffers must have the same byte length");
+    throw codedError(RangeError, "Input buffers must have the same byte length", "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH");
   }
-  let diff = 0;
-  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
-  return diff === 0;
+  return __crypto.equal(ab, bb);
 }
 
 // ---- secret KeyObjects ------------------------------------------------------------------------
@@ -762,7 +607,23 @@ function ecPointDecode(C, bytes) {
   }
   throw new Error("crypto: unsupported EC point encoding");
 }
-function ecPubFromPriv(C, d) { return ecPointEncode(C, ecToAffine(C, ecMul(C, d, ecG(C)))); }
+// SEC1 permits omitting the public point. OpenSSL derives it from the scalar.
+function ecPrivateDer(d) {
+  return derSeq([derIntFromBig(1n), derOctet(bigIntToBytesBE(d, 32)), derTLV(0xa0, derOID(OID.p256))]);
+}
+function ecPubFromPriv(C, d) {
+  if (__crypto.hasAsymmetric()) return parseSpki(__crypto.asymmetric("public", ecPrivateDer(d))).point;
+  return ecPointEncode(C, ecToAffine(C, ecMul(C, d, ecG(C))));
+}
+function ecSecret(C, d, point) {
+  if (__crypto.hasAsymmetric()) {
+    const peer = encodeSpki({ kind: "ec", curve: C.name, point });
+    return Buffer.from(__crypto.asymmetric("derive", ecPrivateDer(d), peer));
+  }
+  const shared = ecToAffine(C, ecMul(C, d, ecPointDecode(C, point)));
+  if (!shared) throw new Error("Failed to compute ECDH key");
+  return Buffer.from(bigIntToBytesBE(shared[0], C.size));
+}
 function ecPointEncodeFormat(C, point, format) {
   const aff = ecToAffine(C, point);
   if (!aff) throw new Error("crypto: EC point at infinity");
@@ -787,15 +648,13 @@ class ECDH {
       bytes = randomBytes(this._curve.size);
       this._private = bytesToBigIntBE(bytes) % this._curve.n;
     } while (this._private === 0n);
-    this._public = ecMul(this._curve, this._private, ecG(this._curve));
+    this._public = ecPointDecode(this._curve, ecPubFromPriv(this._curve, this._private));
     return this.getPublicKey(encoding, format);
   }
   computeSecret(otherPublicKey, inputEncoding, outputEncoding) {
     if (this._private === null) throw new Error("Private key is not set");
     const bytes = toBytes(otherPublicKey, inputEncoding);
-    const shared = ecToAffine(this._curve, ecMul(this._curve, this._private, ecPointDecode(this._curve, bytes)));
-    if (!shared) throw new Error("Failed to compute ECDH key");
-    const secret = Buffer.from(bigIntToBytesBE(shared[0], this._curve.size));
+    const secret = ecSecret(this._curve, this._private, bytes);
     return outputEncoding ? secret.toString(outputEncoding) : secret;
   }
   getPrivateKey(encoding) {
@@ -812,7 +671,7 @@ class ECDH {
     const d = bytesToBigIntBE(toBytes(privateKey, encoding));
     if (d <= 0n || d >= this._curve.n) throw new RangeError("Private key is not valid for specified curve");
     this._private = d;
-    this._public = ecMul(this._curve, d, ecG(this._curve));
+    this._public = ecPointDecode(this._curve, ecPubFromPriv(this._curve, d));
   }
   setPublicKey(publicKey, encoding) {
     this._public = ecPointDecode(this._curve, toBytes(publicKey, encoding));
@@ -835,9 +694,7 @@ function diffieHellman(options) {
     if (priv.d === undefined) throw new Error("diffieHellman privateKey does not contain a private key");
     if (priv.curve !== pub.curve) throw new Error("Mismatched EC curves");
     const C = curveByName(priv.curve);
-    const shared = ecToAffine(C, ecMul(C, priv.d, ecPointDecode(C, pub.point)));
-    if (!shared) throw new Error("Failed to compute ECDH key");
-    return Buffer.from(bigIntToBytesBE(shared[0], C.size));
+    return ecSecret(C, priv.d, pub.point);
   }
   if (priv.kind === "x25519" && pub.kind === "x25519" && priv.priv) {
     return Buffer.from(x25519Scalar(priv.priv, pub.pub));
@@ -940,6 +797,10 @@ function ed25519Private(seed) {
 }
 // X25519 Montgomery ladder (RFC 7748).
 function x25519Scalar(scalarBytes, uBytes) {
+  if (__crypto.hasAsymmetric()) {
+    return __crypto.asymmetric("derive", encodePkcs8({ kind: "x25519", priv: scalarBytes }),
+      encodeSpki({ kind: "x25519", pub: uBytes }));
+  }
   const kBytes = Uint8Array.from(scalarBytes);
   kBytes[0] &= 248; kBytes[31] &= 127; kBytes[31] |= 64;
   const kk = edLe2int(kBytes);
@@ -963,7 +824,10 @@ function x25519Scalar(scalarBytes, uBytes) {
   if (swap) { x2 = x3; z2 = z3; }
   return edInt2le(amod(x2 * modInv(z2, ED_P), ED_P), 32);
 }
-function x25519PubFromPriv(priv) { return x25519Scalar(priv, edInt2le(9n, 32)); }
+function x25519PubFromPriv(priv) {
+  if (__crypto.hasAsymmetric()) return parseSpki(__crypto.asymmetric("public", encodePkcs8({ kind: "x25519", priv }))).pub;
+  return x25519Scalar(priv, edInt2le(9n, 32));
+}
 
 // ---- key structs: parse (SPKI/PKCS#8/PKCS#1/SEC1/JWK) and serialize -----------------------------
 // A key struct is { kind: "rsa"|"ed25519"|"x25519"|"ec", ... } — the internal representation all
@@ -1561,12 +1425,18 @@ function rsaModLen(key) { return Math.ceil(bitLength(key.n) / 8); }
 // Public op (encrypt / verify): m^e mod n.
 function rsaEP(key, m) {
   if (m >= key.n) throw new Error("RSA: data too large for the modulus");
+  if (__crypto.hasAsymmetric() && key.n >= (1n << 511n)) {
+    return bytesToBigIntBE(__crypto.asymmetric("rsaPublic", encodeSpki(key), bigIntToBytesBE(m, rsaModLen(key))));
+  }
   return modPow(m, key.e, key.n);
 }
 // Private op (decrypt / sign) using the CRT parameters when the key carries them.
 function rsaDP(key, c) {
   if (c >= key.n) throw new Error("RSA: data too large for the modulus");
   if (key.p && key.q && key.dp && key.dq && key.qi) {
+    if (__crypto.hasAsymmetric() && key.n >= (1n << 511n)) {
+      return bytesToBigIntBE(__crypto.asymmetric("rsaPrivate", encodeRsaPrivatePkcs1(key), bigIntToBytesBE(c, rsaModLen(key))));
+    }
     const m1 = modPow(c, key.dp, key.p);
     const m2 = modPow(c, key.dq, key.q);
     const h = amod(key.qi * (m1 - m2), key.p);
@@ -1780,6 +1650,7 @@ function generateRsa(bits, publicExponent) {
     throw new RangeError("RSA modulusLength must be an integer in [512, 8192]");
   }
   const e = BigInt(publicExponent === undefined ? 65537 : publicExponent);
+  if (e === 65537n && __crypto.hasAsymmetric()) return parsePkcs1Private(__crypto.rsaKey(bits));
   const pbits = bits >> 1;
   const qbits = bits - pbits;
   for (;;) {
@@ -2016,6 +1887,13 @@ function ecdsaSignatureDecode(C, signature, encoding) {
 function ecdsaSignHash(struct, mHash, opts) {
   if (struct.d === undefined) throw new Error("crypto.sign: an EC private key is required");
   const C = curveByName(struct.curve);
+  if (__crypto.hasAsymmetric()) {
+    const encoding = ecdsaEncoding(opts);
+    const der = __crypto.asymmetric("sign", ecPrivateDer(struct.d), mHash);
+    if (encoding === "der") return der;
+    const [r, s] = ecdsaSignatureDecode(C, der, "der");
+    return ecdsaSignatureEncode(C, r, s, encoding);
+  }
   const z = ecdsaHashInt(C, mHash);
   for (;;) {
     const k = bytesToBigIntBE(randomBytes(C.size)) % C.n;
@@ -2034,6 +1912,11 @@ function ecdsaVerifyHash(struct, mHash, signature, opts) {
   if (!decoded) return false;
   const [r, s] = decoded;
   if (r <= 0n || r >= C.n || s <= 0n || s >= C.n) return false;
+  if (__crypto.hasAsymmetric()) {
+    const der = ecdsaEncoding(opts) === "der" ? signature : ecdsaSignatureEncode(C, r, s, "der");
+    try { return __crypto.asymmetric("verify", encodeSpki(struct), mHash, der)[0] === 1; }
+    catch (_error) { return false; }
+  }
   let Q;
   try { Q = ecPointDecode(C, struct.point); } catch (_error) { return false; }
   const w = modInv(s, C.n);
