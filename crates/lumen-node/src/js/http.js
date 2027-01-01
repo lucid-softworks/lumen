@@ -407,6 +407,7 @@ function outgoingEnd(message, superEnd, chunk, encoding, cb) {
 
 function ServerResponse(req) {
   Writable.call(this);
+  transportWritableStates.add(this._writableState);
   this.req = req;
   this.statusCode = 200;
   this.statusMessage = undefined;
@@ -927,6 +928,7 @@ defineMethods(OutgoingMessage, class extends Writable {
 const requestDestinations = new WeakMap();
 function ClientRequest(input, options, cb) {
   OutgoingMessage.call(this);
+  transportWritableStates.add(this._writableState);
   const opts = normalizeClientArgs(input, options, cb, (new.target && new.target._defaultProtocol) || "http:");
   // fetch cannot delegate connection setup to an Agent. Never bypass
   // a caller's routing policy by silently falling back to a direct socket.

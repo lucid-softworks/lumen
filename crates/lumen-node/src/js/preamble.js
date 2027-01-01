@@ -143,6 +143,9 @@ const boxedValue = (v) => __node.boxedPrimitive(v);
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
+// Socket and HTTP transports drive close from their own lifecycle.
+// Binding or wrapping a public destroy method does not transfer ownership.
+const transportWritableStates = new WeakSet();
 // Private opt-in for transports whose abort signal requires a protocol-specific
 // error wrapper. Weak keys do not retain closed streams or expose a public hook.
 const transportAbortHandlers = new WeakMap();

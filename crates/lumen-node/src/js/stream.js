@@ -453,7 +453,7 @@ const deliveredReadableEnds = new WeakSet();
 const duplexKinds = new WeakMap();
 function autoClosingDuplex(stream) {
   const state = stream._writableState;
-  return state?.autoDestroy && ownsWritableClose(stream, state);
+  return state?.autoDestroy && ownsWritableClose(state);
 }
 
 // Reading exactly the requested amount leaves EOF for the next read.
@@ -609,12 +609,17 @@ defineMethods(Writable, class extends Stream {
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
     // Every end() callback settles together, before 'finish'.
     const settle = error => settleEndCallbacks(state, error);
-    queueWrite(this, { kind: "finish", cb: settle, finish: (inline = false) => {
+    const entry = { kind: "finish", cb: settle, hasFinal: undefined, finish: (inline = false) => {
       if (state.finished || finishCanceled(state)) return;
+      let finalError;
       const done = () => {
         if (state.finished || (finishCanceled(state) && !state.finishQueued)) return;
         state.finishQueued = false;
         state.finished = true;
+        if (state.afterFinish) {
+          queueMicrotask(state.afterFinish);
+          state.afterFinish = null;
+        }
         // A finish queued before subscription can supply EOF synchronously
         // in an end callback or finish listener, but not in a later promise.
         const pending = state.initialRead;
@@ -622,7 +627,8 @@ defineMethods(Writable, class extends Stream {
         // end callbacks and finish listeners run inside the final
         // callback here. Their EOF is later than a same-turn read.
         const awaitingEOF = state.readAfterEnd && !this._readableState.ended;
-        settle(null);
+        if (finalError) queueMicrotask(() => settle(finalError));
+        else settle(null);
         this.emit("finish");
         if (awaitingEOF && this._readableState.ended) state.readAfterEnd = false;
         if (pending) pending.allowMicrotasks = false;
@@ -632,7 +638,7 @@ defineMethods(Writable, class extends Stream {
         }
         maybeAutoDestroy(this);
       };
-      if (!this._final) {
+      if (!(entry.hasFinal ?? this._final)) {
         if (state.readAfterEnd) finishDeferredRead(this, state);
         if (!inline) return done();
         state.finalPending = true;
@@ -654,49 +660,65 @@ defineMethods(Writable, class extends Stream {
         else {
           state.errored = err;
           settle(err);
-          if (state.autoDestroy && usesGenericDestroy(this)) this.destroy(err);
+          if (state.autoDestroy && usesGenericDestroy(state)) this.destroy(err);
           else this.emit("error", err);
         }
       };
+      let inHook = true;
       const finalCallback = err => {
-        if (inline && !state.finalPending) {
+        if (!state.finalPending) {
           if (err) this.destroy(err);
           return;
         }
         state.finalPending = false;
         if (finishCanceled(state)) return;
-        if (!inline) return err ? failFinal(err) : done();
-        // Deliver synchronous flush results after end() returns. A later
-        // destroy cannot cancel a flush that already succeeded.
+        // Transports such as net.Socket check finished immediately after
+        // calling back to decide whether the native handle can close.
+        if (!ownsWritableClose(state)) return err ? failFinal(err) : done();
         if (err) {
+          if (!inline || !inHook) return failFinal(err);
           // The failed hook owns the error and all accepted end callbacks.
           // Claim destruction before returning to user code. Only delivery
           // waits until end() returns.
           const ends = state.endCallbacks.splice(0);
           state.errored = err;
-          if (state.autoDestroy && usesGenericDestroy(this)) this.destroy(err);
+          if (state.autoDestroy && usesGenericDestroy(state)) this.destroy(err);
           else queueMicrotask(() => this.emit("error", err));
           queueMicrotask(() => { for (const callback of ends) callback(err); });
         } else {
+          // Commit finish now, but let the hook return before automatic
+          // destruction can preempt a subsequent destroy(error).
           state.finishQueued = true;
-          queueMicrotask(done);
+          if (!inHook) queueMicrotask(done);
         }
       };
       try {
         if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
         else this._final(finalCallback);
       } catch (error) {
-        // Deferred finish listeners can throw through the callback.
-        // Inline notifications are queued, so only the hook ran here.
-        if (!inline && !state.finalPending) throw error;
+        // A throw after success belongs to the hook. Preserve exceptions
+        // thrown by listeners during synchronous failure delivery.
+        if (!inline && !state.finalPending && !state.finishQueued) throw error;
         finalCallback(error);
       } finally {
-        inline = false;
+        inHook = false;
         if (state.readAfterEnd) finishDeferredRead(this, state);
+      }
+      if (state.finishQueued) {
+        // Without a pending write, end(callback) observes destruction
+        // inside _final before it can register its completion callback.
+        if (state.destroyed && !state.endWaitedForWrite) finalError = state.errored;
+        // Deferred hooks already run off the caller's stack. In a promise
+        // checkpoint, an open reader can still read before the finish tick.
+        if (!inline) done();
+        else if (!state.tickOrigin?.beforeJobs && !this._readableState.ended && !state.destroyed)
+          process.nextTick(done);
+        else queueMicrotask(done);
       }
       if (pending?.afterEnd && !state.destroyed && !state.initialRead)
         scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
-    } });
+    } };
+    queueWrite(this, entry);
     return this;
   }
 
@@ -742,20 +764,19 @@ function finishCanceled(state) {
   return state.destroyed && (state.cancelDestroyedWrites || state.cancelFileWrites || state.cancelHttp2Writes);
 }
 
-function usesGenericDestroy(stream) {
-  return !stream._served &&
-    (stream.destroy === Writable.prototype.destroy || stream.destroy === Duplex.prototype.destroy);
+function usesGenericDestroy(state) {
+  return !transportWritableStates.has(state);
 }
 
 // File streams and transports own their close operation. For generic Duplex
 // streams the second event to be delivered completes the stream.
-function ownsWritableClose(stream, state) {
-  return !state.cancelFileWrites && usesGenericDestroy(stream);
+function ownsWritableClose(state) {
+  return !state.cancelFileWrites && usesGenericDestroy(state);
 }
 
 function maybeAutoDestroy(stream) {
   const state = stream._writableState;
-  if (!state.finished || state.destroyed || !state.autoDestroy || !ownsWritableClose(stream, state)) return;
+  if (!state.finished || state.destroyed || !state.autoDestroy || !ownsWritableClose(state)) return;
   if (stream._readableState && !deliveredReadableEnds.has(stream._readableState)) return;
   stream.destroy();
 }
@@ -790,10 +811,13 @@ function destroyWritable(stream, error) {
       if (readable) readable.errored = err;
     }
     state.closed = true;
-    queueMicrotask(() => {
+    const notify = () => {
       if (err) stream.emit("error", err);
       if (state.emitClose) stream.emit("close");
-    });
+    };
+    // A committed finish precedes the destroy hook's error and close.
+    if (state.finishQueued) state.afterFinish = notify;
+    else queueMicrotask(notify);
   };
   try { stream._destroy(error || null, complete); }
   catch (err) { complete(err); }
@@ -812,7 +836,7 @@ function writeAfterEnd(stream, cb) {
   if (!destroyed && !state.writeFailed && !state.writeAfterEndEmitted) {
     state.writeAfterEndEmitted = true;
     state.errored = error;
-    if (state.autoDestroy && usesGenericDestroy(stream)) {
+    if (state.autoDestroy && usesGenericDestroy(state)) {
       stream.destroy(error);
     } else queueMicrotask(() => stream.emit("error", error));
   }
@@ -952,12 +976,16 @@ function queueWrite(stream, entry) {
     state.pending.push(entry);
     return;
   }
-  // Enter an idle flush or EOF-ready finalizer in submission order.
-  // This makes its pending callback visible to a subsequent destroy.
+  // Enter idle Duplex finalizers and Transform flush hooks in submission
+  // order so later subscriptions cannot overtake jobs they schedule.
   // Native writers keep deferred dispatch for both writes and finish.
   if (entry.kind === "finish" && entry.tickOrigin && inlineDuplexWrite(state)) {
-    const ready = duplexKinds.get(state) === Duplex
-      ? stream._readableState.ended
+    const duplex = duplexKinds.get(state) === Duplex;
+    // Reuse this lookup when running the hook. A getter must not be
+    // consulted an extra time just to decide when to dispatch.
+    if (duplex) entry.hasFinal = typeof stream._final === "function";
+    const ready = duplex
+      ? stream._readableState.ended || entry.hasFinal
       : "_flush" in stream && stream._final === Transform.prototype._final;
     if (ready) {
       state.tickOrigin = entry.tickOrigin;
@@ -1032,7 +1060,7 @@ function dispatchWrite(stream, entry, inline = false) {
     // A writer can retain its callback. Drop the chunk as soon as it completes.
     const current = entry;
     entry = null;
-    if (err && !state.destroyed && ownsWritableClose(stream, state)) {
+    if (err && !state.destroyed && ownsWritableClose(state)) {
       failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite, inline && synchronous);
       return;
     }
@@ -1285,7 +1313,7 @@ function finished(stream, opts, cb) {
   const wState = stream._writableState;
   const wantReadable = opts.readable !== false && !!rState;
   const wantWritable = opts.writable !== false && !!wState;
-  const generic = !!wState && ownsWritableClose(stream, wState);
+  const generic = !!wState && ownsWritableClose(wState);
   const readableDrained = () => generic && rState?.ended && rState.length === 0;
   // A late readable-only observer can see EOF without consuming it.
   // Whole-stream observers still wait for delivery of end or close.

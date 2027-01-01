@@ -94,18 +94,19 @@ for (const mode of ["sync", "mixed", "error"]) {
   });
 }
 
-// A plain Duplex can also enqueue its EOF tick from a write microtask.
-{
-  const s = new Duplex({
-    read() {},
-    write(x, enc, cb) {
-      queueMicrotask(() => process.nextTick(() => { this.push(null); cb(); }));
-    },
-  });
+// A plain Duplex can submit the EOF job from either hook.
+for (const hook of ["write", "final"]) {
+  function complete(cb) {
+    queueMicrotask(() => process.nextTick(() => { this.push(null); cb(); }));
+  }
+  const options = { read() {} };
+  if (hook === "write") options.write = function (x, enc, cb) { complete.call(this, cb); };
+  else options.final = complete;
+  const s = new Duplex(options);
   const events = [];
   finished(s, error => events.push(error ?? "callback"));
   promises.finished(s).then(() => events.push("promise"));
-  s.end("x");
+  s.end(hook === "write" ? "x" : undefined);
   queueMicrotask(() => s.on("readable", () => {}));
   setImmediate(() => {
     assert.deepEqual(events, ["callback", "promise"]);

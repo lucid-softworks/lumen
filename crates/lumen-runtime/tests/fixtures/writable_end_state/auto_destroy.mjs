@@ -29,6 +29,54 @@ for (const options of [{}, { emitClose: false }, { autoDestroy: false }]) {
   assert.equal(events.filter(e => e[0] === "close").length, options.emitClose === false ? 0 : 1);
 }
 
+// Binding or wrapping destroy does not give the caller ownership of close.
+for (const Stream of [Writable, PassThrough]) {
+  const events = [];
+  const s = new Stream({
+    destroy(error, cb) { events.push(["destroy", error]); cb(error); },
+  });
+  const destroy = s.destroy.bind(s);
+  s.destroy = Stream === Writable ? destroy : error => destroy(error);
+  if (Stream === PassThrough) s.resume();
+  s.on("close", () => events.push("close"));
+  finished(s, error => events.push([error ?? null, s.closed, s.destroyed]));
+  finishedPromise(s).then(() => events.push("promise"));
+  s.end();
+  await turn();
+  assert.deepEqual(events, [["destroy", null], "close", [null, true, true], "promise"]);
+  s.destroy();
+  await turn();
+  assert.equal(events.length, 4);
+}
+
+// A successful final callback commits finish. The hook still has the
+// opportunity to supply a destroy error before automatic cleanup.
+for (const mode of ["sync", "async", "throw"]) {
+  const failure = new Error("after final");
+  const events = [];
+  const s = new Writable({
+    final(cb) {
+      const complete = () => {
+        cb();
+        if (mode === "throw") throw failure;
+        this.destroy(failure);
+      };
+      if (mode === "async") queueMicrotask(complete);
+      else complete();
+    },
+    destroy(error, cb) { events.push(["destroy", error]); cb(error); },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  s.on("close", () => events.push("close"));
+  let endResult;
+  s.end(error => { endResult = error ?? null; });
+  await turn();
+  assert.deepEqual(events, [["destroy", failure], "finish", failure, "close"]);
+  assert.equal(endResult, mode === "async" ? null : failure);
+  assert.equal(s.errored, failure);
+}
+
 // Whichever side completes last must deliver its event before destruction.
 for (const readableFirst of [false, true]) {
   const s = new Duplex({ read() {} });

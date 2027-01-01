@@ -65,6 +65,45 @@ for (const objectMode of [false, true]) {
   assert.equal(s.closed, true);
 }
 
+// Checking whether to submit _final must not add a getter or has trap.
+for (const present of [false, true]) {
+  let gets = 0;
+  const s = new Proxy(new Duplex({ read() {} }), {
+    get(target, key, receiver) {
+      if (key !== "_final") return Reflect.get(target, key, receiver);
+      gets++;
+      return present ? cb => cb() : undefined;
+    },
+    has(target, key) {
+      assert.notEqual(key, "_final");
+      return Reflect.has(target, key);
+    },
+  });
+  s.end();
+  await turn();
+  assert.equal(s.writableFinished, true);
+  assert.equal(gets, present ? 2 : 1);
+  s.destroy();
+}
+
+// The finalizer's job submits its tick before the later listener's read.
+{
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      queueMicrotask(() => process.nextTick(() => { this.push(null); cb(); }));
+    },
+  });
+  const events = [];
+  finished(s, error => events.push(error ?? "callback"));
+  finishedPromise(s).then(() => events.push("promise"));
+  s.end();
+  queueMicrotask(() => s.on("readable", () => {}));
+  await turn();
+  assert.deepEqual(events, ["callback", "promise"]);
+  assert.equal(s.closed, true);
+}
+
 // EOF supplied outside the synchronous finalizer is later than the read.
 for (const mode of ["finish", "endCallback", "later"]) {
   const s = new Duplex({

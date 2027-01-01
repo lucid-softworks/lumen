@@ -8,6 +8,7 @@
   function TLSSocket(socket, options = {}) {
     const wrappedSocket = socket && typeof socket === "object" && typeof socket.write === "function" ? socket : null;
     Duplex.call(this, {});
+    transportWritableStates.add(this._writableState);
     this._id = null;
     this.connecting = false;
     this.pending = true;
