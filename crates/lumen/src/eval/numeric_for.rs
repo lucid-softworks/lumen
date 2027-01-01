@@ -1,14 +1,35 @@
 //! Numeric loop optimizations. For script-level counter loops no call, property
 //! lookup, implicit conversion or allocation can occur inside a committed
-//! plan. Every referenced name must still resolve to an own data property
-//! on the ordinary global after the initializer has executed.
+//! plan. Resolve inputs after the initializer and guard every intrinsic call.
+#[cfg(lumen_jit)]
+mod search;
 use super::*;
 
 #[cfg(lumen_jit)]
 mod vector;
 
+#[cfg(lumen_jit)]
+fn binding(env: &Env, name: &str, write: bool) -> Option<(Env, Value)> {
+    let mut scope = env.clone();
+    loop {
+        let parent = {
+            let b = scope.try_borrow().ok()?;
+            if let Some(slot) = b.vars.get(name) {
+                if !slot.initialized || slot.import_ref.is_some() || (write && !slot.mutable) {
+                    return None;
+                }
+                return Some((scope.clone(), slot.value.clone()));
+            }
+            b.parent.clone()?
+        };
+        scope = parent;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Op {
+    #[cfg(lumen_jit)]
+    Search(&'static str),
     Copy,
     Add,
     Sub,
@@ -44,6 +65,8 @@ impl Op {
     #[inline(always)]
     fn apply(self, a: f64, b: f64) -> f64 {
         match self {
+            #[cfg(lumen_jit)]
+            Self::Search(_) => unreachable!("search requires a guarded receiver"),
             Self::Copy => b,
             Self::Add => a + b,
             Self::Sub => a - b,
@@ -224,6 +247,8 @@ impl<'a> Fold<'a> {
 
 #[derive(Default)]
 struct Plan<'a> {
+    #[cfg(lumen_jit)]
+    arrays: Vec<&'a str>,
     names: Vec<(&'a str, usize)>,
     values: Vec<f64>,
     code: Vec<(usize, Op, usize, usize)>,
@@ -263,6 +288,22 @@ impl<'a> Plan<'a> {
                 self.code.push((slot, op, lhs, rhs));
                 Some(slot)
             }
+            #[cfg(lumen_jit)]
+            Expr::Call { .. } => {
+                let (name, method, key) = crate::bytecode::array_fold::search_operand(e)?;
+                let key = self.input(key)?;
+                let array = self
+                    .arrays
+                    .iter()
+                    .position(|&s| s == name)
+                    .unwrap_or_else(|| {
+                        self.arrays.push(name);
+                        self.arrays.len() - 1
+                    });
+                let out = self.slot(0.);
+                self.code.push((out, Op::Search(method), key, array));
+                Some(out)
+            }
             _ => self.input(e),
         }
     }
@@ -278,6 +319,15 @@ impl<'a> Plan<'a> {
         let start = self.code.len();
         let rhs = self.expr(value, 32)?;
         if **op == "=" && self.code.len() > start {
+            // Booleans and a missing find result are numbers only after
+            // arithmetic coercion. Never store them directly in a numeric slot.
+            #[cfg(lumen_jit)]
+            if matches!(
+                self.code.last()?.1,
+                Op::Search("find" | "some" | "every" | "includes")
+            ) {
+                return None;
+            }
             // The root temporary has no other consumers.
             self.code.last_mut()?.0 = dest;
         } else {
@@ -299,21 +349,16 @@ pub(super) fn run(
     update: &Expr,
     body: &Stmt,
 ) -> Option<Completion> {
-    #[cfg(lumen_jit)]
-    if let Some(result) = vector::run(i, env, test, update, body) {
-        return Some(result);
-    }
     if i.tier != crate::bytecode::Tier::Jit
-        || !env
-            .borrow()
-            .parent
-            .as_ref()
-            .is_some_and(|p| Rc::ptr_eq(p, &i.global_env))
         || env.borrow().under_with
         || i.multi_realm()
         || !i.ordinary_get_ptr(Rc::as_ptr(&i.global) as usize)
     {
         return None;
+    }
+    #[cfg(lumen_jit)]
+    if let Some(result) = vector::run(i, env, test, update, body) {
+        return Some(result);
     }
     let Expr::Binary { op, left, right } = test else {
         return None;
@@ -335,6 +380,18 @@ pub(super) fn run(
         result = Some(p.assign(e)?);
     }
     let result = result?;
+    #[cfg(lumen_jit)]
+    if !p.arrays.is_empty() {
+        return search::run(i, env, p, (a, b, inclusive), result, update);
+    }
+    if !env
+        .borrow()
+        .parent
+        .as_ref()
+        .is_some_and(|p| Rc::ptr_eq(p, &i.global_env))
+    {
+        return None;
+    }
     let Expr::Update { op, arg, .. } = update else {
         return None;
     };

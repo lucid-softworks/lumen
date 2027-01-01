@@ -6,6 +6,7 @@ use crate::{interpreter::Scope, value::Gc};
 use std::{cell::RefCell, rc::Rc};
 
 mod parse;
+pub(crate) use parse::search_operand;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,12 @@ const METHODS: &[(&str, &str)] = &[
     ("sort", "%ArraySort%"),
     ("push", "%ArrayPush%"),
     ("pop", "%ArrayPop%"),
+    ("find", "%ArrayFind%"),
+    ("findIndex", "%ArrayFindIndex%"),
+    ("some", "%ArraySome%"),
+    ("every", "%ArrayEvery%"),
+    ("includes", "%ArrayIncludes%"),
+    ("indexOf", "%ArrayIndexOf%"),
 ];
 
 pub(crate) fn remember(i: &mut Interp, proto: &Gc) {
@@ -53,13 +60,7 @@ pub(super) fn own(o: &Gc, key: &str) -> Option<Gc> {
 /// Snapshot an array that can flow to any number of maps and iterations
 /// in a pure numeric region. Validate both protocols without invoking JS.
 pub(crate) fn numeric_input(i: &Interp, array: &Gc) -> Option<Vec<f64>> {
-    if !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
-        || !i.array_prototypes_unshadowed()
-        || !Rc::ptr_eq(
-            &own(&i.array_proto, "map")?,
-            i.extra_protos.get("%ArrayMap%")?,
-        )
-    {
+    if !i.ordinary_get_ptr(Rc::as_ptr(array) as usize) || !i.array_prototypes_unshadowed() {
         return None;
     }
     default_species(i, array)?;
@@ -68,13 +69,25 @@ pub(crate) fn numeric_input(i: &Interp, array: &Gc) -> Option<Vec<f64>> {
     if !(1..=4096).contains(&len)
         || !b.props.eager_storage()
         || !Rc::ptr_eq(b.proto.as_ref()?, &i.array_proto)
-        || b.props.contains("map")
         || b.props
             .contains(&super::array_destructure::literal_iterator(i)?)
     {
         return None;
     }
+    check_methods(i, &b, &["map"])?;
     Some(b.props.numeric_prefix(len)?.to_vec())
+}
+
+pub(crate) fn check_methods(i: &Interp, b: &crate::value::Object, methods: &[&str]) -> Option<()> {
+    for &name in methods {
+        let key = METHODS.iter().find(|m| m.0 == name)?.1;
+        if b.props.contains(name)
+            || !Rc::ptr_eq(&own(&i.array_proto, name)?, i.extra_protos.get(key)?)
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Dense arrays returned to JS (including Promise.all results) cannot use
@@ -168,6 +181,7 @@ enum Fold {
     Sum,
     Rolling(i32),
     Pair(usize, usize),
+    ScatterSum { stride: usize, padding: usize },
 }
 
 pub(crate) struct Plan {
@@ -218,14 +232,7 @@ impl Plan {
         if self.methods.contains(&"map") {
             default_species(i, src)?;
         }
-        for &name in &self.methods {
-            let key = METHODS.iter().find(|m| m.0 == name)?.1;
-            if b.props.contains(name)
-                || !Rc::ptr_eq(&own(&i.array_proto, name)?, i.extra_protos.get(key)?)
-            {
-                return None;
-            }
-        }
+        check_methods(i, &b, &self.methods)?;
         let result = match self.transform {
             Transform::Xor(rhs) => self.consume(data, a, |x| (x ^ rhs.get(a)) as i64),
             Transform::Linear {
@@ -266,6 +273,25 @@ impl Plan {
     fn consume(&self, data: &[f64], arg: i32, map: impl Fn(i32) -> i64) -> Option<f64> {
         let seq = data.iter().map(|&x| map(x as i32));
         let init = self.init.get(arg);
+        if let Fold::ScatterSum { stride, padding } = self.fold {
+            // Positive stride preserves index order. Compress out the intervening
+            // holes (each contributes +0), keeping the last write to each key.
+            // Bound both the original scan and the scratch space before allocating.
+            let max_key = crate::interpreter::MAX_ARRAY_OP_LEN.checked_sub(padding + 1)? / stride;
+            let mut len = 0;
+            for &x in data {
+                let key = usize::try_from(x as i32).ok()?;
+                if key > max_key {
+                    return None;
+                }
+                len = len.max(key + 1);
+            }
+            let mut slots = vec![0i64; len];
+            for &x in data {
+                slots[x as usize] = map(x as i32);
+            }
+            return Some(slots.into_iter().fold(init as f64, |sum, x| sum + x as f64));
+        }
         if let Some(desc) = self.sort_desc {
             let mut sorted: Vec<_> = seq.collect();
             // All keys are exact integers. Equal keys are indistinguishable
@@ -304,7 +330,7 @@ impl Plan {
             Fold::Sum => seq.fold(init as f64, |a, x| a + x as f64),
             Fold::Rolling(k) if self.reverse => seq.rfold(init, |a, x| step(a, x, k)) as f64,
             Fold::Rolling(k) => seq.fold(init, |a, x| step(a, x, k)) as f64,
-            Fold::Pair(..) => unreachable!(),
+            Fold::Pair(..) | Fold::ScatterSum { .. } => unreachable!(),
         }
     }
 }

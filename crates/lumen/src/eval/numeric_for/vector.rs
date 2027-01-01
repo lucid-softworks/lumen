@@ -57,23 +57,7 @@ impl<'a> Region<'_, 'a> {
         if let Some((_, k)) = self.bindings.iter().rev().find(|(n, _)| *n == name) {
             return *k;
         }
-        let mut env = self.env.clone();
-        let value = loop {
-            let next = {
-                let scope = env.try_borrow().ok()?;
-                if scope.under_with {
-                    return None;
-                }
-                if let Some(b) = scope.vars.get(name) {
-                    if !b.initialized || b.import_ref.is_some() {
-                        return None;
-                    }
-                    break b.value.clone();
-                }
-                scope.parent.clone()?
-            };
-            env = next;
-        };
+        let (_, value) = binding(self.env, name, false)?;
         let k = match value {
             Value::Num(x) => self.slot(Slot::Scalar(x)),
             Value::Obj(array) => {
@@ -95,7 +79,7 @@ impl<'a> Region<'_, 'a> {
         let k = self.lookup(name)?;
         self.slots[k].scalar()?;
         if !self.outputs.iter().any(|o| o.2 == k) {
-            let scope = self.i.plain_binding_scope(name, self.env)?;
+            let (scope, _) = binding(self.env, name, true)?;
             if Rc::ptr_eq(&scope, self.env) {
                 return None;
             }
@@ -344,12 +328,9 @@ pub(super) fn run(
     let Stmt::Block(stmts) = body else {
         return None;
     };
-    if i.tier != crate::bytecode::Tier::Jit
-        || i.execution_control.is_some()
-        || i.multi_realm()
+    if i.execution_control.is_some()
         || i.short_circuit
         || i.depth + 4 >= MAX_EVAL_DEPTH
-        || env.borrow().under_with
         || crate::bytecode::jit_opstat_enabled()
         || crate::bytecode::jit_callstat_enabled()
         || !stmts

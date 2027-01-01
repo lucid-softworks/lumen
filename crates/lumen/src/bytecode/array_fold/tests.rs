@@ -90,3 +90,61 @@ fn dense_sum_preserves_order_and_restarts_before_observable_reads() {
         assert_eq!(eval(source, tier), "15,true,get,10x,9,convert,36,-36");
     }
 }
+
+#[test]
+fn scatter_sum_matches_interpreter_after_mutations() {
+    let source = r#"
+        const keys = Array.from({length: 41}, (_, i) => (i * 7) % 23);
+        function sum(bias) {
+            const bins = [];
+            for (const k of keys) bins[k * 5] = k * 3 - bias;
+            let total = bias;
+            for (let j = 0; j < bins.length + 4; ++j) total += bins[j] ?? 0;
+            return total;
+        }
+        function drive() {
+            let log = "";
+            for (let j = 0; j < 20; j++) {
+                keys[1] = 40 + j;
+                log += sum(j) + ",";
+            }
+            Array.prototype[1] = 23;
+            log += sum(2) + ",";
+            delete Array.prototype[1];
+            keys[0] = -1;
+            log += sum(3) + ",";
+            keys[0] = 0.5;
+            log += sum(4) + ",";
+            keys[0] = 0;
+            Object.defineProperty(keys, 1, {get() { log += "get,"; return 5; }});
+            log += sum(5) + ",";
+            keys[Symbol.iterator] = function*() { log += "iter,"; yield 8; };
+            return log + sum(6);
+        }
+        drive()
+    "#;
+    assert_eq!(eval(source, Tier::Interp), eval(source, Tier::Jit));
+    assert!(HITS.get() > 0);
+}
+
+#[test]
+fn scatter_sum_reuses_lexical_counter_and_skips_holes() {
+    let source = r#"
+        const input = Array.from({length: 33}, (_, i) => i % 12);
+        function sum(n) {
+            const a = [];
+            for (const i of input) a[i * 9] = i + n;
+            let s = 0;
+            for (let i = 0; i < a.length; i++) s += a[i] ?? 0;
+            return s;
+        }
+        function drive() {
+            let out = 0;
+            for (let j = 0; j < 20; ++j) out += sum(j);
+            return out;
+        }
+        drive()
+    "#;
+    assert_eq!(eval(source, Tier::Jit), "3600");
+    assert!(HITS.get() > 0);
+}
