@@ -90,3 +90,62 @@ fn dense_sum_preserves_order_and_restarts_before_observable_reads() {
         assert_eq!(eval(source, tier), "15,true,get,10x,9,convert,36,-36");
     }
 }
+
+#[test]
+fn search_sums_follow_live_elements_and_method_replacements() {
+    let source = r#"
+        let a = Array.from({length: 24}, (_, j) => j % 7);
+        function tally(start) {
+            let n = -2;
+            for (let k = start; k < 10; k += 3) {
+                n += a.every(v => k !== v);
+                n += a.findIndex(x => x === k);
+                n += a.indexOf(k);
+                n += a.some(v => k === v);
+                n += a.includes(k);
+            }
+            return n;
+        }
+        function total(start) {
+            let n = 0;
+            for (let k = start; k < 5; k++) n += a.find(x => k === x);
+            return n;
+        }
+        let log = [total(0), tally(1)];
+        a[1] = 55;
+        log.push(tally(1), total(-1), tally(0.5));
+        a.some = cb => { log.push('own'); return cb(4); };
+        log.push(tally(1));
+        delete a.some;
+        Object.defineProperty(a, 0, {get(){log.push('read');return 1}});
+        log.push(total(0), tally(1));
+        a = [1,,3];
+        log.push(tally(1));
+        a = Array.from({length: 24}, (_,j) => j);
+        Array.prototype.find = cb => {log.push('proto');return cb(3) ? 12 : 0};
+        log.push(total(0));
+        log.join()
+    "#;
+    assert_eq!(eval(source, Tier::Interp), eval(source, Tier::Jit));
+    assert!(HITS.get() >= 2, "search folds did not run");
+}
+
+#[test]
+fn search_sums_reject_shadowing_and_observable_callbacks() {
+    let source = r#"
+        let a = Array.from({length: 16}, (_,j) => j), seen = 0;
+        function shadow(start) {
+            let n = 0;
+            for (let j = start; j < 5; ++j) n += a.some(j => j === j);
+            return n;
+        }
+        function effect(start) {
+            let n = 0;
+            for (let j = start; j < 5; ++j) n += a.some(v => (++seen, v === j));
+            return n;
+        }
+        [shadow(-1),effect(1),seen].join()
+    "#;
+    assert_eq!(eval(source, Tier::Interp), eval(source, Tier::Jit));
+    assert_eq!(HITS.get(), 0);
+}

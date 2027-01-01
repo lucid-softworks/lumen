@@ -612,3 +612,6 @@ fn loop_fold<'a>(s: &'a Stmt, acc: &str, names: &mut Names<'a>) -> Option<(&'a E
     };
     Some((arr, op, reverse))
 }
+
+mod search;
+pub(crate) use search::search_sum;

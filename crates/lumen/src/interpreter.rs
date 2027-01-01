@@ -8979,6 +8979,17 @@ impl Interp {
                 }
                 return r;
             }
+            #[cfg(lumen_jit)]
+            if !is_construct
+                && matches!(func.code.get(), Some(None))
+                && self.tier == crate::bytecode::Tier::Jit
+            {
+                if let Some(value) =
+                    crate::bytecode::array_fold::search_sum(self, func, &closure, args)
+                {
+                    return Ok(value);
+                }
+            }
             // Coercing an object can invoke user code that observes the strict
             // method frame via Function.caller. Keep those calls interpreted.
             if !is_construct
