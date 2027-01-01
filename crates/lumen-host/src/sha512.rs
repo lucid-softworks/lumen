@@ -27,62 +27,83 @@ const K512: [u64; 80] = [
 ];
 
 pub fn sha512_core(data: &[u8], init: &[u64; 8], out_len: usize) -> Vec<u8> {
-    let mut h = *init;
-    let mut msg = data.to_vec();
-    let bitlen = (data.len() as u128) * 8;
-    msg.push(0x80);
-    while msg.len() % 128 != 112 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-
-    let mut w = [0u64; 80];
-    for block in msg.as_chunks::<128>().0 {
-        for (i, word) in block.as_chunks::<8>().0.iter().enumerate() {
-            w[i] = u64::from_be_bytes(*word);
-        }
-        for i in 16..80 {
-            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
-            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..80 {
-            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K512[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (v, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *v = v.wrapping_add(add);
-        }
-    }
-
-    let mut out = Vec::with_capacity(64);
-    for word in h {
-        out.extend_from_slice(&word.to_be_bytes());
-    }
-    out.truncate(out_len);
-    out
+    let mut hash = Sha512 {
+        h: *init,
+        out_len,
+        blocks: Blocks::default(),
+    };
+    hash.update(data);
+    hash.finalize()
 }
+use crate::blocks::Blocks;
 
+#[derive(Clone)]
+pub struct Sha512 {
+    h: [u64; 8],
+    blocks: Blocks<128>,
+    out_len: usize,
+}
+impl Sha512 {
+    pub fn new(variant: u32) -> Self {
+        let (init, out_len) = sha512_variant(variant);
+        Self {
+            h: *init,
+            out_len,
+            blocks: Blocks::default(),
+        }
+    }
+    pub fn update(&mut self, data: &[u8]) {
+        self.blocks
+            .update(data, |block| compress(&mut self.h, block));
+    }
+    pub fn finalize(mut self) -> Vec<u8> {
+        self.blocks
+            .finish(u128::to_be_bytes, |block| compress(&mut self.h, block));
+        let mut out = [0; 64];
+        for (chunk, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.h) {
+            *chunk = word.to_be_bytes();
+        }
+        out[..self.out_len.min(64)].to_vec()
+    }
+}
+fn compress(h: &mut [u64; 8], block: &[u8; 128]) {
+    let mut w = [0u64; 80];
+    for (i, word) in block.as_chunks::<8>().0.iter().enumerate() {
+        w[i] = u64::from_be_bytes(*word);
+    }
+    for i in 16..80 {
+        let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+        let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..80 {
+        let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K512[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (v, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *v = v.wrapping_add(add);
+    }
+}
 /// The initial hash value + output length for each SHA-512 variant.
 pub fn sha512_variant(v: u32) -> (&'static [u64; 8], usize) {
     // 0 = sha512, 1 = sha384, 2 = sha512-224, 3 = sha512-256.

@@ -51,6 +51,26 @@ impl Leaf {
             constants,
         })
     }
+    pub(super) fn magnitude(&self) -> bool {
+        use Op::*;
+        matches!(
+            self.ops.as_slice(),
+            [
+                LoadLocal(0),
+                Const(_),
+                Lt,
+                JumpIfFalse(8),
+                Const(_),
+                LoadLocal(0),
+                Sub,
+                Return,
+                LoadLocal(0),
+                Return,
+                ReturnUndef
+            ]
+        ) && self.constants[1] == Some(0)
+            && self.constants[4] == Some(0)
+    }
     pub(super) fn guard(&self, a: &mut Asm, miss: usize) {
         a.bytes(&[0x48, 0xb9]);
         a.bytes(&self.callee.to_le_bytes());

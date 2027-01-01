@@ -11,8 +11,8 @@
 //!   the nearest package decides. CommonJS modules bridge through the global `require`.
 //! - bare package -> the `node_modules` walk; an ESM entry (`.mjs`, or `package.json`
 //!   `type:module` / `exports` import condition / `module`) loads as real ESM, else it's
-//!   default-only CJS interop via `require`. A bare subpath (`hono/logger`) resolves as a
-//!   literal file first, then via the package's `exports` map, unless explicitly blocked.
+//!   default-only CJS interop via `require`. A selected export must resolve to the exact file.
+//!   Check subpath exports before probing literal files such as `hono/logger`.
 //!
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
 //! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
@@ -218,10 +218,14 @@ fn resolve(
         resolve_package_from(specifier, from, |manifest, subpath| {
             paths.error.set(Some((
                 "ERR_PACKAGE_PATH_NOT_EXPORTED",
-                format!(
-                    "Package subpath './{subpath}' is not defined by \"exports\" in {}",
-                    manifest.display()
-                ),
+                if subpath.is_empty() {
+                    format!("No exports main defined in {}", manifest.display())
+                } else {
+                    format!(
+                        "Package subpath './{subpath}' is not defined by \"exports\" in {}",
+                        manifest.display()
+                    )
+                },
             )));
         })
     };
@@ -511,7 +515,7 @@ pub(super) fn resolve_file_or_dir(base: &Path) -> Option<PathBuf> {
         return Some(f);
     }
     if base.is_dir() {
-        return resolve_directory(base);
+        return resolve_directory(base).ok().flatten();
     }
     None
 }
@@ -531,21 +535,34 @@ fn resolve_file(base: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_directory(dir: &Path) -> Option<PathBuf> {
+enum DirectoryError {
+    Blocked(PathBuf),
+    MissingExport,
+}
+
+/// A selected export is final. Only legacy packages can fall back to index.js.
+fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
     let pkg = dir.join("package.json");
-    if pkg.is_file() {
-        if let Ok(text) = std::fs::read_to_string(&pkg) {
-            if let Some(entry) = pkg_entry(&text) {
-                let target = normalize(&dir.join(entry));
-                if let Some(f) =
-                    resolve_file(&target).or_else(|| resolve_file(&target.join("index")))
-                {
-                    return Some(f);
-                }
+    if let Ok(text) = std::fs::read_to_string(&pkg) {
+        let (path, exported) = match exports_entry(&text) {
+            Some(ExportTarget::Blocked) => return Err(DirectoryError::Blocked(pkg)),
+            Some(ExportTarget::Path(path)) => (Some(path), true),
+            None => (legacy_entry(&text), false),
+        };
+        if let Some(path) = path {
+            let target = normalize(&dir.join(path));
+            if exported {
+                return target
+                    .is_file()
+                    .then_some(Some(target))
+                    .ok_or(DirectoryError::MissingExport);
+            }
+            if let Some(f) = resolve_file(&target).or_else(|| resolve_file(&target.join("index"))) {
+                return Ok(Some(f));
             }
         }
     }
-    resolve_file(&dir.join("index"))
+    Ok(resolve_file(&dir.join("index")))
 }
 
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
@@ -567,7 +584,6 @@ fn resolve_package_from(
             continue;
         }
         // Check explicit exclusions before probing literal files or ancestor packages.
-        let mut mapped = None;
         if let Some(subpath) = &subpath {
             let pkg_dir = package_dir(d, name);
             let manifest = pkg_dir.join("package.json");
@@ -577,14 +593,28 @@ fn resolve_package_from(
                         blocked(&manifest, subpath);
                         return None;
                     }
-                    Some(ExportTarget::Path(entry)) => mapped = Some(pkg_dir.join(entry)),
+                    Some(ExportTarget::Path(entry)) => {
+                        let file = normalize(&pkg_dir.join(entry));
+                        return file.is_file().then(|| {
+                            let esm = file_is_esm(&file);
+                            (file, esm)
+                        });
+                    }
                     None => {}
                 }
             }
         }
         let target = d.join("node_modules").join(name);
         if target.is_dir() {
-            if let Some(f) = resolve_directory(&target) {
+            let entry = match resolve_directory(&target) {
+                Ok(entry) => entry,
+                Err(DirectoryError::MissingExport) => return None,
+                Err(DirectoryError::Blocked(manifest)) => {
+                    blocked(&manifest, subpath.as_deref().unwrap_or(""));
+                    return None;
+                }
+            };
+            if let Some(f) = entry {
                 // The resolved file's own nearest package.json decides ESM-ness — a package can
                 // ship an ESM build under `dist/es/` with its own `{"type":"module"}`.
                 let esm = file_is_esm(&f);
@@ -595,12 +625,6 @@ fn resolve_package_from(
         if let Some(f) = resolve_file(&target) {
             let esm = file_is_esm(&f);
             return Some((f, esm));
-        }
-        if let Some(mapped) = mapped {
-            let mapped = normalize(&mapped);
-            if let Some(f) = resolve_file(&mapped).or_else(|| resolve_file(&mapped.join("index"))) {
-                return Some((f, true));
-            }
         }
         dir = d.parent();
     }
@@ -701,7 +725,7 @@ fn wasm_source(bytes: &[u8]) -> String {
             return format!(
                 "throw new WebAssembly.CompileError({});",
                 js_string_literal(&error)
-            )
+            );
         }
     };
     let mut source = String::from("const imports = Object.create(null);\n");
@@ -1179,37 +1203,23 @@ fn is_reserved_word(name: &str) -> bool {
     )
 }
 
-/// The ESM entry from `package.json`: the `exports` `import`/`default` condition, else the
-/// `main` field, else `module`. A zero-dep scan of a practical `exports` subset — a bare string,
-/// or the first `import`/`default` string condition (covers the common `"."` object shape). Real
-/// subpath-pattern `exports` are still deferred.
-fn pkg_entry(pkg_json: &str) -> Option<String> {
-    if let Some(entry) = exports_entry(pkg_json) {
-        return Some(entry);
-    }
-    if let Some(main) = json_string_field(pkg_json, "main") {
-        return Some(main);
-    }
-    json_string_field(pkg_json, "module")
+fn exports_entry(pkg_json: &str) -> Option<ExportTarget> {
+    json_field(pkg_json, "exports").and_then(|exports| {
+        // A null field disables exports. A null target inside the map blocks resolution.
+        if exports.starts_with("null") {
+            return None;
+        }
+        let target = if exports.starts_with('{') {
+            json_field(exports, ".").unwrap_or(exports)
+        } else {
+            exports
+        };
+        export_target(target)
+    })
 }
 
-/// The `exports` field's ESM target: a bare `"exports": "./x.js"` string, or the first
-/// `import`/`default` string condition inside its object form.
-fn exports_entry(pkg_json: &str) -> Option<String> {
-    let start = pkg_json.find("\"exports\"")?;
-    let after = pkg_json[start + "\"exports\"".len()..].trim_start();
-    let after = after.strip_prefix(':')?.trim_start();
-    if after.starts_with('"') {
-        return parse_string(after);
-    }
-    let after = json_field(after, ".").unwrap_or(after);
-    if after.starts_with('"') {
-        return parse_string(after);
-    }
-    // Object form: prefer the `import` condition, then `default`.
-    ["import", "default"]
-        .into_iter()
-        .find_map(|cond| json_string_field(after, cond))
+fn legacy_entry(pkg_json: &str) -> Option<String> {
+    json_string_field(pkg_json, "main").or_else(|| json_string_field(pkg_json, "module"))
 }
 
 /// The subpath of a bare specifier, if any: `hono/logger` -> `logger`, `@sc/pkg/a/b` -> `a/b`,
@@ -1233,17 +1243,28 @@ enum ExportTarget {
     Blocked,
 }
 
-/// Walk active conditions in declaration order. An unmatched nested object
-/// resumes at its next sibling, but an explicit null ends the search.
 fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
-    let exports = json_field(pkg_json, "exports")?;
-    let mut pending = vec![json_field(exports, &format!("./{subpath}"))?];
+    let exports = json_field(pkg_json, "exports").filter(|value| value.starts_with('{'))?;
+    json_field(exports, &format!("./{subpath}")).and_then(export_target)
+}
+
+/// Walk active conditions in declaration order. An unmatched nested object
+/// resumes at its next sibling. Explicit null or exhaustion of the entire
+/// search blocks legacy resolution.
+fn export_target(target: &str) -> Option<ExportTarget> {
+    // Arrays are not yet interpreted here. Preserve their existing fallback
+    // instead of treating unvisited alternatives as exhausted conditions.
+    let mut saw_array = false;
+    let mut pending = vec![target];
     while let Some(target) = pending.pop() {
         if target.starts_with("null") {
             return Some(ExportTarget::Blocked);
         }
         if let Some(path) = parse_string(target) {
             return Some(ExportTarget::Path(path));
+        }
+        if target.starts_with('[') {
+            saw_array = true;
         }
         if target.starts_with('{') {
             let start = pending.len();
@@ -1257,7 +1278,7 @@ fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
             pending[start..].sort_unstable_by_key(|value| value.len());
         }
     }
-    None
+    (!saw_array).then_some(ExportTarget::Blocked)
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
@@ -1412,26 +1433,82 @@ mod tests {
                 "require": "./dist/cjs/index.js"
             } }
         }"#;
-        assert_eq!(pkg_entry(pkg).as_deref(), Some("./dist/index.js"));
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./dist/index.js".into()))
+        );
+    }
+
+    #[test]
+    fn nested_export_conditions_select_only_supported_branches() {
+        let pkg = r#"{ "exports": {
+            ".": {
+                "require": { "default": "./wrong.cjs" },
+                "import": { "types": "./types.d.ts", "default": "./index.js" },
+                "default": "./fallback.js"
+            },
+            "./feature": { "default": { "import": "./feature.js" } },
+            "./other": { "import": { "types": "./other.d.ts" }, "default": "./other.js" },
+            "./missing": { "require": { "default": "./wrong.cjs" } }
+        } }"#;
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./index.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "feature"),
+            Some(ExportTarget::Path("./feature.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "other"),
+            Some(ExportTarget::Path("./other.js".into()))
+        );
+        assert_eq!(exports_subpath(pkg, "missing"), Some(ExportTarget::Blocked));
+    }
+
+    #[test]
+    fn absent_and_null_exports_allow_legacy_resolution() {
+        for pkg in [
+            r#"{"main":"./main.js"}"#,
+            r#"{"exports":null,"main":"./main.js"}"#,
+        ] {
+            assert_eq!(exports_entry(pkg), None);
+            assert_eq!(exports_subpath(pkg, "feature"), None);
+        }
+    }
+
+    #[test]
+    fn nested_conditions_preserve_order_and_null_exclusions() {
+        let pkg = r#"{"exports":{
+            ".":{"import":{"default":"./source.js","import":"./other.js"},"default":"./source.js"},
+            "./feature":{"import":{"default":"./source.js","import":"./other.js"}},
+            "./blocked":{"import":{"default":null},"default":"./other.js"}
+        }}"#;
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./source.js".into()))
+        );
+        assert_eq!(exports_subpath(pkg, "feature"), exports_entry(pkg));
+        assert_eq!(exports_subpath(pkg, "blocked"), Some(ExportTarget::Blocked));
     }
 
     #[test]
     fn pkg_entry_exports_string_then_main_then_module() {
         assert_eq!(
-            pkg_entry(r#"{ "exports": "./e.js", "main": "./m.js" }"#).as_deref(),
-            Some("./e.js")
+            exports_entry(r#"{ "exports": "./e.js", "main": "./m.js" }"#),
+            Some(ExportTarget::Path("./e.js".into()))
         );
         assert_eq!(
-            pkg_entry(r#"{ "module": "./mod.js", "main": "./m.js" }"#).as_deref(),
-            Some("./m.js")
+            legacy_entry(r#"{ "module": "./mod.js", "main": "./m.js" }"#),
+            Some("./m.js".into())
         );
         assert_eq!(
-            pkg_entry(r#"{ "main": "./m.js" }"#).as_deref(),
-            Some("./m.js")
+            legacy_entry(r#"{ "main": "./m.js" }"#),
+            Some("./m.js".into())
         );
         assert_eq!(
-            pkg_entry(r#"{ "module": "./mod.js" }"#).as_deref(),
-            Some("./mod.js")
+            legacy_entry(r#"{ "module": "./mod.js" }"#),
+            Some("./mod.js".into())
         );
     }
 

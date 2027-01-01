@@ -1,6 +1,6 @@
 //! Collect literal CommonJS edges without evaluating any application module.
 //! Keep the normal cache and wrapper calling convention, including cycles.
-use super::{describe_error, esm::js_string_literal as quote, Engine, Runtime, Value};
+use super::{esm::js_string_literal as quote, Engine, Runtime, Value};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -68,20 +68,7 @@ impl Runtime {
         if key.ends_with(".json") {
             source = format!("module.exports = JSON.parse({});", quote(&source));
         } else if key.ends_with(".ts") || key.ends_with(".cts") {
-            let global = self.engine.global_this();
-            let strip = self
-                .engine
-                .ctx()
-                .get_member(&global, "__lumenStripTypeScriptTypes")
-                .map_err(|_| "TypeScript support unavailable")?;
-            let stripped = self
-                .engine
-                .call_function(&strip, Value::Undefined, &[Value::from_string(source)])
-                .map_err(|e| describe_error(self.engine.ctx(), &e))?;
-            let Value::Str(text) = stripped else {
-                return Err("TypeScript transform failed".into());
-            };
-            source = text.to_string();
+            source = lumen_typescript::strip_typescript(&source).map_err(|e| e.to_string())?;
         }
         if source.starts_with("#!") {
             source = source

@@ -7,7 +7,8 @@
 //!   at worst it costs a parse. A `MAGIC`+`VERSION` header makes skew a clean decode error.
 //! - **Ordinary snapshots encode only parser output.** `Function`'s `scan`/`hoist`/`calls`/`code` are lazy
 //!   runtime caches (`Cell`/`OnceCell`); decode initializes them empty, exactly as the parser
-//!   leaves them. The separate executable image format in `aot` opts into compiled functions
+//!   leaves them. The versioned disk cache also saves checked bytecode and activation flags and reuses the
+//!   checked input source. The separate executable image format in `aot` opts into compiled functions
 //!   with its own reader and writer mode.
 //! - Function bodies are validated on load but materialized only when execution or analysis
 //!   needs them. Nested body boundaries share an immutable byte buffer, avoiding repeated scans.
@@ -31,14 +32,37 @@ use crate::token::{keyword_ref, punctuation_ref};
 pub(crate) mod aot;
 mod validate;
 
+#[derive(Debug)]
+pub(crate) enum Bytes {
+    Plain(Cow<'static, [u8]>),
+    #[cfg(lumen_reflink)]
+    Mapped(Rc<crate::compile_cache::mapping::Mapping>, usize),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Plain(bytes) => bytes,
+            #[cfg(lumen_reflink)]
+            Self::Mapped(map, start) => &map[*start..],
+        }
+    }
+}
+
+pub(crate) type BodyDirectory = Rc<RefCell<Vec<(usize, usize)>>>;
+
 struct DecodedSource {
     file: Option<Rc<SourceFile>>,
-    bytes: Rc<Cow<'static, [u8]>>,
+    bytes: Rc<Bytes>,
     body_end: usize,
     roots: Vec<SharedSource>,
     index: &'static [(u32, u32, u8)],
     next_body: Cell<usize>,
-    body_ends: RefCell<crate::fasthash::FastMap<usize, usize>>,
+    // Validation visits bodies in increasing offset order, so a flat
+    // directory needs no hashing or sorting. Mappings share this directory.
+    nested: BodyDirectory,
+    disk: bool,
 }
 
 impl DecodedSource {
@@ -67,6 +91,7 @@ impl DecodedSource {
 /// A body range is exposed only after every tag, field and nested body has been validated.
 #[derive(Clone)]
 pub(crate) struct DeferredBody {
+    image: std::ops::Range<usize>,
     source: Rc<DecodedSource>,
     start: usize,
     end: usize,
@@ -74,6 +99,10 @@ pub(crate) struct DeferredBody {
 }
 
 impl DeferredBody {
+    pub(crate) fn image(&self) -> Option<(Rc<Bytes>, std::ops::Range<usize>)> {
+        (!self.image.is_empty()).then(|| (self.source.bytes.clone(), self.image.clone()))
+    }
+
     pub(crate) fn decode(&self) -> Vec<Stmt> {
         let mut reader = Reader {
             native: None,
@@ -97,6 +126,8 @@ const VERSION: u32 = 2;
 // ---- writer / reader --------------------------------------------------------------------------
 
 struct Writer {
+    disk: bool,
+    functions: usize,
     file: bool,
     operands: Option<aot::Operands>,
     native: Option<aot::Generator>,
@@ -116,6 +147,8 @@ struct Writer {
 impl Writer {
     fn new(limit: Option<usize>) -> Self {
         Self {
+            disk: false,
+            functions: 0,
             file: false,
             operands: None,
             native: None,
@@ -195,10 +228,16 @@ struct Reader<'a> {
 type R<T> = Result<T, String>;
 
 impl<'a> Reader<'a> {
-    fn record_body(&self, start: usize) {
-        if let Some(source) = self.source {
-            source.body_ends.borrow_mut().insert(start, self.pos);
+    fn activation(&mut self) -> R<(u8, std::ops::Range<usize>)> {
+        if !self.source.is_some_and(|s| s.disk) {
+            return Ok((0, 0..0));
         }
+        let flags = self.u8()?;
+        if flags & SCAN_DONE == 0 || flags & 0x80 != 0 {
+            return Err("snapshot: invalid activation flags".into());
+        }
+        let n = self.string_bytes()?.len();
+        Ok((flags, self.pos - n..self.pos))
     }
     fn count(&mut self) -> R<usize> {
         let n = usize::try_from(self.uv()?).map_err(|_| "snapshot: length overflow")?;
@@ -308,7 +347,8 @@ pub fn encode(body: &[Stmt]) -> Vec<u8> {
     encode_with_limit(body, None).expect("unbounded snapshot writer")
 }
 
-/// Encode a disk-cache entry with bounded size and nesting; unsupported entries are skipped.
+/// Encode a bounded prepared script. Disk entries use a separate writer mode.
+#[cfg(any(test, feature = "embed"))]
 pub(crate) fn encode_limited(body: &[Stmt], limit: usize) -> Option<Vec<u8>> {
     encode_with_limit(body, Some(limit))
 }
@@ -336,15 +376,15 @@ pub fn embedded_index(bytes: &[u8]) -> R<String> {
 /// Detect stale or mismatched build artifacts. This is not an authentication
 /// check for external inputs.
 fn fingerprint(bytes: &[u8]) -> u64 {
-    use std::hash::Hasher;
     use crate::fasthash::FxHasher;
+    use std::hash::Hasher;
     // Independent accumulators let the CPU process multiple words per cycle
     // while still checking every byte of the embedded artifact.
     let mut lanes: [FxHasher; 4] = Default::default();
-    let mut blocks = bytes.chunks_exact(32);
-    for block in &mut blocks {
-        for (lane, word) in lanes.iter_mut().zip(block.chunks_exact(8)) {
-            lane.write_u64(u64::from_le_bytes(word.try_into().unwrap()));
+    let (blocks, tail) = bytes.as_chunks::<32>();
+    for block in blocks {
+        for (lane, &word) in lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            lane.write_u64(u64::from_le_bytes(word));
         }
     }
     let mut hash = FxHasher::default();
@@ -352,26 +392,49 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     for lane in lanes {
         hash.write_u64(lane.finish());
     }
-    hash.write(blocks.remainder());
+    hash.write(tail);
     hash.finish()
 }
 
 fn write_script(w: Writer, body: &[Stmt]) -> Option<Writer> {
-    write_program(w, body, None)
+    write_program(w, body, None, None)
 }
 
-/// Only file cache entries carry offsets. The path is always supplied by the
-/// loader so identical sources can share a cache entry across directories.
-pub(crate) fn encode_file(body: &[Stmt], limit: usize, locations: &Locations) -> Option<Vec<u8>> {
-    write_program(Writer::new(Some(limit)), body, Some(locations)).map(|w| w.buf)
+/// Disk entries already contain the full source for collision checks. Refer
+/// to it as root zero instead of serializing it again inside the snapshot.
+/// The loader supplies the current path for files with diagnostic offsets.
+pub(crate) fn encode_cache(
+    body: &[Stmt],
+    limit: usize,
+    locations: Option<&Locations>,
+    source: &str,
+) -> Option<Vec<u8>> {
+    write_program(Writer::new(Some(limit)), body, locations, Some(source)).map(|w| w.buf)
 }
 
-fn write_program(mut w: Writer, body: &[Stmt], locations: Option<&Locations>) -> Option<Writer> {
-    w.file = locations.is_some();
+pub(crate) mod bundle;
+
+fn write_header(w: &mut Writer) -> usize {
     w.uv(MAGIC as u64);
     w.uv(VERSION as u64);
-    let offset_position = w.buf.len();
+    let at = w.buf.len();
     w.bytes(&0u64.to_le_bytes());
+    at
+}
+
+fn write_program(
+    mut w: Writer,
+    body: &[Stmt],
+    locations: Option<&Locations>,
+    disk: Option<&str>,
+) -> Option<Writer> {
+    if let Some(source) = disk {
+        w.buf
+            .reserve(source.len().min(w.limit.unwrap_or(usize::MAX)));
+    }
+    w.disk = disk.is_some();
+    w.file = locations.is_some();
+    let offset_position = write_header(&mut w);
     enc_locations(&mut w, locations);
     enc_stmts(&mut w, body);
     if w.failed {
@@ -380,8 +443,17 @@ fn write_program(mut w: Writer, body: &[Stmt], locations: Option<&Locations>) ->
     // Roots were discovered while encoding the AST, so no extra AST traversal is needed.
     let table_start = w.buf.len();
     w.uv(w.source_roots.len() as u64);
-    for root in std::mem::take(&mut w.source_roots) {
-        w.str(&root);
+    if let Some(source) = disk {
+        // Decline synthetic programs or mixed-source ASTs.
+        match w.source_roots.as_slice() {
+            [] => {}
+            [root] if &**root == source => {}
+            _ => return None,
+        }
+    } else {
+        for root in std::mem::take(&mut w.source_roots) {
+            w.str(&root);
+        }
     }
     if !w.failed {
         w.buf[offset_position..offset_position + 8]
@@ -394,7 +466,15 @@ fn write_program(mut w: Writer, body: &[Stmt], locations: Option<&Locations>) ->
 /// regardless of when they are materialized; the AST reader cannot run into the table bytes.
 fn decode_header(
     bytes: &[u8],
-    backing: Option<&Rc<Cow<'static, [u8]>>>,
+    backing: Option<&Rc<Bytes>>,
+) -> R<(usize, usize, Vec<SharedSource>)> {
+    read_header(bytes, backing, None)
+}
+
+fn read_header(
+    bytes: &[u8],
+    backing: Option<&Rc<Bytes>>,
+    disk: Option<(&str, Option<&Locations>)>,
 ) -> R<(usize, usize, Vec<SharedSource>)> {
     let mut r = Reader {
         native: None,
@@ -422,6 +502,30 @@ fn decode_header(
         return Err("snapshot: invalid source table offset".into());
     }
     r.pos = body_end;
+    if let Some((source, locations)) = disk {
+        let roots = match &bytes[body_end..] {
+            [0] => Vec::new(),
+            [1] => vec![match locations {
+                Some(loc) if loc.file.source.bytes() == source.as_bytes() => {
+                    loc.file.source.clone()
+                }
+                _ => match backing.map(Rc::as_ref) {
+                    #[cfg(lumen_reflink)]
+                    Some(Bytes::Mapped(map, start)) => {
+                        let offset = start
+                            .checked_sub(source.len())
+                            .ok_or("invalid mapped source")?;
+                        let text = std::str::from_utf8(&map[offset..*start])
+                            .map_err(|_| "invalid mapped UTF-8")?;
+                        SharedSource::snapshot(Rc::new(Bytes::Mapped(map.clone(), 0)), offset, text)
+                    }
+                    _ => SharedSource::text(source.to_owned()),
+                },
+            }],
+            _ => return Err("snapshot: invalid cache root".into()),
+        };
+        return Ok((body_start, body_end, roots));
+    }
     let count = r.count()?;
     // Every emitted root has a reference with at least four bytes in the AST. Also avoid
     // preallocating from an untrusted count before validating the corresponding strings.
@@ -449,6 +553,36 @@ pub fn decode(bytes: &[u8]) -> R<Vec<Stmt>> {
     decode_owned(bytes.to_vec())
 }
 
+pub(crate) fn decode_file(path: &std::path::Path) -> R<Vec<Stmt>> {
+    use crate::compile_cache::{open_entry, MAX_ENTRY};
+    use std::io::Read;
+    let file = open_entry(path).ok_or("snapshot: cannot open file")?;
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_ENTRY as u64 {
+        return Err("snapshot: expected a regular file up to 64 MiB".into());
+    }
+    #[cfg(lumen_reflink)]
+    {
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Some(map) = crate::compile_cache::mapping::Mapping::open(dir, &file, &metadata, None)
+        {
+            return decode_indexed(Bytes::Mapped(Rc::new(map), 0), &[], None, None);
+        }
+    }
+    let len = metadata.len() as usize;
+    let mut bytes = Vec::with_capacity(len + 1);
+    file.take(len as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() != len {
+        return Err("snapshot: length changed during read".into());
+    }
+    decode_owned(bytes)
+}
+
 /// Keep the cache reader's allocation alive for deferred bodies and source views.
 pub(crate) fn decode_owned(bytes: Vec<u8>) -> R<Vec<Stmt>> {
     decode_shared(Cow::Owned(bytes))
@@ -457,7 +591,7 @@ pub(crate) fn decode_owned(bytes: Vec<u8>) -> R<Vec<Stmt>> {
 /// Embedded snapshots can back deferred bodies and source views for the lifetime
 /// of the process without copying the blob into each realm.
 pub(crate) fn decode_shared(bytes: Cow<'static, [u8]>) -> R<Vec<Stmt>> {
-    decode_indexed(bytes, &[], None)
+    decode_indexed(Bytes::Plain(bytes), &[], None, None)
 }
 
 /// Trusted Rust metadata generated by `embedded_index` for the matching static blob.
@@ -467,20 +601,43 @@ pub(crate) fn decode_embedded(bytes: &'static [u8], index: EmbeddedIndex) -> R<V
     if fingerprint(bytes) != index.0 {
         return Err("snapshot: mismatched embedded index".into());
     }
-    decode_indexed(Cow::Borrowed(bytes), index.1, None)
+    decode_indexed(Bytes::Plain(Cow::Borrowed(bytes)), index.1, None, None)
 }
 
-pub(crate) fn decode_file(bytes: Vec<u8>, locations: &mut Locations) -> R<Vec<Stmt>> {
-    decode_indexed(Cow::Owned(bytes), &[], Some(locations))
+pub(crate) fn decode_cache(
+    bytes: Bytes,
+    source: &str,
+    locations: Option<&mut Locations>,
+) -> R<Vec<Stmt>> {
+    decode_indexed(bytes, &[], locations, Some(source))
 }
 
 fn decode_indexed(
-    bytes: Cow<'static, [u8]>,
+    bytes: Bytes,
     index: &'static [(u32, u32, u8)],
     locations: Option<&mut Locations>,
+    disk: Option<&str>,
 ) -> R<Vec<Stmt>> {
-    let bytes = Rc::new(bytes);
-    let (body_start, body_end, roots) = decode_header(&bytes, Some(&bytes))?;
+    decode_backing(Rc::new(bytes), index, locations, disk, None)
+}
+
+fn decode_backing(
+    bytes: Rc<Bytes>,
+    index: &'static [(u32, u32, u8)],
+    locations: Option<&mut Locations>,
+    disk: Option<&str>,
+    fresh: Option<BodyDirectory>,
+) -> R<Vec<Stmt>> {
+    let (body_start, body_end, roots) = read_header(
+        &bytes,
+        Some(&bytes),
+        disk.map(|src| (src, locations.as_deref())),
+    )?;
+    let nested = match &*bytes {
+        #[cfg(lumen_reflink)]
+        Bytes::Mapped(map, _) => map.bodies.clone(),
+        _ => fresh.unwrap_or_default(),
+    };
     let source = Rc::new(DecodedSource {
         file: locations.as_ref().map(|loc| loc.file.clone()),
         bytes,
@@ -488,7 +645,8 @@ fn decode_indexed(
         roots,
         index,
         next_body: Cell::new(0),
-        body_ends: RefCell::new(Default::default()),
+        nested,
+        disk: disk.is_some(),
     });
     let mut reader = Reader {
         native: None,
@@ -1365,7 +1523,7 @@ fn dec_expr_inner_mode(r: &mut Reader, directly_called: bool) -> R<Expr> {
         // An immediately invoked function needs its body as soon as this expression runs.
         // Decode it once now, while still deferring functions declared inside that body.
         0 if directly_called => Ok(Expr::Paren(P::new(dec_callee(r)?))),
-        13 if directly_called => Ok(Expr::Func(Rc::new(
+        13 if directly_called && !r.source.is_some_and(|s| s.disk) => Ok(Expr::Func(Rc::new(
             r.nested(|r| dec_function_inner(r, false))?,
         ))),
         0..=5 => dec_expr_group_0(r, tag),
@@ -1780,6 +1938,7 @@ fn enc_function_inner(w: &mut Writer, f: &Function) {
     }
     enc_locations(w, f.body.locations.as_deref());
     let start = w.buf.len();
+    let functions = w.functions;
     enc_stmts(w, &f.body);
     if let Some(index) = &mut w.index {
         match (u32::try_from(start), u32::try_from(w.buf.len())) {
@@ -1796,6 +1955,21 @@ fn enc_function_inner(w: &mut Writer, f: &Function) {
         | (f.is_method as u8) << 5
         | (f.is_fn_expr as u8) << 6;
     w.u8(flags);
+    if w.disk && !w.failed {
+        w.u8(f.scan_flags());
+        // Closures are outside the portable subset. Skip lowering their
+        // parent entirely, including the capture analysis.
+        let image = (w.functions == functions && w.buf.len() - start <= 2048)
+            .then(|| crate::bytecode::cache::encode(f))
+            .flatten()
+            .unwrap_or_default();
+        w.uv(image.len() as u64);
+        w.bytes(&image);
+        if !image.is_empty() && f.scan_flags() & SCAN_EAGER_LOOP != 0 && !w.failed {
+            f.body.keep_cold_image(image);
+        }
+        w.functions += 1;
+    }
     enc_opt_source(w, &f.source);
     if let Some(gen) = &mut w.native {
         let id = gen.add_function(f);
@@ -1823,10 +1997,18 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
     }
     let mut scan = 0;
     let locations = dec_locations(r)?;
-    let mut body = if let Some(source) = r.source.filter(|_| defer_body) {
+    let (mut body, flags, activation) = if let Some(source) = r.source.filter(|_| defer_body) {
         let start = r.pos;
         let known_end = if source.index.is_empty() {
-            source.body_ends.borrow().get(&start).copied()
+            let nested = source.nested.borrow();
+            if nested.last().is_some_and(|&(last, _)| start <= last) {
+                let i = nested
+                    .binary_search_by_key(&start, |&(offset, _)| offset)
+                    .map_err(|_| "snapshot: missing nested body")?;
+                Some(nested[i].1)
+            } else {
+                None
+            }
         } else {
             let (end, flags) = source.indexed_body(start)?;
             if end <= start || end > r.buf.len() {
@@ -1837,21 +2019,33 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
         };
         if let Some(end) = known_end {
             r.pos = end;
+        } else if source.disk {
+            let idx = source.nested.borrow().len();
+            source.nested.borrow_mut().push((start, 0));
+            validate::statements(r)?;
+            source.nested.borrow_mut()[idx].1 = r.pos;
         } else {
             validate::statements(r)?;
-            r.record_body(start);
         }
-        FunctionBody::deferred(DeferredBody {
-            source: source.clone(),
-            start,
-            end: r.pos,
-            depth: r.depth,
-        })
+        let end = r.pos;
+        let flags = r.u8()?;
+        let (activation, image) = r.activation()?;
+        (
+            FunctionBody::deferred(DeferredBody {
+                source: source.clone(),
+                start,
+                end,
+                image,
+                depth: r.depth,
+            }),
+            flags,
+            activation,
+        )
     } else {
-        dec_stmts(r)?.into()
+        (dec_stmts(r)?.into(), r.u8()?, r.activation()?.0)
     };
     body.locations = locations;
-    let flags = r.u8()?;
+    scan |= activation;
     let source = dec_opt_source(r)?;
     let mut function = Function {
         name,
@@ -1865,7 +2059,7 @@ fn dec_function_inner(r: &mut Reader, defer_body: bool) -> R<Function> {
         is_method: flags & 32 != 0,
         is_fn_expr: flags & 64 != 0,
         source,
-        // Only the embedded index supplies precomputed activation flags.
+        // Embedded indexes and versioned disk caches carry activation flags.
         scan: Cell::new(scan),
         hoist: OnceCell::new(),
         calls: Cell::new(0),
@@ -2166,6 +2360,33 @@ mod tests {
     }
 
     #[test]
+    fn last_materialized_body_releases_the_snapshot_directory() {
+        let mut writer = Writer::new(None);
+        super::enc_stmts(&mut writer, &[]);
+        let source = std::rc::Rc::new(super::DecodedSource {
+            file: None,
+            body_end: writer.buf.len(),
+            bytes: std::rc::Rc::new(super::Bytes::Plain(std::borrow::Cow::Owned(writer.buf))),
+            roots: vec![],
+            index: &[],
+            next_body: Default::default(),
+            nested: Default::default(),
+            disk: false,
+        });
+        let weak = std::rc::Rc::downgrade(&source);
+        let body = super::FunctionBody::deferred(super::DeferredBody {
+            image: 0..0,
+            start: 0,
+            end: source.body_end,
+            source,
+            depth: 0,
+        });
+        assert!(weak.upgrade().is_some());
+        assert!(body.is_empty());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn indexed_functions_can_be_materialized_in_reverse_order() {
         let mut code = String::new();
         for n in 0..16 {
@@ -2174,7 +2395,9 @@ mod tests {
         let (bytes, index) = indexed_script(&code);
         let body = super::decode_embedded(bytes, index).unwrap();
         for stmt in body.iter().rev() {
-            let Stmt::FuncDecl(f) = stmt else { panic!("expected function") };
+            let Stmt::FuncDecl(f) = stmt else {
+                panic!("expected function")
+            };
             assert!(!f.body.is_materialized());
             assert_eq!(f.body.len(), 1);
         }

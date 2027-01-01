@@ -1,11 +1,61 @@
 // DOMException + the DOM event model, flattened: one target, no tree, no capture phase.
 
+// The names that have a legacy code, with the constant for it. The code is the position, counting from 1.
+const legacyErrors = [
+  ["IndexSizeError", "INDEX_SIZE_ERR"],
+  [null, "DOMSTRING_SIZE_ERR"],
+  ["HierarchyRequestError", "HIERARCHY_REQUEST_ERR"],
+  ["WrongDocumentError", "WRONG_DOCUMENT_ERR"],
+  ["InvalidCharacterError", "INVALID_CHARACTER_ERR"],
+  [null, "NO_DATA_ALLOWED_ERR"],
+  ["NoModificationAllowedError", "NO_MODIFICATION_ALLOWED_ERR"],
+  ["NotFoundError", "NOT_FOUND_ERR"],
+  ["NotSupportedError", "NOT_SUPPORTED_ERR"],
+  ["InUseAttributeError", "INUSE_ATTRIBUTE_ERR"],
+  ["InvalidStateError", "INVALID_STATE_ERR"],
+  ["SyntaxError", "SYNTAX_ERR"],
+  ["InvalidModificationError", "INVALID_MODIFICATION_ERR"],
+  ["NamespaceError", "NAMESPACE_ERR"],
+  ["InvalidAccessError", "INVALID_ACCESS_ERR"],
+  [null, "VALIDATION_ERR"],
+  ["TypeMismatchError", "TYPE_MISMATCH_ERR"],
+  ["SecurityError", "SECURITY_ERR"],
+  ["NetworkError", "NETWORK_ERR"],
+  ["AbortError", "ABORT_ERR"],
+  ["URLMismatchError", "URL_MISMATCH_ERR"],
+  ["QuotaExceededError", "QUOTA_EXCEEDED_ERR"],
+  ["TimeoutError", "TIMEOUT_ERR"],
+  ["InvalidNodeTypeError", "INVALID_NODE_TYPE_ERR"],
+  ["DataCloneError", "DATA_CLONE_ERR"],
+];
+
 class DOMException extends Error {
-  constructor(message = "", name = "Error") {
+  #name;
+  // Node also takes `{ name, cause }` in place of the name.
+  constructor(message = "", options = "Error") {
     super(message);
-    this.name = String(name);
+    if (options !== null && typeof options === "object") {
+      this.#name = String(options.name);
+      if ("cause" in options) {
+        Object.defineProperty(this, "cause", { value: options.cause, writable: true, configurable: true });
+      }
+    } else {
+      this.#name = String(options);
+    }
+  }
+  get name() {
+    return this.#name;
+  }
+  get code() {
+    return legacyErrors.findIndex(([name]) => name === this.#name) + 1;
   }
 }
+for (const key of ["name", "code"]) Object.defineProperty(DOMException.prototype, key, { enumerable: true });
+legacyErrors.forEach(([, constant], index) => {
+  const descriptor = { value: index + 1, enumerable: true };
+  Object.defineProperty(DOMException, constant, descriptor);
+  Object.defineProperty(DOMException.prototype, constant, descriptor);
+});
 
 // Brand platform objects at construction so cloning never enumerates their
 // implementation fields, even if the caller changes the prototype.

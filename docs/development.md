@@ -361,7 +361,7 @@ outputs, alternates tool order and reports median time over 11 samples.
 Lumen `compile` times include Cargo with a warm runtime cache. Bun
 `build --compile` packages its runtime. Bun
 is needed only to run the comparison. The fixtures cover a small typed CLI,
-a TSX entry importing a typed function, the runtime's JavaScript type eraser,
+a TSX entry importing a typed function, the runtime's JavaScript Punycode implementation,
 a graph of 100 imported TypeScript modules and a flat file with 4,096 typed
 declarations. They measure build time, excluding application startup.
 

@@ -372,6 +372,28 @@ fn skip_immediates(code: &[u8], op: u8, ip: &mut usize) -> Result<(), String> {
             *ip += 1; // memory.size / memory.grow (reserved byte)
             Ok(())
         }
+        // Label discovery visits even unexecuted functions. Consume the
+        // threads prefix and operands without interpreting them as opcodes.
+        0xfe => {
+            let mut reader = super::parse::Reader {
+                data: code,
+                pos: *ip,
+            };
+            match reader.u64_leb()? {
+                0..=2 | 0x10..=0x4e => {
+                    reader.u32()?; // alignment
+                    reader.u32()?; // offset
+                }
+                3 => {
+                    if reader.byte()? != 0 {
+                        return Err("wasm: invalid atomic.fence immediate".into());
+                    }
+                }
+                _ => return Err("wasm: unknown atomic instruction".into()),
+            }
+            *ip = reader.pos;
+            Ok(())
+        }
         0xfc => {
             let sub = read_uleb(code, ip)?;
             match sub {
@@ -1439,6 +1461,23 @@ pub fn eval_const_expr(code: &[u8], globals: &[Val]) -> Result<Val, String> {
 #[cfg(test)]
 mod immediate_tests {
     use super::*;
+
+    #[test]
+    fn atomic_operands_do_not_change_control_flow_labels() {
+        // BEAM uses i32.atomic.load offset=60 followed by i32.div_u.
+        let code = [0x20, 1, 0x20, 2, 0xfe, 0x10, 2, 0x3c, 0x6e];
+        assert!(scan_labels(&code).unwrap().is_empty());
+        for op in [0, 1, 2, 0x10, 0x17, 0x1e, 0x4e] {
+            // The offset ends with a byte that looks like an end opcode.
+            let code = [2, 0x40, 0xfe, op, 2, 0x80, 0x0b, 0xfe, 3, 0, 0x0b];
+            let labels = scan_labels(&code).unwrap();
+            assert_eq!(labels.len(), 1);
+            assert_eq!(labels[&0].end_ip, code.len());
+        }
+        assert!(scan_labels(&[0xfe, 3, 1]).is_err());
+        assert!(scan_labels(&[0xfe, 0x10, 2, 0x80]).is_err());
+        assert!(scan_labels(&[0xfe, 4]).is_err());
+    }
 
     #[test]
     fn single_byte_immediates_leave_the_next_opcode_untouched() {

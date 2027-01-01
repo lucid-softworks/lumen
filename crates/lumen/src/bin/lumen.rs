@@ -37,6 +37,7 @@ static GLOBAL_ALLOC: lumen::fastalloc::ClassAlloc = lumen::fastalloc::ClassAlloc
 fn main() {
     let mut module = false;
     let mut interactive = false;
+    let mut cache = None;
     let mut tier = None;
     let mut threshold = None;
     let args: Vec<String> = std::env::args()
@@ -61,6 +62,13 @@ fn main() {
             } else if a == "-i" || a == "--interactive" {
                 interactive = true;
                 false
+            } else if let Some(dir) = a.strip_prefix("--compile-cache=") {
+                if dir.is_empty() {
+                    eprintln!("error: --compile-cache requires a directory");
+                    std::process::exit(2);
+                }
+                cache = Some(PathBuf::from(dir));
+                false
             } else if let Some(t) = a.strip_prefix("--tier=") {
                 tier = Some(match t {
                     "bytecode" => lumen::bytecode::Tier::Bytecode,
@@ -81,6 +89,14 @@ fn main() {
         })
         .collect();
     let mut engine = Engine::new();
+    if let Some(dir) = cache {
+        if let Err(e) = engine.enable_compile_cache(&dir) {
+            eprintln!(
+                "warning: cannot enable compile cache at {}: {e}",
+                dir.display()
+            );
+        }
+    }
     if let Some(t) = tier {
         engine.set_tier(t);
     }
@@ -152,6 +168,7 @@ Options:
       --module            Evaluate each file as an ES module (relative imports
                           resolve against the importing file on disk)
   -i, --interactive       Force the REPL even when stdin is not a terminal
+      --compile-cache=DIR Cache file sources and verified bytecode in DIR
       --tier=TIER         Execution tier: interp | bytecode | jit
                           (default: jit; falls back to the bytecode VM where the
                           JIT is unavailable)
