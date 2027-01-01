@@ -175,6 +175,16 @@ impl Props {
             }
         }
     }
+
+    /// A read-only numeric prefix for synchronous kernels. Unlike a mutable
+    /// range this does not detach shared literals or change integer flags.
+    pub(crate) fn numeric_prefix(&self, len: usize) -> Option<&[f64]> {
+        let mask = MIRROR_OK | MIRROR_NO_HOLES;
+        if self.mirror_flags & mask != mask || len > self.elems.len() {
+            return None;
+        }
+        self.elems.mirror.get(..len)
+    }
 }
 
 #[cfg(all(
@@ -219,16 +229,6 @@ impl Props {
             self.mirror_flags |= MIRROR_ALL_I32;
         }
         true
-    }
-
-    /// A read-only numeric prefix for synchronous kernels. Unlike a mutable
-    /// range this does not detach shared literals or change integer flags.
-    pub(crate) fn numeric_prefix(&self, len: usize) -> Option<&[f64]> {
-        let mask = MIRROR_OK | MIRROR_NO_HOLES;
-        if self.mirror_flags & mask != mask || len > self.elems.len() {
-            return None;
-        }
-        self.elems.mirror.get(..len)
     }
 
     /// The caller must guard every load from this table. Missing

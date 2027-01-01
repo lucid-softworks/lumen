@@ -44,5 +44,10 @@ jobs:
         run: |
           node --version
           openssl version
+      # Every other job builds the engine with a JIT. Pages deploys it without one.
+      - name: Check the WebAssembly build
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked -p lumen -p lumen-wasm --target wasm32-unknown-unknown
       # JIT targets runs the engine's own tests with the V8 fixtures.
       - run: python3 scripts/ci-test.py workspace
