@@ -299,6 +299,47 @@ for (const Stream of [Writable, PassThrough]) {
   }
 }
 
+// Between dispatch and finish there is no active write or _final hook.
+// A pending finish still prevents success while cleanup owns the result.
+for (const Stream of [Writable, Duplex]) {
+  for (const emitClose of [true, false]) {
+    for (const delay of [0, 1, 2]) {
+      const failure = new Error("cleanup");
+      const results = [];
+      let release;
+      const s = new Stream({ emitClose, destroy(error, cb) { release = cb; } });
+      const watch = () => {
+        s.destroy();
+        const opts = { readable: false };
+        finished(s, opts, error => results.push(error));
+        finishedPromise(s, opts).then(() => results.push("success"), error => results.push(error));
+      };
+      s.end();
+      if (delay === 2) queueMicrotask(() => queueMicrotask(watch));
+      else if (delay === 1) queueMicrotask(watch);
+      else watch();
+      await turn();
+      assert.deepEqual(results, []);
+      release(failure);
+      await turn();
+      assert.deepEqual(results, [failure, failure]);
+      assert.equal(s.writableFinished, false);
+    }
+  }
+}
+
+// Selecting the finalizer also fixes its receiver and implementation.
+// Replacing the method after end() cannot invalidate a deferred call.
+{
+  const events = [];
+  const s = new Writable({ final(cb) { events.push(this === s); cb(); } });
+  s.on("finish", () => events.push("finish"));
+  s.end();
+  delete s._final;
+  await turn();
+  assert.deepEqual(events, [true, "finish"]);
+}
+
 // The final callback outlives its queue entry. A late observer must
 // still see a destroy error even when no public close will follow.
 for (const Stream of [Writable, Duplex]) {

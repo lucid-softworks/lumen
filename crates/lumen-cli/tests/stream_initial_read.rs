@@ -5,7 +5,7 @@ fn initial_read_respects_microtask_checkpoints() {
     let path = std::env::temp_dir().join(format!("lumen-initial-read-{}.cjs", std::process::id()));
     let source = r#"
 const assert = require("node:assert/strict");
-const { Duplex, PassThrough, Transform, finished, promises } = require("node:stream");
+const { Duplex, PassThrough, Transform, Writable, finished, promises } = require("node:stream");
 for (const mode of ["before", "after", "promise", "syncFilter", "asyncFilter"]) {
   const filter = mode.endsWith("Filter");
   const s = filter ? new Transform({
@@ -216,6 +216,24 @@ function checkFinish() {
       });
     }
   }
+}
+// A finish submitted before a CommonJS checkpoint can complete before
+// a nested destroy job. Inside the checkpoint the destroy wins.
+for (const inJob of [false, true]) {
+  const events = [];
+  const s = new Writable();
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  const run = () => {
+    s.end();
+    queueMicrotask(() => queueMicrotask(() => {
+      assert.equal(s.writableFinished, !inJob);
+      s.destroy();
+    }));
+  };
+  if (inJob) queueMicrotask(run);
+  else run();
+  setImmediate(() => assert.deepEqual(events, inJob ? ["close"] : ["finish", "close"]));
 }
 // A CommonJS tick chain can submit end() before the subscribing job.
 // A chain started by a job does not have that priority.

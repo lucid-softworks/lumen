@@ -781,6 +781,54 @@ for (const mode of ["sync", "afterCallback", "delayed", "replace", "before"]) {
   s.resume();
 }
 
+// A full output buffer defers write retirement internally. A once listener
+// that drains it can still observe synchronous EOF, but not an async flush.
+for (const objectMode of [false, true]) {
+  for (const asyncFlush of [false, true]) {
+    const events = [];
+    const s = new PassThrough({
+      highWaterMark: 1,
+      objectMode,
+      flush: asyncFlush ? cb => setImmediate(cb) : undefined,
+    });
+    s.once("readable", () => events.push(String(s.read())));
+    for (const event of ["finish", "end", "close"]) s.on(event, () => events.push(event));
+    finished(s, error => events.push(error ?? "callback"));
+    finishedPromise(s).then(() => events.push("promise"));
+    await turn();
+    s.end("x");
+    await turn();
+    await turn();
+    if (asyncFlush) {
+      assert.deepEqual(events, ["x", "finish"]);
+      s.read(0);
+      await turn();
+    }
+    assert.deepEqual(events, ["x", "finish", "end", "close", "callback", "promise"]);
+    assert.equal(s.listenerCount("readable"), 0);
+  }
+}
+
+// A queued hook runs inside write completion, after end() has accepted
+// its callback. The callback can install the only error listener.
+for (const stage of ["flush", "final"]) {
+  const failure = new Error(stage);
+  const events = [];
+  const fail = cb => { cb(failure); events.push("returned"); };
+  const write = (chunk, enc, cb) => setImmediate(cb);
+  const s = stage === "flush" ? new Transform({ transform: write, flush: fail })
+    : new Duplex({ read() {}, write, final: fail });
+  s.on("close", () => events.push("close"));
+  s.end("x", error => {
+    events.push(error);
+    s.on("error", reason => events.push(reason));
+  });
+  await turn();
+  await turn();
+  assert.deepEqual(events, [failure, "returned", failure, "close"]);
+  assert.equal(s.writableFinished, false);
+}
+
 // Writing a full buffer must report pressure before notifying readers.
 {
   const s = new Transform({ highWaterMark: 1, transform(x, enc, cb) { cb(null, x); } });

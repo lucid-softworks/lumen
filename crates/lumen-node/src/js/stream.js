@@ -5,6 +5,7 @@
 // fully buffered by the http bridge, but stream state still follows Node's buffering contracts.
 
 const EventEmitter = __builtins.get("events");
+const applyFinal = Reflect.apply;
 
 function Stream(opts) {
   EventEmitter.init.call(this, opts);
@@ -625,8 +626,12 @@ defineMethods(Writable, class extends Stream {
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
     // Every end() callback settles together, before 'finish'.
     const settle = error => settleEndCallbacks(state, error);
-    const entry = { kind: "finish", cb: settle, hasFinal: undefined, finish: (inline = false) => {
-      if (state.finished || finishCanceled(state)) return;
+    let inEnd = true;
+    const entry = { kind: "finish", cb: settle, finishTick: false, hasFinal: undefined, finalHook: null, finish: (inline = false) => {
+      if (state.finished || finishCanceled(state)) {
+        state.finishScheduled = null;
+        return;
+      }
       let finalError;
       const done = () => {
         if (state.finished || (finishCanceled(state) && !state.finishQueued)) return;
@@ -656,7 +661,10 @@ defineMethods(Writable, class extends Stream {
       };
       if (!(entry.hasFinal ?? this._final)) {
         if (state.readAfterEnd) finishDeferredRead(this, state);
-        if (!inline) return done();
+        if (!inline) {
+          try { done(); } finally { state.finishScheduled = null; }
+          return;
+        }
         state.finalPending = true;
         queueMicrotask(() => {
           state.finalPending = false;
@@ -692,7 +700,9 @@ defineMethods(Writable, class extends Stream {
         // calling back to decide whether the native handle can close.
         if (!ownsWritableClose(state)) return err ? failFinal(err) : done();
         if (err) {
-          if (!inline || !inHook) return failFinal(err);
+          // A queued hook can run inline with write completion long after
+          // end() returned. Its accepted callbacks already own the error.
+          if (!inEnd || !inHook) return failFinal(err);
           // The failed hook owns the error and all accepted end callbacks.
           // Claim destruction before returning to user code. Only delivery
           // waits until end() returns.
@@ -709,13 +719,16 @@ defineMethods(Writable, class extends Stream {
         }
       };
       try {
-        if (inline) runDuplexHook(this, state.tickOrigin, () => this._final(finalCallback));
-        else if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
-        else this._final(finalCallback);
+        const invoke = () => entry.finalHook
+          ? applyFinal(entry.finalHook, this, [finalCallback])
+          : this._final(finalCallback);
+        if (inline) runDuplexHook(this, state.tickOrigin, invoke);
+        else if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, invoke);
+        else invoke();
       } catch (error) {
         // A throw after success belongs to the hook. Preserve exceptions
         // thrown by listeners during synchronous failure delivery.
-        if (!inline && !state.finalPending && !state.finishQueued) throw error;
+        if (!inEnd && !state.finalPending && !state.finishQueued) throw error;
         finalCallback(error);
       } finally {
         inHook = false;
@@ -736,6 +749,7 @@ defineMethods(Writable, class extends Stream {
         scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
     } };
     queueWrite(this, entry);
+    inEnd = false;
     return this;
   }
 
@@ -834,6 +848,8 @@ function destroyWritable(stream, error) {
     };
     // A committed finish precedes the destroy hook's error and close.
     if (state.finishQueued) state.afterFinish = notify;
+    // A synchronous automatic close belongs to the same tick queue as finish.
+    else if (state.finished && state.finishScheduled?.finishTick) process.nextTick(notify);
     else queueMicrotask(notify);
   };
   try { stream._destroy(error || null, complete); }
@@ -947,6 +963,8 @@ function writableState(stream, opts) {
   // callback for an earlier write must not complete the current one.
   state.dispatch = () => {
     const entry = state.active;
+    // Destruction may have canceled a finish before its first dispatch.
+    if (!entry) state.finishScheduled = null;
     if (entry && !finishCanceled(state)) {
       if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => dispatchWrite(stream, entry));
       else dispatchWrite(stream, entry);
@@ -1010,6 +1028,9 @@ function queueWrite(stream, entry) {
       return;
     }
   }
+  // An idle finish submitted by a job follows that checkpoint. A
+  // finish already waiting for a write inherits its dispatch instead.
+  if (entry.kind === "finish") entry.finishTick = __asyncContext.inMicrotaskCheckpoint();
   startWrite(stream, state, entry);
 }
 
@@ -1023,6 +1044,21 @@ function startWrite(stream, state, entry, origin = entry.tickOrigin) {
   // later subscription overtake jobs it queues. Drain synchronous successors
   // iteratively, stopping at an async write or a new checkpoint.
   while (entry) {
+    // A no-hook finish owns a pending callback from submission until
+    // the finish job retires, even after destruction clears active.
+    if (entry.kind === "finish" && ownsWritableClose(state)) {
+      if (entry.hasFinal === undefined) {
+        // Keep the selected method and receiver together across dispatch.
+        entry.hasFinal = typeof stream._final === "function";
+        if (entry.hasFinal) entry.finalHook = stream._final;
+      }
+      if (!entry.hasFinal) state.finishScheduled = entry;
+      if (!entry.hasFinal && entry.finishTick) {
+        state.tickOrigin = entry.tickOrigin;
+        process.nextTick(entry.finish);
+        return;
+      }
+    }
     state.active = entry;
     state.tickOrigin = entry.tickOrigin;
     if (!origin || origin.beforeJobs !== entry.tickOrigin?.beforeJobs ||
@@ -1078,7 +1114,8 @@ function dispatchWrite(stream, entry, inline = false) {
       // Even a synchronous failure of a later queued write is now
       // after end() committed the writable side.
       if (state.ended) state.endWaitedForWrite = true;
-      if (state.readAfterEnd) state.readAfterEnd = false;
+      // Deferring pressure accounting does not make the transform async.
+      if (state.readAfterEnd && !entry.pressureDeferred) state.readAfterEnd = false;
       expireInitialRead(state);
     }
     // A writer can retain its callback. Drop the chunk as soon as it completes.
@@ -1097,6 +1134,7 @@ function dispatchWrite(stream, entry, inline = false) {
     else advance();
   };
   const advance = (defer = false) => {
+    const pressureDeferred = state.active?.pressureDeferred;
     state.active = null;
     if (state.cancelDestroyedWrites) {
       cancelPendingWrites(state);
@@ -1116,7 +1154,8 @@ function dispatchWrite(stream, entry, inline = false) {
       if (defer) startWrite(stream, state, next, null);
       else if (inline && next.kind === "finish") {
         state.tickOrigin = next.tickOrigin;
-        next.finish(true);
+        // Pressure has already deferred the finish off the write stack.
+        next.finish(!pressureDeferred);
       } else if (inline && synchronous) {
         successor = state.active = next;
       } else startWrite(stream, state, next, inline ? state.tickOrigin : null);
@@ -1280,9 +1319,11 @@ defineMethods(Transform, class extends Duplex {
       if (data != null) this.push(data);
       // Keep a full output buffer charged until write() reports pressure.
       const state = this._readableState;
-      if (state.inDuplexHook && state.length && state.length >= state.highWaterMark)
+      const active = this._writableState.active;
+      if (state.inDuplexHook && active && state.length && state.length >= state.highWaterMark) {
+        active.pressureDeferred = true;
         queueMicrotask(cb);
-      else cb();
+      } else cb();
     });
   }
   _final(cb) {
@@ -1397,7 +1438,7 @@ function finished(stream, opts, cb) {
     if (wState.closed) settle(closeError());
     else if (!waitForClose) {
       // A late single-side observer can settle once that side is inactive.
-      const pending = wState.active?.dispatched || wState.finalPending;
+      const pending = wState.active?.dispatched || wState.finishScheduled || wState.finalPending;
       if ((!wantWritable && rState) || (!wantReadable && !pending)) settle(error);
     }
   } else if (error) {
