@@ -3,6 +3,10 @@ use lumen_host::{Ctx, Value};
 #[cfg(unix)]
 use std::ffi::{c_char, CStr};
 
+#[cfg(windows)]
+#[path = "os_windows.rs"]
+mod windows;
+
 #[cfg(target_os = "macos")]
 fn sysctl<const N: usize>(name: &CStr) -> [u8; N] {
     unsafe extern "C" {
@@ -44,7 +48,11 @@ pub(super) fn kernel() -> (String, String) {
     {
         (sysctl_text(c"kern.osrelease"), sysctl_text(c"kern.version"))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows::kernel()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let read = |path| {
             std::fs::read_to_string(path)
@@ -56,6 +64,49 @@ pub(super) fn kernel() -> (String, String) {
             read("/proc/sys/kernel/osrelease"),
             read("/proc/sys/kernel/version"),
         )
+    }
+}
+
+#[cfg(windows)]
+fn env_text(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// `os.homedir()`. Windows shells such as Git Bash set `HOME` to a path of their own.
+pub(super) fn home() -> String {
+    #[cfg(windows)]
+    {
+        env_text("USERPROFILE")
+            .or_else(windows::profile_directory)
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default()
+    }
+}
+
+/// `os.tmpdir()`. On Windows, `std::env::temp_dir` prefers `TMP` and ends the path with a
+/// backslash. Node prefers `TEMP` and removes one, except after a drive.
+pub(super) fn tmpdir() -> String {
+    #[cfg(windows)]
+    {
+        let path = env_text("TEMP")
+            .or_else(|| env_text("TMP"))
+            .unwrap_or_else(|| {
+                let root = env_text("SystemRoot").or_else(|| env_text("windir"));
+                format!(r"{}\temp", root.unwrap_or_default())
+            });
+        match path.strip_suffix('\\') {
+            Some(short) if !short.is_empty() && !short.ends_with(':') => short.to_owned(),
+            _ => path,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::temp_dir().to_string_lossy().into_owned()
     }
 }
 
@@ -73,6 +124,10 @@ pub(super) fn hostname(_ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, V
             }
         }
     }
+    #[cfg(windows)]
+    if let Some(name) = windows::hostname() {
+        return Ok(Value::from_string(name));
+    }
     Ok(Value::from_string(
         std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
     ))
@@ -86,7 +141,9 @@ pub(super) fn memory(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Valu
             + u64::from_ne_bytes(sysctl(c"vm.page_inactive_count")))
             * u64::from_ne_bytes(sysctl(c"hw.pagesize")),
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let (total, free) = windows::memory();
+    #[cfg(not(any(target_os = "macos", windows)))]
     let (total, free) = {
         let data = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let kb = |key: &str| {
@@ -115,7 +172,9 @@ pub(super) fn uptime(_ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Val
             .as_secs_f64()
             - boot as f64
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let seconds = windows::uptime();
+    #[cfg(not(any(target_os = "macos", windows)))]
     let seconds = std::fs::read_to_string("/proc/uptime")
         .ok()
         .and_then(|s| s.split_whitespace().next()?.parse().ok())
@@ -207,7 +266,28 @@ pub(super) fn user_info(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, V
     Ok(obj)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+pub(super) fn user_info(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    let Some(username) = windows::username() else {
+        return Err(ctx.make_error("Error", "Unable to look up effective user"));
+    };
+    let obj = Value::Obj(ctx.new_object());
+    for (key, value) in [
+        ("uid", Value::Num(-1.0)),
+        ("gid", Value::Num(-1.0)),
+        ("username", Value::from_string(username)),
+        (
+            "homedir",
+            Value::from_string(windows::profile_directory().unwrap_or_else(home)),
+        ),
+        ("shell", Value::Null),
+    ] {
+        let _ = ctx.set_member(&obj, key, value);
+    }
+    Ok(obj)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) fn user_info(_ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     Ok(Value::Undefined)
 }
@@ -215,7 +295,19 @@ pub(super) fn user_info(_ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, 
 pub(super) fn cpus(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let mut rows = Vec::new();
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let rows = windows::cpus()
+        .into_iter()
+        .map(|cpu| {
+            let mut row = vec![
+                Value::from_string(cpu.model),
+                Value::Num(f64::from(cpu.speed)),
+            ];
+            row.extend(cpu.times.map(Value::Num));
+            ctx.make_array(row)
+        })
+        .collect();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let rows = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -445,7 +537,33 @@ pub(super) fn interfaces(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, 
     }
     Ok(ctx.make_array(rows))
 }
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+
+#[cfg(windows)]
+pub(super) fn interfaces(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    let list = windows::interfaces().map_err(|e| ctx.make_error("Error", e.to_string()))?;
+    let rows = list
+        .into_iter()
+        .map(|item| {
+            ctx.make_array(vec![
+                Value::str(&item.name),
+                Value::from_string(item.address.to_string()),
+                Value::from_string(item.netmask().to_string()),
+                Value::str(if item.address.is_ipv4() {
+                    "IPv4"
+                } else {
+                    "IPv6"
+                }),
+                Value::str(&item.mac),
+                Value::Bool(item.internal),
+                Value::from_string(format!("{}/{}", item.address, item.prefix)),
+                Value::Num(f64::from(item.scope)),
+            ])
+        })
+        .collect();
+    Ok(ctx.make_array(rows))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) fn interfaces(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     Ok(ctx.make_array(vec![]))
 }
