@@ -3613,6 +3613,14 @@ impl Interp {
             self.short_circuit = true;
             return Ok(Value::Undefined);
         }
+        #[cfg(lumen_jit)]
+        if let [ArrayElem::Item(Expr::Func(callback))] = args {
+            if let Some(result) =
+                crate::bytecode::map_literal::inline_arrow(self, &func, &this, callback, env)
+            {
+                return result;
+            }
+        }
         // Evaluate the arguments even when the callee is invalid. Small
         // ordinary calls can borrow a stack slice instead of allocating a Vec.
         let call = |me: &mut Self, argv: &[Value]| {

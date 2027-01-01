@@ -250,3 +250,64 @@ fn event_target_listener_registration_validates_before_mutating() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"registration validation passed\n");
 }
+
+#[test]
+fn event_target_options_are_read_before_listener_validation() {
+    let script = r#"
+        const {MessageChannel} = require("node:worker_threads");
+        const {port1: a, port2: b} = new MessageChannel();
+        const captureError = Error("capture");
+        const listenerError = Error("listener");
+        let order = [], throwCapture = true, throwListener = true;
+        const options = {
+            get once() { order.push("once"); return false; },
+            get capture() {
+                order.push("capture");
+                if (throwCapture) throw captureError;
+                return false;
+            },
+            get passive() { order.push("passive"); return false; },
+            get signal() { order.push("signal"); return undefined; },
+        };
+        const listener = {
+            get handleEvent() {
+                order.push("listener");
+                if (throwListener) throw listenerError;
+                return () => {};
+            },
+        };
+        function check(expectedError, expectedOrder, expectedRef) {
+            order = [];
+            let caught;
+            try { b.addEventListener("message", listener, options); }
+            catch (error) { caught = error; }
+            if (caught !== expectedError || order.join() !== expectedOrder ||
+                b.hasRef() !== expectedRef) {
+                throw Error("unexpected registration: " + order + " " + caught);
+            }
+        }
+        check(captureError, "once,capture", false);
+        throwCapture = false;
+        check(listenerError, "once,capture,passive,signal,listener", false);
+        throwListener = false;
+        check(undefined, "once,capture,passive,signal,listener", true);
+        check(undefined, "once,capture,passive,signal,listener", true);
+        b.removeEventListener("message", listener);
+        if (b.hasRef()) throw Error("duplicate registration remained");
+        const controller = new AbortController();
+        controller.abort();
+        throwListener = true;
+        order = [];
+        b.addEventListener("message", listener, { signal: controller.signal });
+        if (order.length || b.hasRef()) throw Error("aborted signal validated listener");
+        a.close();
+        b.close();
+        console.log("option order passed");
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"option order passed\n");
+}

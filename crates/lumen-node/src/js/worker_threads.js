@@ -445,25 +445,25 @@
       if (this._listeners.get("message")?.length) super.start();
     }
     addEventListener(type, fn, options) {
+      // Node flattens the options in this order before inspecting handleEvent.
+      // Forward only the normalized values so user getters are not read again.
+      const opts = typeof options === "boolean" ? undefined : options;
+      const once = !!opts?.once;
+      const capture = options === true || !!opts?.capture;
+      void opts?.passive;
+      const signal = opts?.signal;
+      if (signal) {
+        if (signal.aborted) return;
+        // Even duplicate registrations install an abort hook in Node.
+        // Resolve the current adapter by original callback at abort time.
+        signal.addEventListener("abort", () => {
+          this.removeEventListener(type, fn, capture);
+        }, { once: true });
+      }
       validatePortListener(fn);
       const first = !this._listeners.get("message")?.length;
-      const capture = options === true || !!options?.capture;
-      if (portListener(this, type, fn, capture)) {
-        // EventTarget skips duplicates before installing the abort hook.
-        // Resolve the current adapter by callback and capture at abort time.
-        const signal = options?.signal;
-        if (signal && !signal.aborted) {
-          signal.addEventListener("abort", () => {
-            this.removeEventListener(type, fn, capture);
-          }, { once: true });
-        }
-        return;
-      }
-      super.addEventListener(type, fn, {
-        capture,
-        get signal() { return options?.signal; },
-        get once() { return options?.once; },
-      });
+      if (portListener(this, type, fn, capture)) return;
+      super.addEventListener(type, fn, { capture, once });
       if (first && this._listeners.get("message")?.length) {
         this.ref();
         this.start();

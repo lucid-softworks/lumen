@@ -392,6 +392,7 @@ pub struct JitLayout {
     #[cfg(lumen_arm64)]
     pub obj_extensible: usize,
     pub props_shape: usize,
+    #[cfg(lumen_x64)]
     pub props_len_slot: usize,
     #[cfg(lumen_arm64)]
     pub props_proto_flag: usize,
@@ -445,7 +446,9 @@ pub struct JitLayout {
     /// `Rc::as_ptr(env)` → the scope's `VarMap` generation counter (through the `RefCell`).
     pub scope_gen: usize,
     /// From the child RefCell to its stored parent Rc, then to the parent generation.
+    #[cfg(lumen_x64)]
     pub scope_parent: usize,
+    #[cfg(lumen_x64)]
     pub parent_gen: usize,
     /// `value` within a `Binding` (the LoadName template's 16-byte copy source).
     pub binding_value: usize,
@@ -594,10 +597,13 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let scope_gen = scope_refcell
         + offset_of!(crate::interpreter::Scope, vars)
         + crate::interpreter::VarMap::generation_offset();
+    #[cfg(lumen_x64)]
     let scope_parent = scope_refcell + offset_of!(crate::interpreter::Scope, parent);
+    #[cfg(lumen_x64)]
     let stored_parent = unsafe {
         *(&probe_env.borrow().parent as *const Option<crate::interpreter::Env> as *const usize)
     };
+    #[cfg(lumen_x64)]
     let parent_gen = Rc::as_ptr(&parent) as usize - stored_parent + scope_gen;
     let binding_value = offset_of!(crate::interpreter::Binding, value);
     let binding_mutable = offset_of!(crate::interpreter::Binding, mutable);
@@ -624,6 +630,7 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         #[cfg(lumen_arm64)]
         obj_extensible: offset_of!(Object, extensible),
         props_shape: offset_of!(Props, shape),
+        #[cfg(lumen_x64)]
         props_len_slot: offset_of!(Props, len_slot),
         #[cfg(lumen_arm64)]
         props_proto_flag: offset_of!(Props, proto_flag),
@@ -657,7 +664,9 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         exotic_array_tag,
         exotic_strwrap_tag,
         scope_gen,
+        #[cfg(lumen_x64)]
         scope_parent,
+        #[cfg(lumen_x64)]
         parent_gen,
         binding_value,
         binding_mutable,

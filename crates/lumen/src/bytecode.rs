@@ -950,6 +950,7 @@ pub struct Chunk {
     /// operand indexes this; `u32::MAX` = duplicate keys, take the insert path). Built on first
     /// execution, cloned per instance — key hashing and shape transitions paid once per SITE.
     obj_maps: Vec<std::cell::OnceCell<crate::value::Props>>,
+    map_plan: std::cell::OnceCell<Rc<map_literal::Plan>>,
     /// One [`NameIc`] slot per free-name op (`LoadName`/`LoadNameForCall`), persisting across
     /// calls like `caches`.
     name_caches: Vec<std::cell::Cell<NameIc>>,
@@ -1105,7 +1106,7 @@ impl Chunk {
     }
 
     #[inline]
-    fn record_name(&self, i: &Interp, cache: usize, value: &Value) {
+    fn record_name(&self, _i: &Interp, cache: usize, value: &Value) {
         if let Value::Num(n) = value {
             if !n.is_nan() {
                 self.name_num_bits[cache].set(n.to_bits());
@@ -1115,7 +1116,7 @@ impl Chunk {
         }
         #[cfg(target_arch = "x86_64")]
         if let Value::Obj(obj) = value {
-            if let Some(view) = i.typed_arrays.get(&(Rc::as_ptr(obj) as usize)) {
+            if let Some(view) = _i.typed_arrays.get(&(Rc::as_ptr(obj) as usize)) {
                 self.name_feedback[cache].set(NameFeedback::View(view.kind));
                 return;
             }
@@ -2229,6 +2230,7 @@ type NamePin = Option<std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope
 enum NameFeedback {
     Empty,
     Number,
+    #[cfg(target_arch = "x86_64")]
     View(crate::value::TaKind),
 }
 type NameSeed = (Rc<str>, NameIc, NamePin, NameFeedback, u64);
@@ -2734,6 +2736,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chu
         cap_inits: c.cap_inits,
         activation_layout,
         env_this: c.env_this,
+        map_plan: Default::default(),
         obj_maps: (0..c.obj_maps)
             .map(|_| std::cell::OnceCell::new())
             .collect(),

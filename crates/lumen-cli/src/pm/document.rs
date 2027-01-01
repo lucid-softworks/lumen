@@ -467,7 +467,9 @@ impl Metadata {
 // Find the boundary of a borrowed JSON string. Escapes and control
 // characters go through the normal decoder, including surrogate checks.
 fn string_boundary(input: &[u8]) -> Option<usize> {
-    let mut offset = 0;
+    let offset = 0;
+    #[cfg(target_arch = "x86_64")]
+    let mut offset = offset;
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
