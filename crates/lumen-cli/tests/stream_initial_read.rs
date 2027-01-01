@@ -61,6 +61,25 @@ for (const earlier of [true, false]) {
     if (!s.closed) s.read();
   });
 }
+// Only writes already submitted can enqueue a completion ahead of the
+// initial read. A second asynchronous write falls beyond that boundary.
+for (const order of ["before", "between", "after", "twice"]) {
+  const s = new Transform({ transform(x, enc, cb) { process.nextTick(cb); } });
+  if (order === "between" || order === "twice") s.write("x");
+  if (order === "after" || order === "twice") s.end("y");
+  s.on("readable", () => {});
+  if (order === "before") s.end("x");
+  if (order === "between") s.end();
+  const events = [];
+  finished(s, error => events.push(error ?? "done"));
+  promises.finished(s).then(() => events.push("promise"));
+  setImmediate(() => {
+    const complete = order === "after" || order === "between";
+    assert.equal(s.closed, complete);
+    assert.deepEqual(events, complete ? ["done", "promise"] : []);
+    if (!complete) s.read();
+  });
+}
 // The initial read has a position in the tick queue. Promises precede
 // that queue only when the listener itself is added during a checkpoint.
 function checkOrder(inPromise) {

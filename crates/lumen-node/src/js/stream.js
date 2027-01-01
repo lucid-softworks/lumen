@@ -269,6 +269,26 @@ function expireInitialRead(writable) {
     writable.initialRead = null;
 }
 
+// A deferred write or finalizer may enqueue ticks that Node would have
+// queued before subscription. Transfer the read to that boundary once.
+// The new token invalidates the old tick and cannot follow another hold.
+function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, queued = 0) {
+  const writable = stream._writableState;
+  const pending = { read, allowMicrotasks, afterEnd, queued };
+  writable.initialRead = pending;
+  process.nextTick(() => {
+    if (writable.initialRead !== pending) return;
+    pending.allowMicrotasks = false;
+    if (!stream._readableState.ended && writable.ended && writable.active &&
+        !writable.active.dispatched && (afterEnd || "_final" in stream)) {
+      pending.tickPassed = true;
+      return;
+    }
+    writable.initialRead = null;
+    read();
+  });
+}
+
 function readableListenerAdded(stream, event) {
   if (event === "data" && stream._readableState.flowing !== false) stream.resume();
   const state = stream._readableState;
@@ -279,27 +299,12 @@ function readableListenerAdded(stream, event) {
       if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
         stream.read(0);
     };
-    // Take our place in the tick queue. Earlier ticks can still enqueue
-    // writes, while later ticks must not satisfy this one-shot read.
     const writable = stream._writableState;
-    const pending = {
-      read: initialRead,
-      allowMicrotasks: __asyncContext.inMicrotaskCheckpoint(),
-      afterEnd: writable.ended && !writable.finished,
-    };
-    writable.initialRead = pending;
-    process.nextTick(() => {
-      if (writable.initialRead !== pending) return;
-      // Follow a synchronous finalizer or a finish queued before the read.
-      pending.allowMicrotasks = false;
-      if (!state.ended && writable.ended && writable.active && !writable.active.dispatched &&
-          (pending.afterEnd || "_final" in stream)) {
-        pending.tickPassed = true;
-        return;
-      }
-      writable.initialRead = null;
-      initialRead();
-    });
+    // Only entries already queued at subscription can precede the read.
+    const queued = writable.active && !writable.active.dispatched
+      ? 1 + writable.pending.length - writable.pendingIndex : 0;
+    scheduleInitialRead(stream, initialRead, __asyncContext.inMicrotaskCheckpoint(),
+      writable.ended && !writable.finished, queued);
     return;
   }
   if (!state.buffer.length) return maybeEmitEnd(stream, true);
@@ -496,15 +501,8 @@ defineMethods(Writable, class extends Stream {
           else this.emit("error", err);
         }
       });
-      if (pending?.afterEnd && !state.destroyed && !state.initialRead) {
-        const next = { read: pending.read, allowMicrotasks: pending.allowMicrotasks };
-        state.initialRead = next;
-        process.nextTick(() => {
-          if (state.initialRead !== next) return;
-          state.initialRead = null;
-          next.read();
-        });
-      }
+      if (pending?.afterEnd && !state.destroyed && !state.initialRead)
+        scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
     } });
     return this;
   }
@@ -712,12 +710,21 @@ function writableState(stream, opts) {
   state.dispatch = () => {
     const entry = state.active;
     if (entry && !finishCanceled(state)) dispatchWrite(stream, entry);
-    if (!state.initialRead || state.initialRead.allowMicrotasks) return;
+    const pending = state.initialRead;
+    if (!pending) return;
+    if (pending.queued && entry && entry.kind !== "finish") {
+      pending.queued--;
+      if (state.active === entry && entry.dispatched) {
+        scheduleInitialRead(stream, pending.read, pending.allowMicrotasks);
+        return;
+      }
+    }
+    if (pending.allowMicrotasks) return;
     // A held write outlives the read. A queued finalizer can still push
     // synchronous EOF, so run the read immediately behind that finalizer.
     if (state.active?.dispatched) state.initialRead = null;
-    else if (entry?.kind === "finish" && !state.initialRead.afterEnd && "_final" in stream) {
-      queueMicrotask(state.initialRead.read);
+    else if (entry?.kind === "finish" && !pending.afterEnd && "_final" in stream) {
+      queueMicrotask(pending.read);
       state.initialRead = null;
     }
   };
@@ -967,7 +974,12 @@ function finished(stream, opts, cb) {
   const onerror = (err) => settle(err || prematureClose(), true);
   const recordedError = () => rState?.errored || wState?.errored;
   // A destroy hook may call cb() without forwarding its input error.
-  const closeError = () => recordedError() || (readableDone && writableDone ? undefined : prematureClose());
+  const closeError = () => {
+    // An idle Duplex can reach EOF without delivering end. Unread data
+    // still makes closure premature, even if the writer has finished.
+    const drained = readableDone || (generic && rState?.ended && rState.length === 0);
+    return recordedError() || (drained && writableDone ? undefined : prematureClose());
+  };
   const onclose = () => settle(closeError(), true);
 
   stream.on("end", onend);

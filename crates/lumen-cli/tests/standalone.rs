@@ -349,10 +349,15 @@ fn native_module_initial_read_waits_for_promise_jobs() {
             t.on("readable", () => {});
             let flushed = false;
             finished(t, () => { flushed = true; });
-            setImmediate(() => console.log(s.closed, done, t.closed, flushed));
+            const w = new Transform({ transform: (x, enc, cb) => process.nextTick(cb) });
+            w.end("x");
+            w.on("readable", () => {});
+            let written = false;
+            finished(w, () => { written = true; });
+            setImmediate(() => console.log(s.closed, done, t.closed, flushed, w.closed, written));
             "#,
         )],
-        "true true true true",
+        "true true true true true true",
     );
 }
 

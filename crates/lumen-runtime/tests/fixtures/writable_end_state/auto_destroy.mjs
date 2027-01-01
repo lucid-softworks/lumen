@@ -251,6 +251,54 @@ for (const Stream of [Writable, PassThrough]) {
   }
 }
 
+// At close an empty EOF is complete even without a delivered end event.
+// Buffered data still needs a consumer. Check observers on both sides of close.
+for (const buffered of [false, true]) {
+  for (const timing of ["before", "same", "late"]) {
+    const s = new PassThrough();
+    const results = [];
+    function watch() {
+      finished(s, error => results.push(error?.code ?? "done"));
+      finishedPromise(s).then(() => results.push("done"), error => results.push(error.code));
+    }
+    if (timing === "before") watch();
+    if (buffered) s.end("data");
+    else s.end();
+    await turn();
+    assert.equal(s.writableFinished, true);
+    assert.deepEqual(results, []);
+    s.destroy();
+    if (timing === "late") await turn();
+    if (timing !== "before") watch();
+    await turn();
+    const expected = buffered ? "ERR_STREAM_PREMATURE_CLOSE" : "done";
+    assert.deepEqual(results, [expected, expected]);
+  }
+}
+
+// Live watchers see the emitted replacement. After close the recorded
+// destroy reason remains available to newly attached observers.
+{
+  const reason = new Error("original");
+  const replacement = new Error("cleanup");
+  const s = new Writable({ destroy(error, cb) { cb(replacement); } });
+  const results = [];
+  const watch = () => {
+    finished(s, error => results.push(error));
+    finishedPromise(s).catch(error => results.push(error));
+  };
+  watch();
+  s.destroy(reason);
+  await turn();
+  watch();
+  await turn();
+  assert.equal(results.length, 4);
+  assert.equal(results[0], replacement);
+  assert.equal(results[1], replacement);
+  assert.equal(results[2], reason);
+  assert.equal(results[3], reason);
+}
+
 // Even an error settlement must leave an observer for a second failure
 // during teardown. Neither observer may settle twice.
 for (const stage of ["write", "flush"]) {

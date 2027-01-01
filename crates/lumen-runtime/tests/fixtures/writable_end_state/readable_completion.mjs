@@ -62,32 +62,37 @@ for (const mode of ["sync", "multiple", "microtask", "held"]) {
   assert.equal(s.closed, true);
 }
 
-// An earlier end() queues its flush tick before the subscription's
-// initial read. A second tick or a later end() misses that boundary.
-for (const delay of [0, 1, 2]) {
-  for (const earlier of [true, false]) {
-    for (const nested of [false, true]) {
-      const s = new Transform({
-        flush(cb) {
+// An earlier write or finalizer can queue a tick before the initial read.
+// The read must not follow a second async step or a later submission.
+for (const stage of ["write", "flush"]) {
+  for (const delay of [0, 1, 2]) {
+    for (const earlier of [true, false]) {
+      for (const nested of [false, true]) {
+        const complete = cb => {
           if (nested) process.nextTick(() => process.nextTick(cb));
           else process.nextTick(cb);
-        },
-      });
-      const events = [];
-      finished(s, error => events.push(error ?? "done"));
-      finishedPromise(s).then(() => events.push("promise"));
-      if (earlier) s.end();
-      for (let i = 0; i < delay; i++) await Promise.resolve();
-      s.on("readable", () => {});
-      if (!earlier) s.end();
-      await turn();
-      assert.equal(s.closed, earlier && !nested);
-      if (!s.closed) {
-        assert.deepEqual(events, []);
-        s.read();
+        };
+        const s = new Transform({
+          transform(chunk, encoding, cb) { complete(cb); },
+          flush(cb) { if (stage === "flush") complete(cb); else cb(); },
+        });
+        const end = () => stage === "write" ? s.end("x") : s.end();
+        const events = [];
+        finished(s, error => events.push(error ?? "done"));
+        finishedPromise(s).then(() => events.push("promise"));
+        if (earlier) end();
+        for (let i = 0; i < delay; i++) await Promise.resolve();
+        s.on("readable", () => {});
+        if (!earlier) end();
         await turn();
+        assert.equal(s.closed, earlier && !nested);
+        if (!s.closed) {
+          assert.deepEqual(events, []);
+          s.read();
+          await turn();
+        }
+        assert.deepEqual(events, ["done", "promise"]);
       }
-      assert.deepEqual(events, ["done", "promise"]);
     }
   }
 }
