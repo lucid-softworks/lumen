@@ -8979,6 +8979,26 @@ impl Interp {
                 }
                 return r;
             }
+            // A callback capturing a fresh for-let binding can prevent
+            // bytecode compilation. The array fold can still prove that
+            // neither the callback nor any iteration's objects escape.
+            #[cfg(lumen_jit)]
+            if !is_construct
+                && self.tier == crate::bytecode::Tier::Jit
+                && matches!(func.code.get(), Some(None))
+                && matches!(
+                    func.body.as_slice(),
+                    [Stmt::VarDecl { .. }, Stmt::For { .. }, Stmt::Return(_)]
+                )
+            {
+                if let [Value::Num(arg)] = args {
+                    if let Some(sum) = crate::bytecode::array_fold::Plan::build(func)
+                        .and_then(|plan| plan.run(self, &closure, *arg))
+                    {
+                        return Ok(Value::Num(sum));
+                    }
+                }
+            }
             // Coercing an object can invoke user code that observes the strict
             // method frame via Function.caller. Keep those calls interpreted.
             if !is_construct

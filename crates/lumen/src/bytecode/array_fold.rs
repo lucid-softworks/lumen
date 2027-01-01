@@ -135,6 +135,20 @@ enum Transform {
         remainder: Option<i32>,
     },
     Xor(Scalar),
+    Projection {
+        rounds: u32,
+        terms: Terms,
+    },
+}
+
+/// Coefficients of an additive expression over the map input, function
+/// argument and enclosing loop index. Each leaf is an exact i32.
+#[derive(Clone, Copy, Default)]
+struct Terms {
+    input: i32,
+    arg: i32,
+    index: i32,
+    constant: i64,
 }
 
 enum Fold {
@@ -199,7 +213,26 @@ impl Plan {
                 return None;
             }
         }
+        let mut repetitions = 1;
         let result = match self.transform {
+            Transform::Projection { rounds, terms } => {
+                // Bound uninterrupted work. With at most 16 i32 terms per
+                // element, every partial sum (including init) is below 2^53.
+                let len = data.len() as i64;
+                if len * i64::from(rounds) > 1 << 16 {
+                    return None;
+                }
+                repetitions = rounds;
+                let input = data.iter().map(|&x| x as i64).sum::<i64>();
+                let bias = terms.constant + i64::from(terms.arg) * i64::from(a);
+                let per_round = i64::from(terms.input) * input + len * bias;
+                let count = i64::from(rounds);
+                let indices = count * (count - 1) / 2;
+                let total = i64::from(self.init.get(a))
+                    + count * per_round
+                    + len * i64::from(terms.index) * indices;
+                Some(total as f64)
+            }
             Transform::Xor(rhs) => self.consume(data, a, |x| (x ^ rhs.get(a)) as i64),
             Transform::Linear {
                 scale,
@@ -227,7 +260,8 @@ impl Plan {
         let n = u32::try_from(data.len()).ok()?;
         let calls = n
             .checked_mul(if self.sort_desc.is_some() { 64 } else { 5 })?
-            .checked_add(10)?;
+            .checked_add(10)?
+            .checked_mul(repetitions)?;
         if !i.try_batch_calls(calls) {
             return None;
         }

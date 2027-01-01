@@ -3,6 +3,8 @@
 use super::{Fold, Plan, Scalar, Transform};
 use crate::ast::{ArrayElem, DeclKind, Expr, ForInit, Function, Pattern, Stmt};
 
+mod projection;
+
 fn bare(mut e: &Expr) -> &Expr {
     while let Expr::Paren(inner) = e {
         e = inner
@@ -311,6 +313,13 @@ impl Plan {
         let [mut_body @ .., Stmt::Return(Some(result))] = f.body.as_slice() else {
             return None;
         };
+        // Projection folds initialize the returned accumulator before
+        // producing any arrays. Other pipelines start with their producer.
+        if let Some((acc, _)) = mut_body.first().and_then(decl) {
+            if named(result, acc) {
+                return projection::build(mut_body, result, arg, names);
+            }
+        }
         let mut body = mut_body;
         let mut methods = Vec::new();
         let mut sort_desc = None;
