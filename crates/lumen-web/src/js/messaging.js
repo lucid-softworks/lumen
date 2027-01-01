@@ -162,10 +162,16 @@ class MessagePort extends EventTarget {
     this._closed = true;
     this.dispatchEvent(new Event("close"));
   }
-  _dispatch(data) {
+  _dispatch(data, snapshotListeners = false) {
     if (this._closed) return;
     __webAsyncContext.run(this.#context, () => {
-      this.dispatchEvent(new MessageEvent("message", { data }));
+      const event = new MessageEvent("message", { data });
+      if (snapshotListeners) nodePortMessages.set(event, this);
+      try {
+        this.dispatchEvent(event);
+      } finally {
+        if (snapshotListeners) nodePortMessages.delete(event);
+      }
     });
   }
 }

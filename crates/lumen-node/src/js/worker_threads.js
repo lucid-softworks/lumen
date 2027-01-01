@@ -440,6 +440,9 @@
       if (event.type === "close" && this._closed) this.unref();
       return super.dispatchEvent(event);
     }
+    _dispatch(data) {
+      super._dispatch(data, /* snapshotListeners */ true);
+    }
     start() {
       // Clearing onmessage also invokes start() in the web IDL setter.
       if (this._listeners.get("message")?.length) super.start();
