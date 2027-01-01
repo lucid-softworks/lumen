@@ -145,13 +145,19 @@ defineMethods(Readable, class extends Stream {
         } else if (!state.readStarted && !state.buffer.length && duplexKinds.get(writable) === Duplex) {
           state.pendingEOF = true;
         }
-        if (writable.finalPending && writable.readAfterEnd) maybeEmitEnd(this, true);
+        const drained = writable.drainedWhileFinalPending;
+        if (drained) writable.drainedWhileFinalPending = false;
+        if ((writable.finalPending && writable.readAfterEnd) ||
+            (drained && __asyncContext.inMicrotaskCheckpoint())) maybeEmitEnd(this, true);
         return false;
       }
       maybeEmitEnd(this);
       return false;
     }
     if (state.destroyed) return false;
+    // New data supersedes an earlier drain while _final was pending.
+    // A listener draining this chunk sets the marker again.
+    if (this._writableState) this._writableState.drainedWhileFinalPending = false;
     // A deferred write produced data. An earlier empty read cannot
     // cross that data, even if another read drains it before _final.
     const hadReadAfterEnd = !!this._writableState?.readAfterEnd;
@@ -499,6 +505,17 @@ function autoClosingDuplex(stream) {
 // Reading exactly the requested amount leaves EOF for the next read.
 function maybeEndAfterRead(stream, size, count) {
   if (size === count && autoClosingDuplex(stream)) return;
+  // Draining the last chunk while _final is pending cannot use
+  // readAfterEnd, which finalPending suppresses. Remember the drain
+  // separately; push(null) may only consume it from a microtask job,
+  // matching Node's flush ordering without crossing async work. A
+  // finalizer that already called back leaves finishQueued behind,
+  // which covers a drain delivered after its callback.
+  const readable = stream._readableState;
+  const writable = stream._writableState;
+  if ((writable?.finalPending || writable?.finishQueued) && writable.ended && !writable.destroyed && !readable.destroyed &&
+      !readable.ended && !readable.buffer.length && autoClosingDuplex(stream))
+    writable.drainedWhileFinalPending = true;
   maybeEmitEnd(stream, true);
 }
 
@@ -721,6 +738,9 @@ defineMethods(Writable, class extends Stream {
           return;
         }
         state.finalPending = false;
+        // The flush callback is where a microtask-only drain expires:
+        // outside a job checkpoint it must not reach a later EOF.
+        if (!__asyncContext.inMicrotaskCheckpoint()) state.drainedWhileFinalPending = false;
         if (finishCanceled(state)) return;
         // Transports such as net.Socket check finished immediately after
         // calling back to decide whether the native handle can close.

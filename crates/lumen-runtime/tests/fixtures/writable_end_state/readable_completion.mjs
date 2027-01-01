@@ -1077,4 +1077,95 @@ for (const kind of ["transform", "duplex"]) {
   assert.equal(s.closed, true, kind);
 }
 
+// A drain during a microtask-only flush reaches the EOF that the
+// flush produces, but a tick/immediate flush still needs another read.
+for (const defer of [
+  cb => queueMicrotask(cb),
+  cb => queueMicrotask(() => queueMicrotask(cb)),
+  cb => { Promise.resolve().then(cb); },
+]) {
+  const s = new PassThrough({ flush(cb) { defer(cb); } });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  await Promise.resolve().then(() => s.end("x"));
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x");
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("finish"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+  assert.equal(s.listenerCount("readable"), 0);
+}
+for (const defer of [cb => setImmediate(cb), cb => process.nextTick(cb)]) {
+  const s = new PassThrough({ flush(cb) { defer(cb); } });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  await Promise.resolve().then(() => s.end("x"));
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x");
+  assert.deepEqual(events, ["finish"]);
+  assert.equal(s.closed, false);
+  s.read(0);
+  await turn();
+  await turn();
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
+// The same drain reaches EOF from a Duplex finalizer that pushes
+// null from a microtask, whether that push precedes its callback.
+for (const beforeCallback of [true, false]) {
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) { this.push(chunk); cb(); },
+    final(cb) {
+      if (beforeCallback) queueMicrotask(() => { this.push(null); cb(); });
+      else { cb(); queueMicrotask(() => this.push(null)); }
+    },
+  });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  await Promise.resolve().then(() => s.end("x"));
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x", beforeCallback);
+  assert.ok(events.includes("end"), beforeCallback);
+  assert.ok(events.includes("finish"), beforeCallback);
+  assert.ok(events.includes("close"), beforeCallback);
+  assert.ok(events.includes("callback"), beforeCallback);
+  assert.ok(events.includes("promise"), beforeCallback);
+  assert.equal(s.closed, true, beforeCallback);
+}
+
 globalThis.passed = true;
