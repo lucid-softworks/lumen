@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Duplex, PassThrough, Readable, Transform, finished, pipeline } from "node:stream";
+import { Duplex, PassThrough, Readable, Transform, Writable, finished, pipeline } from "node:stream";
 import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -13,15 +13,16 @@ function record(stream) {
 // Subscribing schedules one initial read. It can see an empty EOF reached
 // in the same turn, but cannot consume one that arrives a turn later.
 for (const method of ["on", "once"]) {
-  for (const delayed of [false, true]) {
+  for (const timing of ["sync", "promise", "later"]) {
     const s = new PassThrough();
     const events = record(s);
     s[method]("readable", () => events.push("readable"));
     finishedPromise(s).then(() => events.push("promise"));
-    if (delayed) await turn();
+    if (timing === "promise") await Promise.resolve();
+    if (timing === "later") await turn();
     s.end();
     await turn();
-    if (delayed) {
+    if (timing === "later") {
       assert.deepEqual(events, ["readable", "finish"]);
       assert.equal(s.destroyed, false);
       assert.equal(s.read(), null);
@@ -180,6 +181,54 @@ for (const api of ["callback", "promise"]) {
   await turn();
   assert.equal(results.length, 1);
   assert.equal(results[0], failure);
+}
+
+// A listener registered before finished() can start destruction during
+// finish itself. Even after success, its queued error needs an observer.
+for (const deferred of [false, true]) {
+  const failure = new Error("cleanup");
+  const s = new Writable({
+    destroy(error, cb) {
+      if (deferred) Promise.resolve().then(() => cb(failure));
+      else cb(failure);
+    },
+  });
+  const events = [];
+  s.once("finish", () => s.destroy());
+  s.on("close", () => events.push("close"));
+  const cleanup = finished(s, error => events.push(error ?? "done"));
+  s.end();
+  await turn();
+  assert.deepEqual(events, ["done", "close"]);
+  assert.equal(s.errored, failure);
+  assert.equal(s.listenerCount("error"), 1);
+  cleanup();
+  assert.equal(s.listenerCount("error"), 0);
+}
+
+// A later finish listener can fail a terminal Duplex. Only a flowing
+// destination has already auto-closed by the promise continuation.
+for (const api of ["callback", "promise"]) {
+  for (const flowing of [false, true]) {
+    for (const deferred of [false, true]) {
+      const failure = new Error("teardown");
+      const results = [];
+      const s = new PassThrough();
+      if (flowing) s.resume();
+      const source = Readable.from(["abc"]);
+      const complete = error => results.push(error ?? "ok");
+      if (api === "callback") pipeline(source, s, complete);
+      else pipelinePromise(source, s).then(complete, complete);
+      s.once("finish", () => {
+        if (deferred) Promise.resolve().then(() => s.destroy(failure));
+        else s.destroy(failure);
+      });
+      await turn();
+      assert.equal(results.length, 1);
+      assert.equal(results[0], flowing && deferred ? "ok" : failure);
+      assert.equal(s.closed, true);
+    }
+  }
 }
 
 globalThis.passed = true;
