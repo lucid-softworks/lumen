@@ -359,12 +359,13 @@ fn arg_u64(args: &[Value], i: usize) -> u64 {
 /// Insert a freshly connected `TcpStream` into the registry and produce the JS descriptor
 /// `[socketId, localAddress, localPort, remoteAddress, remotePort, family]`.
 fn register_stream(ctx: &mut Ctx, stream: NetStream) -> Result<Vec<Value>, Value> {
-    let local = stream
-        .local_addr()
-        .map_err(|e| ctx.make_error("Error", format!("local_addr: {e}")))?;
-    let peer = stream
-        .peer_addr()
-        .map_err(|e| ctx.make_error("Error", format!("peer_addr: {e}")))?;
+    // A peer that resets between connect/accept completion and this
+    // query makes peer_addr fail with ENOTCONN. That race must not
+    // turn the whole operation into a codeless JS error: register
+    // the socket with unknown addresses (the existing fallback) and
+    // let the first read/write surface the real coded error.
+    let local = stream.local_addr().ok().flatten();
+    let peer = stream.peer_addr().ok().flatten();
     let reg = ctx
         .host_mut::<NetRegistry>()
         .expect("net registry installed");
