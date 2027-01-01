@@ -347,3 +347,65 @@ fn imported_table_shares_sparse_growth_and_overrides() {
     "#;
     assert_eq!(eval(&mut engine, script), "true");
 }
+
+#[test]
+fn externrefs_roundtrip_through_imports_and_nonzero_table() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    assert_eq!(
+        eval(
+            &mut engine,
+            r#"
+        // Table 0 is funcref. Table 1 is an exported externref table with limits 1..3.
+        // roundtrip(x) sets slot 0 to echo(x), then reads it back.
+        const bytes = Uint8Array.of(
+            0,97,115,109,1,0,0,0,1,16,3,96,1,111,1,111,
+            96,1,111,1,127,96,1,127,1,111,2,12,1,3,101,110,
+            118,4,101,99,104,111,0,0,3,4,3,0,1,2,4,8,
+            2,112,0,1,111,1,1,3,7,30,4,1,116,1,1,9,
+            114,111,117,110,100,116,114,105,112,0,1,4,103,114,111,119,
+            0,2,3,103,101,116,0,3,10,33,3,14,0,65,0,32,
+            0,16,0,38,1,65,0,37,1,11,9,0,32,0,65,1,
+            252,15,1,11,6,0,32,0,37,1,11
+        );
+        const {t, roundtrip, grow, get} = new WebAssembly.Instance(
+            new WebAssembly.Module(bytes), {env:{echo: x => x}}
+        ).exports;
+        const obj = {};
+        if (grow(obj) !== 1 || grow(undefined) !== 2 || grow(null) !== -1) throw Error("grow");
+        for (let i = 0; i < 300; i++) {
+            const x = {i};
+            if (roundtrip(x) !== x || t.get(0) !== x) throw Error("identity");
+        }
+        t.set(0, false);
+        get(0) === false && get(1) === obj && t.get(1) === obj &&
+            get(2) === undefined && roundtrip(null) === null
+    "#
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn null_filled_table_growth_exposes_a_null_last_slot() {
+    let mut engine = Engine::new();
+    install(&mut engine, &[lumen_web::wasm_extension()]);
+    assert_eq!(
+        eval(
+            &mut engine,
+            r#"
+        // ref.null extern; i32.const 1; table.grow 0; drop;
+        // table.size 0; i32.const 1; i32.sub; table.get 0; ref.is_null
+        const bytes = Uint8Array.of(
+            0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,
+            2,1,0,4,5,1,111,1,0,2,7,5,1,1,110,0,
+            0,10,21,1,19,0,208,111,65,1,252,15,0,26,252,16,
+            0,65,1,107,37,0,209,11
+        );
+        const {n} = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+        n()
+    "#
+        ),
+        "1"
+    );
+}

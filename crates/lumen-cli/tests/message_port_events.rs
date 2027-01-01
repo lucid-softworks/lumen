@@ -198,3 +198,55 @@ fn node_listener_removal_validates_before_mutating() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"removal validation passed\n");
 }
+
+#[test]
+fn event_target_listener_registration_validates_before_mutating() {
+    let script = r#"
+        const {MessageChannel} = require("node:worker_threads");
+        const {port1: a, port2: b} = new MessageChannel();
+        const sentinel = Error("getter");
+        let fail = true, reads = 0;
+        const received = [];
+        const obj = {
+            get handleEvent() {
+                reads++;
+                if (fail) throw sentinel;
+                return event => received.push(event.data);
+            },
+        };
+        function expectGetter(method, expectedRef) {
+            reads = 0;
+            let error;
+            try { b[method]("message", obj); } catch (caught) { error = caught; }
+            if (error !== sentinel || reads !== 1 || b.hasRef() !== expectedRef) {
+                throw Error(method + " changed registration before validation");
+            }
+        }
+        expectGetter("addEventListener", false);
+        expectGetter("removeEventListener", false);
+        fail = false;
+        reads = 0;
+        b.addEventListener("message", obj);
+        if (reads !== 1 || !b.hasRef()) throw Error("valid registration");
+        fail = true;
+        expectGetter("addEventListener", true);
+        expectGetter("removeEventListener", true);
+        fail = false;
+        a.postMessage("retained");
+        setTimeout(() => {
+            if (JSON.stringify(received) !== '["retained"]') throw Error("lost delivery");
+            reads = 0;
+            b.removeEventListener("message", obj);
+            if (reads !== 1 || b.hasRef()) throw Error("valid removal");
+            a.close();
+            b.close();
+            console.log("registration validation passed");
+        }, 40);
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"registration validation passed\n");
+}

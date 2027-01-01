@@ -445,6 +445,7 @@
       if (this._listeners.get("message")?.length) super.start();
     }
     addEventListener(type, fn, options) {
+      validatePortListener(fn);
       const first = !this._listeners.get("message")?.length;
       const capture = options === true || !!options?.capture;
       if (portListener(this, type, fn, capture)) {
