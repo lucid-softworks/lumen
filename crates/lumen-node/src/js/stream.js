@@ -753,7 +753,10 @@ function writableState(stream, opts) {
     // A held write outlives the read. A queued finalizer can still push
     // synchronous EOF, so run the read immediately behind that finalizer.
     if (state.active?.dispatched) state.initialRead = null;
-    else if (entry?.kind === "finish" && !pending.afterEnd && "_final" in stream) {
+    // After a write consumes the read tick, the finalizer cannot claim
+    // a further tick unless it belongs to a pre-checkpoint submission.
+    else if (entry?.kind === "finish" && "_final" in stream &&
+             (!pending.afterEnd || (pending.tickPassed && !state.tickOrigin))) {
       queueMicrotask(pending.read);
       state.initialRead = null;
     }

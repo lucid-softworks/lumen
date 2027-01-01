@@ -158,6 +158,23 @@ for (const stage of ["write", "flush"]) {
   }
 }
 
+// A write and flush on separate ticks straddle the initial read even
+// when subscription is delayed until the write has been dispatched.
+for (const delay of [0, 1, 2]) {
+  const s = new Transform({
+    transform(chunk, encoding, cb) { process.nextTick(cb); },
+    flush(cb) { process.nextTick(cb); },
+  });
+  s.end("x");
+  for (let i = 0; i < delay; i++) await Promise.resolve();
+  s.on("readable", () => {});
+  await turn();
+  assert.equal(s.closed, false);
+  s.read();
+  await turn();
+  assert.equal(s.closed, true);
+}
+
 // A single-sided observer settles before the other side finishes. It must
 // still observe a later cleanup failure until explicitly detached.
 for (const ignored of ["readable", "writable"]) {
