@@ -14,6 +14,10 @@ use lumen_host::{
 
 use crate::console::{write_output, OutputCounts};
 
+#[cfg(windows)]
+#[path = "process_metrics_windows.rs"]
+mod metrics_windows;
+
 /// Per-realm event loop counters. Waiting events were ready without a blocking poll.
 #[derive(Default)]
 pub(crate) struct LoopMetrics {
@@ -201,7 +205,7 @@ pub(crate) fn install_data_props(engine: &mut Engine) {
     let _ = ctx.set_member(&process, "title", Value::from_string(title));
 
     let platform = match std::env::consts::OS {
-        "macos" => "darwin", // Node's name for it
+        "macos" => "darwin",  // Node's name for it
         "windows" => "win32", // Node's name for it; `process.platform` checks in the shims expect it
         other => other,
     };
@@ -465,9 +469,29 @@ fn system_memory(_rss: u64) -> (u64, u64) {
     (0, 0)
 }
 
-#[cfg(not(unix))]
+/// Like libuv, count the page faults as major ones and leave what Windows does not count at zero.
+#[cfg(windows)]
 fn op_metrics(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
-    Ok(ctx.make_array(vec![Value::Num(0.0); 14]))
+    let metrics = metrics_windows::metrics()
+        .map_err(|e| ctx.make_error("Error", format!("process metrics unavailable: {e}")))?;
+    let mut values = [0; 16];
+    values[..4].copy_from_slice(&[
+        metrics.rss_bytes,
+        metrics.max_rss_kib,
+        metrics.user_micros,
+        metrics.system_micros,
+    ]);
+    values[5] = metrics.page_faults;
+    values[7] = metrics.reads;
+    values[8] = metrics.writes;
+    values[14] = metrics.available_memory;
+    let values = values.into_iter().map(|value| Value::Num(value as f64));
+    Ok(ctx.make_array(values.collect()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn op_metrics(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
+    Ok(ctx.make_array(vec![Value::Num(0.0); 16]))
 }
 
 fn op_cwd(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Value> {
