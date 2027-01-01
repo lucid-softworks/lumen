@@ -962,7 +962,9 @@ fn inflate_checked<const GZIP: bool>(
     out: &mut Vec<u8>,
     stream_start: usize,
 ) -> Result<(usize, u32), String> {
-    let mut checked = out.len();
+    let checked = out.len();
+    #[cfg(target_arch = "x86_64")]
+    let mut checked = checked;
     let mut crc = 0;
     let mut reader = BitReader::new(data);
     loop {

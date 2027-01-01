@@ -1105,7 +1105,7 @@ impl Chunk {
     }
 
     #[inline]
-    fn record_name(&self, i: &Interp, cache: usize, value: &Value) {
+    fn record_name(&self, _i: &Interp, cache: usize, value: &Value) {
         if let Value::Num(n) = value {
             if !n.is_nan() {
                 self.name_num_bits[cache].set(n.to_bits());
@@ -1115,7 +1115,7 @@ impl Chunk {
         }
         #[cfg(target_arch = "x86_64")]
         if let Value::Obj(obj) = value {
-            if let Some(view) = i.typed_arrays.get(&(Rc::as_ptr(obj) as usize)) {
+            if let Some(view) = _i.typed_arrays.get(&(Rc::as_ptr(obj) as usize)) {
                 self.name_feedback[cache].set(NameFeedback::View(view.kind));
                 return;
             }
@@ -2229,6 +2229,7 @@ type NamePin = Option<std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope
 enum NameFeedback {
     Empty,
     Number,
+    #[cfg(target_arch = "x86_64")]
     View(crate::value::TaKind),
 }
 type NameSeed = (Rc<str>, NameIc, NamePin, NameFeedback, u64);
