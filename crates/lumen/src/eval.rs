@@ -2453,18 +2453,18 @@ impl Interp {
     /// Resolve a source-level private name (`#x`) to this class evaluation's runtime key through
     /// the scope chain (each class evaluation binds its private names in its class scope — the
     /// spec's PrivateEnvironment). An unresolved name keeps its literal spelling.
-    pub(crate) fn resolve_private(&self, name: &str, env: &Env) -> String {
+    pub(crate) fn resolve_private(&self, name: &str, env: &Env) -> crate::lstr::LStr {
         let mut cur = Some(env.clone());
         while let Some(s) = cur {
             let b = s.borrow();
             if let Some(binding) = b.vars.get(name) {
                 if let Value::Str(k) = &binding.value {
-                    return k.to_string();
+                    return k.clone();
                 }
             }
             cur = b.parent.clone();
         }
-        name.to_string()
+        name.into()
     }
 
     /// Validate a dynamic import's already-evaluated options value, snapshotting each value
@@ -2594,6 +2594,22 @@ impl Interp {
         } else if g.extensible {
             g.props.insert(name, Property::data(val, true, true, true));
         }
+    }
+
+    pub(crate) fn get_private(&mut self, base: &Value, name: &str, env: &Env) -> Completion {
+        let key = self.resolve_private(name, env);
+        self.get_private_member(base, &key)
+    }
+
+    pub(crate) fn set_private(
+        &mut self,
+        base: &Value,
+        name: &str,
+        value: Value,
+        env: &Env,
+    ) -> Result<(), Abrupt> {
+        let key = self.resolve_private(name, env);
+        self.set_private_member(base, &key, value)
     }
 
     /// PrivateGet: read a private field/method after a brand check. An object that was not
@@ -4967,7 +4983,7 @@ impl Interp {
             // evaluates to a "#..." string is an ordinary property name.
             let is_private = matches!(&m.key, PropKey::Ident(n) if n.starts_with('#'));
             let key = if is_private {
-                self.resolve_private(&key, &class_env)
+                self.resolve_private(&key, &class_env).to_string()
             } else {
                 key
             };
@@ -8385,7 +8401,7 @@ impl Interp {
                 }
                 let base = self.eval(obj, env)?;
                 let key = if prop.starts_with('#') {
-                    self.resolve_private(prop, env)
+                    self.resolve_private(prop, env).to_string()
                 } else {
                     prop.to_string()
                 };

@@ -711,6 +711,15 @@ pub enum Op {
     /// *function's* strictness — the oracle's `self.strict` is not maintained across direct
     /// JIT→JIT call sequences, so it travels in the op.
     DeleteProp(u32, bool),
+    /// `obj.#name` (pops obj, pushes the value). The name resolves through the class scopes of the
+    /// running closure, so these ops are never spliced into another function.
+    GetPrivate(u32),
+    /// The callee of `obj.#name(…)`: leaves obj below the method.
+    GetPrivateMethod(u32),
+    /// `obj.#name = v` (pops v then obj, pushes v).
+    SetPrivate(u32),
+    /// `obj.#name++` and friends (pops obj).
+    UpdatePrivate(u32, UpdKind),
     /// `delete obj[k]` (pops k then obj, pushes the bool result; ToPropertyKey on the key
     /// before the nullish-base check, matching the oracle's order).
     DeleteElem(bool),
@@ -4820,6 +4829,17 @@ impl Compiler {
                 prop,
                 optional: false,
                 ..
+            } if !matches!(**obj, Expr::Super) && prop.starts_with('#') => {
+                self.expr(obj)?;
+                let i = self.name_idx(prop);
+                self.emit(Op::GetPrivate(i));
+                Ok(())
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 // Receiver-direct forms: `this.x` and `slotlocal.x` skip the operand-stack
                 // round trip (push + refcount bump + drop) entirely.
@@ -5041,11 +5061,15 @@ impl Compiler {
                         prop,
                         optional: false,
                         ..
-                    } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
+                    } if !matches!(**obj, Expr::Super) => {
                         self.expr(obj)?;
                         let i = self.name_idx(prop);
-                        let c = self.new_cache(i);
-                        self.emit(Op::GetMethod(i, c));
+                        if prop.starts_with('#') {
+                            self.emit(Op::GetPrivateMethod(i));
+                        } else {
+                            let c = self.new_cache(i);
+                            self.emit(Op::GetMethod(i, c));
+                        }
                         if self.call_args(args)? {
                             self.emit(Op::CallSpreadThis(args.len() as u16));
                         } else {
@@ -5181,6 +5205,17 @@ impl Compiler {
                 prop,
                 optional: false,
                 ..
+            } if !matches!(**obj, Expr::Super) && prop.starts_with('#') => {
+                self.expr(obj)?;
+                let i = self.name_idx(prop);
+                self.emit(Op::UpdatePrivate(i, kind));
+                Ok(())
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -5294,6 +5329,25 @@ impl Compiler {
                     Ok(())
                 }
             },
+            Expr::Member {
+                obj,
+                prop,
+                optional: false,
+                ..
+            } if !matches!(**obj, Expr::Super) && prop.starts_with('#') => {
+                self.expr(obj)?;
+                let i = self.name_idx(prop);
+                if op == "=" {
+                    self.expr(value)?;
+                } else {
+                    self.emit(Op::Dup);
+                    self.emit(Op::GetPrivate(i));
+                    self.expr(value)?;
+                    self.emit_compound(op)?;
+                }
+                self.emit(Op::SetPrivate(i));
+                Ok(())
+            }
             Expr::Member {
                 obj,
                 prop,
@@ -5909,6 +5963,31 @@ fn run_vm(
                         i.iterator_close_normal(&it)?;
                     }
                 }
+            }
+            Op::GetPrivate(n) => {
+                let obj = pop!();
+                let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+                stack.push(v);
+            }
+            Op::GetPrivateMethod(n) => {
+                let obj = pop!();
+                let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+                stack.push(obj);
+                stack.push(v);
+            }
+            Op::SetPrivate(n) => {
+                let v = pop!();
+                let obj = pop!();
+                i.set_private(&obj, &chunk.names[n as usize], v.clone(), env)?;
+                stack.push(v);
+            }
+            Op::UpdatePrivate(n, kind) => {
+                let obj = pop!();
+                let name = &chunk.names[n as usize];
+                let old = i.get_private(&obj, name, env)?;
+                step_and_store(i, stack, kind, old, |i, v| {
+                    i.set_private(&obj, name, v, env)
+                })?;
             }
             Op::DeleteProp(n, strict) => {
                 let base = pop!();
@@ -7756,6 +7835,10 @@ impl Chunk {
             Op::DestructureArr(n) => (1, *n as usize),
             Op::AssignPair(..) => (2, 0),
             Op::DeleteProp(..) => (1, 1),
+            Op::GetPrivate(_) => (1, 1),
+            Op::GetPrivateMethod(_) => (1, 2),
+            Op::SetPrivate(_) => (2, 1),
+            Op::UpdatePrivate(_, k) => (1, upd(k)),
             Op::DeleteElem(_) => (2, 1),
             Op::CallSpread(argc) => (*argc as usize + 1, 1),
             Op::CallSpreadThis(argc) => (*argc as usize + 2, 1),
@@ -10483,6 +10566,31 @@ unsafe fn jit_exec_inner(
                 if !done {
                     i.iterator_close_normal(&it)?;
                 }
+            }
+        }
+        Op::GetPrivate(n) => {
+            let obj = pop!();
+            let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+            push!(v);
+        }
+        Op::GetPrivateMethod(n) => {
+            let obj = pop!();
+            let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+            push!(obj);
+            push!(v);
+        }
+        Op::SetPrivate(n) => {
+            let v = pop!();
+            let obj = pop!();
+            i.set_private(&obj, &chunk.names[n as usize], v.clone(), env)?;
+            push!(v);
+        }
+        Op::UpdatePrivate(n, kind) => {
+            let obj = pop!();
+            let name = &chunk.names[n as usize];
+            let old = i.get_private(&obj, name, env)?;
+            if let Some(v) = step_value(i, kind, old, |i, v| i.set_private(&obj, name, v, env))? {
+                push!(v);
             }
         }
         Op::DeleteProp(n, strict) => {
