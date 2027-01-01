@@ -40,17 +40,40 @@ fn range_endpoints(
     this: &Value,
     x: &Value,
     y: &Value,
-) -> Result<(Gc, IntlNumber, IntlNumber), Value> {
+) -> Result<(Gc, IntlNumber, IntlNumber, bool), Value> {
     let o = instance(i, this)?;
     if matches!(x, Value::Undefined) || matches!(y, Value::Undefined) {
         return Err(i.make_error("TypeError", "formatRange requires two arguments"));
     }
-    let a = to_intl_number(i, x)?;
-    let b = to_intl_number(i, y)?;
+    let x = ab(i.to_primitive(x, Hint::Number))?;
+    let a = intl_number_from_primitive(i, &x)?;
+    let y = ab(i.to_primitive(y, Hint::Number))?;
+    let b = intl_number_from_primitive(i, &y)?;
     if a.value.is_nan() || b.value.is_nan() {
         return Err(i.make_error("RangeError", "formatRange arguments must not be NaN"));
     }
-    Ok((o, a, b))
+    // ICU distinguishes opposite signs even when formatting hides them. Signed zeros
+    // compare equal within the same input representation (two doubles or two decimals).
+    let compatible = a.value.is_sign_negative() == b.value.is_sign_negative()
+        || (a.value == 0.0 && b.value == 0.0 && decimal_zero(&x) == decimal_zero(&y));
+    Ok((o, a, b, compatible))
+}
+
+/// Called only for inputs already converted to numeric zero. An exponent can
+/// accompany a decimal zero, while a nonzero mantissa can underflow to double zero.
+fn decimal_zero(primitive: &Value) -> bool {
+    match primitive {
+        Value::BigInt(_) => true,
+        Value::Str(s) => {
+            let text = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+            let mantissa = text.split(['e', 'E']).next().unwrap_or_default();
+            mantissa.contains('0')
+                && mantissa
+                    .bytes()
+                    .all(|c| matches!(c, b'0' | b'.' | b'+' | b'-'))
+        }
+        _ => false,
+    }
 }
 
 fn approximate_sign(o: &Gc) -> &'static str {
@@ -63,12 +86,11 @@ fn approximate_sign(o: &Gc) -> &'static str {
 }
 
 fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Value, Value> {
-    let (o, a, b) = range_endpoints(i, this, x, y)?;
+    let (o, a, b, compatible) = range_endpoints(i, this, x, y)?;
     let sa = assemble_number_exact(i, &o, a.value, a.exact);
     let sb = assemble_number_exact(i, &o, b.value, b.exact);
     let nu = get_str(&o, "__nf_nu");
-    // Endpoints that FORMAT identically collapse to a single approximate value.
-    if sa == sb {
+    if compatible && sa == sb {
         return Ok(Value::from_string(format!(
             "{}{}",
             approximate_sign(&o),
@@ -124,7 +146,7 @@ fn format_range_to_parts(
     x: &Value,
     y: &Value,
 ) -> Result<Value, Value> {
-    let (o, a, b) = range_endpoints(i, this, x, y)?;
+    let (o, a, b, compatible) = range_endpoints(i, this, x, y)?;
     let stype = suffix_type_of(&o);
     let mut out: Vec<Value> = Vec::new();
     let nu = get_str(&o, "__nf_nu");
@@ -148,7 +170,7 @@ fn format_range_to_parts(
     };
     let sa = assemble_number_exact(i, &o, a.value, a.exact);
     let sb = assemble_number_exact(i, &o, b.value, b.exact);
-    if sa == sb {
+    if compatible && sa == sb {
         let approx = i.new_object();
         set_data(&approx, "type", Value::str("approximatelySign"));
         set_data(&approx, "value", Value::str(approximate_sign(&o)));
@@ -1713,7 +1735,11 @@ pub(super) struct IntlNumber {
 /// ToIntlMathematicalValue. Objects convert to a primitive once, so `valueOf` can return a BigInt.
 pub(super) fn to_intl_number(i: &mut Interp, x: &Value) -> Result<IntlNumber, Value> {
     let primitive = ab(i.to_primitive(x, Hint::Number))?;
-    if let Value::BigInt(b) = &primitive {
+    intl_number_from_primitive(i, &primitive)
+}
+
+fn intl_number_from_primitive(i: &mut Interp, primitive: &Value) -> Result<IntlNumber, Value> {
+    if let Value::BigInt(b) = primitive {
         return Ok(IntlNumber {
             value: b.to_f64(),
             exact: Some(ExactDec {
@@ -1722,8 +1748,8 @@ pub(super) fn to_intl_number(i: &mut Interp, x: &Value) -> Result<IntlNumber, Va
             }),
         });
     }
-    let value = ab(i.to_number(&primitive))?;
-    let exact = match &primitive {
+    let value = ab(i.to_number(primitive))?;
+    let exact = match primitive {
         Value::Str(s) if value.is_finite() => ExactDec::parse(s),
         _ => None,
     };
