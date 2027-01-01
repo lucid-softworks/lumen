@@ -556,7 +556,11 @@
     // A lone query keeps the path as it is, but a lone hash normalizes it.
     const onlyHash = target.host === null && !targetPath && !target.search && target.hash && base.pathname;
     if (target.host !== null || targetPath || onlyHash) {
-      const basePath = base.pathname || "";
+      // For non-slashed schemes the host participates in dot-segment
+      // resolution as the first path component (mailto:a@b + d → mailto:a@d).
+      const hostInPath = base.protocol && !slashedProtocol.test(base.protocol)
+        && base.host !== null && target.host === null && !onlyHash;
+      const basePath = (hostInPath ? "/" + base.host : "") + (base.pathname || "");
       let path = onlyHash ? basePath : targetPath;
       if (!onlyHash && target.host === null && !targetPath.startsWith("/")) {
         path = basePath.slice(0, basePath.lastIndexOf("/") + 1) + targetPath;
@@ -566,6 +570,19 @@
       const directory = segments.at(-1) === "" || (/^\.\.?$/.test(segments.at(-1)) && (base.host || segments.length > 1));
       const kept = removeDotSegments(segments, path.startsWith("/"));
       if (directory && !kept.join("/").endsWith("/")) kept.push("");
+      if (hostInPath) {
+        // A rooted target discards the old authority. For relative targets
+        // restore the first component, retaining auth unless replaced.
+        let host = targetPath.startsWith("/") ? "" : kept.splice(1, 1)[0] || "";
+        const at = host.lastIndexOf("@");
+        if (at >= 0) {
+          base.auth = host.slice(0, at);
+          host = host.slice(at + 1);
+        }
+        base.host = base.hostname = host;
+        base.port = null;
+        if (!host && kept.length === 1) kept.push("");
+      }
       base.pathname = kept.join("/") || null;
     }
     base.path = base.pathname || base.search ? (base.pathname || "") + (base.search || "") : null;
