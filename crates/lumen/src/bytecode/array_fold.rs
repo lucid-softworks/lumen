@@ -10,7 +10,7 @@ pub(crate) use parse::search_operand;
 #[cfg(test)]
 mod tests;
 
-const METHODS: &[(&str, &str)] = &[
+pub(super) const METHODS: &[(&str, &str)] = &[
     ("map", "%ArrayMap%"),
     ("filter", "%ArrayFilter%"),
     ("reduce", "%ArrayReduce%"),
@@ -18,6 +18,9 @@ const METHODS: &[(&str, &str)] = &[
     ("sort", "%ArraySort%"),
     ("push", "%ArrayPush%"),
     ("pop", "%ArrayPop%"),
+    ("shift", "%ArrayShift%"),
+    ("unshift", "%ArrayUnshift%"),
+    ("splice", "%ArraySplice%"),
     ("find", "%ArrayFind%"),
     ("findIndex", "%ArrayFindIndex%"),
     ("some", "%ArraySome%"),
