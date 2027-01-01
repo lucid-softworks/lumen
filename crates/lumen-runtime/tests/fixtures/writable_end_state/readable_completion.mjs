@@ -13,7 +13,7 @@ function record(stream) {
 // Subscribing schedules one initial read. It can see an empty EOF reached
 // in the same turn, but cannot consume one that arrives a turn later.
 for (const method of ["on", "once"]) {
-  for (const timing of ["sync", "promise", "later"]) {
+  for (const timing of ["promise", "sync", "later"]) {
     const s = new PassThrough();
     const events = record(s);
     s[method]("readable", () => events.push("readable"));

@@ -2938,6 +2938,11 @@ impl Interp {
         self.track_async_jobs = true;
     }
 
+    /// Whether the current synchronous evaluation is running a module body.
+    pub fn evaluating_module(&self) -> bool {
+        self.import_meta.is_some()
+    }
+
     /// The current microtask job's identity, or zero outside a job. Nested job execution gets a
     /// different identity and restores the enclosing job's identity on return. Enable tracking
     /// before running user code with [`Interp::enable_async_job_tracking`].

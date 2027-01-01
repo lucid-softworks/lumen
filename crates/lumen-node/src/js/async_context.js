@@ -698,6 +698,7 @@ const __asyncContext = (() => {
   __builtins.set("async_hooks", exports);
   return {
     AsyncResource,
+    inMicrotaskCheckpoint: ops.inMicrotaskCheckpoint,
     managedResource: (type, resource, initialize) => new AsyncResource(type, {
       requireManualDestroy: true,
       [managedResourceKey]: { resource, initialize },

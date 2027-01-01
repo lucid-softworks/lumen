@@ -271,10 +271,10 @@ function readableListenerAdded(stream, event) {
         stream.read(0);
     };
     // ESM evaluation shares a microtask checkpoint with awaited continuations.
-    // During synchronous CommonJS startup, Node ticks precede user promises.
+    // Outside a checkpoint, Node ticks run before user promises.
     // Lumen defers even synchronous writes, so follow only dispatches already
     // queued in that case, stopping as soon as a writer holds its callback.
-    if (mainModule && !mainModule.loaded) {
+    if (!__asyncContext.inMicrotaskCheckpoint()) {
       const writable = stream._writableState;
       const schedule = () => {
         if (writable.active && !writable.active.dispatched) writable.initialRead = initialRead;

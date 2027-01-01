@@ -1,11 +1,9 @@
 use std::{fs, process::Command};
 
 #[test]
-fn commonjs_initial_read_precedes_user_promises() {
+fn initial_read_respects_microtask_checkpoints() {
     let path = std::env::temp_dir().join(format!("lumen-initial-read-{}.cjs", std::process::id()));
-    fs::write(
-        &path,
-        r#"
+    let source = r#"
 const assert = require("node:assert/strict");
 const { PassThrough, Transform } = require("node:stream");
 for (const mode of ["before", "after", "promise", "syncFilter", "asyncFilter"]) {
@@ -26,9 +24,25 @@ for (const mode of ["before", "after", "promise", "syncFilter", "asyncFilter"]) 
     if (!s.closed) s.read();
   });
 }
-"#,
-    )
-    .unwrap();
+// The same entry file can register a listener in either context.
+function check(expected) {
+  const s = new PassThrough();
+  s.on("readable", () => {});
+  Promise.resolve().then(() => s.end());
+  setImmediate(() => {
+    assert.equal(s.closed, expected);
+    if (!s.closed) s.read();
+  });
+}
+Promise.resolve().then(() => check(true));
+setImmediate(() => check(false));
+"#;
+    let eval = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", source])
+        .output()
+        .unwrap();
+    assert!(eval.status.success() && eval.stderr.is_empty(), "{eval:?}");
+    fs::write(&path, source).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
         .arg(&path)
         .output()
