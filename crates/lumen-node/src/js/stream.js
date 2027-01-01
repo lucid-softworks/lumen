@@ -729,17 +729,31 @@ function dispatchWrite(stream, entry, direct = false) {
   }
 }
 function settleSynchronousWriteError(stream, state, error) {
-  // No subsequent hook may run after this failure. The active entry's bytes
-  // have already been accounted for; clear the queue and settle callbacks
-  // before the error event (and auto-destroy close).
-  for (const entry of takePendingWrites(state)) {
-    if (entry.kind === "finish") continue;
+  // Keep the active entry as a dispatch barrier while notifying callbacks.
+  // Reentrant writes are admitted to the failed queue (including their
+  // lengths) and must settle before the error event, without running hooks.
+  const notify = (entry, accounted) => {
+    if (entry.kind === "finish") return;
     for (const item of entry.batch || [entry]) {
+      if (!accounted) state.length -= item.length;
       const cb = item.cb;
       item.cb = null;
       if (cb) cb(error);
     }
+  };
+  notify(state.active, true); // The active bytes were subtracted at completion.
+  while (state.pendingIndex < state.pending.length || state.corkBuffer.length) {
+    if (state.pendingIndex === state.pending.length) {
+      state.pending = state.corkBuffer;
+      state.pendingIndex = 0;
+      state.corkBuffer = [];
+    }
+    const index = state.pendingIndex++;
+    const entry = state.pending[index];
+    state.pending[index] = undefined;
+    notify(entry, false);
   }
+  takePendingWrites(state);
   if (state.autoDestroy) {
     settleEndCallbacks(state, error);
     if (!state.destroyed) stream.destroy(error);

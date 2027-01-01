@@ -378,6 +378,67 @@ fn writable_synchronous_failure_settles_buffered_callbacks_without_more_hooks() 
 }
 
 #[test]
+fn writable_synchronous_error_callbacks_drain_reentrant_writes() {
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { Writable } = require("node:stream");
+        globalThis.cases = [];
+        for (const autoDestroy of [false, true]) {
+            for (const corked of [false, true]) {
+                const events = [], failure = Error("write-failed");
+                const w = new Writable({
+                    autoDestroy, highWaterMark: 1,
+                    write(chunk, encoding, done) {
+                        events.push("hook:" + chunk);
+                        done(failure);
+                    }
+                });
+                cases.push({events, autoDestroy, corked, w});
+                w.on("error", err => { assert.equal(err, failure); events.push("error"); });
+                w.on("close", () => events.push("close"));
+                w.on("drain", () => events.push("drain"));
+                w.write("a", err => {
+                    assert.equal(err, failure);
+                    events.push("callback:a:" + w.writableLength);
+                    if (corked) w.cork();
+                    const accepted = w.write("b", err => {
+                        assert.equal(err, failure);
+                        events.push("callback:b:" + w.writableLength);
+                        const accepted = w.write("c", err => {
+                            assert.equal(err, failure);
+                            events.push("callback:c:" + w.writableLength);
+                        });
+                        events.push(`after:c:${accepted}:${w.writableLength}`);
+                    });
+                    events.push(`after:b:${accepted}:${w.writableLength}`);
+                });
+                assert.deepEqual(events, ["hook:a"]);
+            }
+        }
+    "#;
+    let verify = r#"
+        for (const {events, autoDestroy, w} of cases) {
+            const expected = [
+                "hook:a", "callback:a:0", "after:b:false:1",
+                "callback:b:0", "after:c:false:1", "callback:c:0", "error"
+            ];
+            if (autoDestroy) expected.push("close");
+            assert.deepEqual(events, expected);
+            assert.equal(w.writableLength, 0);
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn writable_serializes_reentrant_writes_and_waits_for_final() {
     let mut runtime = Runtime::new();
     let source = r#"
