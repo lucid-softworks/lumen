@@ -477,6 +477,20 @@ for (const buffered of [false, true]) {
   assert.equal(results[3], reason);
 }
 
+// Node 24.22.3 and 26.15.1 use the recorded reason once closed, even
+// before the queued cleanup error is emitted. Node 24.15.0 differed.
+for (const emitClose of [false, true]) {
+  const reason = new Error("original");
+  const cleanup = new Error("cleanup");
+  const s = new Writable({ emitClose, destroy(error, cb) { cb(cleanup); } });
+  const results = [];
+  s.destroy(reason);
+  finished(s, error => results.push(error));
+  finishedPromise(s).catch(error => results.push(error));
+  await turn();
+  assert.deepEqual(results, [reason, reason]);
+}
+
 // Even an error settlement must leave an observer for a second failure
 // during teardown. Neither observer may settle twice.
 for (const stage of ["write", "flush"]) {

@@ -217,6 +217,30 @@ function checkFinish() {
     }
   }
 }
+// A CommonJS tick chain can submit end() before the subscribing job.
+// A chain started by a job does not have that priority.
+for (const inJob of [false, true]) {
+  for (const nested of [false, true]) {
+    const events = [];
+    const s = new Transform({
+      flush(cb) { process.nextTick(cb); },
+    });
+    finished(s, error => events.push(error ?? "callback"));
+    promises.finished(s).then(() => events.push("promise"));
+    const run = () => {
+      const end = () => s.end();
+      process.nextTick(nested ? () => process.nextTick(end) : end);
+      queueMicrotask(() => s.on("readable", () => {}));
+    };
+    if (inJob) queueMicrotask(run);
+    else run();
+    setImmediate(() => {
+      assert.equal(s.closed, !inJob);
+      assert.deepEqual(events, inJob ? [] : ["callback", "promise"]);
+      if (inJob) s.read();
+    });
+  }
+}
 // Outside a checkpoint, Node drains ticks from end() before a microtask
 // can subscribe. Ticks first submitted by a promise have no such priority.
 for (const stage of ["write", "flush", "split", "duplexFinal", "duplexWrite"]) {

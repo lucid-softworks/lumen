@@ -129,7 +129,11 @@ defineMethods(Readable, class extends Stream {
           __asyncContext.tickOrigin() === writable.tickOrigin;
         if (this.listenerCount("readable")) {
           // Let a custom emitter retain control of its own dispatch.
-          if (!earlierTick || (pending.observers && this.emit !== EventEmitter.prototype.emit))
+          if (!earlierTick && state.inDuplexHook) {
+            // Transform exposes EOF separately from its last output.
+            // A plain Duplex coalesces both into one notification.
+            scheduleBufferedReadable(this, state, true, duplexKinds.get(writable) === Transform);
+          } else if (!earlierTick || (pending.observers && this.emit !== EventEmitter.prototype.emit))
             this.emit("readable");
           else if (pending.observers) {
             const current = this.rawListeners("readable");
@@ -157,7 +161,7 @@ defineMethods(Readable, class extends Stream {
     else {
       state.buffer.push(chunk);
       state.length += state.objectMode ? 1 : chunk.length;
-      if (state.inDuplexWrite) {
+      if (state.inDuplexHook) {
         if (state.objectMode || chunk.length) scheduleBufferedReadable(this, state, true);
       } else this.emit("readable");
     }
@@ -309,7 +313,9 @@ defineMethods(Readable, class extends Stream {
 function expireInitialRead(writable) {
   const pending = writable?.initialRead;
   // Past the read tick, only descendants of the earlier submission qualify.
-  if (pending?.onlyOrigin && __asyncContext.tickOrigin() !== writable.tickOrigin)
+  if (pending?.onlyPreJobTicks && !__asyncContext.inPreJobTick())
+    writable.initialRead = null;
+  else if (pending?.onlyOrigin && __asyncContext.tickOrigin() !== writable.tickOrigin)
     writable.initialRead = null;
   else if (pending && !pending.allowMicrotasks && (pending.tickPassed || __asyncContext.inMicrotaskCheckpoint()))
     writable.initialRead = null;
@@ -332,6 +338,14 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
     if (!stream._readableState.ended && writable.ended && writable.active &&
         !writable.active.dispatched && (afterEnd || "_final" in stream)) {
       pending.tickPassed = true;
+      return;
+    }
+    // A job may subscribe before an earlier CommonJS tick has even
+    // submitted end(). Only that tick queue may still supply the EOF.
+    if (allowMicrotasks && !afterEnd && !beforeJobs && !pending.onlyPreJobTicks &&
+        !stream._readableState.ended && (!writable.ended || writable.tickOrigin?.preJobTick)) {
+      pending.onlyPreJobTicks = true;
+      queueMicrotask(check);
       return;
     }
     writable.initialRead = null;
@@ -416,15 +430,17 @@ function readableListenerAdded(stream, event) {
   scheduleBufferedReadable(stream, state);
 }
 
-function scheduleBufferedReadable(stream, state, pushed = false) {
-  if (state.readableScheduled) return;
+function scheduleBufferedReadable(stream, state, pushed = false, separateEOF = false) {
+  if (state.readableScheduled && !separateEOF) return;
   // During delivery, only a read followed by new data warrants another
   // notification. Re-arming once() must not replay the remaining bytes.
   if (state.readableDispatch && !(pushed && state.readableDispatch.read)) return;
   state.readableScheduled = true;
   queueMicrotask(() => {
     state.readableScheduled = false;
-    if (state.destroyed || !state.length) return;
+    // An explicit read can queue end before this job runs. Only actual
+    // delivery cancels an outstanding EOF notification.
+    if (state.destroyed || (!state.length && (!state.ended || deliveredReadableEnds.has(state)))) return;
     state.readableDispatch = { read: false };
     try {
       stream.emit("readable");
@@ -693,7 +709,8 @@ defineMethods(Writable, class extends Stream {
         }
       };
       try {
-        if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
+        if (inline) runDuplexHook(this, state.tickOrigin, () => this._final(finalCallback));
+        else if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
         else this._final(finalCallback);
       } catch (error) {
         // A throw after success belongs to the hook. Preserve exceptions
@@ -983,10 +1000,10 @@ function queueWrite(stream, entry) {
     const duplex = duplexKinds.get(state) === Duplex;
     // Reuse this lookup when running the hook. A getter must not be
     // consulted an extra time just to decide when to dispatch.
-    if (duplex) entry.hasFinal = typeof stream._final === "function";
-    const ready = duplex
-      ? stream._readableState.ended || entry.hasFinal
-      : "_flush" in stream && stream._final === Transform.prototype._final;
+    const final = stream._final;
+    entry.hasFinal = typeof final === "function";
+    const ready = (duplex && stream._readableState.ended) ||
+      (entry.hasFinal && (final !== Transform.prototype._final || "_flush" in stream));
     if (ready) {
       state.tickOrigin = entry.tickOrigin;
       entry.finish(true);
@@ -1014,16 +1031,23 @@ function startWrite(stream, state, entry, origin = entry.tickOrigin) {
       return;
     }
     if (state.initialRead?.queued) state.initialRead.queued--;
-    const readable = stream._readableState;
-    const previous = readable.inDuplexWrite;
-    readable.inDuplexWrite = true;
-    try {
-      entry = __asyncContext.withTickOrigin(entry.tickOrigin, () => dispatchWrite(stream, entry, true));
-    } finally {
-      readable.inDuplexWrite = previous;
-    }
+    entry = runDuplexHook(stream, entry.tickOrigin, () => dispatchWrite(stream, entry, true));
   }
 }
+
+// Submit user hooks in order without delivering readable on the caller's
+// stack. Nested hooks must restore the enclosing notification boundary.
+function runDuplexHook(stream, origin, hook) {
+  const readable = stream._readableState;
+  const previous = readable.inDuplexHook;
+  readable.inDuplexHook = true;
+  try {
+    return __asyncContext.withTickOrigin(origin, hook);
+  } finally {
+    readable.inDuplexHook = previous;
+  }
+}
+
 function dispatchWrite(stream, entry, inline = false) {
   const state = stream._writableState;
   // A transport may dispatch the active entry early before resetting. Its
@@ -1256,7 +1280,7 @@ defineMethods(Transform, class extends Duplex {
       if (data != null) this.push(data);
       // Keep a full output buffer charged until write() reports pressure.
       const state = this._readableState;
-      if (state.inDuplexWrite && state.length && state.length >= state.highWaterMark)
+      if (state.inDuplexHook && state.length && state.length >= state.highWaterMark)
         queueMicrotask(cb);
       else cb();
     });

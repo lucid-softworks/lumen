@@ -86,9 +86,47 @@ for (const present of [false, true]) {
   s.destroy();
 }
 
-// The finalizer's job submits its tick before the later listener's read.
-{
+// A synchronous Duplex finalizer may produce data and EOF together.
+// The chained binding must be initialized before the listener runs.
+for (const data of [false, true]) {
+  const events = [];
   const s = new Duplex({
+    read() {},
+    final(cb) {
+      if (data) this.push("last");
+      this.push(null);
+      cb();
+    },
+  }).on("readable", () => {
+    const chunk = s.read();
+    events.push(chunk === null ? "eof" : String(chunk));
+  }).end();
+  events.push("returned");
+  finished(s, error => events.push(error ?? "callback"));
+  finishedPromise(s).then(() => events.push("promise"));
+  await turn();
+  assert.deepEqual(events, ["returned", data ? "last" : "eof", "callback", "promise"]);
+  assert.equal(s.closed, true);
+}
+
+// read(0) may queue end before the notification runs. The listener
+// still observes EOF and must be removed before close.
+for (const Stream of [Duplex, Transform]) {
+  const events = [];
+  const s = new Stream({ read() {}, final(cb) { this.push(null); cb(); } });
+  s.once("readable", () => events.push("readable"));
+  s.on("end", () => events.push("end"));
+  s.on("close", () => events.push("close"));
+  s.end();
+  s.read(0);
+  await turn();
+  assert.deepEqual(events, ["readable", "end", "close"]);
+  assert.equal(s.listenerCount("readable"), 0);
+}
+
+// The finalizer's job submits its tick before the later listener's read.
+for (const Stream of [Duplex, Transform, PassThrough]) {
+  const s = new Stream({
     read() {},
     final(cb) {
       queueMicrotask(() => process.nextTick(() => { this.push(null); cb(); }));
