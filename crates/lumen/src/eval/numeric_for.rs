@@ -173,7 +173,7 @@ impl<'a> Fold<'a> {
     /// On a miss even the first iteration is still safe to execute normally.
     pub(super) fn dense(&mut self, i: &Interp, env: &Env, array: &Gc) -> Option<Value> {
         // Bound nested shared borrows independently of source expression depth.
-        if i.short_circuit || self.fields.len() > 16 || !array.borrow().props.eager_storage() {
+        if i.short_circuit || self.fields.len() > 16 {
             return None;
         }
         let len = crate::bytecode::array_destructure::array_length(array)?;
@@ -186,7 +186,21 @@ impl<'a> Fold<'a> {
         let Value::Num(mut acc) = slot.value else {
             return None;
         };
-        let complete = array.borrow().props.all_indexed_data(len, |_, element| {
+        let array = array.borrow();
+        #[cfg(lumen_jit)]
+        if let Some(values) = array
+            .props
+            .record_column(len, self.fields.iter().rev().map(|f| f.name))
+        {
+            // Preserve JS left-to-right rounding, including for repeated reads.
+            acc = values.iter().fold(acc, |a, &n| self.op.apply(a, n));
+            slot.value = Value::Num(acc);
+            return Some(Value::Num(acc));
+        }
+        if !array.props.eager_storage() {
+            return None;
+        }
+        let complete = array.props.all_indexed_data(len, |_, element| {
             let Some(n) = Field::number(&mut self.fields, element) else {
                 return false;
             };
