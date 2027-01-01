@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
 
+use lumen_host::Tier;
 use lumen_runtime::{Completion, ConsoleOut, Runtime};
 
 #[derive(Clone, Default)]
@@ -136,6 +137,86 @@ fn writable_normalizes_chunks_before_queuing_writes() {
 }
 
 #[test]
+fn writable_runs_idle_hooks_before_return_but_defers_callbacks() {
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { Writable, Duplex } = require("node:stream");
+        globalThis.events = [];
+        for (const Writer of [Writable, Duplex]) {
+            const log = [];
+            events.push(log);
+            const w = new Writer({
+                highWaterMark: 1,
+                write(chunk, encoding, done) {
+                    log.push("hook:" + chunk);
+                    done();
+                }
+            });
+            w.on("drain", () => log.push("drain"));
+            for (const chunk of ["a", "b"]) {
+                const accepted = w.write(chunk, () => log.push("callback:" + chunk));
+                log.push("after:" + chunk);
+                assert.equal(accepted, true);
+                assert.equal(w.writableLength, 0);
+            }
+            assert.deepEqual(log, ["hook:a", "after:a", "hook:b", "after:b"]);
+        }
+
+        // Releasing a held write starts the buffered hook before notifying
+        // the first caller. The second callback is still deferred.
+        globalThis.queued = [];
+        let release;
+        const held = new Writable({
+            objectMode: true,
+            write(n, encoding, done) {
+                queued.push("hook:" + n);
+                if (n === 1) release = done;
+                else done();
+            }
+        });
+        held.write(1, () => queued.push("first"));
+        held.write(2, () => queued.push("second"));
+        assert.deepEqual(queued, ["hook:1"]);
+        release();
+        assert.deepEqual(queued, ["hook:1", "hook:2", "first"]);
+
+        // A reentrant write goes behind the entire uncorked buffer.
+        const order = [];
+        const corked = new Writable({
+            objectMode: true,
+            write(n, encoding, done) {
+                order.push(n);
+                if (n === 1) this.write(3);
+                done();
+            }
+        });
+        corked.cork();
+        corked.write(1);
+        corked.write(2);
+        assert.deepEqual(order, []);
+        corked.uncork();
+        assert.deepEqual(order, [1, 2, 3]);
+    "#;
+    let verify = r#"
+        assert.deepEqual(queued, ["hook:1", "hook:2", "first", "second"]);
+        for (const log of events) {
+            assert.deepEqual(log, [
+                "hook:a", "after:a", "hook:b", "after:b", "callback:a", "callback:b"
+            ]);
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn writable_serializes_reentrant_writes_and_waits_for_final() {
     let mut runtime = Runtime::new();
     let source = r#"
@@ -147,11 +228,13 @@ fn writable_serializes_reentrant_writes_and_waits_for_final() {
             write(chunk, encoding, done) {
                 if (active) events.push("overlap");
                 active = true;
-                if (chunk === 0) {
-                    w.write(200);
-                    w.end();
-                }
                 const complete = () => {
+                    // The first hook starts inside write(0). Reenter while it is
+                    // still active, after the outer loop has submitted 1..199.
+                    if (chunk === 0) {
+                        w.write(200);
+                        w.end();
+                    }
                     events.push(chunk);
                     active = false;
                     done();
@@ -164,7 +247,7 @@ fn writable_serializes_reentrant_writes_and_waits_for_final() {
         });
         w.on("finish", () => events.push("finish"));
         for (let i = 0; i < 200; ++i) w.write(i);
-        if (events.length) throw Error("synchronous dispatch");
+        if (!active || events.length) throw Error("expected first write in flight");
     "#;
     if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
         panic!("{name}: {message}");
