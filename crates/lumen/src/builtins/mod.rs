@@ -5511,6 +5511,27 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             None => {
                 // Argument coercion and species getters may have changed the
                 // source. Validate live slots only after those calls return.
+                // A hole-free numeric mirror proves ordinary own data reads.
+                // Copy directly into packed slots, without per-index keys or
+                // an intermediate Vec<Value>. Recheck after species lookup.
+                if Interp::compact_builtin_arrays()
+                    && count > 0
+                    && count <= MAX_ARRAY_OP_LEN
+                    && end <= u32::MAX as i64
+                    && i.ordinary_get_ptr(Rc::as_ptr(&o) as usize)
+                {
+                    let b = o.borrow();
+                    if b.ic_plain.get() && matches!(b.exotic, Exotic::Array) {
+                        if let Some(nums) = b.props.numeric_prefix(end as usize) {
+                            let values = nums[start as usize..].iter().copied().map(Value::Num);
+                            return Ok(Value::Obj(Object::new_with_parts(
+                                Some(i.array_proto.clone()),
+                                Props::packed_builtin_array(values),
+                                Exotic::Array,
+                            )));
+                        }
+                    }
+                }
                 if let Some(values) = own_array_values(i, &o, start as usize, count) {
                     return Ok(i.make_array(values));
                 }
@@ -6569,7 +6590,7 @@ fn try_dense_splice(
                 .is_some_and(|p| Rc::ptr_eq(p, &i.array_proto))
             && array
                 .props
-                .splice_dense(len, start, delete_count, items)
+                .splice_dense(len, start, delete_count, items.iter().cloned())
                 .is_some()
         {
             return true;

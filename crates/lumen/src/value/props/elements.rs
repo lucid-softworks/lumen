@@ -256,7 +256,7 @@ impl Props {
         len: usize,
         start: usize,
         delete: usize,
-        items: &[Value],
+        items: impl ExactSizeIterator<Item = Value>,
     ) -> Option<()> {
         let new_len = len - delete + items.len();
         if !self.elem_mode.get()
@@ -280,10 +280,7 @@ impl Props {
             return None;
         }
         let packed = self.elems.packed_mut().unwrap();
-        packed.splice(
-            start..start + delete,
-            items.iter().cloned().map(Property::plain),
-        );
+        packed.splice(start..start + delete, items.map(Property::plain));
         self.entries[0].1.set_value(Value::Num(new_len as f64));
         Some(())
     }

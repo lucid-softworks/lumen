@@ -1,7 +1,6 @@
 //! Recognize a producer, optional selection or ordering, and a scalar
 //! consumer. Reject any unaccounted expression or shadowed binding.
-pub(super) mod mutation;
-use super::{Fold, Operation, Pipeline, Plan, Scalar, Transform};
+use super::{Fold, Plan, Scalar, Transform};
 use crate::ast::{ArrayElem, DeclKind, Expr, ForInit, Function, Pattern, Stmt};
 
 fn bare(mut e: &Expr) -> &Expr {
@@ -312,13 +311,6 @@ impl Plan {
         let [mut_body @ .., Stmt::Return(Some(result))] = f.body.as_slice() else {
             return None;
         };
-        if let [first, ..] = mut_body {
-            if let Some((array, init)) = decl(first) {
-                if let Some((source, [])) = method(init, "slice") {
-                    return mutation::build(mut_body, result, arg, array, ident(source)?, names);
-                }
-            }
-        }
         if let [array, write @ Stmt::ForInOf { body, .. }, init, read @ Stmt::For { .. }] = mut_body
         {
             if matches!(block(body), [Stmt::Expr(Expr::Assign { .. })]) {
@@ -499,16 +491,14 @@ impl Plan {
         names.add(source)?;
         Some(Self {
             source: source.into(),
-            iterates: iterates || methods.contains(&"push"),
             methods,
-            operation: Operation::Pipeline(Pipeline {
-                transform,
-                filter,
-                sort_desc,
-                reverse,
-                init,
-                fold,
-            }),
+            transform,
+            filter,
+            sort_desc,
+            reverse,
+            iterates,
+            init,
+            fold,
         })
     }
 }
@@ -743,14 +733,12 @@ fn scatter_sum<'a>(
     Some(Plan {
         source: source.into(),
         methods: Vec::new(),
+        transform,
+        filter: None,
+        sort_desc: None,
+        reverse: false,
         iterates: true,
-        operation: Operation::Pipeline(Pipeline {
-            transform,
-            filter: None,
-            sort_desc: None,
-            reverse: false,
-            init: scalar(initial, arg)?,
-            fold: Fold::ScatterSum { stride, padding },
-        }),
+        init: scalar(initial, arg)?,
+        fold: Fold::ScatterSum { stride, padding },
     })
 }
