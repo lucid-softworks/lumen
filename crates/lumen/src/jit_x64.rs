@@ -1690,7 +1690,9 @@ fn prepare(
     let ops = chunk.jit_ops();
     if ops.is_empty()
         || ops.len() > u32::MAX as usize
-        || ops.iter().any(|o| matches!(o, Op::Await | Op::Yield))
+        || ops
+            .iter()
+            .any(|o| matches!(o, Op::Await | Op::Yield | Op::YieldDelegate))
     {
         return None;
     }
