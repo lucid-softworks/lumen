@@ -1,6 +1,6 @@
 //! Recognize a producer, optional selection or ordering, and a scalar
 //! consumer. Reject any unaccounted expression or shadowed binding.
-use super::{Fold, Plan, Scalar, Transform};
+use super::{Addend, Fold, Operation, Pipeline, Plan, Scalar, Transform};
 use crate::ast::{ArrayElem, DeclKind, Expr, ForInit, Function, Pattern, Stmt};
 
 fn bare(mut e: &Expr) -> &Expr {
@@ -311,6 +311,13 @@ impl Plan {
         let [mut_body @ .., Stmt::Return(Some(result))] = f.body.as_slice() else {
             return None;
         };
+        if let [first, rest @ ..] = mut_body {
+            if let Some((dst, expr)) = decl(first) {
+                if let Some((src, [])) = method(expr, "slice") {
+                    return slice_plan(ident(src)?, dst, arg, rest, result, names);
+                }
+            }
+        }
         let mut body = mut_body;
         let mut methods = Vec::new();
         let mut sort_desc = None;
@@ -486,13 +493,15 @@ impl Plan {
         Some(Self {
             source: source.into(),
             methods,
-            transform,
-            filter,
-            sort_desc,
-            reverse,
             iterates,
-            init,
-            fold,
+            operation: Operation::Pipeline(Pipeline {
+                transform,
+                filter,
+                sort_desc,
+                reverse,
+                init,
+                fold,
+            }),
         })
     }
 }
@@ -611,4 +620,137 @@ fn loop_fold<'a>(s: &'a Stmt, acc: &str, names: &mut Names<'a>) -> Option<(&'a E
         _ => return None,
     };
     Some((arr, op, reverse))
+}
+
+/// A private copy can hold numbers or single-field records when the only
+/// consumer projects both to numbers. No write may read or expose the copy.
+fn slice_plan<'a>(
+    source: &'a str,
+    dst: &'a str,
+    arg: &str,
+    body: &'a [Stmt],
+    result: &Expr,
+    mut names: Names<'a>,
+) -> Option<Plan> {
+    names.add(source)?;
+    names.add(dst)?;
+    let [stores @ .., init, Stmt::ForInOf {
+        decl: Some(DeclKind::Const | DeclKind::Let),
+        left,
+        right,
+        of: true,
+        is_await: false,
+        body,
+    }] = body
+    else {
+        return None;
+    };
+    let (acc, zero) = decl(init)?;
+    names.add(acc)?;
+    if !matches!(
+        init,
+        Stmt::VarDecl {
+            kind: DeclKind::Let,
+            ..
+        }
+    ) || integer(zero)? != 0
+        || !named(result, acc)
+        || !named(right, dst)
+    {
+        return None;
+    }
+    let Pattern::Ident(item) = &**left else {
+        return None;
+    };
+    names.add(item)?;
+    let [Stmt::Expr(Expr::Assign { op, target, value })] = block(body) else {
+        return None;
+    };
+    if **op != "+=" || !named(target, acc) {
+        return None;
+    }
+    let Expr::Cond { test, cons, alt } = bare(value) else {
+        return None;
+    };
+    let (ty, tag) = binary(test, "===")?;
+    let Expr::Unary { op, arg: operand } = bare(ty) else {
+        return None;
+    };
+    let Expr::Member {
+        obj,
+        prop,
+        optional: false,
+        ..
+    } = bare(alt)
+    else {
+        return None;
+    };
+    if **op != "typeof"
+        || !named(operand, item)
+        || !matches!(bare(tag), Expr::Str(s) if s == "number")
+        || !named(cons, item)
+        || !named(obj, item)
+    {
+        return None;
+    }
+
+    let mut writes = Vec::new();
+    for store in stores {
+        let Stmt::Expr(Expr::Assign { op, target, value }) = store else {
+            return None;
+        };
+        let Expr::Index {
+            obj,
+            index,
+            optional: false,
+            ..
+        } = bare(target)
+        else {
+            return None;
+        };
+        if **op != "=" || !named(obj, dst) {
+            return None;
+        }
+        let index = usize::try_from(integer(index)?).ok()?;
+        writes.push((index, addend(value, arg, prop)?));
+    }
+    writes.sort_unstable_by_key(|w| w.0);
+    if writes.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    Some(Plan {
+        source: source.into(),
+        methods: vec!["slice"],
+        iterates: true,
+        operation: Operation::Slice(writes),
+    })
+}
+
+fn addend(expr: &Expr, arg: &str, field: &str) -> Option<Addend> {
+    use crate::ast::{PropDef, PropKey};
+    let expr = match bare(expr) {
+        Expr::Object(props) => {
+            let [PropDef::KeyValue {
+                key: PropKey::Ident(key),
+                value,
+            }] = props.as_slice()
+            else {
+                return None;
+            };
+            if key != field || key == "__proto__" {
+                return None;
+            }
+            bare(value)
+        }
+        other => other,
+    };
+    match expr {
+        Expr::Num(x) => Some(Addend::Constant(*x)),
+        _ if named(expr, arg) => Some(Addend::Argument),
+        _ => {
+            let (lhs, rhs) = binary(expr, "+")?;
+            let Expr::Num(x) = bare(rhs) else { return None };
+            named(lhs, arg).then_some(Addend::Offset(*x))
+        }
+    }
 }

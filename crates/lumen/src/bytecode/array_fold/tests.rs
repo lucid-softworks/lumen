@@ -90,3 +90,65 @@ fn dense_sum_preserves_order_and_restarts_before_observable_reads() {
         assert_eq!(eval(source, tier), "15,true,get,10x,9,convert,36,-36");
     }
 }
+
+#[test]
+fn sliced_records_use_live_values_and_preserve_iteration_order() {
+    let source = r#"
+        const input = Array.from({length: 37}, (_, i) => i - 12);
+        function total(k) {
+            const copy = input.slice();
+            copy[8] = {weight: k};
+            copy[2] = k + 0.125;
+            copy[6] = {weight: 9007199254740992};
+            let sum = 0;
+            for (const v of copy) sum += typeof v === "number" ? v : v.weight;
+            return sum;
+        }
+        function drive() {
+            let log = [];
+            for (let j = 0; j < 30; j++) {
+                input[9] = j * 11;
+                log.push(total(j));
+            }
+            return log.join();
+        }
+        drive()
+    "#;
+    assert_eq!(eval(source, Tier::Interp), eval(source, Tier::Jit));
+    assert!(HITS.get() > 0);
+}
+
+#[test]
+fn sliced_records_recheck_copy_and_iterator_after_warmup() {
+    let source = r#"
+        const input = Array.from({length: 12}, (_, i) => i);
+        function total(k) {
+            const a = input.slice();
+            a[0] = k + 0.5;
+            a[1] = {price: k};
+            let n = 0;
+            for (const x of a) n += typeof x === "number" ? x : x.price;
+            return n;
+        }
+        function drive() {
+            let log = [];
+            for (let j = 0; j < 24; j++) log.push(total(j));
+            log.push(total(2.25));
+            input.constructor = {get [Symbol.species]() { log.push("species"); return Array }};
+            log.push(total(1));
+            delete input.constructor;
+            const original = Array.prototype[Symbol.iterator];
+            Array.prototype[Symbol.iterator] = function*() { yield this[1]; yield 45 };
+            log.push(total(2));
+            Array.prototype[Symbol.iterator] = original;
+            Object.defineProperty(input, 0, {get() { log.push("read"); return 3 }});
+            log.push(total(3));
+            input.slice = () => [1, 2, {price: 100}];
+            log.push(total(4));
+            return log.join();
+        }
+        drive()
+    "#;
+    assert_eq!(eval(source, Tier::Interp), eval(source, Tier::Jit));
+    assert!(HITS.get() > 0);
+}

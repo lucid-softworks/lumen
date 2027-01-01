@@ -16,6 +16,7 @@ const METHODS: &[(&str, &str)] = &[
     ("reduceRight", "%ArrayReduceRight%"),
     ("sort", "%ArraySort%"),
     ("push", "%ArrayPush%"),
+    ("slice", "%ArraySlice%"),
     ("pop", "%ArrayPop%"),
 ];
 
@@ -146,11 +147,26 @@ enum Fold {
 pub(crate) struct Plan {
     source: String,
     methods: Vec<&'static str>,
+    iterates: bool,
+    operation: Operation,
+}
+
+enum Operation {
+    Pipeline(Pipeline),
+    Slice(Vec<(usize, Addend)>),
+}
+
+enum Addend {
+    Constant(f64),
+    Argument,
+    Offset(f64),
+}
+
+struct Pipeline {
     transform: Transform,
     filter: Option<(u32, bool)>,
     sort_desc: Option<bool>,
     reverse: bool,
-    iterates: bool,
     init: Scalar,
     fold: Fold,
 }
@@ -188,7 +204,7 @@ impl Plan {
         if data.len() > crate::interpreter::MAX_ARRAY_OP_LEN {
             return None;
         }
-        if self.methods.contains(&"map") {
+        if self.methods.contains(&"map") || self.methods.contains(&"slice") {
             default_species(i, src)?;
         }
         for &name in &self.methods {
@@ -199,7 +215,43 @@ impl Plan {
                 return None;
             }
         }
-        let result = match self.transform {
+        let (result, cost) = match &self.operation {
+            Operation::Pipeline(p) => (p.run(data, a)?, if p.sort_desc.is_some() { 64 } else { 5 }),
+            Operation::Slice(writes) => (slice_sum(data, writes, arg)?, 1),
+        };
+        // Include callback, iterator, species and comparison calls. A possible
+        // collection always returns to ordinary dispatch before any JS effects.
+        let n = u32::try_from(data.len()).ok()?;
+        let calls = n.checked_mul(cost)?.checked_add(10)?;
+        if !i.try_batch_calls(calls) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::HITS.set(tests::HITS.get() + 1);
+        Some(result)
+    }
+}
+
+/// Each overwrite replaces an existing own element of the private copy.
+/// Sum untouched spans in order so fractional offsets retain JS rounding.
+fn slice_sum(data: &[f64], writes: &[(usize, Addend)], arg: f64) -> Option<f64> {
+    let mut start = 0;
+    let mut sum = 0.0;
+    for &(index, ref value) in writes {
+        sum = data.get(start..index)?.iter().fold(sum, |s, x| s + x);
+        sum += match value {
+            Addend::Argument => arg,
+            Addend::Constant(x) => *x,
+            Addend::Offset(x) => arg + x,
+        };
+        start = index + 1;
+    }
+    Some(data.get(start..)?.iter().fold(sum, |s, x| s + x))
+}
+
+impl Pipeline {
+    fn run(&self, data: &[f64], a: i32) -> Option<f64> {
+        match self.transform {
             Transform::Xor(rhs) => self.consume(data, a, |x| (x ^ rhs.get(a)) as i64),
             Transform::Linear {
                 scale,
@@ -221,19 +273,7 @@ impl Plan {
                     self.consume(data, a, map)
                 }
             }
-        }?;
-        // Include callback, iterator, species and comparison calls. A possible
-        // collection always returns to ordinary dispatch before any JS effects.
-        let n = u32::try_from(data.len()).ok()?;
-        let calls = n
-            .checked_mul(if self.sort_desc.is_some() { 64 } else { 5 })?
-            .checked_add(10)?;
-        if !i.try_batch_calls(calls) {
-            return None;
         }
-        #[cfg(test)]
-        tests::HITS.set(tests::HITS.get() + 1);
-        Some(result)
     }
 
     fn consume(&self, data: &[f64], arg: i32, map: impl Fn(i32) -> i64) -> Option<f64> {
