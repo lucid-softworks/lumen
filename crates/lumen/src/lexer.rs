@@ -66,7 +66,7 @@ pub(crate) fn tokenize_for_parser(
         line: 1,
         // Avoid repeated growth on typical JS, but bound the initial allocation
         // for large comments, strings and other single-token inputs.
-        out: Vec::with_capacity((src.len() / 4 + 1).min(32 * 1024)),
+        out: Vec::with_capacity((src.len() / 2 + 1).min(32 * 1024)),
         has_private_names: false,
         nl_pending: false,
         html_comments,
@@ -345,6 +345,17 @@ impl<'a> Lexer<'a> {
                 }
                 _ => {
                     let single = match byte {
+                        b'.' if bytes.get(self.pos + 1) != Some(&b'.') => ".",
+                        b'=' if !matches!(bytes.get(self.pos + 1), Some(b'=' | b'>')) => "=",
+                        b'<' if !matches!(bytes.get(self.pos + 1), Some(b'=' | b'<')) => "<",
+                        b'+' if bytes.get(self.pos + 1) == Some(&b'=') => {
+                            self.pos += 1;
+                            "+="
+                        }
+                        b'+' if bytes.get(self.pos + 1) == Some(&b'+') => {
+                            self.pos += 1;
+                            "++"
+                        }
                         b'(' => "(",
                         b')' => ")",
                         b'[' => "[",
@@ -1087,6 +1098,26 @@ impl<'a> Lexer<'a> {
 
     fn read_number_inner(&mut self) -> Result<(), LexError> {
         let start = self.pos;
+        // Short decimal integers are exact. Exclude legacy leading
+        // zeroes and every suffix that could extend the number.
+        let bytes = self.src.as_bytes();
+        if bytes[start].is_ascii_digit() {
+            let mut end = start + 1;
+            let mut n = u32::from(bytes[start] - b'0');
+            while end - start < 9 && bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                n = n * 10 + u32::from(bytes[end] - b'0');
+                end += 1;
+            }
+            if (end == start + 1 || bytes[start] != b'0')
+                && !bytes
+                    .get(end)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_'))
+            {
+                self.pos = end;
+                self.push(Tok::Num(f64::from(n)));
+                return Ok(());
+            }
+        }
         let mut radix = 10u32;
         if self.peek() == Some('0') {
             match self.peek2() {
@@ -1459,5 +1490,33 @@ mod byte_offset_tests {
             slices,
             ["λ", "+", "'💡'", "+", "/é/u", ";", "`α${β}💡`", ""]
         );
+    }
+}
+
+#[test]
+fn short_decimal_paths_preserve_suffixes_and_octal_flags() {
+    let tokens = tokenize("0 999999999 1234567890 1.5 .5 1e2 2E-1 0o12 0b10 0XFF 1_234 010 2n")
+        .ok()
+        .unwrap();
+    for (token, expected) in tokens.iter().zip([
+        0.,
+        999999999.,
+        1234567890.,
+        1.5,
+        0.5,
+        100.,
+        0.2,
+        10.,
+        2.,
+        255.,
+        1234.,
+        8.,
+    ]) {
+        assert!(matches!(token.kind, Tok::Num(x) if x == expected));
+    }
+    assert!(tokens[11].legacy_octal);
+    assert!(matches!(tokens[12].kind, Tok::BigInt(_)));
+    for invalid in ["4abc", "4π", "4_", "2e", "0x"] {
+        assert!(tokenize(invalid).is_err(), "{invalid}");
     }
 }

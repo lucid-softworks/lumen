@@ -4,6 +4,13 @@
 //! Object identities stay virtual only when every use is a known own read.
 use super::{Asm, Op, Source};
 
+#[cfg(not(windows))]
+#[path = "ssa/stencil.rs"]
+pub(super) mod stencil;
+#[cfg(not(windows))]
+#[path = "ssa/updates.rs"]
+mod updates;
+
 type Id = usize;
 
 // Only operand-free binary operations belong here. Use a compact index
@@ -19,6 +26,8 @@ const BITWISE: [Op; 6] = [
 
 #[derive(Clone, Copy, PartialEq)]
 enum Node {
+    #[cfg(not(windows))]
+    Element(i32),
     Local(u16),
     Argument(i32),
     Constant(u64),
@@ -195,8 +204,14 @@ impl Graph {
     // Walk backwards to prune dead expressions and compute last uses. Reuse
     // a dying left operand for SSE's two-address arithmetic instructions.
     fn allocate(&self, result: Id) -> Option<Vec<Option<u8>>> {
+        self.allocate_many::<6>(&[result])
+    }
+
+    fn allocate_many<const N: usize>(&self, results: &[Id]) -> Option<Vec<Option<u8>>> {
         let mut last = vec![None; self.nodes.len()];
-        last[result] = Some(self.nodes.len());
+        for &result in results {
+            last[result] = Some(self.nodes.len());
+        }
         for (i, &node) in self.nodes.iter().enumerate().rev() {
             if last[i].is_some() {
                 if let Node::Binary(_, l, r) | Node::Bitwise(_, l, r) = node {
@@ -206,7 +221,7 @@ impl Graph {
             }
         }
         let mut regs = vec![None; last.len()];
-        let mut end = [0; 6];
+        let mut end = [0; N];
         for (i, &node) in self.nodes.iter().enumerate() {
             let Some(until) = last[i] else { continue };
             let reuse = match node {
@@ -271,6 +286,8 @@ impl Graph {
                     };
                     super::numeric_call::field(a, layout, offsets, cache, stack, dst, slow);
                 }
+                #[cfg(not(windows))]
+                Node::Element(_) => unreachable!(),
                 Node::Constant(bits) => super::numeric_loop::constant(a, dst, bits),
                 Node::Bitwise(index, l, r) => {
                     a.checked_bitop(
@@ -379,6 +396,10 @@ pub(super) fn function(
         return;
     }
     let mut g = Graph::default();
+    #[cfg(not(windows))]
+    if updates::emit(a, source, pcs, argc as u16, layout).is_some() {
+        return;
+    }
     for s in 0..argc as u16 {
         let id = g.intern(Node::Local(s));
         g.locals.push((s, Value::Number(id)));
@@ -606,6 +627,8 @@ impl LoopExpr {
                     ]);
                     field += 1;
                 }
+                #[cfg(not(windows))]
+                Node::Element(_) => unreachable!(),
                 Node::Constant(bits) => super::numeric_loop::constant(a, dst, bits),
                 Node::Bitwise(..) => unreachable!(),
                 Node::Binary(op, l, r) => {

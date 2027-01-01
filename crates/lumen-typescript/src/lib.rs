@@ -1,7 +1,10 @@
-//! Dependency-free TypeScript parsing and checking for Lumen.
+//! Dependency-free TypeScript parsing, checking and erasure for Lumen.
 //!
 //! This crate owns TypeScript syntax and semantic analysis. The JavaScript engine remains unaware
-//! of types; executable source is erased only after this checker has consumed the typed program.
+//! of types. Erasure is independent of type checking.
+
+mod strip;
+pub use strip::{strip_typescript, strip_typescript_with_width, StripError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {

@@ -1106,7 +1106,7 @@ pub struct Interp {
     pub(crate) number_proto: Gc,
     pub(crate) boolean_proto: Gc,
     pub(crate) symbol_proto: Gc,
-    pub(crate) error_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub(crate) error_protos: PrototypeMap,
     /// Monotonic id source + registry for live symbols (so a symbol used as a property key can be
     /// recovered for `Object.getOwnPropertySymbols`). `sym_for` backs the `Symbol.for` registry.
     pub(crate) sym_counter: u64,
@@ -1269,7 +1269,7 @@ pub struct Interp {
         crate::fasthash::FastMap<usize, crate::builtins::collection_data::CollectionData>,
     /// Prototypes for builtins created after `new()` (Map/Set/Date/...), looked up by name so their
     /// native constructors can stamp the right `[[Prototype]]`.
-    pub(crate) extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub(crate) extra_protos: PrototypeMap,
     /// ArrayBuffer byte storage, keyed by the ArrayBuffer object's pointer.
     pub(crate) array_buffers: buffers::Buffers,
     /// SharedArrayBuffer pointers → global shared-memory ids. The local buffer entry
@@ -1779,6 +1779,26 @@ pub const MAX_BUFFER_BYTES: usize = 1 << 28; // 256 MiB
                                              // string growth still dies as a RangeError rather than an OOM.
 pub const MAX_STR_LEN: usize = 1 << 26; // ~67M
 
+/// Realm switches copy the table handle, not every intrinsic. Installation
+/// and lazy additions still mutate only the current snapshot. Prototype
+/// objects themselves retain their identity, just as in a shallow map clone.
+#[derive(Clone, Default)]
+pub struct PrototypeMap(Rc<crate::fasthash::FastMap<&'static str, Gc>>);
+
+impl std::ops::Deref for PrototypeMap {
+    type Target = crate::fasthash::FastMap<&'static str, Gc>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PrototypeMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
 /// A realm's intrinsics: the global object, its environment, and the per-realm prototypes/constructors
 /// installed by `builtins::install`. Well-known symbols and the engine side tables are shared, not here.
 pub struct RealmState {
@@ -1792,9 +1812,9 @@ pub struct RealmState {
     pub number_proto: Gc,
     pub boolean_proto: Gc,
     pub symbol_proto: Gc,
-    pub error_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub error_protos: PrototypeMap,
     pub eval_fn: Option<Gc>,
-    pub extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub extra_protos: PrototypeMap,
 }
 
 impl Interp {
@@ -3941,10 +3961,11 @@ impl Interp {
         // exotic-provided and never live in `entries`, and StrWrap maps are NOT `elem_mode`,
         // so named entries stay shape-pinned — a named non-index IC over one is as sound as
         // over an ordinary object.
-        // Iterator slots are not properties, so those objects read like ordinary ones.
+        // Iterator slots and opaque embedder tokens do not intercept named reads.
         matches!(
             b.exotic,
             Exotic::None
+                | Exotic::HostHandle { .. }
                 | Exotic::Array
                 | Exotic::StrWrap(_)
                 | Exotic::IteratorHelper(_)
@@ -4064,9 +4085,7 @@ impl Interp {
             let mut cur = head;
             for (k, &shape) in shapes.iter().take(levels).enumerate() {
                 let b = unsafe { (*cur).borrow() };
-                if !(matches!(b.exotic, Exotic::None)
-                    && b.ic_plain.get()
-                    && b.props.shape() == shape)
+                if !(b.exotic.ordinary_read_slots() && b.ic_plain.get() && b.props.shape() == shape)
                 {
                     return None;
                 }
@@ -4107,7 +4126,7 @@ impl Interp {
             // (element entries occupy slots without transitioning the shape, so two
             // same-shape arrays can hold `length` at different slots).
             let non_digit = !name.as_bytes().first().is_some_and(|b| b.is_ascii_digit());
-            let recv_shape_ok = matches!(rb.exotic, Exotic::None)
+            let recv_shape_ok = rb.exotic.ordinary_read_slots()
                 || (matches!(rb.exotic, Exotic::Array) && (depth >= 1 || keychk) && non_digit)
                 // StrWrap named entries are shape-pinned (not elem_mode); index/length reads
                 // are exotic-provided and never fill states at this site's name.
@@ -4129,7 +4148,7 @@ impl Interp {
                         .take(depth.saturating_sub(1) as usize)
                     {
                         let mb = (*hp).borrow();
-                        if !(matches!(mb.exotic, Exotic::None | Exotic::StrWrap(_))
+                        if !(mb.exotic.shape_pinned_named_slots()
                             && mb.ic_plain.get()
                             && mb.props.shape() == mid_shape)
                         {
@@ -4138,7 +4157,7 @@ impl Interp {
                         hp = Rc::as_ptr(mb.proto.as_ref()?);
                     }
                     let hb = (*hp).borrow();
-                    let holder_exotic_ok = matches!(hb.exotic, Exotic::None | Exotic::StrWrap(_))
+                    let holder_exotic_ok = hb.exotic.shape_pinned_named_slots()
                         || (keychk && matches!(hb.exotic, Exotic::Array));
                     if holder_exotic_ok && hb.ic_plain.get() && hb.props.shape() == st.holder_shape
                     {
@@ -4193,7 +4212,7 @@ impl Interp {
                     return None;
                 }
                 shapes[depth as usize] = b.props.shape();
-                plain_chain = plain_chain && matches!(b.exotic, Exotic::None);
+                plain_chain = plain_chain && b.exotic.ordinary_read_slots();
                 if let Some(slot) = b.props.slot_of(name) {
                     let (_, p) = b.props.entry_at(slot).unwrap();
                     if p.accessor() {
@@ -4220,7 +4239,7 @@ impl Interp {
                     // (`IC_ARR_KEYCHK`): hits re-verify the entry's key, and the JIT templates
                     // (exact depth compares, no bounds check) route it to the helper. Digit
                     // names stay uncached (element reads have their own paths).
-                    let keychk = !matches!(b.exotic, Exotic::None | Exotic::StrWrap(_));
+                    let keychk = !b.exotic.shape_pinned_named_slots();
                     if keychk && name.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
                         return Some(v);
                     }
@@ -4248,10 +4267,10 @@ impl Interp {
                     publish(st);
                     return Some(v);
                 }
-                if depth == 1 && matches!(b.exotic, Exotic::None | Exotic::StrWrap(_)) {
+                if depth == 1 && b.exotic.shape_pinned_named_slots() {
                     mid = Some(b.props.shape());
                 }
-                if depth == 2 && matches!(b.exotic, Exotic::None | Exotic::StrWrap(_)) {
+                if depth == 2 && b.exotic.shape_pinned_named_slots() {
                     mid2 = Some(b.props.shape());
                 }
                 match b.proto.as_ref() {
@@ -8916,7 +8935,10 @@ impl Interp {
                 } else {
                     crate::ast::SCAN_HAS_LOOP
                 };
-                if n > self.tier_threshold || func.scan_flags() & eager != 0 {
+                if n > self.tier_threshold
+                    || func.scan_flags() & eager != 0
+                    || (n == 1 && func.body.bytecode_image().is_some())
+                {
                     let compiled = crate::bytecode::compile(func);
                     if compiled.is_none() && std::env::var_os("LUMEN_TIER_LOG").is_some() {
                         let src = func.source.as_deref().unwrap_or("<no source>");
@@ -11094,6 +11116,31 @@ fn small_counted_loops_get_one_cold_call() {
 #[cfg(test)]
 mod gc_tests {
     use super::*;
+
+    #[test]
+    fn realm_snapshots_share_prototype_tables_until_a_write() {
+        let mut engine = crate::Engine::new();
+        let i = &mut engine.interp;
+        let child = i.create_realm();
+        let saved = i.snapshot_realm();
+        let copy = saved.snapshot_clone();
+        assert!(Rc::ptr_eq(&i.extra_protos.0, &copy.extra_protos.0));
+        assert!(Rc::ptr_eq(&i.error_protos.0, &copy.error_protos.0));
+        let main_error = i.error_protos["Error"].clone();
+        let main_promise = i.extra_protos["Promise"].clone();
+        let other = i.eval_in_realm(&child, "Error.prototype").ok().unwrap();
+        assert!(!Rc::ptr_eq(&main_error, other.as_obj().unwrap()));
+        assert!(Rc::ptr_eq(&i.extra_protos.0, &saved.extra_protos.0));
+        assert!(Rc::ptr_eq(&i.error_protos.0, &saved.error_protos.0));
+
+        i.extra_protos.remove("Promise");
+        i.error_protos.remove("Error");
+        assert!(!i.extra_protos.contains_key("Promise"));
+        assert!(!i.error_protos.contains_key("Error"));
+        i.restore_realm(&saved);
+        assert!(Rc::ptr_eq(&i.extra_protos["Promise"], &main_promise));
+        assert!(Rc::ptr_eq(&i.error_protos["Error"], &main_error));
+    }
 
     #[test]
     fn host_resources_follow_explicit_globals_types_and_replacement() {

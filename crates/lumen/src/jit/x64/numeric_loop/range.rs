@@ -6,6 +6,10 @@ use super::super::{Asm, Op, Plan, Source, UpdKind};
 use super::Receiver;
 use crate::value::TaKind;
 
+#[cfg(not(windows))]
+#[path = "packed.rs"]
+mod packed;
+
 enum Value {
     Index,
     Constant(i32),
@@ -103,6 +107,7 @@ pub(super) fn emit(
     jump: usize,
     miss: usize,
     exit: usize,
+    interrupted: usize,
 ) {
     use TaKind::*;
     let ops = source.jit_ops();
@@ -229,6 +234,8 @@ pub(super) fn emit(
         }
         body(a, code, kinds.len());
         a.bytes(&[0xf2, 0x0f, 0x2a, 0xc0 | plan.reg(index) << 3]);
+        a.bytes(&[0x39, 0xc8]);
+        a.jcc(0x82, interrupted);
         a.jmp(exit);
         a.bind(other);
     }
@@ -241,6 +248,9 @@ fn body(a: &mut Asm, code: Vec<Instruction>, count: usize) {
         let base = 6 + id;
         a.bytes(&[0x48, 0x8b, 0x40 | base << 3 | base, 8]);
     }
+    let done = a.label();
+    #[cfg(not(windows))]
+    packed::emit(a, &code, count, done);
     let start = a.label();
     a.bind(start);
     for inst in code {
@@ -276,6 +286,7 @@ fn body(a: &mut Asm, code: Vec<Instruction>, count: usize) {
     }
     a.bytes(&[0xff, 0xc0, 0x39, 0xc8]);
     a.jcc(0x82, start);
+    a.bind(done);
 }
 
 #[cfg(test)]

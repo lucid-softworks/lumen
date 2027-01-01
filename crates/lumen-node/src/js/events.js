@@ -6,6 +6,32 @@
 
 const kDefaultMaxListeners = 10;
 
+// Node's "Received ..." suffix for argument errors.
+function describeReceived(value) {
+  if (value == null) return String(value);
+  if (typeof value === "function") return `function ${value.name}`;
+  const { inspect } = __builtins.get("util");
+  if (typeof value === "object") {
+    return value.constructor?.name ? `an instance of ${value.constructor.name}` : inspect(value, { depth: -1 });
+  }
+  const text = typeof value === "string" && value.length > 28 ? `${value.slice(0, 25)}...` : value;
+  return `type ${typeof value} (${inspect(text)})`;
+}
+
+function codedError(ErrorType, code, message) {
+  return Object.assign(new ErrorType(message), { code });
+}
+
+function checkMaxListeners(value, name) {
+  if (typeof value !== "number") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" argument must be of type number. Received ${describeReceived(value)}`);
+  }
+  if (!(value >= 0)) {
+    throw codedError(RangeError, "ERR_OUT_OF_RANGE", `The value of "${name}" is out of range. It must be >= 0. Received ${value}`);
+  }
+  return value;
+}
+
 // A function, not a class: older packages run it on their own instance with
 // `EventEmitter.call(this)`, which a class constructor rejects.
 function EventEmitter(opts) {
@@ -14,10 +40,7 @@ function EventEmitter(opts) {
 
 EventEmitter.prototype = class {
   setMaxListeners(n) {
-    if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
-      throw new RangeError(`The value of "n" is out of range. Received ${n}`);
-    }
-    this._maxListeners = n;
+    this._maxListeners = checkMaxListeners(n, "setMaxListeners");
     return this;
   }
   getMaxListeners() {
@@ -137,7 +160,14 @@ function captureResult(result) {
   if (this[kCapture]) captureRejection(this, result);
 }
 function unhandledError(err) {
-  throw err instanceof Error ? err : Object.assign(new Error("Unhandled 'error' event"), { context: err });
+  if (err instanceof Error) throw err;
+  let text;
+  try {
+    text = __builtins.get("util").inspect(err);
+  } catch {
+    text = err;
+  }
+  throw Object.assign(codedError(Error, "ERR_UNHANDLED_ERROR", `Unhandled error. (${text})`), { context: err });
 }
 Object.defineProperty(EventEmitter.prototype, "emit", {
   value: __node.makeEmit(lookupEvent, unhandledError, captureResult),
@@ -151,7 +181,12 @@ for (const key of Object.getOwnPropertyNames(EventEmitter.prototype)) {
   Object.defineProperty(EventEmitter.prototype, key, { enumerable: true });
 }
 
-EventEmitter.defaultMaxListeners = kDefaultMaxListeners;
+let defaultMaxListeners = kDefaultMaxListeners;
+Object.defineProperty(EventEmitter, "defaultMaxListeners", {
+  enumerable: true,
+  get() { return defaultMaxListeners; },
+  set(n) { defaultMaxListeners = checkMaxListeners(n, "defaultMaxListeners"); },
+});
 EventEmitter.EventEmitter = EventEmitter;
 const kCapture = Symbol("kCapture");
 EventEmitter.captureRejectionSymbol = Symbol.for("nodejs.rejection");
@@ -183,7 +218,7 @@ EventEmitter.init = function init(opts) {
 
 function checkListener(listener) {
   if (typeof listener !== "function") {
-    throw new TypeError(`The "listener" argument must be of type function. Received ${typeof listener}`);
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `The "listener" argument must be of type function. Received ${describeReceived(listener)}`);
   }
 }
 
@@ -300,9 +335,7 @@ EventEmitter.getMaxListeners = (emitterOrTarget) => {
   return EventEmitter.defaultMaxListeners;
 };
 EventEmitter.setMaxListeners = (n = EventEmitter.defaultMaxListeners, ...eventTargets) => {
-  if (typeof n !== "number" || n < 0 || Number.isNaN(n)) {
-    throw new RangeError(`The value of "n" is out of range. Received ${n}`);
-  }
+  checkMaxListeners(n, "setMaxListeners");
   if (eventTargets.length === 0) {
     EventEmitter.defaultMaxListeners = n;
     return;

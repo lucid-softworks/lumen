@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "reduction.rs"]
+mod reduction;
+
 // SysV leaf function, rdi = frame, ebp = backedge budget, r11 = scratch.
 // Local homes grow downwards, expression temporaries grow upwards.
 struct Code<'a> {
@@ -615,7 +618,9 @@ pub(super) fn compile(graph: &mut Graph, exit: usize) -> Option<Vec<u8>> {
                 until = Some(inv.end + 1);
                 let end = inv.end;
                 c.preheader(inv)?;
-                if let Some(span) = c.graph.span(n, end, labels[end + 1].0) {
+                if let Some(dot) = reduction::Dot::find(&c, n, end, labels[end + 1].0) {
+                    c.dot(dot, labels[end + 1].1)?;
+                } else if let Some(span) = c.graph.span(n, end, labels[end + 1].0) {
                     c.version(span, n, end, label, labels[end + 1].1, pack.as_ref())?;
                 }
             }

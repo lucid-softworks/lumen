@@ -1,19 +1,20 @@
 //! Dependency-free primitives for `node:crypto` in `src/js/crypto.js`.
 //!
-//! - Incremental SHA-256 shared with Web Crypto, the SHA-512 family, and Ed25519.
+//! - Incremental hashes, HMAC, PBKDF2, HKDF, and Ed25519.
 //!   Native closures hold hash state and key-specific tables for their JS owners.
 //!
 //! - AES-128/192/256 block cipher (FIPS 197), with the ECB / CBC / CTR / GCM modes Node exposes as
 //!   `aes-<bits>-<mode>`. GCM includes GHASH, the authentication tag, AAD and variable tag/IV
 //!   lengths (NIST SP 800-38D).
 //! - The scrypt (RFC 7914) memory-hard core: Salsa20/8, BlockMix and ROMix. The PBKDF2-HMAC-SHA256
-//!   wrapping stays in JS (it already has a bit-exact PBKDF2), so this op only does the ROMix pass
+//!   wrapping uses the same native KDF as pbkdf2Sync. The scrypt op does the ROMix pass
 //!   over the pre-expanded block — the expensive, memory-hard part that must be native to be fast.
 //!
 //! Cipher padding, streaming and error handling live in the JS cipher classes.
 
+mod digest;
 mod ed25519;
-use lumen_host::sha256::Sha256;
+use digest::Digest;
 use lumen_host::sha512::{sha512_core, sha512_variant};
 use std::{cell::RefCell, rc::Rc, sync::OnceLock};
 
@@ -26,6 +27,31 @@ pub const CRYPTO_OPS: &[OpDecl] = ops![
             .map_err(|message| ctx.make_error("Error", format!("secp256k1 generation unavailable: {message}")))?;
         ctx.make_uint8array(&der)
     },
+    "hasAsymmetric" (0) => |_,_,_| Ok(Value::Bool(lumen_tls::crypto::available())),
+    "asymmetric" (6) => op_asymmetric,
+    "dhPrivate" (1) => |ctx, _, args| {
+        let prime = required_bytes(ctx, args, 0)?;
+        let out = lumen_tls::crypto::dh_private(&prime).map_err(|e| ctx.make_error("Error", e))?;
+        ctx.make_uint8array(&out)
+    },
+    "dhPower" (3) => |ctx, _, args| {
+        let prime = required_bytes(ctx, args, 0)?;
+        let base = required_bytes(ctx, args, 1)?;
+        let private = required_bytes(ctx, args, 2)?;
+        let out = lumen_tls::crypto::dh_power(&prime, &base, &private).map_err(|e| ctx.make_error("Error", e))?;
+        ctx.make_uint8array(&out)
+    },
+    "checkPrime" (2) => |ctx, _, args| {
+        let candidate = required_bytes(ctx, args, 0)?;
+        let checks = args.get(1).and_then(Value::as_num_opt).unwrap_or_default() as i32;
+        lumen_tls::crypto::check_prime(&candidate, checks).map(Value::Bool).map_err(|e| ctx.make_error("Error", e))
+    },
+    "generatePrime" (5) => op_generate_prime,
+    "rsaKey" (1) => |ctx,_,args| {
+        let bits=args.first().and_then(Value::as_num_opt).unwrap_or_default() as usize;
+        let der=lumen_tls::crypto::rsa_key(bits).map_err(|e|ctx.make_error("Error",e))?;
+        ctx.make_uint8array(&der)
+    },
     "hasAead" (1) => |_, _, args| Ok(Value::Bool(native_mode(args).available())),
     "nativeAead" (7) => op_native_aead,
     "aesEcb" (3) => op_aes_ecb,
@@ -36,10 +62,18 @@ pub const CRYPTO_OPS: &[OpDecl] = ops![
     "gcmInit" (2) => op_gcm_init,
     "gcmTag" (4) => op_gcm_tag,
     "scryptRomix" (3) => op_scrypt_romix,
-    "sha256" (0) => |ctx, _, _| Ok(hash_state(ctx, Sha256::default())),
+    "digest" (2) => |ctx, _, args| {
+        let key = bytes_arg(ctx, args, 1);
+        Ok(hash_state(ctx, Digest::new(digest_id(args), key.as_deref())))
+    },
+    "kdf" (6) => op_kdf,
+    "equal" (2) => |ctx, _, args| {
+        let a = required_bytes(ctx,args,0)?;
+        let b = required_bytes(ctx,args,1)?;
+        Ok(Value::Bool(lumen_tls::crypto::equal(&a,&b)))
+    },
     "ed25519Private" (1) => op_ed25519_private,
     "ed25519Verifier" (1) => op_ed25519_verifier,
-    "sha512" (2) => op_sha512,
 ];
 
 // ---- AES core (FIPS 197) ----------------------------------------------------------------------
@@ -721,10 +755,10 @@ fn op_gcm_tag(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Valu
     ctx.make_uint8array(&tag)
 }
 
-fn hash_state(ctx: &Ctx, hash: Sha256) -> Value {
+fn hash_state(ctx: &Ctx, hash: Digest) -> Value {
     let state = RefCell::new(hash);
     ctx.new_native_fn(
-        "sha256",
+        "digest",
         1,
         Rc::new(move |ctx, _, args| {
             // No argument forks the hash. Null finishes it. All other inputs
@@ -808,14 +842,79 @@ fn output(ctx: &mut Ctx, args: &[Value], data: &[u8]) -> Result<Value, Value> {
     ctx.make_uint8array_with_proto(data, args.get(1).unwrap_or(&Value::Undefined))
 }
 
-/// One-shot SHA-512-family digest. Variant 0 = SHA-512, 1 = SHA-384, 2 = SHA-512/224, 3 = SHA-512/256.
-fn op_sha512(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let v = args.first().and_then(|v| v.as_num_opt()).unwrap_or(0.0) as u32;
-    let data = bytes_arg(ctx, args, 1)
-        .ok_or_else(|| ctx.make_error("TypeError", "data must be a buffer"))?;
-    let (init, out_len) = sha512_variant(v);
-    let out = sha512_core(&data, init, out_len);
+fn op_generate_prime(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let bits = args.first().and_then(Value::as_num_opt).unwrap_or_default() as i32;
+    let safe = matches!(args.get(1), Some(Value::Bool(true)));
+    let (first, step, count);
+    let progression = if args.len() > 2 {
+        first = required_bytes(ctx, args, 2)?;
+        step = required_bytes(ctx, args, 3)?;
+        count = required_bytes(ctx, args, 4)?;
+        Some((first.as_slice(), step.as_slice(), count.as_slice()))
+    } else {
+        None
+    };
+    let out = lumen_tls::crypto::generate_prime(bits, safe, progression)
+        .map_err(|e| ctx.make_error("Error", e))?;
     ctx.make_uint8array(&out)
+}
+
+fn op_asymmetric(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    use lumen_tls::crypto::{asymmetric, Operation, Padding};
+    let Some(Value::Str(mode)) = args.first() else {
+        return Err(ctx.make_error("TypeError", "Expected operation"));
+    };
+    let key = required_bytes(ctx, args, 1)?;
+    let input = bytes_arg(ctx, args, 2).unwrap_or_default();
+    let extra = bytes_arg(ctx, args, 3).unwrap_or_default();
+    let digest = args.get(4).and_then(Value::as_num_opt).unwrap_or_default() as u32;
+    let salt = args.get(5).and_then(Value::as_num_opt).map(|n| n as i32);
+    let op = match mode.as_str() {
+        "public" => Operation::PublicKey,
+        "derive" => Operation::Derive(&input),
+        "sign" => Operation::Sign(&input),
+        "verify" => Operation::Verify(&input, &extra),
+        "rsaPublic" => Operation::RsaPublic(&input, Padding::Raw),
+        "rsaPrivate" => Operation::RsaPrivate(&input, Padding::Raw),
+        "oaepEncrypt" => Operation::RsaPublic(&input, Padding::Oaep(digest, &extra)),
+        "oaepDecrypt" => Operation::RsaPrivate(&input, Padding::Oaep(digest, &extra)),
+        "pkcsEncrypt" => Operation::RsaPublic(&input, Padding::Pkcs1),
+        "privateEncrypt" => Operation::RsaSign(&input, Padding::Pkcs1),
+        "publicDecrypt" => Operation::Recover(&input),
+        "rsaSign" => Operation::RsaSign(&input, Padding::Digest(digest, salt)),
+        "rsaVerify" => Operation::RsaVerify(&input, &extra, Padding::Digest(digest, salt)),
+        _ => return Err(ctx.make_error("TypeError", "Unknown operation")),
+    };
+    let out = asymmetric(&key, op).map_err(|e| ctx.make_error("Error", e))?;
+    ctx.make_uint8array(&out)
+}
+
+fn digest_id(args: &[Value]) -> u32 {
+    args.first().and_then(Value::as_num_opt).unwrap_or(0.0) as u32
+}
+
+fn required_bytes(ctx: &mut Ctx, args: &[Value], i: usize) -> Result<Vec<u8>, Value> {
+    bytes_arg(ctx, args, i).ok_or_else(|| ctx.make_error("TypeError", "Expected a byte array"))
+}
+
+fn op_kdf(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let id = digest_id(args);
+    let key = required_bytes(ctx, args, 1)?;
+    let salt = required_bytes(ctx, args, 2)?;
+    let len = args.get(4).and_then(Value::as_num_opt).unwrap_or_default() as usize;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| ctx.make_error("RangeError", "Invalid key length"))?;
+    out.resize(len, 0);
+    // PBKDF2 takes an iteration count, HKDF takes an info byte array.
+    if let Some(rounds) = args.get(3).and_then(Value::as_num_opt) {
+        digest::pbkdf2(id, &key, &salt, rounds as u32, &mut out);
+        ctx.make_owned_uint8array_with_proto(out, args.get(5).unwrap_or(&Value::Undefined))
+    } else {
+        let info = required_bytes(ctx, args, 3)?;
+        digest::hkdf(id, &key, &salt, &info, &mut out);
+        ctx.make_uint8array(&out)
+    }
 }
 
 /// `scryptRomix(B, N, r)` — run ROMix over each `128*r`-byte block of `B` (there are `p` of them).

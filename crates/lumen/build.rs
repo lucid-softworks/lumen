@@ -118,6 +118,12 @@ fn main() {
     for (name, enabled) in [
         ("lumen_jit", matches!(arch.as_str(), "x86_64" | "aarch64")),
         ("lumen_x64", arch == "x86_64"),
+        (
+            "lumen_reflink",
+            os == "linux"
+                && matches!(arch.as_str(), "x86_64" | "aarch64")
+                && std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").as_deref() == Ok("64"),
+        ),
         ("lumen_arm64", arch == "aarch64"),
         (
             "lumen_class_pages",
