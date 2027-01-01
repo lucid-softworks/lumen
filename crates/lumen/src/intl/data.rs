@@ -241,56 +241,143 @@ pub fn list_patterns(lang: &str, kind: &str, style: &str) -> [&'static str; 4] {
     }
 }
 
-/// Cardinal plural category of `n` (an already-formatted non-negative number, given as its integer
-/// value `i` plus whether it had a fractional part) for a language. Returns one of
-/// "zero"/"one"/"two"/"few"/"many"/"other". A small subset of the CLDR plural rules.
-/// The CLDR cardinal plural category. `e` is the compact/scientific exponent operand (0 for standard
-/// notation); `has_fraction` proxies the CLDR `v != 0` operand test.
-pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'static str {
+/// The CLDR plural operands of a displayed decimal number (sign ignored): the integer digits `i`,
+/// the number of visible fraction digits `v` (trailing zeros included), the visible fraction
+/// digits `f` as an integer, and the exponent `e` (`1.2E3` is i=1200, v=0, f=0, e=3).
+///
+/// As in ICU, an integer part longer than 18 digits keeps only its last 18 digits in `i` (fr 1E21
+/// is "one"), and `i` is rounded to the nearest double (ICU tests the operands as doubles), so
+/// pl "12345678901234567890" is "few"; `i_truncated` records the truncation, so `n = k` tests
+/// still fail. `f` longer than 18 digits keeps its last 18 digits plus 10^18, which preserves its
+/// residues and zero test.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PluralOperands {
+    pub i: u64,
+    pub v: u32,
+    pub f: u64,
+    pub e: i32,
+    pub i_truncated: bool,
+}
+
+impl PluralOperands {
+    /// Operands of the number written with integer digits `int` and fraction digits `frac` (any
+    /// non-digit is ignored) times 10^`exponent`; the exponent moves the decimal point, so it
+    /// shifts digits between `i` and `f` and changes `v`.
+    pub fn from_digits(int: &str, frac: &str, exponent: i32) -> Self {
+        let int_len = int.bytes().filter(u8::is_ascii_digit).count();
+        let mut digits: Vec<u8> = int
+            .bytes()
+            .chain(frac.bytes())
+            .filter(u8::is_ascii_digit)
+            .collect();
+        let point = int_len as i64 + i64::from(exponent);
+        if point < 0 {
+            // 1E-3: the point moves left past the first digit, so zeros fill the gap.
+            let mut padded = vec![b'0'; point.unsigned_abs() as usize];
+            padded.append(&mut digits);
+            digits = padded;
+        }
+        let point = point.max(0) as usize;
+        if point > digits.len() {
+            digits.resize(point, b'0');
+        }
+        let (integer, fraction) = digits.split_at(point);
+        let (i, i_truncated) = digits_value(integer);
+        let (f, f_truncated) = digits_value(fraction);
+        PluralOperands {
+            i: i as f64 as u64,
+            v: fraction.len() as u32,
+            f: if f_truncated {
+                f + 1_000_000_000_000_000_000
+            } else {
+                f
+            },
+            e: exponent,
+            i_truncated,
+        }
+    }
+
+    /// CLDR `n = k` for a whole `k`: the absolute value is exactly `k` (`1.0` counts).
+    fn n_is(&self, k: u64) -> bool {
+        self.i == k && self.f == 0 && !self.i_truncated
+    }
+
+    /// CLDR `e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5`, the "many" rule of the
+    /// Romance languages.
+    fn romance_many(&self) -> bool {
+        (self.e == 0 && self.i != 0 && self.i.is_multiple_of(1_000_000) && self.v == 0)
+            || !(0..=5).contains(&self.e)
+    }
+}
+
+/// The value of the last 18 digits of a run of decimal digits, and whether it is longer.
+fn digits_value(d: &[u8]) -> (u64, bool) {
+    let first = d.iter().position(|&c| c != b'0').unwrap_or(d.len());
+    let d = &d[first..];
+    let low = d[d.len().saturating_sub(18)..]
+        .iter()
+        .fold(0, |n, &c| n * 10 + u64::from(c - b'0'));
+    (low, d.len() > 18)
+}
+
+/// The CLDR 48 cardinal plural category ("zero"/"one"/"two"/"few"/"many"/"other") for a plural
+/// language (see `plural_language`). Languages without rules here use the English rule. Where
+/// two rules match, the category that sorts first wins, as in ICU (fr 1E-3 is many, not one).
+pub fn plural_cardinal(lang: &str, op: &PluralOperands) -> &'static str {
+    let PluralOperands { i, v, f, .. } = *op;
     match lang {
-        "da" if has_fraction && i <= 1 => "one",
-        // English-like: one iff i==1 and no fraction.
-        "en" | "de" | "nl" | "it" | "es" | "pt" | "sv" | "da" | "et" | "fi" => {
-            if i == 1 && !has_fraction {
+        // one: i = 1 and v = 0
+        "en" | "de" | "nl" | "sv" | "et" | "fi" => {
+            if i == 1 && v == 0 {
                 "one"
             } else {
                 "other"
             }
         }
-        // Arabic (ar): zero/one/two on 0/1/2; few on n % 100 in 3..=10; many on n % 100 in 11..=99;
-        // fractions and other integers are other.
-        "ar" => {
-            if has_fraction {
-                "other"
-            } else if i == 0 {
-                "zero"
-            } else if i == 1 {
+        "tr" if op.n_is(1) => "one",
+        "tr" => "other",
+        // da one: n = 1 or t != 0 and i = 0,1
+        "da" => {
+            if op.n_is(1) || (f != 0 && i <= 1) {
                 "one"
-            } else if i == 2 {
-                "two"
             } else {
-                match i % 100 {
-                    3..=10 => "few",
-                    11..=99 => "many",
-                    _ => "other",
-                }
+                "other"
             }
         }
-        // French: one iff i = 0,1; many when e=0 and i is a non-zero whole 10^6 multiple, or e∉0..5.
-        "fr" => {
-            if i == 0 || i == 1 {
-                "one"
-            } else if (e == 0 && i != 0 && i.is_multiple_of(1_000_000) && !has_fraction)
-                || !(0..=5).contains(&e)
-            {
+        // it, pt-PT one: i = 1 and v = 0; many: the Romance rule
+        "it" | "pt-PT" => {
+            if op.romance_many() {
                 "many"
+            } else if i == 1 && v == 0 {
+                "one"
             } else {
                 "other"
             }
         }
-        // Manx (gv): one/two/few on i mod 10/100 with v=0; many when v!=0.
+        // es one: n = 1; many: the Romance rule
+        "es" => {
+            if op.romance_many() {
+                "many"
+            } else if op.n_is(1) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        // fr, pt one: i = 0,1; many: the Romance rule (selected first, so 1E-3 is many)
+        "fr" | "pt" => {
+            if op.romance_many() {
+                "many"
+            } else if i <= 1 {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        // gv one: v = 0 and i % 10 = 1; two: v = 0 and i % 10 = 2;
+        // few: v = 0 and i % 100 = 0,20,40,60,80; many: v != 0
         "gv" => {
-            if has_fraction {
+            if v != 0 {
                 "many"
             } else if i % 10 == 1 {
                 "one"
@@ -302,10 +389,10 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
                 "other"
             }
         }
-        // Polish (pl) — also ru/uk/be: one iff i=1; few for i%10=2..4 (excluding i%100=12..14);
-        // everything else (integers) many; fractions other.
+        // pl one: i = 1 and v = 0; few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14;
+        // many: every other v = 0 number; other: v != 0
         "pl" => {
-            if has_fraction {
+            if v != 0 {
                 "other"
             } else if i == 1 {
                 "one"
@@ -315,22 +402,82 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
                 "many"
             }
         }
-        // Slovenian (sl): one/two/few on i mod 100 with v=0; few also when v!=0.
-        "sl" => {
-            if !has_fraction && i % 100 == 1 {
+        // ru, uk one: v = 0 and i % 10 = 1 and i % 100 != 11;
+        // few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14; many: every other v = 0 number;
+        // other: v != 0
+        "ru" | "uk" => {
+            if v != 0 {
+                "other"
+            } else if i % 10 == 1 && i % 100 != 11 {
                 "one"
-            } else if !has_fraction && i % 100 == 2 {
+            } else if matches!(i % 10, 2..=4) && !matches!(i % 100, 12..=14) {
+                "few"
+            } else {
+                "many"
+            }
+        }
+        // sl one: v = 0 and i % 100 = 1; two: v = 0 and i % 100 = 2;
+        // few: v = 0 and i % 100 = 3..4 or v != 0
+        "sl" => {
+            if v != 0 || matches!(i % 100, 3 | 4) {
+                "few"
+            } else if i % 100 == 1 {
+                "one"
+            } else if i % 100 == 2 {
                 "two"
-            } else if has_fraction || matches!(i % 100, 3 | 4) {
+            } else {
+                "other"
+            }
+        }
+        // ar zero: n = 0; one: n = 1; two: n = 2; few: n % 100 = 3..10; many: n % 100 = 11..99
+        "ar" => match (f, i % 100) {
+            _ if op.n_is(0) => "zero",
+            _ if op.n_is(1) => "one",
+            _ if op.n_is(2) => "two",
+            (0, 3..=10) => "few",
+            (0, 11..=99) => "many",
+            _ => "other",
+        },
+        // sr one: v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11;
+        // few: v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+        "sr" => {
+            let one = |d: u64| d % 10 == 1 && d % 100 != 11;
+            let few = |d: u64| matches!(d % 10, 2..=4) && !matches!(d % 100, 12..=14);
+            if (v == 0 && one(i)) || one(f) {
+                "one"
+            } else if (v == 0 && few(i)) || few(f) {
                 "few"
             } else {
                 "other"
             }
         }
-        // Japanese/Chinese/Korean: always other.
+        // si one: n = 0,1 or i = 0 and f = 1
+        "si" => {
+            if op.n_is(0) || op.n_is(1) || (i == 0 && f == 1) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        // ln one: n = 0..1
+        "ln" => {
+            if op.n_is(0) || op.n_is(1) {
+                "one"
+            } else {
+                "other"
+            }
+        }
+        // hi one: i = 0 or n = 1
+        "hi" => {
+            if i == 0 || op.n_is(1) {
+                "one"
+            } else {
+                "other"
+            }
+        }
         "ja" | "zh" | "ko" | "th" | "id" | "vi" => "other",
         _ => {
-            if i == 1 && !has_fraction {
+            if i == 1 && v == 0 {
                 "one"
             } else {
                 "other"
@@ -339,52 +486,73 @@ pub fn plural_cardinal(lang: &str, i: u64, has_fraction: bool, e: i32) -> &'stat
     }
 }
 
-/// The cardinal category of a value that was rounded first (standard, scientific or engineering notation).
-/// Where a language's zero differs from its unrounded rules, this is the CLDR rule for a rounded value:
-/// Portuguese is one for integer part 0 or 1, Hindi for integer part 0 or an exact 1, Lingala for an
-/// exact 0 or 1, and Sinhala for an exact 0 or 1 or for integer part 0 with `fraction_is_one` (the
-/// visible fraction digits read as an integer are 1: 0.1 and 0.01, not 0.10). Every other language
-/// uses `plural_cardinal`.
-pub fn plural_cardinal_rounded(
-    lang: &str,
-    i: u64,
-    has_fraction: bool,
-    fraction_is_one: bool,
-    e: i32,
-) -> &'static str {
+/// The CLDR 48 ordinal plural category for a plural language; languages without ordinal rules
+/// here (including all whose CLDR ordinal rules have only "other") return "other".
+pub fn plural_ordinal(lang: &str, op: &PluralOperands) -> &'static str {
+    // Ordinal rules test `n`, so only whole numbers can match them.
+    if op.f != 0 {
+        return "other";
+    }
+    // A truncated `i` keeps `n % 10` and `n % 100`, but `n` is no small whole number.
+    let n = op.i;
+    let small = !op.i_truncated;
     match lang {
-        "pt" => {
-            if i <= 1 {
-                "one"
-            } else {
-                "other"
-            }
-        }
-        "hi" => {
-            if i == 0 || (i == 1 && !has_fraction) {
-                "one"
-            } else {
-                "other"
-            }
-        }
-        "si" | "ln" => {
-            if (i <= 1 && !has_fraction) || (lang == "si" && i == 0 && fraction_is_one) {
-                "one"
-            } else {
-                "other"
-            }
-        }
-        _ => plural_cardinal(lang, i, has_fraction, e),
+        "en" => match (n % 10, n % 100) {
+            (1, r) if r != 11 => "one",
+            (2, r) if r != 12 => "two",
+            (3, r) if r != 13 => "few",
+            _ => "other",
+        },
+        "uk" if n % 10 == 3 && n % 100 != 13 => "few",
+        "cy" if small => match n {
+            0 | 7..=9 => "zero",
+            1 => "one",
+            2 => "two",
+            3 | 4 => "few",
+            5 | 6 => "many",
+            _ => "other",
+        },
+        "fr" | "ro" if small && n == 1 => "one",
+        "it" if small && matches!(n, 8 | 11 | 80 | 800) => "many",
+        "sv" if matches!(n % 10, 1 | 2) && !matches!(n % 100, 11 | 12) => "one",
+        "hi" if small => match n {
+            1 => "one",
+            2 | 3 => "two",
+            4 => "few",
+            6 => "many",
+            _ => "other",
+        },
+        _ => "other",
     }
 }
 
-/// Whether a language's cardinal rules test `v`, the count of visible fraction digits, so that a
-/// visible zero can change the category (English "1.0" is "other", not "one").
-pub fn plural_counts_zeros(lang: &str) -> bool {
-    matches!(
-        lang,
-        "en" | "de" | "nl" | "it" | "sv" | "fr" | "gv" | "pl" | "sl" | "ru" | "sr"
-    )
+/// The plural category of a range whose ends have the categories `start` and `end`, from the
+/// CLDR 48 `pluralRanges` data, resolved as ICU does: a pair the data does not list is "other", so
+/// the pairs that the data maps to "other" are left out here. ICU looks the data up by language
+/// (pt-PT uses pt's) and applies it to ordinal categories too (fr ordinal 1 to 1 is "one").
+pub fn plural_range(lang: &str, start: &str, end: &str) -> &'static str {
+    match (lang, start, end) {
+        ("ru" | "uk", _, "one") | ("sr", _, "one") | ("pl", "many" | "other", "one") => "one",
+        ("ru" | "uk" | "pl" | "sr" | "sl" | "ar", _, "few") | ("sl", _, "one") => "few",
+        ("ru" | "uk" | "pl" | "ar", _, "many") => "many",
+        ("sl", _, "two") => "two",
+        ("ar", "zero", "one" | "two") => "zero",
+        ("de" | "nl" | "it" | "da" | "tr", "other", "one") => "one",
+        ("da" | "fr" | "pt" | "pt-PT" | "hi" | "si", "one", "one") => "one",
+        _ => "other",
+    }
+}
+
+/// The language whose plural rules a locale uses: its language subtag, except European
+/// Portuguese, which has its own cardinal rule.
+pub fn plural_language(locale: &str) -> &str {
+    let mut parts = locale.split('-').take_while(|p| p.len() != 1);
+    let lang = parts.next().unwrap_or("en");
+    if lang == "pt" && parts.any(|p| p == "PT") {
+        "pt-PT"
+    } else {
+        lang
+    }
 }
 
 /// The line direction of a script, from the RTL column of CLDR's scriptMetadata.txt. `None` when
@@ -424,10 +592,24 @@ pub fn plural_categories(lang: &str) -> &'static [&'static str] {
         "ar" => &["zero", "one", "two", "few", "many", "other"],
         "ru" | "uk" | "pl" => &["one", "few", "many", "other"],
         "cs" | "sk" => &["one", "few", "many", "other"],
-        "fr" => &["one", "many", "other"],
+        "fr" | "it" | "es" | "pt" | "pt-PT" => &["one", "many", "other"],
         "gv" => &["one", "two", "few", "many", "other"],
         "sl" => &["one", "two", "few", "other"],
+        "sr" => &["one", "few", "other"],
         _ => &["one", "other"],
+    }
+}
+
+/// The ordinal plural categories of a language, matching `plural_ordinal`.
+pub fn plural_ordinal_categories(lang: &str) -> &'static [&'static str] {
+    match lang {
+        "en" => &["one", "two", "few", "other"],
+        "uk" => &["few", "other"],
+        "cy" => &["zero", "one", "two", "few", "many", "other"],
+        "fr" | "ro" | "sv" => &["one", "other"],
+        "it" => &["many", "other"],
+        "hi" => &["one", "two", "few", "many", "other"],
+        _ => &["other"],
     }
 }
 

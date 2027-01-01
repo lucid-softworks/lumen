@@ -1,10 +1,10 @@
 //! `Intl.NumberFormat` (standard notation; decimal/percent/currency/unit; English grouping).
 
-use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_matching_locales, instance_proto, number_format_language,
     read_locale_matcher,
 };
+use super::set_slot;
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::bigint::JsBigInt;
 use crate::eval::Hint;
@@ -1174,6 +1174,10 @@ fn assemble_with_affixes(
     } else {
         String::new()
     };
+    let unscaled_unit = digits
+        .as_ref()
+        .filter(|_| compacting && style == "unit")
+        .map(|d| format_magnitude(d, negative, o));
     let mut compact = None;
     if let Some(digits) = digits.as_mut().filter(|_| compacting) {
         compact = compact_scale(compact_loc, compact_style, msd_exponent(digits));
@@ -1245,9 +1249,11 @@ fn assemble_with_affixes(
                 .all(|b| b == b'0');
         let count = crate::intl::data::plural_cardinal(
             compact_loc.split('-').next().unwrap_or("en"),
-            int_part.parse().unwrap_or(u64::MAX),
-            frac_part.is_some(),
-            0,
+            &crate::intl::data::PluralOperands::from_digits(
+                &int_part,
+                frac_part.as_deref().unwrap_or(""),
+                0,
+            ),
         );
         one.then(|| crate::cldr::compact_pattern(compact_loc, compact_style, typ, "1"))
             .flatten()
@@ -1275,50 +1281,24 @@ fn assemble_with_affixes(
         let min_digits = crate::intl::data::minimum_grouping_digits(lang, region);
         group_integer(&int_part, &grouping, grp_sep, sizes, min_digits)
     };
-    let unit_pattern = if style == "unit" {
-        // Swahili has one iff the rounded amount is an integer 1 with no visible fraction.
-        // A compact or scientific mantissa of 1 is not one unit when its exponent is nonzero.
-        let category = if lang == "sw" || (lang == "ar" && compact.is_some()) {
-            if finite
-                && int_part.trim_start_matches('0') == "1"
-                && frac_part.is_none()
-                && exponent.unwrap_or(0) == 0
-                && compact.map_or(0, |(_, scale)| scale) == 0
-            {
-                "one"
-            } else {
-                "other"
-            }
-        } else if matches!(lang, "da" | "tr") && exponent.is_none() {
-            // A scaled compact value represents at least a thousand units.
-            if !finite || compact.is_some_and(|(_, scale)| scale != 0) {
-                "other"
-            } else {
-                crate::intl::data::plural_cardinal(
-                    lang,
-                    int_part.parse().unwrap_or(u64::MAX),
-                    frac_part
-                        .as_deref()
-                        .is_some_and(|f| f.bytes().any(|b| b != b'0')),
-                    0,
-                )
-            }
+    let category = if style != "unit" || !finite {
+        "other"
+    } else {
+        // Scientific notation shifts the rounded digits. Compact units use the
+        // rounded, unscaled magnitude, independently of the compact suffix.
+        let operands = if let Some(mag) = unscaled_unit.filter(|_| compact.is_some()) {
+            let (int, frac) = mag.split_once('.').unwrap_or((&mag, ""));
+            crate::intl::data::PluralOperands::from_digits(int, frac, 0)
         } else {
-            let scaled = exponent.unwrap_or(0) != 0 || compact.map_or(0, |(_, scale)| scale) != 0;
-            let cat = crate::intl::data::plural_cardinal(
-                o_lang(o),
-                value.abs().trunc() as u64,
-                value.is_finite() && value.fract() != 0.0,
-                0,
-            );
-            // Danish selects singular `one` for fractional magnitudes below 1 (e.g. 1E-1 time).
-            let keep_locale_singular = lang == "da" && exponent.is_some_and(|e| e < 0);
-            if scaled && cat == "one" && !keep_locale_singular {
-                "other"
-            } else {
-                cat
-            }
+            crate::intl::data::PluralOperands::from_digits(
+                &int_part,
+                frac_part.as_deref().unwrap_or(""),
+                exponent.unwrap_or(0),
+            )
         };
+        crate::intl::data::plural_cardinal(crate::intl::data::plural_language(&locale), &operands)
+    };
+    let unit_pattern = if style == "unit" {
         unit_pattern_of(o, category)
     } else {
         None
@@ -1436,9 +1416,11 @@ fn assemble_with_affixes(
                     && compact.map_or(0, |(_, scale)| scale) == 0
                     && crate::intl::data::plural_cardinal(
                         lang,
-                        int_part.parse().unwrap_or(u64::MAX),
-                        frac_part.is_some(),
-                        0,
+                        &crate::intl::data::PluralOperands::from_digits(
+                            &int_part,
+                            frac_part.as_deref().unwrap_or(""),
+                            0,
+                        ),
                     ) == "one";
                 if let Some(name) = currency_name(lang, &code, one) {
                     return (format!("{sign}{num} {name}"), None, Some(name));
@@ -1497,13 +1479,7 @@ fn assemble_with_affixes(
                 None => {
                     let unit = get_str(o, "__nf_unit");
                     let disp = get_str(o, "__nf_unitdisplay");
-                    let cat = crate::intl::data::plural_cardinal(
-                        o_lang(o),
-                        value.abs().trunc() as u64,
-                        value.is_finite() && value.fract() != 0.0,
-                        0,
-                    );
-                    format!("{sign}{}", unit_wrap(&num, &unit, &disp, cat != "one"))
+                    format!("{sign}{}", unit_wrap(&num, &unit, &disp, category != "one"))
                 }
             };
         }

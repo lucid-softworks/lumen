@@ -1,9 +1,9 @@
 //! `Intl.RelativeTimeFormat`, with the CLDR patterns of each supported language.
 
-use super::set_slot;
 use super::service::{
     brand_slot, get_option, install_supported_locales, instance_proto, read_locale_matcher,
 };
+use super::set_slot;
 use super::{ab, arg, canonicalize_locale_list, coerce_options, make_service};
 use crate::interpreter::Interp;
 use crate::value::{set_data, Value};
@@ -139,14 +139,8 @@ fn plural_category(lang: &str, n: f64) -> &'static str {
         "pt" if small && i <= 1 => "one",
         "hi" | "si" | "pt" => "other",
         _ => crate::intl::data::plural_cardinal(
-            lang.split('-').next().unwrap_or("en"),
-            if small {
-                i
-            } else {
-                i + 1_000_000_000_000_000_000
-            },
-            !whole,
-            0,
+            crate::intl::data::plural_language(lang),
+            &crate::intl::data::PluralOperands::from_digits(int, frac, 0),
         ),
     }
 }
