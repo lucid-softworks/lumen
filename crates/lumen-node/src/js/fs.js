@@ -488,7 +488,7 @@ const nodeFs = {
     return { path, remove, [Symbol.dispose]: remove };
   },
   realpathSync(path) {
-    return __node.realpath(toPath(path));
+    return __node.realpath(toPath(path) || ".", "lstat");
   },
   statfsSync(path) {
     return __node.statfs(toPath(path));
@@ -580,7 +580,7 @@ const nodeFs = {
   fchownSync(fd, uid, gid) { __fs_native.fchownSync(fd, Number(uid), Number(gid)); },
   lchmodSync(path, mode) { __node.lchmod(toPath(path), parseRequiredMode(mode)); },
 };
-nodeFs.realpathSync.native = nodeFs.realpathSync;
+nodeFs.realpathSync.native = (path) => __node.realpath(toPath(path));
 
 // _toUnixTimestamp: seconds since epoch, from a number|string|Date (Node's internal helper).
 function toUnixSeconds(time) {
@@ -713,7 +713,8 @@ for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink
                     "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
 }
-nodeFs.realpath.native = nodeFs.realpath;
+nodeFs.realpath = Object.assign(callbackify(async (path) => pathOp("realpath", toPath(path) || ".", "lstat")),
+                                { native: nodeFs.realpath });
 // These overloads validate before returning, including when the I/O will fail.
 nodeFs.mkdir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }

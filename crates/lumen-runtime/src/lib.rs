@@ -86,10 +86,8 @@ impl RuntimeBuilder {
                 return Err(format!("unknown Node builtin: {name}"));
             }
         }
-        let loader = esm::make_loader_with_paths(
-            runtime.builtin_modules(),
-            runtime.module_paths.clone(),
-        );
+        let loader =
+            esm::make_loader_with_paths(runtime.builtin_modules(), runtime.module_paths.clone());
         runtime.engine.set_module_loader_attrs(loader);
         Ok(runtime)
     }
@@ -177,7 +175,8 @@ impl Runtime {
     /// original implementation's promise observers or destruction callbacks.
     #[cfg(test)]
     pub(crate) fn new_without_node_glue() -> Runtime {
-        Self::configured_with_node_glue(None, None, false).expect("failed to start runtime worker pool")
+        Self::configured_with_node_glue(None, None, false)
+            .expect("failed to start runtime worker pool")
     }
 
     fn configured(
@@ -528,7 +527,7 @@ impl Runtime {
         // bare relative specifiers against the entry file.
         let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
         self.engine.set_module_loader_attrs(loader);
-        if let Ok(abs) = std::fs::canonicalize(path) {
+        if let Ok(abs) = lumen_fs::canonicalize(path) {
             self.engine.set_import_base(&abs.to_string_lossy());
         }
         let global = self.engine.global_this();
@@ -562,7 +561,7 @@ impl Runtime {
         } else {
             source
         };
-        let key = std::fs::canonicalize(path)
+        let key = lumen_fs::canonicalize(path)
             .unwrap_or_else(|_| std::path::PathBuf::from(path))
             .to_string_lossy()
             .into_owned();
@@ -582,10 +581,11 @@ impl Runtime {
 
     /// Compile the entry without executing application code.
     fn prepare_build(&mut self, path: &str, esm: bool) -> Result<(String, String), String> {
-        let key = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+        let key = lumen_fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
         let key = key.to_str().ok_or("non-UTF-8 entry path")?;
         let source = if esm {
-            let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
+            let loader =
+                esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
             self.engine.set_module_loader_attrs(loader);
             let source = std::fs::read_to_string(key).map_err(|e| format!("{key}: {e}"))?;
             if key.ends_with(".jsx") {
@@ -738,7 +738,8 @@ impl Runtime {
         self.engine.set_module_loader_attrs(loader);
         self.engine.set_import_base(base);
         let result = if is_module {
-            let loader = esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
+            let loader =
+                esm::make_loader_with_paths(self.builtin_modules(), self.module_paths.clone());
             self.engine.eval_module_attrs(source, base, loader)
         } else {
             self.engine.eval(source, false)

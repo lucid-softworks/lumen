@@ -139,7 +139,8 @@ pub fn extension() -> Extension {
                     "fileAsync" (3) => lumen_fs::op_file_async,
                     "pathAsync" (3) => op_path_async,
                     "readBytesAsync" (3) => op_read_bytes_async,
-                    "realpath" (1) => op_realpath,
+                    "realpath" (2) => op_realpath,
+                    "canonicalPath" (1) => op_canonical_path,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "proxyTarget" (1) => op_proxy_target,
@@ -604,26 +605,55 @@ fn op_path_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value
     }
 }
 
-/// Canonicalize (resolve symlinks) for the module cache key; falls back to the input when the
-/// path doesn't exist yet (matching how the JS resolver probes candidates).
+/// `canonicalPath(path)` — the key of a module: its real path. A path that does not exist yet stays
+/// as it is, because the JS resolver probes candidates.
+fn op_canonical_path(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let p = arg_path(ctx, args)?;
+    Ok(Value::from_string(match lumen_fs::canonicalize(&p) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(_) => p,
+    }))
+}
+
+/// `realpath(path, syscall)` — the absolute path without links. With the syscall `lstat`, an error
+/// names the component that failed, as `fs.realpath` of Node does. Its `native` form does not.
 fn op_realpath(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     realpath_io(ctx, args, None)
 }
 
 fn realpath_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
+    let stepwise = matches!(args.get(1), Some(Value::Str(syscall)) if syscall.as_str() == "lstat");
     dispatch(
         ctx,
         callback,
         move || {
-            let result = std::fs::canonicalize(&p);
-            (p, result)
+            lumen_fs::canonicalize(&p).map_err(|e| {
+                let failed = stepwise.then(|| failed_component(Path::new(&p))).flatten();
+                failed.unwrap_or(("realpath", p, e))
+            })
         },
-        |_, (p, result)| match result {
-            Ok(c) => Ok(Value::from_string(c.to_string_lossy().into_owned())),
-            Err(_) => Ok(Value::from_string(p)),
+        |ctx, result| match result {
+            Ok(path) => Ok(Value::from_string(path.to_string_lossy().into_owned())),
+            Err((syscall, path, e)) => Err(fs_error(ctx, syscall, &path, &e)),
         },
     )
+}
+
+/// `fs.realpath` of Node checks one component after the other, and its error names the first one
+/// that does not exist, or the first link whose target does not.
+fn failed_component(path: &Path) -> Option<(&'static str, String, std::io::Error)> {
+    let path = std::path::absolute(path).ok()?;
+    let mut components: Vec<_> = path.ancestors().collect();
+    components.reverse();
+    components.into_iter().find_map(|component| {
+        let shown = || component.to_string_lossy().into_owned();
+        if let Err(e) = std::fs::symlink_metadata(component) {
+            return Some(("lstat", shown(), e));
+        }
+        let e = std::fs::metadata(component).err()?;
+        Some(("stat", shown(), e))
+    })
 }
 
 /// Build a Stats-shaped object from real filesystem metadata (the JS glue wraps it with the

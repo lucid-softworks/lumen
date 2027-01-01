@@ -212,6 +212,36 @@ impl FsHandle {
     }
 }
 
+/// The absolute path of `path` without links, as scripts see it.
+///
+/// On Windows `std` gives the verbatim form, such as `\\?\C:\dir`. It names the same file, but it
+/// is not equal to the path that a script builds itself, and `path.relative` and many programs
+/// cannot use it. Node and libuv remove the prefix too.
+pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            let root = match prefix.kind() {
+                Prefix::VerbatimDisk(drive) => format!("{}:", drive as char).into(),
+                Prefix::VerbatimUNC(server, share) => {
+                    let mut root = std::ffi::OsString::from(r"\\");
+                    root.push(server);
+                    root.push(r"\");
+                    root.push(share);
+                    root
+                }
+                _ => return Ok(path),
+            };
+            let mut shown = std::path::PathBuf::from(root);
+            shown.extend(path.components().skip(1));
+            return Ok(shown);
+        }
+    }
+    Ok(path)
+}
+
 /// Decode a path argument without replacing non-UTF-8 bytes in Unix buffer views.
 pub fn path_arg(ctx: &mut Ctx, args: &[Value], index: usize) -> Result<std::path::PathBuf, Value> {
     #[cfg(unix)]
