@@ -116,6 +116,12 @@ defineMethods(Readable, class extends Stream {
     const state = this._readableState;
     if (chunk === null) {
       state.ended = true;
+      // An idle Duplex still owns an unread EOF. Let a readable listener,
+      // read() or resume() consume it before auto-closing the stream.
+      if (!state.flowing && autoClosingDuplex(this)) {
+        if (!this.listenerCount("readable")) return false;
+        this.emit("readable");
+      }
       maybeEmitEnd(this);
       return false;
     }
@@ -132,21 +138,22 @@ defineMethods(Readable, class extends Stream {
   read(size) {
     const state = this._readableState;
     if (state.objectMode) {
-      if (state.buffer.length === 0) return null;
+      if (state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
       state.dataEmitted = true;
       state.length--;
       const value = state.buffer.shift();
-      maybeEmitEnd(this);
+      maybeEndAfterRead(this, size, 1);
       return value;
     }
-    let wanted = size === undefined || size === null ? state.length : Number(size);
+    const requested = size == null ? undefined : Number(size);
+    let wanted = requested ?? state.length;
     if (!Number.isInteger(wanted) || wanted < 0) throw new RangeError("The value of size is out of range");
-    if (wanted === 0) { maybeEmitEnd(this); return null; }
+    if (wanted === 0) { maybeEmitEnd(this, true); return null; }
     if (state.length < wanted) {
       if (!state.ended) return null;
       wanted = state.length;
     }
-    if (state.buffer.length === 0) return null;
+    if (state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
     const chunks = [];
     let remaining = wanted;
     while (remaining > 0 && state.buffer.length) {
@@ -157,7 +164,7 @@ defineMethods(Readable, class extends Stream {
     state.dataEmitted = true;
     state.length -= wanted;
     const chunk = state.encoding ? chunks.join("") : Buffer.concat(chunks.map(value => Buffer.from(value)), wanted);
-    maybeEmitEnd(this);
+    maybeEndAfterRead(this, requested, wanted);
     return chunk;
   }
 
@@ -168,17 +175,13 @@ defineMethods(Readable, class extends Stream {
 
   on(ev, fn) {
     const res = super.on(ev, fn);
-    if (ev === "data") {
-      if (this._readableState.flowing !== false) this.resume();
-    } else if (ev === "readable") {
-      // Not fully modeled; resume so data still flows to any 'data'/pipe consumers.
-    }
+    readableListenerAdded(this, ev);
     return res;
   }
   addListener(ev, fn) { return this.on(ev, fn); }
   once(ev, fn) {
     const res = super.once(ev, fn);
-    if (ev === "data" && this._readableState.flowing !== false) this.resume();
+    readableListenerAdded(this, ev);
     return res;
   }
 
@@ -257,6 +260,12 @@ defineMethods(Readable, class extends Stream {
   }
 });
 
+function readableListenerAdded(stream, event) {
+  if (event === "data" && stream._readableState.flowing !== false) stream.resume();
+  if (event === "readable" && stream._readableState.ended && autoClosingDuplex(stream))
+    maybeEmitEnd(stream, true);
+}
+
 function flow(stream) {
   const state = stream._readableState;
   while (state.flowing && state.buffer.length) {
@@ -271,15 +280,28 @@ function flow(stream) {
 // endEmitted is set before queueing the event. The actual delivery boundary
 // matters to compatibility HTTP/2 pipeline teardown with a queued EOF.
 const deliveredReadableEnds = new WeakSet();
-function maybeEmitEnd(stream) {
+function autoClosingDuplex(stream) {
+  const state = stream._writableState;
+  return state?.autoDestroy && ownsWritableClose(stream, state);
+}
+
+// Reading exactly the requested amount leaves EOF for the next read.
+function maybeEndAfterRead(stream, size, count) {
+  if (size === count && autoClosingDuplex(stream)) return;
+  maybeEmitEnd(stream, true);
+}
+
+function maybeEmitEnd(stream, consumed = false) {
   const state = stream._readableState;
-  if (state.ended && !state.endEmitted && state.buffer.length === 0 && state.flowing !== false) {
+  if (state.ended && !state.endEmitted && state.buffer.length === 0 &&
+      (state.flowing !== false || (consumed && autoClosingDuplex(stream)))) {
     state.endEmitted = true;
     state.flowing = false;
     stream.readable = false;
     queueMicrotask(() => {
       deliveredReadableEnds.add(state);
       stream.emit("end");
+      if (stream._writableState) maybeAutoDestroy(stream);
     });
   }
 }
@@ -293,9 +315,11 @@ function Writable(opts) {
   if (typeof opts.write === "function") this._write = opts.write;
   if (typeof opts.writev === "function") this._writev = opts.writev;
   if (typeof opts.final === "function") this._final = opts.final;
+  if (typeof opts.destroy === "function") this._destroy = opts.destroy;
 }
 defineMethods(Writable, class extends Stream {
   _write(chunk, encoding, cb) { cb(); }
+  _destroy(error, cb) { cb(error); }
 
   _destroyedWriteError() { return destroyedWriteError(this._writableState); }
 
@@ -393,6 +417,7 @@ defineMethods(Writable, class extends Stream {
         state.finished = true;
         settle(null);
         this.emit("finish");
+        maybeAutoDestroy(this);
       };
       if (this._final) this._final((err) => {
         if (finishCanceled(state)) return;
@@ -457,6 +482,19 @@ function usesGenericDestroy(stream) {
     (stream.destroy === Writable.prototype.destroy || stream.destroy === Duplex.prototype.destroy);
 }
 
+// File streams and transports own their close operation. For generic Duplex
+// streams the second event to be delivered completes the stream.
+function ownsWritableClose(stream, state) {
+  return !state.cancelFileWrites && usesGenericDestroy(stream);
+}
+
+function maybeAutoDestroy(stream) {
+  const state = stream._writableState;
+  if (!state.finished || state.destroyed || !state.autoDestroy || !ownsWritableClose(stream, state)) return;
+  if (stream._readableState && !deliveredReadableEnds.has(stream._readableState)) return;
+  stream.destroy();
+}
+
 function destroyWritable(stream, error) {
   const state = stream._writableState;
   if (state.destroyed) return stream;
@@ -473,7 +511,6 @@ function destroyWritable(stream, error) {
     queueMicrotask(() => finishFileDestroy(stream, state, error));
     return stream;
   }
-  state.closed = true;
   // The buffered HTTP/1 server bridge still needs its finalizer to produce a response.
   if (!stream._served) {
     state.cancelDestroyedWrites = true;
@@ -481,10 +518,20 @@ function destroyWritable(stream, error) {
     if (!state.active?.dispatched || state.active.kind === "finish") cancelPendingWrites(state);
   }
   state.destroyResource?.();
-  queueMicrotask(() => {
-    if (error) stream.emit("error", error);
-    stream.emit("close");
-  });
+  const complete = err => {
+    if (state.closed) return;
+    if (err && !state.errored) {
+      state.errored = err;
+      if (readable) readable.errored = err;
+    }
+    state.closed = true;
+    queueMicrotask(() => {
+      if (err) stream.emit("error", err);
+      if (state.emitClose) stream.emit("close");
+    });
+  };
+  try { stream._destroy(error || null, complete); }
+  catch (err) { complete(err); }
   return stream;
 }
 
@@ -583,7 +630,7 @@ function checkedEncoding(encoding) {
 
 function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
-  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false };
+  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false, emitClose: opts.emitClose !== false };
   state.decodeStrings = opts.decodeStrings !== false;
   state.defaultEncoding = opts.defaultEncoding ? checkedEncoding(opts.defaultEncoding) : "utf8";
   // Only the completion callback must be distinct for each write. A late
@@ -696,10 +743,19 @@ function Duplex(opts) {
   if (opts === undefined) opts = {};
   Readable.call(this, opts);
   this._writableState = writableState(this, opts);
-  this.writable = true;
+  if (opts.readable === false) {
+    this.readable = false;
+    this._readableState.ended = this._readableState.endEmitted = true;
+    deliveredReadableEnds.add(this._readableState);
+  }
+  if (opts.writable === false) {
+    this._writableState.ended = this._writableState.finished = true;
+  }
+  this.writable = opts.writable !== false;
   if (typeof opts.write === "function") this._write = opts.write;
   if (typeof opts.writev === "function") this._writev = opts.writev;
   if (typeof opts.final === "function") this._final = opts.final;
+  if (typeof opts.destroy === "function") this._destroy = opts.destroy;
 }
 defineMethods(Duplex, class extends Readable {
   destroy(err) { return destroyWritable(this, err); }
@@ -712,7 +768,7 @@ defineMethods(Duplex, class extends Readable {
     this.readable = this.writable = true;
   }
 });
-for (const m of ["_write", "write", "_queueBatch", "end", "cork", "uncork", "setDefaultEncoding"]) {
+for (const m of ["_write", "_destroy", "write", "_queueBatch", "end", "cork", "uncork", "setDefaultEncoding"]) {
   Duplex.prototype[m] = Writable.prototype[m];
 }
 for (const name of ["writable", "writableLength", "writableHighWaterMark", "writableObjectMode", "writableCorked", "writableEnded", "writableFinished", "destroyed", "closed", "errored"]) {
@@ -798,17 +854,26 @@ function finished(stream, opts, cb) {
     stream.removeListener("close", onclose);
     stream.removeListener("error", onerror);
   };
-  const settle = (err) => {
+  // A destroy hook can still fail after finish. Observe the close event
+  // when watching both sides of a generic auto-closing stream.
+  const generic = wantWritable && (!rState || wantReadable) && ownsWritableClose(stream, wState);
+  const waitForClose = generic && wState.autoDestroy && wState.emitClose;
+  const settle = (err, fromEvent = false) => {
     if (called) return;
     called = true;
     cleanup();
-    queueMicrotask(() => cb(err || null));
+    if (generic && fromEvent) cb(err);
+    else queueMicrotask(() => cb(err || null));
   };
-  const check = () => { if (readableDone && writableDone) settle(); };
-  const onend = () => { readableDone = true; check(); };
-  const onfinish = () => { writableDone = true; check(); };
-  const onerror = (err) => settle(err || prematureClose());
-  const onclose = () => { if (readableDone && writableDone) settle(); else settle(prematureClose()); };
+  const check = (fromEvent = false) => {
+    if (!readableDone || !writableDone) return;
+    if (waitForClose && !wState.closed) return;
+    settle(undefined, fromEvent);
+  };
+  const onend = () => { readableDone = true; check(true); };
+  const onfinish = () => { writableDone = true; check(true); };
+  const onerror = (err) => settle(err || prematureClose(), true);
+  const onclose = () => settle(readableDone && writableDone ? undefined : prematureClose(), true);
 
   stream.on("end", onend);
   stream.on("finish", onfinish);
