@@ -367,7 +367,28 @@
   // Node ports share the web queue, but message listeners control both
   // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
   const referencedPorts = new Set();
-  const nodeListeners = new WeakMap();
+  // Use the EventTarget list as the source of truth, including removals
+  // during dispatch. Node adapters share identity with the original callback.
+  const originalListener = new WeakMap();
+  function portListener(port, type, fn, capture = false) {
+    if (fn == null) return undefined;
+    return port._listeners.get(type)?.find(({ callback, capture: registeredCapture }) =>
+      registeredCapture === capture && (callback === fn || originalListener.get(callback) === fn)
+    );
+  }
+  function addPortListener(port, type, fn, once) {
+    if (typeof fn !== "function") throw new TypeError("listener must be a function");
+    if (portListener(port, type, fn)) return port;
+    const wrapped = event => {
+      if (once) port.removeEventListener(type, wrapped);
+      if (type === "close") fn.call(port);
+      else fn.call(port, type === "message" ? event.data : event);
+    };
+    originalListener.set(wrapped, fn);
+    port.addEventListener(type, wrapped);
+    return port;
+  }
+
   // The worker channel has a native transport and EventEmitter listeners.
   // Brand the actual endpoint independently of the mutable module exports.
   let workerEndpoint = null;
@@ -402,7 +423,23 @@
     }
     addEventListener(type, fn, options) {
       const first = !this._listeners.get("message")?.length;
-      super.addEventListener(type, fn, options);
+      const capture = options === true || !!options?.capture;
+      if (portListener(this, type, fn, capture)) {
+        // EventTarget skips duplicates before installing the abort hook.
+        // Resolve the current adapter by callback and capture at abort time.
+        const signal = options?.signal;
+        if (signal && !signal.aborted) {
+          signal.addEventListener("abort", () => {
+            this.removeEventListener(type, fn, capture);
+          }, { once: true });
+        }
+        return;
+      }
+      super.addEventListener(type, fn, {
+        capture,
+        get signal() { return options?.signal; },
+        get once() { return options?.once; },
+      });
       if (first && this._listeners.get("message")?.length) {
         this.ref();
         this.start();
@@ -410,34 +447,22 @@
     }
     removeEventListener(type, fn, options) {
       const hadMessages = this._listeners.get("message")?.length;
-      super.removeEventListener(type, fn, options);
+      const capture = options === true || !!options?.capture;
+      if (!capture) fn = portListener(this, type, fn)?.callback ?? fn;
+      super.removeEventListener(type, fn, capture);
       if (hadMessages && !this._listeners.get("message")?.length) {
         this._started = false;
         this.unref();
       }
     }
     on(type, fn) {
-      if (typeof fn !== "function") throw new TypeError("listener must be a function");
-      const wrapped = event => {
-        if (type === "close") fn.call(this);
-        else fn.call(this, type === "message" ? event.data : event);
-      };
-      let list = nodeListeners.get(this);
-      if (!list) nodeListeners.set(this, list = []);
-      list.push({ type, fn, wrapped });
-      this.addEventListener(type, wrapped);
-      return this;
+      return addPortListener(this, type, fn, false);
+    }
+    once(type, fn) {
+      return addPortListener(this, type, fn, true);
     }
     off(type, fn) {
-      const list = nodeListeners.get(this);
-      if (list) {
-        for (let i = list.length - 1; i >= 0; i--) {
-          if (list[i].type !== type || list[i].fn !== fn) continue;
-          this.removeEventListener(type, list[i].wrapped);
-          list.splice(i, 1);
-          break;
-        }
-      }
+      this.removeEventListener(type, fn);
       return this;
     }
   }

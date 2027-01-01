@@ -9,6 +9,9 @@ fn node_listener_lifetime_and_queue() {
             if (!(b instanceof MessagePort) || b.hasRef()) throw Error("initial");
             function listener(data) { console.log(data, this === b); }
             b.on("message", listener).on("message", listener).off("message", listener);
+            if (b.hasRef()) throw Error("duplicate listener retained");
+            function other() { throw Error("removed listener"); }
+            b.on("message", listener).on("message", other).off("message", other);
             if (!b.hasRef()) throw Error("listener ref");
             a.postMessage("first");
             setTimeout(() => {
@@ -17,11 +20,11 @@ fn node_listener_lifetime_and_queue() {
                 b.onmessage = () => console.log("unexpected");
                 b.onmessage = null;
                 a.postMessage("held");
-                b.ref().ref();
+                b.ref(); b.ref();
                 if (!b.hasRef()) throw Error("ref");
                 setTimeout(() => {
                     console.log(receiveMessageOnPort(b)?.message);
-                    b.unref().unref();
+                    b.unref(); b.unref();
                     console.log(b.hasRef());
                     a.close();
                     b.close();
