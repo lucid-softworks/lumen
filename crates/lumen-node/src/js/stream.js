@@ -480,7 +480,12 @@ defineMethods(Writable, class extends Stream {
         }
         maybeAutoDestroy(this);
       };
-      if (this._final) this._final((err) => {
+      if (!this._final) return done();
+      // Node starts the finalizer inside end(). Lumen defers it, so a
+      // subscription made after end() belongs behind the finalizer's ticks.
+      const pending = state.initialRead;
+      if (pending?.afterEnd) state.initialRead = null;
+      this._final((err) => {
         if (finishCanceled(state)) return;
         if (!err) done();
         else if (state.cancelFileWrites) { this.destroy(err); settle(err); }
@@ -491,7 +496,15 @@ defineMethods(Writable, class extends Stream {
           else this.emit("error", err);
         }
       });
-      else done();
+      if (pending?.afterEnd && !state.destroyed && !state.initialRead) {
+        const next = { read: pending.read, allowMicrotasks: pending.allowMicrotasks };
+        state.initialRead = next;
+        process.nextTick(() => {
+          if (state.initialRead !== next) return;
+          state.initialRead = null;
+          next.read();
+        });
+      }
     } });
     return this;
   }
@@ -703,7 +716,7 @@ function writableState(stream, opts) {
     // A held write outlives the read. A queued finalizer can still push
     // synchronous EOF, so run the read immediately behind that finalizer.
     if (state.active?.dispatched) state.initialRead = null;
-    else if (entry?.kind === "finish" && "_final" in stream) {
+    else if (entry?.kind === "finish" && !state.initialRead.afterEnd && "_final" in stream) {
       queueMicrotask(state.initialRead.read);
       state.initialRead = null;
     }
@@ -936,9 +949,9 @@ function finished(stream, opts, cb) {
   const settle = (err, fromEvent = false) => {
     if (called) return;
     called = true;
-    // Destruction may still have an error queued when we settle early,
-    // including when a watcher attaches after destroy() returns.
-    cleanup(generic && (!err || !fromEvent));
+    // A failed write can be followed by another error during destruction.
+    // Keep observing generic streams until the caller explicitly detaches.
+    cleanup(generic);
     if (generic && fromEvent) cb(err);
     else queueMicrotask(() => cb(err || null));
   };
@@ -1087,8 +1100,8 @@ function runPipeline(args, cb, drainOutput) {
     if (observeCompatibilityCompletion) observeCompatibilityCompletion();
     // A terminal Duplex can retain unread output for its caller. Generator
     // outputs have no writable side, so keep watching their readable end.
-    else if (current._readableState && current._writableState && !current._readableState.disabled) {
-      // A later finish listener can destroy the destination. Leave the
+    else if (current._writableState) {
+      // A finish listener can destroy the destination. Leave the
       // pipeline error listeners in control until that teardown runs.
       // Enqueue our tick after listeners have scheduled theirs. A destroy
       // in one of those ticks can record an error before emitting it.
@@ -1096,7 +1109,7 @@ function runPipeline(args, cb, drainOutput) {
         if (err) finish(err);
         else queueMicrotask(() => process.nextTick(() => finish(current._writableState.errored)));
       });
-    } else finished(current, { readable: !current._writableState }, finish);
+    } else finished(current, finish);
   }
   return current || nodes[nodes.length - 1];
 }

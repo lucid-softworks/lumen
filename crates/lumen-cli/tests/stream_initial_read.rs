@@ -51,6 +51,16 @@ for (const timing of ["sync", "promise", "later"]) {
     });
   });
 }
+for (const earlier of [true, false]) {
+  const s = new Transform({ flush(cb) { process.nextTick(cb); } });
+  if (earlier) s.end();
+  s.on("readable", () => {});
+  if (!earlier) s.end();
+  setImmediate(() => {
+    assert.equal(s.closed, earlier);
+    if (!s.closed) s.read();
+  });
+}
 // The initial read has a position in the tick queue. Promises precede
 // that queue only when the listener itself is added during a checkpoint.
 function checkOrder(inPromise) {

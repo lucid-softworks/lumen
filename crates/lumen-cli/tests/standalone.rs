@@ -338,16 +338,21 @@ fn native_module_initial_read_waits_for_promise_jobs() {
         &[(
             "entry.mjs",
             r#"
-            import { PassThrough, finished } from "node:stream";
+            import { PassThrough, Transform, finished } from "node:stream";
             const s = new PassThrough();
             let done = false;
             s.on("readable", () => {});
             finished(s, () => { done = true; });
             Promise.resolve().then(() => s.end());
-            setImmediate(() => console.log(s.closed, done));
+            const t = new Transform({ flush: cb => process.nextTick(cb) });
+            t.end();
+            t.on("readable", () => {});
+            let flushed = false;
+            finished(t, () => { flushed = true; });
+            setImmediate(() => console.log(s.closed, done, t.closed, flushed));
             "#,
         )],
-        "true true",
+        "true true true true",
     );
 }
 

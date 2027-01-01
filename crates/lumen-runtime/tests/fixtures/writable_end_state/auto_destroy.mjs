@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { finished as finishedPromise } from "node:stream/promises";
-import { Writable, Duplex, PassThrough, Readable, finished, pipeline } from "node:stream";
+import { Writable, Duplex, PassThrough, Transform, Readable, finished, pipeline } from "node:stream";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const flags = s => [s.writable, s.writableEnded, s.writableFinished, s.destroyed, s.closed, s.errored];
@@ -248,6 +248,36 @@ for (const Stream of [Writable, PassThrough]) {
         cleanup();
       }
     }
+  }
+}
+
+// Even an error settlement must leave an observer for a second failure
+// during teardown. Neither observer may settle twice.
+for (const stage of ["write", "flush"]) {
+  for (const emitClose of [true, false]) {
+    const failure = new Error(stage);
+    const cleanupError = new Error("cleanup");
+    const events = [];
+    const destroy = (error, cb) => { events.push("destroy"); cb(cleanupError); };
+    const s = stage === "write"
+      ? new Writable({ emitClose, destroy, write(x, enc, cb) { cb(failure); } })
+      : new Transform({ emitClose, destroy, flush(cb) { cb(failure); } });
+    const results = [];
+    const detach = finished(s, error => results.push(error));
+    finishedPromise(s).then(() => results.push("success"), error => results.push(error));
+    s.on("close", () => events.push("close"));
+    if (stage === "write") s.end("x");
+    else s.end();
+    await turn();
+    assert.deepEqual(events, emitClose ? ["destroy", "close"] : ["destroy"]);
+    assert.equal(results.length, 2);
+    assert.equal(results[0], results[1]);
+    // Lumen reports a write failure before destruction. Node can instead
+    // report the destroy hook's failure as the first error.
+    assert.ok(results[0] === cleanupError || (stage === "write" && results[0] === failure));
+    assert.equal(s.listenerCount("error"), 2);
+    detach();
+    assert.equal(s.listenerCount("error"), 1);
   }
 }
 

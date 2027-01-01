@@ -62,6 +62,36 @@ for (const mode of ["sync", "multiple", "microtask", "held"]) {
   assert.equal(s.closed, true);
 }
 
+// An earlier end() queues its flush tick before the subscription's
+// initial read. A second tick or a later end() misses that boundary.
+for (const delay of [0, 1, 2]) {
+  for (const earlier of [true, false]) {
+    for (const nested of [false, true]) {
+      const s = new Transform({
+        flush(cb) {
+          if (nested) process.nextTick(() => process.nextTick(cb));
+          else process.nextTick(cb);
+        },
+      });
+      const events = [];
+      finished(s, error => events.push(error ?? "done"));
+      finishedPromise(s).then(() => events.push("promise"));
+      if (earlier) s.end();
+      for (let i = 0; i < delay; i++) await Promise.resolve();
+      s.on("readable", () => {});
+      if (!earlier) s.end();
+      await turn();
+      assert.equal(s.closed, earlier && !nested);
+      if (!s.closed) {
+        assert.deepEqual(events, []);
+        s.read();
+        await turn();
+      }
+      assert.deepEqual(events, ["done", "promise"]);
+    }
+  }
+}
+
 // A single-sided observer settles before the other side finishes. It must
 // still observe a later cleanup failure until explicitly detached.
 for (const ignored of ["readable", "writable"]) {
@@ -228,6 +258,30 @@ for (const api of ["callback", "promise"]) {
       assert.equal(results.length, 1);
       assert.equal(results[0], flowing && timing !== "sync" ? "ok" : failure);
       assert.equal(s.closed, true);
+    }
+  }
+}
+
+// Writable-only destinations must observe destruction from either side
+// of the pipeline's finish listener, including with no public close event.
+for (const Stream of [Writable, Duplex]) {
+  for (const api of ["callback", "promise"]) {
+    for (const earlier of [false, true]) {
+      for (const emitClose of [false, true]) {
+        const failure = new Error("teardown");
+        const s = new Stream({ readable: false, emitClose, write(x, enc, cb) { cb(); } });
+        const results = [];
+        const fail = () => s.destroy(failure);
+        const complete = error => results.push(error);
+        if (earlier) s.once("finish", fail);
+        const source = Readable.from(["abc"]);
+        if (api === "callback") pipeline(source, s, complete);
+        else pipelinePromise(source, s).then(complete, complete);
+        if (!earlier) s.once("finish", fail);
+        await turn();
+        assert.equal(results.length, 1);
+        assert.equal(results[0], failure);
+      }
     }
   }
 }
