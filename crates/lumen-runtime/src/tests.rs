@@ -3682,6 +3682,60 @@ fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
 }
 
 #[test]
+fn esm_package_export_url_components() {
+    use std::fs;
+    let dir = TempDir::new("esm-export-url");
+    let pkg = dir.0.join("node_modules/direct");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r##"{"type":"module","exports":{
+        ".":"./entry.js?mode=1","./same":"./entry.js?mode=1",
+        "./other":"./entry.js?mode=2","./x/*":"./*.js#v1",
+        "./hash":"./entry%23literal.js","./question":"./entry%3Fliteral.js",
+        "./data":"./data.json?x=%2F"
+    }}"##,
+    )
+    .unwrap();
+    fs::write(pkg.join("entry.js"), "export default 'entry';").unwrap();
+    fs::write(pkg.join("entry#literal.js"), "export default 'hash';").unwrap();
+    fs::write(pkg.join("data.json"), "42").unwrap();
+    #[cfg(unix)]
+    for name in [
+        "entry.js?mode=1",
+        "entry.js?mode=2",
+        "entry.js#v1",
+        "data.json?x=%2F",
+    ] {
+        fs::write(pkg.join(name), "export default 'wrong';").unwrap();
+    }
+    #[cfg(unix)]
+    fs::write(pkg.join("entry?literal.js"), "export default 'question';").unwrap();
+    let mut source = String::from(
+        r#"
+        import * as a from 'direct';
+        import * as b from 'direct/same';
+        import * as c from 'direct/other';
+        import * as d from 'direct/x/entry';
+        import hash from 'direct/hash';
+        import data from 'direct/data' with { type: 'json' };
+        console.log(a.default, d.default, a === b, a !== c, a !== d, hash, data);
+    "#,
+    );
+    if cfg!(unix) {
+        source.push_str("import q from 'direct/question'; console.log(q);");
+    }
+    fs::write(dir.0.join("app.mjs"), source).unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    let mut expected = vec!["entry entry true true true hash 42"];
+    if cfg!(unix) {
+        expected.push("question");
+    }
+    assert_eq!(out.lines(), expected);
+}
+
+#[test]
 fn esm_imports_nested_default_from_package_exports() {
     let dir = TempDir::new("esm-nested-exports");
     let pkg = dir.0.join("node_modules/fixture");

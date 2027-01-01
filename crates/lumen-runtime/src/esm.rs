@@ -165,6 +165,10 @@ fn file_url_to_path(s: &str) -> Option<String> {
     Some(path)
 }
 
+fn split_url_suffix(value: &str) -> (&str, &str) {
+    value.split_at(value.find(['?', '#']).unwrap_or(value.len()))
+}
+
 fn decode_url_path(rest: &str, reject_backslash: bool) -> Option<String> {
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -280,10 +284,7 @@ fn resolve(
         // or `#foo#bar` must not be split into `#foo` plus a suffix.
         (specifier, "")
     } else {
-        match specifier.find(['?', '#']) {
-            Some(i) => (&specifier[..i], &specifier[i..]),
-            None => (specifier, ""),
-        }
+        split_url_suffix(specifier)
     };
     let decoded_specifier = if is_file_url_specifier {
         Some(file_url_to_path(specifier)?)
@@ -291,7 +292,7 @@ fn resolve(
         None
     };
     let specifier = decoded_specifier.as_deref().unwrap_or(specifier);
-    let with_suffix = |(path, src): (String, String)| {
+    let identify = |(path, src): (String, String), suffix: &str| {
         if suffix.is_empty() {
             (path, src)
         } else {
@@ -304,6 +305,7 @@ fn resolve(
         }
     };
 
+    let with_suffix = |entry| identify(entry, suffix);
     let mapped = if specifier.starts_with("./")
         || specifier.starts_with("../")
         || is_absolute_specifier(specifier)
@@ -330,6 +332,7 @@ fn resolve(
     // the attribute defines the module type, whatever the extension says (importing a `.js` file
     // as text is a spec-tested case).
     if matches!(attr_type, Some("json" | "text" | "bytes")) {
+        let mut target_suffix = String::new();
         let file = if let Some(file) = mapped {
             file
         } else if specifier.starts_with("./")
@@ -339,13 +342,18 @@ fn resolve(
             let base = import_path()?;
             resolve_file_or_dir(&normalize(&base))?
         } else {
-            resolve_package(specifier, Path::new(referrer).parent()?)?.0
+            let (file, _, extra) = resolve_package(specifier, Path::new(referrer).parent()?)?;
+            target_suffix = extra;
+            file
         };
         let key = std::fs::canonicalize(&file)
             .unwrap_or_else(|_| file.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        return Some(with_suffix((key, read_raw(&file, attr_type)?)));
+        return Some(identify(
+            (key, read_raw(&file, attr_type)?),
+            &format!("{target_suffix}{suffix}"),
+        ));
     }
 
     if specifier.starts_with("./")
@@ -406,8 +414,11 @@ fn resolve(
 
     // Bare package name.
     let from = Path::new(referrer).parent()?;
-    let (file, is_esm_pkg) = resolve_package(specifier, from)?;
-    load_as_module(&file, !is_esm_pkg).map(with_suffix)
+    let (file, is_esm_pkg, target_suffix) = resolve_package(specifier, from)?;
+    Some(identify(
+        load_as_module(&file, !is_esm_pkg)?,
+        &format!("{target_suffix}{suffix}"),
+    ))
 }
 
 /// Escape `text` as a JavaScript double-quoted string literal (for synthesized module source).
@@ -527,7 +538,7 @@ pub(super) fn resolve_file_or_dir(base: &Path) -> Option<PathBuf> {
         return Some(f);
     }
     if base.is_dir() {
-        return resolve_directory(base).ok().flatten();
+        return resolve_directory(base).ok().flatten().map(|(path, _)| path);
     }
     None
 }
@@ -553,43 +564,43 @@ enum DirectoryError {
 }
 
 /// A selected export is final. Only legacy packages can fall back to index.js.
-fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
+fn resolve_directory(dir: &Path) -> Result<Option<(PathBuf, String)>, DirectoryError> {
     let pkg = dir.join("package.json");
     if let Ok(text) = std::fs::read_to_string(&pkg) {
-        let (path, exported) = match exports_entry(&text) {
+        let path = match exports_entry(&text) {
             Some(reason @ (ExportTarget::Blocked | ExportTarget::InvalidSpecifier)) => {
                 return Err(DirectoryError::Blocked(pkg, reason))
             }
-            Some(ExportTarget::Path(path)) => (Some(path), true),
-            None => (legacy_entry(&text), false),
+            Some(ExportTarget::Path(entry)) => {
+                let target = normalize(&dir.join(entry.path));
+                return target
+                    .is_file()
+                    .then_some(Some((target, entry.suffix)))
+                    .ok_or(DirectoryError::MissingExport);
+            }
+            None => legacy_entry(&text),
         };
         if let Some(path) = path {
             let target = normalize(&dir.join(path));
-            if exported {
-                return target
-                    .is_file()
-                    .then_some(Some(target))
-                    .ok_or(DirectoryError::MissingExport);
-            }
             if let Some(f) = resolve_file(&target).or_else(|| resolve_file(&target.join("index"))) {
-                return Ok(Some(f));
+                return Ok(Some((f, String::new())));
             }
         }
     }
-    Ok(resolve_file(&dir.join("index")))
+    Ok(resolve_file(&dir.join("index")).map(|file| (file, String::new())))
 }
 
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
 /// caller loads real ESM vs. a CJS default-export wrapper).
 pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
-    resolve_package_from(name, start, |_, _, _| {})
+    resolve_package_from(name, start, |_, _, _| {}).map(|(file, esm, _)| (file, esm))
 }
 
 fn resolve_package_from(
     name: &str,
     start: &Path,
     blocked: impl FnOnce(&Path, &str, ExportTarget),
-) -> Option<(PathBuf, bool)> {
+) -> Option<(PathBuf, bool, String)> {
     let subpath = package_subpath(name);
     let mut dir = Some(start);
     while let Some(d) = dir {
@@ -608,10 +619,10 @@ fn resolve_package_from(
                         return None;
                     }
                     Some(ExportTarget::Path(entry)) => {
-                        let file = normalize(&pkg_dir.join(entry));
+                        let file = normalize(&pkg_dir.join(entry.path));
                         return file.is_file().then(|| {
                             let esm = file_is_esm(&file);
-                            (file, esm)
+                            (file, esm, entry.suffix)
                         });
                     }
                     None => {}
@@ -628,17 +639,17 @@ fn resolve_package_from(
                     return None;
                 }
             };
-            if let Some(f) = entry {
+            if let Some((f, suffix)) = entry {
                 // The resolved file's own nearest package.json decides ESM-ness — a package can
                 // ship an ESM build under `dist/es/` with its own `{"type":"module"}`.
                 let esm = file_is_esm(&f);
-                return Some((f, esm));
+                return Some((f, esm, suffix));
             }
         }
         // A bare specifier can also point straight at a file (`pkg/sub.js`).
         if let Some(f) = resolve_file(&target) {
             let esm = file_is_esm(&f);
-            return Some((f, esm));
+            return Some((f, esm, String::new()));
         }
         dir = d.parent();
     }
@@ -1252,8 +1263,24 @@ fn package_subpath(name: &str) -> Option<String> {
 }
 
 #[derive(Debug, PartialEq)]
+struct ExportPath {
+    path: String,
+    suffix: String,
+}
+
+#[cfg(test)]
+impl From<&str> for ExportPath {
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.into(),
+            suffix: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
 enum ExportTarget {
-    Path(String),
+    Path(ExportPath),
     Blocked,
     InvalidSpecifier,
 }
@@ -1325,11 +1352,16 @@ fn export_target(target: &str, capture: Option<&str>) -> Option<ExportTarget> {
                     Some(text) => path.replace('*', text),
                     None => path,
                 };
-                if valid_export_path(&path) {
+                // Split before decoding so %23 and %3F stay literal filename characters.
+                let (path, suffix) = split_url_suffix(&path);
+                if valid_export_path(path) {
                     // Selection is final. An encoded separator is a URL error, not
                     // an invalid alternative that can fall through to another file.
-                    return Some(match decode_url_path(&path, true) {
-                        Some(decoded) => ExportTarget::Path(decoded),
+                    return Some(match decode_url_path(path, true) {
+                        Some(path) => ExportTarget::Path(ExportPath {
+                            path,
+                            suffix: suffix.into(),
+                        }),
                         None => ExportTarget::InvalidSpecifier,
                     });
                 }
