@@ -102,10 +102,11 @@ fn message_port_reads_capture_once_per_operation() {
 
 #[test]
 fn aborting_a_duplicate_registration_leaves_the_message_queued() {
-    Runtime::new()
-        .eval_module(
-            r#"
-            import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+    use lumen_host::Tier;
+
+    let source = r#"
+        import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+        for (const method of [null, "once", "on"]) {
             const { port1: p, port2: q } = new MessageChannel();
             try {
                 const controller = new AbortController();
@@ -113,18 +114,61 @@ fn aborting_a_duplicate_registration_leaves_the_message_queued() {
                 function listener() { calls++; }
                 p.once("message", listener);
                 p.addEventListener("message", listener, { signal: controller.signal });
+                if (method) {
+                    p.off("message", listener);
+                    p[method]("message", listener);
+                }
                 controller.abort();
-                if (p.hasRef()) throw Error("aborted listener retained");
+                if (p.hasRef()) throw Error("aborted listener retained: " + method);
                 q.postMessage("hello");
                 await new Promise(resolve => setTimeout(resolve, 30));
                 if (calls || receiveMessageOnPort(p)?.message !== "hello")
-                    throw Error("aborted listener consumed a message");
+                    throw Error("aborted listener consumed a message: " + method);
             } finally {
                 p.close();
                 q.close();
             }
-            "#,
-            "port_abort_duplicate.mjs",
-        )
-        .unwrap();
+        }
+
+        const { port1: p, port2: q } = new MessageChannel();
+        try {
+            const controller = new AbortController();
+            function listener() { throw Error("removed listener ran"); }
+            p.once("message", listener);
+            p.addEventListener("message", listener, { signal: controller.signal });
+            p.off("message", listener);
+            let received;
+            p.once("message", value => { received = value; });
+            controller.abort();
+            if (!p.hasRef()) throw Error("unrelated listener removed");
+            q.postMessage("control");
+            await new Promise(resolve => setTimeout(resolve, 30));
+            if (received !== "control") throw Error("unrelated listener did not run");
+        } finally {
+            p.close();
+            q.close();
+        }
+
+        const channel = new MessageChannel();
+        try {
+            const port = channel.port1;
+            const controller = new AbortController();
+            function listener() {}
+            port.on("message", listener);
+            port.addEventListener("message", listener, { capture: true });
+            port.addEventListener("message", listener, { capture: true, signal: controller.signal });
+            controller.abort();
+            if (!port.hasRef()) throw Error("non-capturing listener removed");
+            port.off("message", listener);
+            if (port.hasRef()) throw Error("capturing listener retained");
+        } finally {
+            channel.port1.close();
+            channel.port2.close();
+        }
+        "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        Runtime::with_tier(Some(tier))
+            .eval_module(source, "port_abort_duplicate.mjs")
+            .unwrap();
+    }
 }

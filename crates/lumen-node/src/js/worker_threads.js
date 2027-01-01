@@ -370,10 +370,10 @@
   // Use the EventTarget list as the source of truth, including removals
   // during dispatch. Node adapters share identity with the original callback.
   const originalListener = new WeakMap();
-  function portListener(port, type, fn) {
+  function portListener(port, type, fn, capture = false) {
     if (fn == null) return undefined;
-    return port._listeners.get(type)?.find(({ callback, capture }) =>
-      !capture && (callback === fn || originalListener.get(callback) === fn)
+    return port._listeners.get(type)?.find(({ callback, capture: registeredCapture }) =>
+      registeredCapture === capture && (callback === fn || originalListener.get(callback) === fn)
     );
   }
   function addPortListener(port, type, fn, once) {
@@ -424,14 +424,13 @@
     addEventListener(type, fn, options) {
       const first = !this._listeners.get("message")?.length;
       const capture = options === true || !!options?.capture;
-      const existing = !capture && portListener(this, type, fn);
-      if (existing) {
+      if (portListener(this, type, fn, capture)) {
         // EventTarget skips duplicates before installing the abort hook.
-        // Cancel only this registration, even if the callback is later reused.
+        // Resolve the current adapter by callback and capture at abort time.
         const signal = options?.signal;
         if (signal && !signal.aborted) {
           signal.addEventListener("abort", () => {
-            if (!existing.removed) this.removeEventListener(type, existing.callback);
+            this.removeEventListener(type, fn, capture);
           }, { once: true });
         }
         return;
