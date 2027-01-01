@@ -1263,4 +1263,66 @@ for (const defer of [cb => setImmediate(cb), cb => process.nextTick(cb)]) {
   assert.equal(s.listenerCount("readable"), 0);
 }
 
+// A listener subscribed after output was buffered is woken about
+// that output before a deferred flush produces EOF. A one-shot
+// exact read still leaves EOF for an explicit read, as in Node.
+for (const once of [false, true]) {
+  const s = new PassThrough({ flush(cb) { setImmediate(cb); } });
+  const events = [];
+  let delivered = null;
+  let wakes = 0;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.write("x");
+  s.end("y");
+  queueMicrotask(() => {
+    const listener = () => {
+      wakes++;
+      const chunk = s.read(2);
+      if (chunk !== null) delivered = chunk;
+    };
+    if (once) s.once("readable", listener);
+    else s.on("readable", listener);
+  });
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "xy", String(once));
+  if (once) {
+    assert.equal(wakes, 1, String(once));
+    assert.equal(s.closed, false, String(once));
+    s.read(0);
+  } else {
+    assert.ok(wakes >= 1, String(once));
+    assert.ok(events.includes("end"), String(once));
+    assert.ok(events.includes("close"), String(once));
+    assert.ok(events.includes("callback"), String(once));
+    assert.ok(events.includes("promise"), String(once));
+    assert.equal(s.closed, true, String(once));
+    assert.equal(s.readableLength, 0, String(once));
+  }
+  await turn();
+  await turn();
+  assert.equal(s.closed, true, String(once));
+}
+
+// Buffered output alone wakes a late subscriber exactly once, and a
+// partial read does not replay the remaining bytes.
+{
+  const s = new PassThrough();
+  let wakes = 0;
+  let delivered = null;
+  s.write("xy");
+  queueMicrotask(() => s.on("readable", () => { wakes++; delivered = s.read(1); }));
+  await turn();
+  await turn();
+  assert.equal(wakes, 1);
+  assert.equal(delivered?.toString(), "x");
+  assert.equal(s.readableLength, 1);
+  s.destroy();
+}
+
 globalThis.passed = true;

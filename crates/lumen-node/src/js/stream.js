@@ -420,6 +420,11 @@ function readableListenerAdded(stream, event) {
     // A previous empty read is still waiting for data. Re-subscribing
     // can observe EOF from end() but must not request a second read.
     if (state.initialReadWaiting) return maybeEmitEnd(stream, true);
+    // Output pushed before this subscription may already have spent
+    // its notification with no listener attached. Wake the new
+    // listener about the buffered data instead of waiting for a
+    // later push whose EOF notification arrives too late for it.
+    if (state.buffer.length) scheduleBufferedReadable(stream, state);
     const initialRead = () => {
       state.readStarted = true;
       if (!state.ended && !state.buffer.length) state.initialReadWaiting = true;
