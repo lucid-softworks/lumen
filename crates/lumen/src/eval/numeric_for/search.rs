@@ -3,6 +3,23 @@
 use super::*;
 use crate::bytecode::{array_destructure, array_fold, array_search};
 
+fn binding(env: &Env, name: &str, write: bool) -> Option<(Env, Value)> {
+    let mut scope = env.clone();
+    loop {
+        let parent = {
+            let b = scope.try_borrow().ok()?;
+            if let Some(slot) = b.vars.get(name) {
+                if !slot.initialized || slot.import_ref.is_some() || (write && !slot.mutable) {
+                    return None;
+                }
+                return Some((scope.clone(), slot.value.clone()));
+            }
+            b.parent.clone()?
+        };
+        scope = parent;
+    }
+}
+
 struct Input<'a> {
     data: &'a [f64],
     // No JS runs while the mirror is borrowed. Reuse the most recent

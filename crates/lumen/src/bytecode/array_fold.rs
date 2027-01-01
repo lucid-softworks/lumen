@@ -57,27 +57,6 @@ pub(super) fn own(o: &Gc, key: &str) -> Option<Gc> {
     p.value().as_obj().cloned()
 }
 
-/// Snapshot an array that can flow to any number of maps and iterations
-/// in a pure numeric region. Validate both protocols without invoking JS.
-pub(crate) fn numeric_input(i: &Interp, array: &Gc) -> Option<Vec<f64>> {
-    if !i.ordinary_get_ptr(Rc::as_ptr(array) as usize) || !i.array_prototypes_unshadowed() {
-        return None;
-    }
-    default_species(i, array)?;
-    let len = super::array_destructure::array_length(array)?;
-    let b = array.try_borrow().ok()?;
-    if !(1..=4096).contains(&len)
-        || !b.props.eager_storage()
-        || !Rc::ptr_eq(b.proto.as_ref()?, &i.array_proto)
-        || b.props
-            .contains(&super::array_destructure::literal_iterator(i)?)
-    {
-        return None;
-    }
-    check_methods(i, &b, &["map"])?;
-    Some(b.props.numeric_prefix(len)?.to_vec())
-}
-
 pub(crate) fn check_methods(i: &Interp, b: &crate::value::Object, methods: &[&str]) -> Option<()> {
     for &name in methods {
         let key = METHODS.iter().find(|m| m.0 == name)?.1;

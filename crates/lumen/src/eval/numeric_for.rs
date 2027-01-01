@@ -5,27 +5,6 @@
 mod search;
 use super::*;
 
-#[cfg(lumen_jit)]
-mod vector;
-
-#[cfg(lumen_jit)]
-fn binding(env: &Env, name: &str, write: bool) -> Option<(Env, Value)> {
-    let mut scope = env.clone();
-    loop {
-        let parent = {
-            let b = scope.try_borrow().ok()?;
-            if let Some(slot) = b.vars.get(name) {
-                if !slot.initialized || slot.import_ref.is_some() || (write && !slot.mutable) {
-                    return None;
-                }
-                return Some((scope.clone(), slot.value.clone()));
-            }
-            b.parent.clone()?
-        };
-        scope = parent;
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Op {
     #[cfg(lumen_jit)]
@@ -62,7 +41,6 @@ impl Op {
         })
     }
 
-    #[inline(always)]
     fn apply(self, a: f64, b: f64) -> f64 {
         match self {
             #[cfg(lumen_jit)]
@@ -355,10 +333,6 @@ pub(super) fn run(
         || !i.ordinary_get_ptr(Rc::as_ptr(&i.global) as usize)
     {
         return None;
-    }
-    #[cfg(lumen_jit)]
-    if let Some(result) = vector::run(i, env, test, update, body) {
-        return Some(result);
     }
     let Expr::Binary { op, left, right } = test else {
         return None;
