@@ -444,9 +444,13 @@ fn eligible<'a>(
                 | Op::MakeLoopClosure(..)
                 | Op::StoreName(_)
                 | Op::UpdateName(..)
+                | Op::GetPrivate(_)
+                | Op::GetPrivateMethod(_)
+                | Op::SetPrivate(_)
+                | Op::UpdatePrivate(..)
         ) || (!same_global && matches!(op, Op::StoreNameCached(..) | Op::UpdateNameCached(..)))
     }) {
-        return Err("callee ops (handlers/closures/name writes)");
+        return Err("callee ops (handlers/closures/name writes/private names)");
     }
     Ok(callee_chunk)
 }
