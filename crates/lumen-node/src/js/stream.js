@@ -277,7 +277,7 @@ function expireInitialRead(writable) {
 // already submitted ahead of it. A later write cannot extend this read.
 function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, queued = 0) {
   const writable = stream._writableState;
-  const beforeJobs = allowMicrotasks && !!writable.tickOrigin;
+  const beforeJobs = allowMicrotasks && !!writable.tickOrigin?.beforeJobs;
   const pending = { read, allowMicrotasks, afterEnd, queued, beforeJobs };
   writable.initialRead = pending;
   const check = () => {
@@ -296,13 +296,18 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
   };
   // Node drains the entire tick queue before a microtask can subscribe
   // to work submitted outside a checkpoint. Lumen drains jobs first.
-  if (pending.beforeJobs) {
+  // A tick queued between submission and deferred dispatch is ahead
+  // of the first stream tick in Lumen, but behind it in Node. Restore
+  // that single FIFO position, not the entire chain of nested ticks.
+  const displaced = writable.tickOrigin && __asyncContext.tickPrecedesDispatch(writable.tickOrigin);
+  if (pending.beforeJobs || displaced) {
     process.nextTick(() => {
       if (writable.initialRead !== pending) return;
       if (stream._readableState.ended || (writable.active && !writable.active.dispatched))
         return check();
       pending.onlyOrigin = true;
-      queueMicrotask(check);
+      if (pending.beforeJobs) queueMicrotask(check);
+      else process.nextTick(check);
     });
   } else process.nextTick(check);
 }
@@ -324,7 +329,7 @@ function readableListenerAdded(stream, event) {
     const waiting = writable.pending.length - writable.pendingIndex;
     // A dispatched write normally owns the next tick. Its queued successors
     // precede a job only when the write started outside that checkpoint.
-    const queued = undispatched ? waiting + 1 : (inJob && writable.tickOrigin ? waiting : 0);
+    const queued = undispatched ? waiting + 1 : (inJob && writable.tickOrigin?.beforeJobs ? waiting : 0);
     scheduleInitialRead(stream, initialRead, inJob, writable.ended && !writable.finished, queued);
     return;
   }
@@ -762,7 +767,7 @@ function writableState(stream, opts) {
     if (pending.queued && entry && entry.kind !== "finish") {
       pending.queued--;
       if (state.active === entry && entry.dispatched) {
-        const earlier = pending.beforeJobs && !!entry.tickOrigin;
+        const earlier = pending.beforeJobs && !!entry.tickOrigin?.beforeJobs;
         // A pre-job tick chain can run through the rest of this snapshot.
         // Otherwise only the current write can precede the read.
         if (earlier) scheduleInitialRead(stream, pending.read, true, pending.afterEnd, pending.queued);
@@ -777,7 +782,7 @@ function writableState(stream, opts) {
     // After a write consumes the read tick, the finalizer cannot claim
     // a further tick unless it belongs to a pre-checkpoint submission.
     else if (entry?.kind === "finish" && "_final" in stream &&
-             (!pending.afterEnd || (pending.tickPassed && !state.tickOrigin))) {
+             (!pending.afterEnd || (pending.tickPassed && !state.tickOrigin?.beforeJobs))) {
       queueMicrotask(pending.read);
       state.initialRead = null;
     }
@@ -793,9 +798,8 @@ function queueWrite(stream, entry) {
   const state = stream._writableState;
   // Capture submission order before deferred dispatch. A later end()
   // may be in a different checkpoint from the write it waits for.
-  if (stream instanceof Duplex && !stream._readableState.disabled &&
-      autoClosingDuplex(stream) && !__asyncContext.inMicrotaskCheckpoint())
-    entry.tickOrigin = {};
+  if (stream instanceof Duplex && !stream._readableState.disabled && autoClosingDuplex(stream))
+    entry.tickOrigin = __asyncContext.captureTickOrigin();
   if (state.active) {
     state.pending.push(entry);
     return;

@@ -132,7 +132,7 @@ function checkFinish() {
 // can subscribe. Ticks first submitted by a promise have no such priority.
 for (const stage of ["write", "flush", "split", "duplexFinal", "duplexWrite"]) {
   for (const depth of [1, 2, 3]) {
-    for (const timing of ["sync", "job", "twoJobs", "unrelated"]) {
+    for (const timing of ["sync", "earlyTick", "tick", "twoTicks", "job", "twoJobs", "unrelated"]) {
       const complete = cb => {
         function next(n) {
           if (n) process.nextTick(() => next(n - 1));
@@ -159,18 +159,24 @@ for (const stage of ["write", "flush", "split", "duplexFinal", "duplexWrite"]) {
       const events = [];
       finished(s, error => events.push(error ?? "done"));
       promises.finished(s).then(() => events.push("promise"));
-      if (stage === "split") s.write("x");
-      else if (stage === "write" || stage === "duplexWrite") s.end("x");
-      else s.end();
       const listen = () => {
         s.on("readable", () => {});
         if (stage === "split") s.end();
       };
+      // A subscription queued before the operation must keep its
+      // original place even though both callbacks run after end().
+      if (timing === "earlyTick") process.nextTick(listen);
+      if (stage === "split") s.write("x");
+      else if (stage === "write" || stage === "duplexWrite") s.end("x");
+      else s.end();
       if (timing === "sync") listen();
+      else if (timing === "tick") process.nextTick(listen);
+      else if (timing === "twoTicks") process.nextTick(() => process.nextTick(listen));
       else if (timing === "twoJobs") Promise.resolve().then(() => queueMicrotask(listen));
-      else queueMicrotask(listen);
+      else if (timing !== "earlyTick") queueMicrotask(listen);
       setImmediate(() => {
-        const closed = timing === "sync" ? depth === 1 : timing !== "unrelated";
+        const limits = { sync: 1, earlyTick: 1, tick: 2, twoTicks: 3, job: 3, twoJobs: 3, unrelated: 0 };
+        const closed = depth <= limits[timing];
         assert.equal(s.closed, closed, [stage, depth, timing].join("/"));
         assert.deepEqual(events, closed ? ["done", "promise"] : []);
         if (!closed) s.read();

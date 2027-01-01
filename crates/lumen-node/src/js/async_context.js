@@ -596,8 +596,11 @@ const __asyncContext = (() => {
   // A deferred stream dispatch can submit a chain of ticks that Node
   // would drain before promise jobs. Only nextTick inherits this marker.
   let tickOrigin;
+  // Nested ticks retain the FIFO order of their outermost callbacks.
+  let tickRoot = 0;
   function withTickOrigin(origin, callback) {
     const previous = tickOrigin;
+    origin.dispatched = nextId;
     tickOrigin = origin;
     try { return callback(); }
     finally { tickOrigin = previous; }
@@ -607,12 +610,16 @@ const __asyncContext = (() => {
     checkFunction(callback, "callback");
     const resource = new AsyncResource("TickObject", { requireManualDestroy: true });
     const origin = tickOrigin;
+    const root = tickRoot || nextId;
     rawNextTick(() => {
       const previous = tickOrigin;
+      const previousRoot = tickRoot;
+      tickRoot = root;
       tickOrigin = origin;
       try {
         invokeCallback(resource, callback, undefined, args);
       } finally {
+        tickRoot = previousRoot;
         tickOrigin = previous;
         resource.emitDestroy();
       }
@@ -713,6 +720,9 @@ const __asyncContext = (() => {
     AsyncResource,
     withTickOrigin,
     tickOrigin: () => tickOrigin,
+    // Resource IDs give submission and dispatch boundaries without adding queue entries.
+    captureTickOrigin: () => ({ submitted: nextId, beforeJobs: !ops.inMicrotaskCheckpoint() }),
+    tickPrecedesDispatch: origin => tickRoot > origin.submitted && tickRoot <= origin.dispatched,
     inMicrotaskCheckpoint: ops.inMicrotaskCheckpoint,
     managedResource: (type, resource, initialize) => new AsyncResource(type, {
       requireManualDestroy: true,
