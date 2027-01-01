@@ -24,6 +24,45 @@ for (const mode of ["before", "after", "promise", "syncFilter", "asyncFilter"]) 
     if (!s.closed) s.read();
   });
 }
+// A filtering transform submits its job before a later subscription.
+// A separate flush tick, however, can be behind the initial read.
+for (const mixed of [true, false]) {
+  const events = [];
+  const s = new Transform({
+    transform(x, enc, cb) {
+      if (mixed) queueMicrotask(() => process.nextTick(cb));
+      else process.nextTick(cb);
+    },
+    flush(cb) { if (mixed) cb(); else process.nextTick(cb); },
+  });
+  finished(s, error => events.push(error ?? "callback"));
+  promises.finished(s).then(() => events.push("promise"));
+  s.end("x");
+  const listen = () => s.on("readable", () => {});
+  if (mixed) queueMicrotask(listen);
+  else listen();
+  setImmediate(() => {
+    assert.equal(s.closed, mixed);
+    assert.deepEqual(events, mixed ? ["callback", "promise"] : []);
+    if (!mixed) s.read();
+  });
+}
+// A later cleanup error cannot retract an accepted end cancellation.
+{
+  const events = [];
+  const s = new Transform({
+    transform(x, enc, cb) { this.destroy(); cb(); },
+    destroy(error, cb) { queueMicrotask(() => cb(new Error("cleanup"))); },
+  });
+  s.on("error", error => events.push(error.message));
+  s.on("close", () => events.push("close"));
+  s.write("x", () => events.push("write"));
+  s.end(error => events.push(error?.code));
+  setImmediate(() => {
+    assert.deepEqual(events, ["write", "ERR_STREAM_DESTROYED", "cleanup", "close"]);
+  });
+}
+
 // A write already in _transform can finish in the same callback that
 // adds the listener. A release in a later microtask misses that read.
 for (const timing of ["sync", "promise", "later"]) {

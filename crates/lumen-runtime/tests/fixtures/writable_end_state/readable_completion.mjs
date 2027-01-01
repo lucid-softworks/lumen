@@ -523,4 +523,87 @@ for (const mode of ["sync", "afterCallback", "delayed", "replace", "before"]) {
   if (!complete) s.read(0);
 }
 
+// A transform can submit work from inside its hook, even after cb().
+// Buffered successors must stay visible until the hook returns.
+{
+  const calls = [];
+  const s = new Transform({
+    transform(x, enc, cb) {
+      calls.push(String(x));
+      if (String(x) === "a") {
+        this.write("b");
+        cb();
+        this.write("c");
+        this.end(() => calls.push("done"));
+      } else cb();
+    },
+  });
+  s.write("a");
+  await turn();
+  assert.deepEqual(calls, ["a", "b", "c", "done"]);
+  assert.equal(s.writableFinished, true);
+  s.resume();
+}
+
+// A synchronous failure owns its write callback even if destroy replaces
+// the emitted error before that callback is delivered.
+{
+  const failure = new Error("write");
+  const cleanup = new Error("cleanup");
+  const events = [];
+  const s = new Transform({ transform(x, enc, cb) { cb(failure); } });
+  s.on("error", error => events.push(error));
+  assert.equal(s.write("x", error => events.push(error)), false);
+  assert.equal(s.errored, failure);
+  assert.deepEqual(events, []);
+  s.destroy(cleanup);
+  await turn();
+  assert.equal(s.errored, failure);
+  assert.deepEqual(events, [failure, cleanup]);
+}
+
+// Inspecting dispatch eligibility must not invoke user accessors.
+{
+  let gets = 0;
+  class Filter extends Transform {
+    get _transform() {
+      gets++;
+      return (x, enc, cb) => cb();
+    }
+  }
+  const s = new Filter();
+  s.end("x");
+  await turn();
+  assert.equal(gets, 1);
+  assert.equal(s.writableFinished, true);
+  s.resume();
+}
+
+// Writing a full buffer must report pressure before notifying readers.
+{
+  const s = new Transform({ highWaterMark: 1, transform(x, enc, cb) { cb(null, x); } });
+  const events = [];
+  s.on("readable", () => {
+    const chunk = s.read();
+    if (chunk) events.push(String(chunk));
+  });
+  assert.equal(s.write("x"), false);
+  assert.deepEqual(events, []);
+  await turn();
+  assert.deepEqual(events, ["x"]);
+  s.end();
+}
+
+// The synchronous write callback is delivered before end cancellation,
+// even if the transform destroys itself before write() returns.
+{
+  const events = [];
+  const s = new Transform({ transform(x, enc, cb) { cb(); this.destroy(); } });
+  s.on("close", () => events.push("close"));
+  assert.equal(s.write("x", () => events.push("write")), false);
+  s.end(error => events.push(error?.code));
+  await turn();
+  assert.deepEqual(events, ["write", "ERR_STREAM_DESTROYED", "close"]);
+}
+
 globalThis.passed = true;

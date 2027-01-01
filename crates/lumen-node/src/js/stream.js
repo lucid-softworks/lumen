@@ -139,7 +139,12 @@ defineMethods(Readable, class extends Stream {
       state.dataEmitted = true;
       this.emit("data", chunk);
     }
-    else { state.buffer.push(chunk); state.length += state.objectMode ? 1 : chunk.length; this.emit("readable"); }
+    else {
+      state.buffer.push(chunk);
+      state.length += state.objectMode ? 1 : chunk.length;
+      if (state.inTransform) scheduleBufferedReadable(this, state);
+      else this.emit("readable");
+    }
     return state.length < state.highWaterMark;
   }
 
@@ -375,6 +380,10 @@ function readableListenerAdded(stream, event) {
   }
   // No more pushes can wake a late subscriber. Notify it asynchronously
   // unless another consumer drains or destroys the stream first.
+  scheduleBufferedReadable(stream, state);
+}
+
+function scheduleBufferedReadable(stream, state) {
   if (state.readableScheduled) return;
   state.readableScheduled = true;
   queueMicrotask(() => {
@@ -477,7 +486,7 @@ defineMethods(Writable, class extends Stream {
       if (cb) queueMicrotask(() => cb(destroyedOperationError("write")));
       return false;
     }
-    if (state.writeFailed) {
+    if (state.writeFailed && !state.active) {
       if (cb) queueMicrotask(() => cb(state.errored));
       return false;
     }
@@ -498,7 +507,8 @@ defineMethods(Writable, class extends Stream {
     const admission = http2WriteAdmissions.get(state);
     if (admission) entry.admission = admission.next++;
     if (state.corked) state.corkBuffer.push(entry); else queueWrite(this, entry);
-    if (state.length >= state.highWaterMark) state.needDrain = true;
+    if (state.destroyed || state.writeFailed) return false;
+    if ((state.length || !entry.dispatched) && state.length >= state.highWaterMark) state.needDrain = true;
     return !state.needDrain;
   }
 
@@ -522,16 +532,21 @@ defineMethods(Writable, class extends Stream {
       if (cb) queueMicrotask(() => cb(error));
       return this;
     }
+    if (!state.cancelDestroyedWrites && !state.writeFailed && chunk != null) this.write(chunk, encoding);
+    // A transform can destroy itself inside write(). On clean destruction
+    // a pending write callback still owns the next notification turn.
     if (state.cancelDestroyedWrites && !state.finished) {
-      if (cb) queueMicrotask(() => cb(destroyedOperationError("end")));
+      if (cb && chunk == null && state.afterWrite && !state.active && !state.errored && !state.finishQueued)
+        state.afterWrite.push(cb);
+      else if (cb) queueMicrotask(() => cb(destroyedOperationError("end")));
       if (chunk == null && !state.writeFailed) state.ended = true;
       return this;
     }
     if (state.writeFailed) {
-      if (cb) queueMicrotask(() => cb(state.errored));
+      if (cb && state.active) state.endCallbacks.push(cb);
+      else if (cb) queueMicrotask(() => cb(state.errored));
       return this;
     }
-    if (chunk != null) this.write(chunk, encoding);
     if (state.ended) {
       if (cb && state.finished) {
         const error = Object.assign(new Error("Cannot call end after a stream was finished"), {
@@ -579,9 +594,9 @@ defineMethods(Writable, class extends Stream {
         if (state.readAfterEnd) finishDeferredRead(this, state);
         return done();
       }
-      // Node starts the finalizer inside end(). Lumen defers it, so a
-      // subscription made after end() belongs behind the finalizer's ticks.
-      const pending = state.initialRead;
+      // Only deferred dispatch needs to restore the finalizer's position.
+      // An inline flush already enqueues its ticks in submission order.
+      const pending = inline ? null : state.initialRead;
       if (pending?.afterEnd) state.initialRead = null;
       // The finish entry has left the queue, but _final still owns a
       // callback. Cancellation suppresses finish, not callback retirement.
@@ -869,8 +884,8 @@ function writableState(stream, opts) {
   };
   return state;
 }
-// Only one write may run at a time. Defer dispatch even for synchronous
-// writers so write() reports backpressure before any completion callback.
+// Only one write may run at a time. Ordinary writers defer dispatch.
+// Inline transforms defer their callbacks until write() reports pressure.
 function queueWrite(stream, entry) {
   const state = stream._writableState;
   // Capture submission order before deferred dispatch. A later end()
@@ -889,14 +904,48 @@ function queueWrite(stream, entry) {
     entry.finish(true);
     return;
   }
-  startWrite(state, entry);
+  startWrite(stream, state, entry);
 }
-function startWrite(state, entry) {
-  state.tickOrigin = entry.tickOrigin;
-  state.active = entry;
-  queueMicrotask(state.dispatch);
+
+// Inspect hooks without invoking accessors before their actual dispatch.
+function dataMethod(stream, name) {
+  for (let obj = stream; obj; obj = Object.getPrototypeOf(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, name);
+    if (desc) return desc.value;
+  }
 }
-function dispatchWrite(stream, entry) {
+function inlineTransform(stream) {
+  if (!(stream instanceof Transform)) return false;
+  const hook = dataMethod(stream, "_transform");
+  return typeof hook === "function" && hook !== Transform.prototype._transform &&
+    hook !== PassThrough.prototype._transform && dataMethod(stream, "_write") === Transform.prototype._write &&
+    dataMethod(stream, "_final") === Transform.prototype._final;
+}
+
+function startWrite(stream, state, entry, origin = entry.tickOrigin) {
+  // Invoke user transforms in submission order. Deferring the hook lets a
+  // later subscription overtake jobs it queues. Drain synchronous successors
+  // iteratively, stopping at an async write or a new checkpoint.
+  while (entry) {
+    state.active = entry;
+    state.tickOrigin = entry.tickOrigin;
+    if (!origin || origin.beforeJobs !== entry.tickOrigin?.beforeJobs ||
+        entry.kind !== "write" || !inlineTransform(stream)) {
+      queueMicrotask(state.dispatch);
+      return;
+    }
+    if (state.initialRead?.queued) state.initialRead.queued--;
+    const readable = stream._readableState;
+    const previous = readable.inTransform;
+    readable.inTransform = true;
+    try {
+      entry = __asyncContext.withTickOrigin(entry.tickOrigin, () => dispatchWrite(stream, entry, true));
+    } finally {
+      readable.inTransform = previous;
+    }
+  }
+}
+function dispatchWrite(stream, entry, inline = false) {
   const state = stream._writableState;
   // A transport may dispatch the active entry early before resetting. Its
   // already queued dispatch microtask must not submit that entry again.
@@ -918,6 +967,7 @@ function dispatchWrite(stream, entry) {
     return;
   }
   let synchronous = true;
+  let successor;
   const done = err => {
     if (!entry) return;
     if (!synchronous) {
@@ -931,12 +981,12 @@ function dispatchWrite(stream, entry) {
     const current = entry;
     entry = null;
     if (err && !state.destroyed && ownsWritableClose(stream, state)) {
-      failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite);
+      failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite, inline && synchronous);
       return;
     }
     if (current.kind === "batch") {
       for (const item of current.batch) completeWrite(stream, item, err);
-    } else completeWrite(stream, current, err);
+    } else completeWrite(stream, current, err, inline && synchronous);
     state.active = null;
     if (state.cancelDestroyedWrites) {
       cancelPendingWrites(state);
@@ -953,7 +1003,14 @@ function dispatchWrite(stream, entry) {
         state.pending = pending.slice(state.pendingIndex);
         state.pendingIndex = 0;
       }
-      startWrite(state, next);
+      if (inline && next.kind === "finish") {
+        state.tickOrigin = next.tickOrigin;
+        next.finish(true);
+      } else if (inline && synchronous) {
+        // The hook can still call write(), end() or destroy() after cb().
+        // Keep the successor visible to those operations until it returns.
+        successor = state.active = next;
+      } else startWrite(stream, state, next, inline ? state.tickOrigin : null);
     }
   };
   try {
@@ -972,6 +1029,7 @@ function dispatchWrite(stream, entry) {
     else if (state.active?.kind === "finish" && !stream._readableState.ended && !("_final" in stream))
       state.readAfterEnd = false;
   }
+  if (state.active === successor) return successor;
 }
 
 function finishDeferredRead(stream, state) {
@@ -981,7 +1039,7 @@ function finishDeferredRead(stream, state) {
 
 // A generic write failure terminates the whole queue, including a
 // pending finish. File streams and transports own their teardown.
-function failWriteQueue(stream, error, synchronous) {
+function failWriteQueue(stream, error, synchronous, defer = false) {
   const state = stream._writableState;
   state.writeFailed = true;
   state.errored = error;
@@ -989,6 +1047,12 @@ function failWriteQueue(stream, error, synchronous) {
   // Node sees a synchronous write error before end() commits its
   // ended flag. An asynchronous error arrives after that transition.
   if (synchronous) state.ended = false;
+  if (defer) {
+    state.length -= state.active.length;
+    queueMicrotask(() => settleWriteFailure(stream, state, error, synchronous));
+  } else settleWriteFailure(stream, state, error, synchronous);
+}
+function settleWriteFailure(stream, state, error, synchronous) {
   // Detach both queues before callbacks can destroy the stream with
   // a different reason. The write error still owns all these callbacks.
   const ends = state.endCallbacks.splice(0);
@@ -1001,14 +1065,29 @@ function failWriteQueue(stream, error, synchronous) {
   if (synchronous) for (const cb of ends) cb(error);
 }
 
-function completeWrite(stream, entry, error) {
+function completeWrite(stream, entry, error, deferCallback = false) {
   const state = stream._writableState;
   state.length -= entry.length;
   if (state.ended && state.length === 0) state.endDrained = true;
   const cb = entry.cb;
   entry.cb = null;
   if (entry.admission !== undefined) entry.completed = true;
-  if (state.cancelFileWrites) {
+  // A synchronous transform releases the queue immediately, but the
+  // caller cannot observe its write callback until write() returns.
+  if (deferCallback) {
+    if (cb) {
+      const canceledEnds = state.afterWrite = [];
+      queueMicrotask(() => {
+        if (state.afterWrite === canceledEnds) state.afterWrite = null;
+        try { cb(error); }
+        finally {
+          // The cancellation was accepted before cleanup settled. A later
+          // destroy error must not discard it or change the reason.
+          for (const end of canceledEnds) end(destroyedOperationError("end"));
+        }
+      });
+    }
+  } else if (state.cancelFileWrites) {
     if (error && !state.destroyed) stream.destroy(error);
     if (cb) cb(error);
     if (state.destroyed) return;
@@ -1080,7 +1159,11 @@ defineMethods(Transform, class extends Duplex {
     this._transform(chunk, encoding, (err, data) => {
       if (err) return cb(err);
       if (data != null) this.push(data);
-      cb();
+      // Keep a full output buffer charged until write() reports pressure.
+      const state = this._readableState;
+      if (state.inTransform && state.length && state.length >= state.highWaterMark)
+        queueMicrotask(cb);
+      else cb();
     });
   }
   _final(cb) {
