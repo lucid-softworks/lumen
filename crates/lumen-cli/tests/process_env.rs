@@ -34,3 +34,25 @@ fn native_getenv_observes_process_env_changes() {
         "LANG C C\nLUMEN_ENV_TEST hello hello\nstring\nLUMEN_ENV_TEST 42 42\nLUMEN_ENV_TEST undefined null\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn names_that_differ_in_case_are_separate() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args([
+            "-e",
+            r#"
+            process.env.Lumen_Case = "first";
+            process.env.LUMEN_CASE = "second";
+            delete process.env.lumen_case;
+            console.log(process.env.Lumen_Case, process.env.LUMEN_CASE, "lumen_case" in process.env);
+        "#,
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "first second false\n"
+    );
+}
