@@ -114,6 +114,7 @@ defineMethods(Readable, class extends Stream {
 
   push(chunk) {
     const state = this._readableState;
+    if (state.initialReadWaiting) state.initialReadWaiting = false;
     if (chunk === null) {
       expireInitialRead(this._writableState);
       state.ended = true;
@@ -188,6 +189,18 @@ defineMethods(Readable, class extends Stream {
   once(ev, fn) {
     const res = super.once(ev, fn);
     readableListenerAdded(this, ev);
+    return res;
+  }
+
+  removeListener(ev, fn) {
+    const res = super.removeListener(ev, fn);
+    if (ev === "readable") readableListenerRemoved(this);
+    return res;
+  }
+  off(ev, fn) { return this.removeListener(ev, fn); }
+  removeAllListeners(...args) {
+    const res = super.removeAllListeners(...args);
+    if (!args.length || args[0] === "readable") readableListenerRemoved(this);
     return res;
   }
 
@@ -317,6 +330,15 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
   } else process.nextTick(check);
 }
 
+function readableListenerRemoved(stream) {
+  const state = stream._readableState;
+  if (!state?.readableListening || state.ended || stream.listenerCount("readable")) return;
+  // Replacing listeners within the same turn keeps the existing read.
+  process.nextTick(() => {
+    if (!stream.listenerCount("readable")) state.readableListening = false;
+  });
+}
+
 function readableListenerAdded(stream, event) {
   if (event === "data" && stream._readableState.flowing !== false) stream.resume();
   const state = stream._readableState;
@@ -326,7 +348,11 @@ function readableListenerAdded(stream, event) {
     // Only the first activating subscription schedules the initial read.
     if (state.readableListening) return;
     state.readableListening = true;
+    // A previous empty read is still waiting for data. Re-subscribing
+    // can observe EOF from end() but must not request a second read.
+    if (state.initialReadWaiting) return maybeEmitEnd(stream, true);
     const initialRead = () => {
+      if (!state.ended && !state.buffer.length) state.initialReadWaiting = true;
       if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
         stream.read(0);
     };
@@ -549,7 +575,10 @@ defineMethods(Writable, class extends Stream {
         }
         maybeAutoDestroy(this);
       };
-      if (!this._final) return done();
+      if (!this._final) {
+        if (state.readAfterEnd) finishDeferredRead(this, state);
+        return done();
+      }
       // Node starts the finalizer inside end(). Lumen defers it, so a
       // subscription made after end() belongs behind the finalizer's ticks.
       const pending = state.initialRead;
@@ -592,12 +621,7 @@ defineMethods(Writable, class extends Stream {
         finalCallback(error);
       } finally {
         inline = false;
-        // The synchronous finalizer body can push EOF on either side
-        // of its callback. An asynchronous completion is too late.
-        if (state.readAfterEnd) {
-          state.readAfterEnd = false;
-          if (this._readableState.ended) maybeEmitEnd(this, true);
-        }
+        if (state.readAfterEnd) finishDeferredRead(this, state);
       }
       if (pending?.afterEnd && !state.destroyed && !state.initialRead)
         scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
@@ -941,7 +965,20 @@ function dispatchWrite(stream, entry) {
     done(err);
   }
   synchronous = false;
+  // A synchronous write can supply EOF itself, or hand the read on to
+  // the next queued write or finalizer. A held callback ends that window.
+  if (state.readAfterEnd) {
+    if (entry) finishDeferredRead(stream, state);
+    else if (state.active?.kind === "finish" && !stream._readableState.ended && !("_final" in stream))
+      state.readAfterEnd = false;
+  }
 }
+
+function finishDeferredRead(stream, state) {
+  state.readAfterEnd = false;
+  if (stream._readableState.ended) maybeEmitEnd(stream, true);
+}
+
 // A generic write failure terminates the whole queue, including a
 // pending finish. File streams and transports own their teardown.
 function failWriteQueue(stream, error, synchronous) {

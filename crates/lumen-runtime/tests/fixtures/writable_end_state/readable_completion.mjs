@@ -465,4 +465,62 @@ for (const prepend of ["prependListener", "prependOnceListener"]) {
   }
 }
 
+// Node updates readable listening on the next tick. Replacing a listener
+// in the same turn does not schedule an extra initial read.
+for (const remove of ["removeListener", "off", "removeAllListeners", "all"]) {
+  for (const timing of ["same", "later", "beforeEnd"]) {
+    const s = new PassThrough();
+    const listener = () => {};
+    s.on("readable", listener);
+    await turn();
+    if (remove === "all") s.removeAllListeners();
+    else if (remove === "removeAllListeners") s.removeAllListeners("readable");
+    else s[remove]("readable", listener);
+    if (timing !== "same") await turn();
+    const events = [];
+    finished(s, error => events.push(error ?? "callback"));
+    finishedPromise(s).then(() => events.push("promise"));
+    if (timing !== "beforeEnd") s.end();
+    s.on("readable", listener);
+    if (timing === "beforeEnd") s.end();
+    await turn();
+    assert.deepEqual(events, timing === "later" ? ["callback", "promise"] : []);
+    if (!s.closed) s.read(0);
+  }
+}
+
+// An explicit read and a replacement listener can both encounter EOF
+// in _write, before any finalizer. A later job cannot supply it.
+for (const mode of ["sync", "afterCallback", "delayed", "replace", "before"]) {
+  const s = new Duplex({
+    read() {},
+    write(x, enc, cb) {
+      if (mode === "delayed") return queueMicrotask(() => { this.push(null); cb(); });
+      if (mode === "afterCallback") { cb(); this.push(null); return; }
+      this.push(null);
+      cb();
+    },
+  });
+  const listener = () => {};
+  if (mode === "replace") {
+    s.on("readable", listener);
+    await turn();
+    s.off("readable", listener);
+    await turn();
+  }
+  const events = [];
+  s.on("finish", () => events.push("finish"));
+  s.on("end", () => events.push("end"));
+  finished(s, error => events.push(error ?? "callback"));
+  finishedPromise(s).then(() => events.push("promise"));
+  if (mode === "before") s.read(0);
+  s.end("x");
+  if (mode === "replace") s.on("readable", listener);
+  else if (mode !== "before") s.read(0);
+  await turn();
+  const complete = mode !== "delayed" && mode !== "before";
+  assert.deepEqual(events, complete ? ["finish", "end", "callback", "promise"] : ["finish"], mode);
+  if (!complete) s.read(0);
+}
+
 globalThis.passed = true;
