@@ -280,7 +280,9 @@ function readableListenerAdded(stream, event) {
         if (writable.active && !writable.active.dispatched) writable.initialRead = initialRead;
         else initialRead();
       };
-      if (writable.active) schedule();
+      // A dispatched write can still be released later in this callback.
+      // Only hook an undispatched entry immediately, before it can run.
+      if (writable.active && !writable.active.dispatched) schedule();
       else queueMicrotask(schedule);
     } else process.nextTick(initialRead);
     return;

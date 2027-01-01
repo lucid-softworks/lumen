@@ -177,9 +177,11 @@ pub fn object(c: &mut Interp, keys: &[&str], values: Vec<Value>) -> Value {
     let keys: Vec<_> = keys.iter().copied().map(Rc::from).collect();
     c.make_plain_object_vm(&keys, values)
 }
-pub fn enter(c: &mut Interp, strict: bool, code: fn(&mut Interp) -> Js) -> Js {
-    let saved = std::mem::replace(&mut c.strict, strict);
+pub fn enter(c: &mut Interp, esm: bool, code: fn(&mut Interp) -> Js) -> Js {
+    let saved = std::mem::replace(&mut c.strict, esm);
+    let previous_module = std::mem::replace(&mut c.native_module, esm);
     let result = code(c);
+    c.native_module = previous_module;
     c.strict = saved;
     result
 }

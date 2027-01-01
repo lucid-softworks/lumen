@@ -332,6 +332,27 @@ fn compare_native(entry: &str, files: &[(&str, &str)], expected: &str) {
 
 #[test]
 #[ignore = "links a release runtime with the external Rust toolchain"]
+fn native_module_initial_read_waits_for_promise_jobs() {
+    compare_native(
+        "entry.mjs",
+        &[(
+            "entry.mjs",
+            r#"
+            import { PassThrough, finished } from "node:stream";
+            const s = new PassThrough();
+            let done = false;
+            s.on("readable", () => {});
+            finished(s, () => { done = true; });
+            Promise.resolve().then(() => s.end());
+            setImmediate(() => console.log(s.closed, done));
+            "#,
+        )],
+        "true true",
+    );
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
 fn native_async_classes_generators_and_complex_bindings() {
     compare_native(
         "app.mjs",
