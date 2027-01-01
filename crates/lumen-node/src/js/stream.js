@@ -793,7 +793,8 @@ function queueWrite(stream, entry) {
   const state = stream._writableState;
   // Capture submission order before deferred dispatch. A later end()
   // may be in a different checkpoint from the write it waits for.
-  if (stream instanceof Transform && autoClosingDuplex(stream) && !__asyncContext.inMicrotaskCheckpoint())
+  if (stream instanceof Duplex && !stream._readableState.disabled &&
+      autoClosingDuplex(stream) && !__asyncContext.inMicrotaskCheckpoint())
     entry.tickOrigin = {};
   if (state.active) {
     state.pending.push(entry);

@@ -130,7 +130,7 @@ function checkFinish() {
 }
 // Outside a checkpoint, Node drains ticks from end() before a microtask
 // can subscribe. Ticks first submitted by a promise have no such priority.
-for (const stage of ["write", "flush", "split"]) {
+for (const stage of ["write", "flush", "split", "duplexFinal", "duplexWrite"]) {
   for (const depth of [1, 2, 3]) {
     for (const timing of ["sync", "job", "twoJobs", "unrelated"]) {
       const complete = cb => {
@@ -144,7 +144,15 @@ for (const stage of ["write", "flush", "split"]) {
           queueMicrotask(() => next(depth + 1));
         } else next(depth);
       };
-      const s = new Transform({
+      const s = stage.startsWith("duplex") ? new Duplex({
+        read() {},
+        write(x, enc, cb) { complete(cb); },
+        final(cb) {
+          const end = () => { this.push(null); cb(); };
+          if (stage === "duplexFinal") complete(end);
+          else end();
+        },
+      }) : new Transform({
         transform(x, enc, cb) { complete(cb); },
         flush(cb) { if (stage === "flush") complete(cb); else cb(); },
       });
@@ -152,7 +160,7 @@ for (const stage of ["write", "flush", "split"]) {
       finished(s, error => events.push(error ?? "done"));
       promises.finished(s).then(() => events.push("promise"));
       if (stage === "split") s.write("x");
-      else if (stage === "write") s.end("x");
+      else if (stage === "write" || stage === "duplexWrite") s.end("x");
       else s.end();
       const listen = () => {
         s.on("readable", () => {});
