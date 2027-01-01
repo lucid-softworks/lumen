@@ -4,6 +4,9 @@
 //! on the ordinary global after the initializer has executed.
 use super::*;
 
+#[cfg(lumen_jit)]
+mod vector;
+
 #[derive(Clone, Copy)]
 enum Op {
     Copy,
@@ -38,6 +41,7 @@ impl Op {
         })
     }
 
+    #[inline(always)]
     fn apply(self, a: f64, b: f64) -> f64 {
         match self {
             Self::Copy => b,
@@ -295,6 +299,10 @@ pub(super) fn run(
     update: &Expr,
     body: &Stmt,
 ) -> Option<Completion> {
+    #[cfg(lumen_jit)]
+    if let Some(result) = vector::run(i, env, test, update, body) {
+        return Some(result);
+    }
     if i.tier != crate::bytecode::Tier::Jit
         || !env
             .borrow()

@@ -50,6 +50,33 @@ pub(super) fn own(o: &Gc, key: &str) -> Option<Gc> {
     p.value().as_obj().cloned()
 }
 
+/// Snapshot an array that can flow to any number of maps and iterations
+/// in a pure numeric region. Validate both protocols without invoking JS.
+pub(crate) fn numeric_input(i: &Interp, array: &Gc) -> Option<Vec<f64>> {
+    if !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
+        || !i.array_prototypes_unshadowed()
+        || !Rc::ptr_eq(
+            &own(&i.array_proto, "map")?,
+            i.extra_protos.get("%ArrayMap%")?,
+        )
+    {
+        return None;
+    }
+    default_species(i, array)?;
+    let len = super::array_destructure::array_length(array)?;
+    let b = array.try_borrow().ok()?;
+    if !(1..=4096).contains(&len)
+        || !b.props.eager_storage()
+        || !Rc::ptr_eq(b.proto.as_ref()?, &i.array_proto)
+        || b.props.contains("map")
+        || b.props
+            .contains(&super::array_destructure::literal_iterator(i)?)
+    {
+        return None;
+    }
+    Some(b.props.numeric_prefix(len)?.to_vec())
+}
+
 /// Dense arrays returned to JS (including Promise.all results) cannot use
 /// the private-array pipeline. Validate own numeric data without invoking any
 /// getters, so a miss can restart the ordinary reduce from the beginning.
@@ -135,20 +162,6 @@ enum Transform {
         remainder: Option<i32>,
     },
     Xor(Scalar),
-    Projection {
-        rounds: u32,
-        terms: Terms,
-    },
-}
-
-/// Coefficients of an additive expression over the map input, function
-/// argument and enclosing loop index. Each leaf is an exact i32.
-#[derive(Clone, Copy, Default)]
-struct Terms {
-    input: i32,
-    arg: i32,
-    index: i32,
-    constant: i64,
 }
 
 enum Fold {
@@ -213,26 +226,7 @@ impl Plan {
                 return None;
             }
         }
-        let mut repetitions = 1;
         let result = match self.transform {
-            Transform::Projection { rounds, terms } => {
-                // Bound uninterrupted work. With at most 16 i32 terms per
-                // element, every partial sum (including init) is below 2^53.
-                let len = data.len() as i64;
-                if len * i64::from(rounds) > 1 << 16 {
-                    return None;
-                }
-                repetitions = rounds;
-                let input = data.iter().map(|&x| x as i64).sum::<i64>();
-                let bias = terms.constant + i64::from(terms.arg) * i64::from(a);
-                let per_round = i64::from(terms.input) * input + len * bias;
-                let count = i64::from(rounds);
-                let indices = count * (count - 1) / 2;
-                let total = i64::from(self.init.get(a))
-                    + count * per_round
-                    + len * i64::from(terms.index) * indices;
-                Some(total as f64)
-            }
             Transform::Xor(rhs) => self.consume(data, a, |x| (x ^ rhs.get(a)) as i64),
             Transform::Linear {
                 scale,
@@ -260,8 +254,7 @@ impl Plan {
         let n = u32::try_from(data.len()).ok()?;
         let calls = n
             .checked_mul(if self.sort_desc.is_some() { 64 } else { 5 })?
-            .checked_add(10)?
-            .checked_mul(repetitions)?;
+            .checked_add(10)?;
         if !i.try_batch_calls(calls) {
             return None;
         }
