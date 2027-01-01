@@ -7,6 +7,7 @@ use crate::{
     value::{gc_context, Callable, Gc, Props, Value},
 };
 
+#[derive(Clone, Copy)]
 enum Field {
     Number(usize),
     Child(usize),
@@ -103,6 +104,106 @@ fn prepare<'a>(chunk: &'a Chunk, env: &Env) -> Option<Plan<'a>> {
     })
 }
 
+/// A snapshot of a pure numeric map. Templates contain only undefined
+/// placeholders. The realm prototype is the sole GC edge until first use.
+#[cfg(lumen_jit)]
+#[derive(Clone)]
+pub(crate) struct Records {
+    pub(crate) proto: Gc,
+    len: usize,
+    templates: Vec<(Props, std::ops::Range<usize>)>,
+    fields: Vec<Field>,
+}
+
+#[cfg(lumen_jit)]
+impl Records {
+    pub(crate) fn column<'a, 'k>(
+        &self,
+        data: &'a [f64],
+        len: usize,
+        path: impl Iterator<Item = &'k str>,
+    ) -> Option<&'a [f64]> {
+        if self.len != len {
+            return None;
+        }
+        let mut field = Field::Child(self.templates.len() - 1);
+        for key in path {
+            let Field::Child(index) = field else {
+                return None;
+            };
+            let (template, fields) = &self.templates[index];
+            field = *self.fields[fields.clone()].get(template.slot_of(key)?)?;
+        }
+        let Field::Number(index) = field else {
+            return None;
+        };
+        data.get(index * len..(index + 1) * len)
+    }
+
+    pub(crate) fn materialize(&self, data: &[f64]) -> Vec<crate::value::Property> {
+        let heap = gc_context();
+        let mut objects: Vec<Option<Gc>> = vec![None; self.templates.len()];
+        (0..self.len)
+            .map(|row| {
+                for (index, (template, range)) in self.templates.iter().enumerate() {
+                    let props = template.instantiate_plain(self.fields[range.clone()].iter().map(
+                        |field| match *field {
+                            Field::Number(k) => Value::Num(data[k * self.len + row]),
+                            Field::Child(k) => Value::Obj(objects[k].take().unwrap()),
+                        },
+                    ));
+                    objects[index] = Some(heap.plain_object(&self.proto, props));
+                }
+                crate::value::Property::plain(Value::Obj(
+                    objects.last_mut().unwrap().take().unwrap(),
+                ))
+            })
+            .collect()
+    }
+}
+
+#[cfg(lumen_jit)]
+impl Plan<'_> {
+    /// Evaluate one bytecode operation across the entire input before
+    /// advancing. No reassociation or assumption about a future consumer.
+    fn columns(self, proto: &Gc, mut data: Vec<f64>) -> Props {
+        let len = data.len();
+        data.reserve((self.numbers.len() - 1) * len);
+        let mut ops = self.arithmetic.into_iter().peekable();
+        for (k, &constant) in self.numbers.iter().enumerate().skip(1) {
+            if !ops.peek().is_some_and(|op| op.3 == k) {
+                data.resize(data.len() + len, constant);
+                continue;
+            }
+            let (op, a, b, _) = ops.next().unwrap();
+            let base = data.len();
+            data.resize(base + len, 0.);
+            let (input, output) = data.split_at_mut(base);
+            let left = &input[a * len..(a + 1) * len];
+            let right = &input[b * len..(b + 1) * len];
+            for j in 0..len {
+                output[j] = match op {
+                    Op::Add => left[j] + right[j],
+                    Op::Sub => left[j] - right[j],
+                    Op::Mul => left[j] * right[j],
+                    _ => unreachable!(),
+                };
+            }
+        }
+        let records = Records {
+            proto: proto.clone(),
+            len,
+            templates: self
+                .records
+                .into_iter()
+                .map(|r| (r.template.clone(), r.fields))
+                .collect(),
+            fields: self.fields,
+        };
+        Props::record_array(len, records, data)
+    }
+}
+
 /// Caller has checked unary_map_arrow, an ordinary source and a fresh
 /// ArrayCreate output. A miss must leave the original callback loop intact.
 pub(crate) fn run(
@@ -138,22 +239,38 @@ pub(crate) fn run(
     let mut input = Vec::with_capacity(len);
     {
         let b = src.try_borrow().ok()?;
-        if !b.props.eager_storage()
-            || !b.props.all_indexed_data(len, |_, p| {
-                if let Value::Num(n) = p.value() {
-                    input.push(n);
-                    true
-                } else {
-                    false
-                }
-            })
-        {
+        if !b.props.eager_storage() {
+            return None;
+        }
+        if let Some(numbers) = b.props.dense_numbers().and_then(|n| n.get(..len)) {
+            input.extend_from_slice(numbers);
+        } else if !b.props.all_indexed_data(len, |_, p| {
+            if let Value::Num(n) = p.value() {
+                input.push(n);
+                true
+            } else {
+                false
+            }
+        }) {
             return None;
         }
     }
     let out = result.as_obj()?;
     #[cfg(test)]
     HITS.with(|n| n.set(n.get() + 1));
+    // Keep the polling path when the batch could cross a collection
+    // threshold or when execution is metered.
+    #[cfg(lumen_jit)]
+    if i.execution_control.is_none()
+        && crate::value::live_objects() + (len * plan.records.len()) as i64 <= i.gc_next
+        && i.try_batch_calls(len as u32)
+    {
+        if let Err(e) = i.check_interrupt() {
+            return Some(Err(e));
+        }
+        out.borrow_mut().props = plan.columns(&i.object_proto, input);
+        return Some(Ok(result.clone()));
+    }
     // The fresh species result cannot escape during this pure plan. Keep
     // completed rows as external Rc roots across polls, then publish the
     // packed array once, without borrowing its sidecar for each append.
@@ -303,5 +420,95 @@ mod tests {
         assert!(matches!(result, Completion::Value(s) if s=="1,513,2048"));
         assert_eq!(super::HITS.with(|n| n.get()), 1);
         assert!(engine.interp.gc_next > threshold);
+    }
+
+    #[cfg(lumen_jit)]
+    #[test]
+    fn deferred_records_survive_gc_and_materialize_once_on_escape() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Bytecode);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+            let offset = 0.5;
+            const source = Array.from({length: 73}, (_, k) => k - 2);
+            const point = x => ({x, y: x * x, bounds: {low: x - offset, high: x + offset}});
+            point(0);
+            globalThis.points = source.map(point);
+            source[0] = 123;
+            offset = 8;
+            points.tag = { owner: points };
+            $262.gc();
+            let total = 0, parity = 0;
+            for (const p of points) total -= p.bounds.low;
+            for (const p of points) parity ^= p.x;
+            if (total !== -2445.5 || parity !== 70) throw 'wrong projection';
+            'ok'
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s == "ok"));
+        let points = engine
+            .interp
+            .global
+            .borrow()
+            .props
+            .get("points")
+            .unwrap()
+            .value();
+        let array = points.as_obj().unwrap();
+        assert!(array.borrow().props.objects_pending());
+        let result = engine
+            .eval(
+                r#"
+            const copy = points.slice();
+            const first = copy[0];
+            if (first !== points[0] || first.bounds.high !== -1.5 ||
+                points.tag.owner !== points || first.bounds === points[1].bounds) throw 'identity';
+            first.bounds.low = 20;
+            let observed = 0;
+            for (const p of points) observed -= p.bounds.low;
+            if (observed !== -2468) throw 'stale column';
+            points[1] = first;
+            points.length = 2;
+            $262.gc();
+            points[0] === points[1] && points[2] === undefined && copy[2].y === 0
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s == "true"));
+        assert!(!array.borrow().props.objects_pending());
+    }
+
+    #[cfg(lumen_jit)]
+    #[test]
+    fn deferred_records_respect_iterator_and_descriptor_changes() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Jit);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+            const inputs = Array.from({length: 45}, (_,k) => k);
+            const make = v => ({mass: v * 2});
+            make(0);
+            const changed = inputs.map(make);
+            let reads = 0;
+            Object.defineProperty(changed, 0, {get(){ reads++; return {mass: 41} }});
+            let weight = 0;
+            for (const row of changed) weight += row.mass;
+            if (weight !== 2021 || reads !== 1) throw 'descriptor';
+            const custom = inputs.map(make);
+            custom[Symbol.iterator] = function*(){ yield {mass: 9}; };
+            for (const row of custom) weight *= row.mass;
+            weight
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s == "18189"));
     }
 }

@@ -53,6 +53,24 @@ impl Props {
         Self::array_with_length(len, elems, 1)
     }
 
+    #[cfg(lumen_jit)]
+    pub(crate) fn record_array(
+        len: usize,
+        records: crate::bytecode::map_literal::Records,
+        data: Vec<f64>,
+    ) -> Props {
+        use super::storage::{Column, Factory};
+        let mut elems = DenseStorage::default();
+        elems.buffers_mut().column = Some(Box::new(Column {
+            factory: Some(Factory::Records(records)),
+            data: data.into(),
+            offset: 0,
+            width: 1,
+            properties: Default::default(),
+        }));
+        Self::array_with_length(len, elems, 1)
+    }
+
     /// Build the ordinary dense slots and JIT mirror together. The fresh map
     /// has only length at slot zero, so every element's slot is known up front.
     pub(crate) fn dense_numeric_array(values: Vec<Value>) -> Props {
