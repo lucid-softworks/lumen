@@ -3586,6 +3586,54 @@ fn esm_rejects_invalid_wildcard_specifiers_before_substitution() {
 }
 
 #[test]
+fn esm_export_urls_decode_once_and_reject_encoded_separators() {
+    use std::fs;
+    let dir = TempDir::new("esm-export-urls");
+    for (name, root) in [("demo", "./a%20b.js"), ("bad", "./a%2fb.js")] {
+        let pkg = dir.0.join("node_modules").join(name);
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"type":"module","exports":{
+                ".":["ROOT","./fallback.js"],
+                "./x/*":"./*.js",
+                "./bad":["./a%2Fb.js","./fallback.js"],
+                "./back":["./a%5Cb.js","./fallback.js"]
+            }}"#
+            .replace("ROOT", root),
+        )
+        .unwrap();
+        fs::write(pkg.join("a b.js"), "export default 1").unwrap();
+        fs::write(pkg.join("a%20b.js"), "export default 2").unwrap();
+        fs::write(pkg.join("fallback.js"), "export default 3").unwrap();
+    }
+    let (mut rt, out, _) = test_runtime();
+    rt.eval_module(
+        r#"
+        import root from "demo";
+        import sub from "demo/x/a%20b";
+        import literal from "demo/x/a%2520b";
+        console.log(root, sub, literal);
+        for (const name of ["demo/bad", "demo/back", "bad"]) {
+            try { console.log((await import(name)).default); }
+            catch (error) { console.log(error.code); }
+        }
+        "#,
+        &dir.path("app.mjs"),
+    )
+    .unwrap();
+    assert_eq!(
+        out.lines(),
+        [
+            "1 1 2",
+            "ERR_INVALID_MODULE_SPECIFIER",
+            "ERR_INVALID_MODULE_SPECIFIER",
+            "ERR_INVALID_MODULE_SPECIFIER"
+        ]
+    );
+}
+
+#[test]
 fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
     use std::fs;
     let dir = TempDir::new("esm-array-exports");

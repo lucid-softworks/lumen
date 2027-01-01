@@ -154,10 +154,18 @@ fn file_url_to_path(s: &str) -> Option<String> {
     let Some(rest) = s.strip_prefix("file://") else {
         return Some(s.to_string());
     };
-    let lower = rest.to_ascii_lowercase();
-    if lower.contains("%2f") || (cfg!(windows) && lower.contains("%5c")) {
-        return None;
+    let mut path = decode_url_path(rest, cfg!(windows))?;
+    // Windows file URLs have a leading slash before the drive letter.
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            path.remove(0);
+        }
     }
+    Some(path)
+}
+
+fn decode_url_path(rest: &str, reject_backslash: bool) -> Option<String> {
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -172,6 +180,9 @@ fn file_url_to_path(s: &str) -> Option<String> {
             let v = std::str::from_utf8(hex)
                 .ok()
                 .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+            if v == b'/' || (reject_backslash && v == b'\\') {
+                return None;
+            }
             out.push(v);
             i += 3;
             continue;
@@ -180,16 +191,7 @@ fn file_url_to_path(s: &str) -> Option<String> {
         i += 1;
     }
     // Decoded bytes that are not UTF-8 are refused too, like decodeURIComponent does.
-    let mut path = String::from_utf8(out).ok()?;
-    // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it so the
-    // filesystem resolver sees `C:/x`.
-    if cfg!(windows) {
-        let b = path.as_bytes();
-        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-            path.remove(0);
-        }
-    }
-    Some(path)
+    String::from_utf8(out).ok()
 }
 
 /// An absolute specifier: a rooted path, or on Windows a drive path (`C:/x` or `C:\\x`), which
@@ -546,7 +548,7 @@ fn resolve_file(base: &Path) -> Option<PathBuf> {
 }
 
 enum DirectoryError {
-    Blocked(PathBuf),
+    Blocked(PathBuf, ExportTarget),
     MissingExport,
 }
 
@@ -555,8 +557,8 @@ fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
     let pkg = dir.join("package.json");
     if let Ok(text) = std::fs::read_to_string(&pkg) {
         let (path, exported) = match exports_entry(&text) {
-            Some(ExportTarget::Blocked | ExportTarget::InvalidSpecifier) => {
-                return Err(DirectoryError::Blocked(pkg))
+            Some(reason @ (ExportTarget::Blocked | ExportTarget::InvalidSpecifier)) => {
+                return Err(DirectoryError::Blocked(pkg, reason))
             }
             Some(ExportTarget::Path(path)) => (Some(path), true),
             None => (legacy_entry(&text), false),
@@ -621,12 +623,8 @@ fn resolve_package_from(
             let entry = match resolve_directory(&target) {
                 Ok(entry) => entry,
                 Err(DirectoryError::MissingExport) => return None,
-                Err(DirectoryError::Blocked(manifest)) => {
-                    blocked(
-                        &manifest,
-                        subpath.as_deref().unwrap_or(""),
-                        ExportTarget::Blocked,
-                    );
+                Err(DirectoryError::Blocked(manifest, reason)) => {
+                    blocked(&manifest, subpath.as_deref().unwrap_or(""), reason);
                     return None;
                 }
             };
@@ -1303,10 +1301,14 @@ fn valid_export_path(target: &str) -> bool {
 fn valid_export_segments(path: &str) -> bool {
     !path.contains('\\')
         && path.split('/').all(|part| {
-            let part = part.to_ascii_lowercase().replace("%2e", ".");
-            !matches!(part.as_str(), "." | ".." | "node_modules")
-                && !part.contains("%2f")
-                && !part.contains("%5c")
+            // Encoded dot and node_modules segments invalidate an alternative.
+            // Defer malformed escapes and encoded separators until finalization.
+            let decoded = part
+                .contains('%')
+                .then(|| decode_url_path(part, true))
+                .flatten();
+            let segment = decoded.as_deref().unwrap_or(part);
+            !matches!(segment, "." | "..") && !segment.eq_ignore_ascii_case("node_modules")
         })
 }
 
@@ -1324,7 +1326,12 @@ fn export_target(target: &str, capture: Option<&str>) -> Option<ExportTarget> {
                     None => path,
                 };
                 if valid_export_path(&path) {
-                    return Some(ExportTarget::Path(path));
+                    // Selection is final. An encoded separator is a URL error, not
+                    // an invalid alternative that can fall through to another file.
+                    return Some(match decode_url_path(&path, true) {
+                        Some(decoded) => ExportTarget::Path(decoded),
+                        None => ExportTarget::InvalidSpecifier,
+                    });
                 }
                 blocked = true;
             } else if value.starts_with('[') || value.starts_with('{') {
@@ -1682,7 +1689,7 @@ mod tests {
             "./missing":["./missing.js","./fallback.js"],
             "./blocked":{"node":[null,{"require":"./skip.js"}],"default":"./wrong.js"},
             "./next":[{"node":null,"default":"./wrong.js"},{"import":"./fallback.js"}],
-            "./invalid":["../x","./%2e%2e/x","./node_modules/x","./fallback.js"],
+            "./invalid":["../x","./%2e%2e/x","./node_modules/x","./%6eode_modules/x","./fallback.js"],
             "./inactive":{"node":[{"require":"./unused.cjs"}],"import":"./fallback.js"}
         }}"#;
         let fallback = Some(ExportTarget::Path("./fallback.js".into()));
