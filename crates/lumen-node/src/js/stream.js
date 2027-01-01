@@ -322,7 +322,10 @@ function readableListenerAdded(stream, event) {
   const state = stream._readableState;
   if (event !== "readable" || state.destroyed || !autoClosingDuplex(stream)) return;
   if (!state.ended) {
-    if (stream.listenerCount("readable") !== 1) return;
+    // prependListener registers an observer without requesting a read.
+    // Only the first activating subscription schedules the initial read.
+    if (state.readableListening) return;
+    state.readableListening = true;
     const initialRead = () => {
       if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
         stream.read(0);
@@ -448,6 +451,10 @@ defineMethods(Writable, class extends Stream {
       if (cb) queueMicrotask(() => cb(destroyedOperationError("write")));
       return false;
     }
+    if (state.writeFailed) {
+      if (cb) queueMicrotask(() => cb(state.errored));
+      return false;
+    }
     if (!state.objectMode) {
       const decode = typeof chunk === "string" && state.decodeStrings;
       if (!encoding) encoding = state.defaultEncoding;
@@ -491,7 +498,11 @@ defineMethods(Writable, class extends Stream {
     }
     if (state.cancelDestroyedWrites && !state.finished) {
       if (cb) queueMicrotask(() => cb(destroyedOperationError("end")));
-      if (chunk == null) state.ended = true;
+      if (chunk == null && !state.writeFailed) state.ended = true;
+      return this;
+    }
+    if (state.writeFailed) {
+      if (cb) queueMicrotask(() => cb(state.errored));
       return this;
     }
     if (chunk != null) this.write(chunk, encoding);
@@ -658,11 +669,11 @@ function destroyWritable(stream, error) {
   const state = stream._writableState;
   if (state.destroyed) return stream;
   state.destroyed = true;
-  if (error) state.errored = error;
+  if (error && !state.writeFailed) state.errored = error;
   const readable = stream._readableState;
   if (readable) {
     readable.destroyed = true;
-    if (error) readable.errored = error;
+    if (error && !state.writeFailed) readable.errored = error;
     stream.readable = false;
   }
   stream.writable = false;
@@ -703,7 +714,7 @@ function writeAfterEnd(stream, cb) {
   // destroys a finished stream, unless the readable side has not ended.
   const destroyed = state.destroyed || readable?.destroyed ||
     (state.autoDestroy && state.finished && (!readable || readable.endEmitted));
-  if (!destroyed && !state.writeAfterEndEmitted) {
+  if (!destroyed && !state.writeFailed && !state.writeAfterEndEmitted) {
     state.writeAfterEndEmitted = true;
     state.errored = error;
     if (state.autoDestroy && usesGenericDestroy(stream)) {
@@ -736,18 +747,21 @@ function takePendingWrites(state) {
   return entries;
 }
 
-function cancelPendingWrites(state) {
-  const entries = takePendingWrites(state);
-  const writeError = destroyedWriteError(state);
-  const endError = state.errored || destroyedOperationError("end");
-  for (const entry of entries) {
+function settlePendingWrites(state, notify) {
+  for (const entry of takePendingWrites(state)) {
     if (entry.kind === "finish") continue; // End callbacks can outlive the finish entry.
     for (const write of entry.kind === "batch" ? entry.batch : [entry]) {
       const cb = write.cb;
       write.cb = null;
-      if (cb) queueMicrotask(() => cb(writeError));
+      if (cb) notify(cb);
     }
   }
+}
+
+function cancelPendingWrites(state) {
+  const writeError = destroyedWriteError(state);
+  const endError = state.errored || destroyedOperationError("end");
+  settlePendingWrites(state, cb => queueMicrotask(() => cb(writeError)));
   if (state.finishQueued) return;
   for (const cb of state.endCallbacks.splice(0)) {
     queueMicrotask(() => cb(endError));
@@ -883,12 +897,19 @@ function dispatchWrite(stream, entry) {
   const done = err => {
     if (!entry) return;
     if (!synchronous) {
+      // Even a synchronous failure of a later queued write is now
+      // after end() committed the writable side.
+      if (state.ended) state.endWaitedForWrite = true;
       if (state.readAfterEnd) state.readAfterEnd = false;
       expireInitialRead(state);
     }
     // A writer can retain its callback. Drop the chunk as soon as it completes.
     const current = entry;
     entry = null;
+    if (err && !state.destroyed && ownsWritableClose(stream, state)) {
+      failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite);
+      return;
+    }
     if (current.kind === "batch") {
       for (const item of current.batch) completeWrite(stream, item, err);
     } else completeWrite(stream, current, err);
@@ -921,6 +942,28 @@ function dispatchWrite(stream, entry) {
   }
   synchronous = false;
 }
+// A generic write failure terminates the whole queue, including a
+// pending finish. File streams and transports own their teardown.
+function failWriteQueue(stream, error, synchronous) {
+  const state = stream._writableState;
+  state.writeFailed = true;
+  state.errored = error;
+  if (stream._readableState) stream._readableState.errored = error;
+  // Node sees a synchronous write error before end() commits its
+  // ended flag. An asynchronous error arrives after that transition.
+  if (synchronous) state.ended = false;
+  // Detach both queues before callbacks can destroy the stream with
+  // a different reason. The write error still owns all these callbacks.
+  const ends = state.endCallbacks.splice(0);
+  settlePendingWrites(state, cb => cb(error));
+  if (!synchronous) for (const cb of ends) cb(error);
+  if (!state.destroyed) {
+    if (state.autoDestroy) stream.destroy(error);
+    else stream.emit("error", error);
+  }
+  if (synchronous) for (const cb of ends) cb(error);
+}
+
 function completeWrite(stream, entry, error) {
   const state = stream._writableState;
   state.length -= entry.length;

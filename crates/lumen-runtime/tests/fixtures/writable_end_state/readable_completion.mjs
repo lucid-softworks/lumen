@@ -449,4 +449,20 @@ for (const Stream of [Writable, Duplex]) {
   }
 }
 
+// Prepended listeners receive events but do not activate the initial read.
+for (const prepend of ["prependListener", "prependOnceListener"]) {
+  for (const activate of ["on", "once", "addListener", null]) {
+    const s = new PassThrough();
+    const events = [];
+    s[prepend]("readable", () => events.push("first"));
+    if (activate) s[activate]("readable", () => events.push("second"));
+    finished(s, error => events.push(error ?? "done"));
+    finishedPromise(s).then(() => events.push("promise"));
+    s.end();
+    await turn();
+    assert.deepEqual(events, activate ? ["first", "second", "done", "promise"] : ["first"]);
+    if (!activate) s.read(0);
+  }
+}
+
 globalThis.passed = true;

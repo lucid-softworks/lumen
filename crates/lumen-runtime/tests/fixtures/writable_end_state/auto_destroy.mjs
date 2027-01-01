@@ -450,13 +450,99 @@ for (const stage of ["write", "flush"]) {
     assert.deepEqual(events, emitClose ? ["destroy", "close"] : ["destroy"]);
     assert.equal(results.length, 2);
     assert.equal(results[0], results[1]);
-    // Lumen reports a write failure before destruction. Node can instead
-    // report the destroy hook's failure as the first error.
-    assert.ok(results[0] === cleanupError || (stage === "write" && results[0] === failure));
+    assert.equal(results[0], cleanupError);
+    assert.equal(s.errored, failure);
     assert.equal(s.listenerCount("error"), 2);
     detach();
     assert.equal(s.listenerCount("error"), 1);
   }
+}
+
+// A failed write owns the queue. No later entry can run a successful
+// finalizer, and the destroy hook sees the original failure exactly once.
+for (const mode of ["write", "writev", "transform"]) {
+  for (const async of [false, true]) {
+    for (const autoDestroy of [false, true]) {
+      const failure = new Error("write");
+      const events = [];
+      const fail = cb => {
+        events.push("attempt");
+        if (async) setImmediate(cb, failure);
+        else cb(failure);
+      };
+      const options = {
+        autoDestroy,
+        final(cb) { events.push("final"); cb(); },
+        destroy(error, cb) { assert.equal(error, failure); events.push("destroy"); cb(error); },
+      };
+      if (mode === "transform") options.transform = (x, enc, cb) => fail(cb);
+      else if (mode === "writev") options.writev = (xs, cb) => fail(cb);
+      else options.write = (x, enc, cb) => fail(cb);
+      const s = mode === "transform" ? new Transform(options) : new Writable(options);
+      const record = name => error => { assert.equal(error, failure); events.push(name); };
+      s.on("error", record("error"));
+      s.on("finish", () => events.push("finish"));
+      s.on("close", () => events.push("close"));
+      finished(s, record("finished"));
+      finishedPromise(s).then(() => events.push("success"), record("promise"));
+      if (mode === "writev") s.cork();
+      s.write("a", record("a"));
+      s.write("b", record("b"));
+      s.end("c", record("end"));
+      s.end(record("end2"));
+      await turn();
+      await turn();
+      const ends = ["end", "end2"];
+      const errors = ["error", "finished"];
+      const cleanup = autoDestroy ? ["destroy"] : errors;
+      assert.deepEqual(events, ["attempt", "a", "b",
+        ...(async ? [...ends, ...cleanup] : [...cleanup, ...ends]),
+        ...(autoDestroy ? [...errors, "close"] : []), "promise"]);
+      assert.equal(s.writableLength, 0);
+      assert.deepEqual(flags(s), [false, async, false, autoDestroy, autoDestroy, failure]);
+    }
+  }
+}
+
+// A synchronous failure behind a held write is still after end().
+// Late write-after-end callbacks must not replace the recorded error.
+{
+  const failure = new Error("queued");
+  const events = [];
+  const s = new Writable({
+    autoDestroy: false,
+    write(chunk, enc, cb) {
+      if (String(chunk) === "held") setImmediate(cb);
+      else cb(failure);
+    },
+  });
+  s.on("error", error => events.push(error));
+  s.write("held");
+  s.end("fail", error => events.push(error));
+  await turn();
+  await turn();
+  assert.equal(s.writableEnded, true);
+  assert.deepEqual(events, [failure, failure]);
+  s.write("late", error => events.push(error.code));
+  s.end("late", error => events.push(error.code));
+  await turn();
+  assert.deepEqual(events, [failure, failure, "ERR_STREAM_WRITE_AFTER_END", "ERR_STREAM_WRITE_AFTER_END"]);
+  assert.equal(s.errored, failure);
+}
+
+// Reentrant destruction owns the emitted error, but not the failed
+// operation or its pending end callbacks.
+for (const replacement of [undefined, new Error("replacement")]) {
+  const failure = new Error("write");
+  const events = [];
+  const s = new Writable({ autoDestroy: false, write(x, enc, cb) { cb(failure); } });
+  s.on("error", error => events.push(error));
+  s.on("close", () => events.push("close"));
+  s.write("x", error => { events.push(error); s.destroy(replacement); });
+  s.end(error => events.push(error));
+  await turn();
+  assert.deepEqual(events, [failure, failure, ...(replacement ? [replacement] : []), "close"]);
+  assert.equal(s.errored, failure);
 }
 
 globalThis.passed = true;

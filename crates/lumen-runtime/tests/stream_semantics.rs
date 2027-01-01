@@ -211,27 +211,33 @@ fn writable_reports_errors_and_drains_corked_batches_in_order() {
     let source = r#"
         const { Writable } = require("node:stream");
         globalThis.events = [];
-        const w = new Writable({
+        const failed = new Writable({
             write(chunk, encoding, done) { done(Error(chunk)); },
+        });
+        const w = new Writable({
             writev(entries, done) {
                 events.push(entries.map(item => item.chunk).join("+"));
                 setImmediate(done);
             }
         });
-        w.on("error", err => events.push("error " + err.message));
-        w.write("first", err => events.push("callback " + err.message));
-        w.cork();
-        w.write("a", () => events.push("a"));
-        w.write("b", () => events.push("b"));
-        w.end(() => events.push("end"));
-        w.on("finish", () => events.push("finish"));
+        failed.on("finish", () => events.push("unexpected finish"));
+        failed.on("error", err => {
+            events.push("error " + err.message);
+            // A failed stream is terminal. Check successful batching separately.
+            w.cork();
+            w.write("a", () => events.push("a"));
+            w.write("b", () => events.push("b"));
+            w.end(() => events.push("end"));
+            w.on("finish", () => events.push("finish"));
+        });
+        failed.write("first", err => events.push("callback " + err.message));
     "#;
     if let Completion::Throw { name, message } = runtime.eval(source).unwrap() {
         panic!("{name}: {message}");
     }
     match runtime.eval("events.join(',')").unwrap() {
         Completion::Value(result) => {
-            assert_eq!(result, "error first,callback first,a+b,a,b,end,finish")
+            assert_eq!(result, "callback first,error first,a+b,a,b,end,finish")
         }
         Completion::Throw { name, message } => panic!("{name}: {message}"),
     }
