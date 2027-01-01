@@ -221,6 +221,53 @@ checkOrder(false);
 Promise.resolve().then(() => checkOrder(true));
 process.nextTick(() => checkOrder(false));
 setImmediate(() => checkOrder(false));
+// Idle flush work is submitted inside end(), ahead of later subscriptions.
+// An extra asynchronous hop puts EOF beyond the listener's initial read.
+for (const mode of ["tick", "microtask", "promise"]) {
+  for (const extra of [false, true]) {
+    const schedule = mode === "tick" ? process.nextTick :
+      mode === "promise" ? fn => Promise.resolve().then(fn) : queueMicrotask;
+    const run = () => {
+      const events = [];
+      const s = new Transform({
+        flush(cb) {
+          events.push("flush");
+          schedule(() => process.nextTick(() => extra ? process.nextTick(cb) : cb()));
+        },
+      });
+      finished(s, error => events.push(error ?? "done"));
+      promises.finished(s).then(() => events.push("promise"));
+      s.end();
+      assert.deepEqual(events, ["flush"]);
+      schedule(() => s.on("readable", () => {}));
+      setImmediate(() => {
+        assert.equal(s.closed, !extra, mode);
+        assert.deepEqual(events, extra ? ["flush"] : ["flush", "done", "promise"]);
+        if (extra) s.read();
+      });
+    };
+    if (mode === "tick") process.nextTick(run);
+    else run();
+  }
+}
+// A successful flush queues finish even if the hook then tears down.
+for (const failure of [undefined, new Error("after flush")]) {
+  const events = [];
+  const s = new Transform({
+    flush(cb) {
+      cb();
+      if (failure) throw failure;
+      this.destroy();
+    },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  s.on("close", () => events.push("close"));
+  s.end();
+  assert.deepEqual(events, []);
+  setImmediate(() => assert.deepEqual(events,
+    failure ? ["finish", failure, "close"] : ["finish", "close"]));
+}
 "#;
     let eval = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
         .args(["-e", source])

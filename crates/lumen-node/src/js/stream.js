@@ -515,10 +515,11 @@ defineMethods(Writable, class extends Stream {
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
     // Every end() callback settles together, before 'finish'.
     const settle = error => settleEndCallbacks(state, error);
-    queueWrite(this, { kind: "finish", cb: settle, finish: () => {
+    queueWrite(this, { kind: "finish", cb: settle, finish: (inline = false) => {
       if (state.finished || finishCanceled(state)) return;
       const done = () => {
-        if (state.finished || finishCanceled(state)) return;
+        if (state.finished || (finishCanceled(state) && !state.finishQueued)) return;
+        state.finishQueued = false;
         state.finished = true;
         // A finish queued before subscription can supply EOF synchronously
         // in an end callback or finish listener, but not in a later promise.
@@ -545,11 +546,8 @@ defineMethods(Writable, class extends Stream {
       // The finish entry has left the queue, but _final still owns a
       // callback. Cancellation suppresses finish, not callback retirement.
       state.finalPending = true;
-      const finalCallback = (err) => {
-        state.finalPending = false;
-        if (finishCanceled(state)) return;
-        if (!err) done();
-        else if (state.cancelFileWrites) { this.destroy(err); settle(err); }
+      const failFinal = err => {
+        if (state.cancelFileWrites) { this.destroy(err); settle(err); }
         else {
           state.errored = err;
           settle(err);
@@ -557,15 +555,32 @@ defineMethods(Writable, class extends Stream {
           else this.emit("error", err);
         }
       };
+      const finalCallback = err => {
+        if (inline && !state.finalPending) {
+          if (err) this.destroy(err);
+          return;
+        }
+        state.finalPending = false;
+        if (finishCanceled(state)) return;
+        if (!inline) return err ? failFinal(err) : done();
+        // Deliver synchronous flush results after end() returns. A later
+        // destroy cannot cancel a flush that already succeeded.
+        if (err) queueMicrotask(() => failFinal(err));
+        else {
+          state.finishQueued = true;
+          queueMicrotask(done);
+        }
+      };
       try {
         if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
         else this._final(finalCallback);
       } catch (error) {
-        // Exceptions after callback delivery belong to user code, such
-        // as a finish listener, and must not complete the finalizer twice.
-        if (!state.finalPending) throw error;
+        // Deferred finish listeners can throw through the callback.
+        // Inline notifications are queued, so only the hook ran here.
+        if (!inline && !state.finalPending) throw error;
         finalCallback(error);
       } finally {
+        inline = false;
         // The synchronous finalizer body can push EOF on either side
         // of its callback. An asynchronous completion is too late.
         if (state.readAfterEnd) {
@@ -733,6 +748,7 @@ function cancelPendingWrites(state) {
       if (cb) queueMicrotask(() => cb(writeError));
     }
   }
+  if (state.finishQueued) return;
   for (const cb of state.endCallbacks.splice(0)) {
     queueMicrotask(() => cb(endError));
   }
@@ -825,6 +841,14 @@ function queueWrite(stream, entry) {
     entry.tickOrigin = __asyncContext.captureTickOrigin();
   if (state.active) {
     state.pending.push(entry);
+    return;
+  }
+  // An idle Transform starts its flush hook inside end(). Its work must
+  // enter the queues before later subscriptions, even inside a tick.
+  if (entry.kind === "finish" && entry.tickOrigin &&
+      stream instanceof Transform && "_flush" in stream && stream._final === Transform.prototype._final) {
+    state.tickOrigin = entry.tickOrigin;
+    entry.finish(true);
     return;
   }
   startWrite(state, entry);
