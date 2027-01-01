@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { Duplex, PassThrough, Readable, Transform, Writable, finished, pipeline } from "node:stream";
 import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
 
@@ -604,6 +605,86 @@ for (const mode of ["sync", "afterCallback", "delayed", "replace", "before"]) {
   s.end(error => events.push(error?.code));
   await turn();
   assert.deepEqual(events, ["write", "ERR_STREAM_DESTROYED", "close"]);
+}
+
+// Empty EOF that had no reader still owes one asynchronous notification.
+{
+  const s = new Duplex({ read() {} });
+  s.end();
+  s.push(null);
+  await turn();
+  let resolved = false;
+  once(s, "readable").then(() => { resolved = true; });
+  assert.equal(resolved, false);
+  await turn();
+  assert.equal(resolved, true);
+  assert.equal(s.closed, true);
+  assert.equal(s.listenerCount("readable"), 0);
+  assert.equal(s.listenerCount("error"), 0);
+}
+
+// A timer's nested flush ticks precede a subscription in a later job.
+// An earlier prepended observer must still get its one notification.
+for (const early of [false, true]) {
+  const events = [];
+  let s;
+  await new Promise(resolve => setTimeout(() => {
+    s = new Transform({ flush(cb) { process.nextTick(() => process.nextTick(cb)); } });
+    if (early) s.prependOnceListener("readable", () => events.push("early"));
+    finished(s, error => events.push(error ?? "done"));
+    s.end();
+    queueMicrotask(() => s.on("readable", () => events.push("late")));
+    setImmediate(resolve);
+  }, 0));
+  assert.equal(s.closed, true);
+  assert.deepEqual(events, early ? ["early", "done"] : ["done"]);
+  assert.equal(s.listenerCount("readable"), 1);
+}
+
+// Dispatch must not inspect the prototype chain or call replaceable
+// reflection functions while deciding when to run a transform.
+for (const key of ["getOwnPropertyDescriptor", "getPrototypeOf", "proxy"]) {
+  const s = new Transform({ transform(x, enc, cb) { cb(null, x); } });
+  const trap = () => { throw new Error("unexpected reflection"); };
+  const original = Object[key];
+  try {
+    if (key === "proxy") new Proxy(s, { getPrototypeOf: trap }).write("x");
+    else {
+      Object[key] = trap;
+      s.write("x");
+    }
+  } finally {
+    if (key !== "proxy") Object[key] = original;
+    s.destroy();
+  }
+}
+
+// A custom PassThrough retains the user's transform and flush ordering.
+for (const direct of [true, false]) {
+  const events = [];
+  const transform = (x, enc, cb) => { events.push("write"); cb(); };
+  const flush = cb => { events.push("flush"); cb(); };
+  const s = direct ? new PassThrough() : new PassThrough({ transform, flush });
+  if (direct) { s._transform = transform; s._flush = flush; }
+  s.write("x");
+  events.push("returned");
+  s.end();
+  assert.deepEqual(events, ["write", "returned", "flush"]);
+  s.resume();
+}
+
+// A synchronous flush failure wins over reentrant cleanup.
+{
+  const failure = new Error("flush");
+  const s = new Transform({ flush(cb) { cb(failure); this.destroy(new Error("cleanup")); } });
+  const results = [];
+  finished(s, error => results.push(error));
+  finishedPromise(s).catch(error => results.push(error));
+  s.end(error => results.push(error));
+  await turn();
+  assert.deepEqual(results, [failure, failure, failure]);
+  assert.equal(s.errored, failure);
+  assert.equal(s.writableFinished, false);
 }
 
 globalThis.passed = true;

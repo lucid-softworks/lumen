@@ -121,8 +121,23 @@ defineMethods(Readable, class extends Stream {
       // Notification alone does not consume EOF. An idle Duplex waits for
       // read() or resume(), including a read made by the listener itself.
       if (!state.flowing && autoClosingDuplex(this)) {
-        if (this.listenerCount("readable")) this.emit("readable");
         const writable = this._writableState;
+        const pending = writable.initialRead;
+        // A pre-checkpoint flush tick precedes a job that subscribes to
+        // it, even when Lumen has already run the subscribing job.
+        const earlierTick = pending?.beforeJobs && duplexKinds.get(writable) === Transform &&
+          __asyncContext.tickOrigin() === writable.tickOrigin;
+        if (this.listenerCount("readable")) {
+          // Let a custom emitter retain control of its own dispatch.
+          if (!earlierTick || (pending.observers && this.emit !== EventEmitter.prototype.emit))
+            this.emit("readable");
+          else if (pending.observers) {
+            const current = this.rawListeners("readable");
+            emitListenerSnapshot(this, pending.observers.filter(fn => current.includes(fn)));
+          }
+        } else if (!state.readStarted && !state.buffer.length && duplexKinds.get(writable) === Duplex) {
+          state.pendingEOF = true;
+        }
         if (writable.finalPending && writable.readAfterEnd) maybeEmitEnd(this, true);
         return false;
       }
@@ -142,7 +157,7 @@ defineMethods(Readable, class extends Stream {
     else {
       state.buffer.push(chunk);
       state.length += state.objectMode ? 1 : chunk.length;
-      if (state.inTransform) scheduleBufferedReadable(this, state);
+      if (state.inDuplexWrite) scheduleBufferedReadable(this, state);
       else this.emit("readable");
     }
     return state.length < state.highWaterMark;
@@ -150,6 +165,7 @@ defineMethods(Readable, class extends Stream {
 
   read(size) {
     const state = this._readableState;
+    state.readStarted = true;
     if (state.objectMode) {
       if (size === 0 || state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
       state.dataEmitted = true;
@@ -337,7 +353,7 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
 
 function readableListenerRemoved(stream) {
   const state = stream._readableState;
-  if (!state?.readableListening || state.ended || stream.listenerCount("readable")) return;
+  if (!state?.readableListening || state.destroyed || stream.listenerCount("readable")) return;
   // Replacing listeners within the same turn keeps the existing read.
   process.nextTick(() => {
     if (!stream.listenerCount("readable")) state.readableListening = false;
@@ -357,6 +373,7 @@ function readableListenerAdded(stream, event) {
     // can observe EOF from end() but must not request a second read.
     if (state.initialReadWaiting) return maybeEmitEnd(stream, true);
     const initialRead = () => {
+      state.readStarted = true;
       if (!state.ended && !state.buffer.length) state.initialReadWaiting = true;
       if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
         stream.read(0);
@@ -370,11 +387,21 @@ function readableListenerAdded(stream, event) {
     // precede a job only when the write started outside that checkpoint.
     const queued = undispatched ? waiting + 1 : (inJob && writable.tickOrigin?.beforeJobs ? waiting : 0);
     scheduleInitialRead(stream, initialRead, inJob, writable.ended && !writable.finished, queued);
+    // A prepended observer may have been present before this first
+    // activating listener. Keep its once wrapper and original receiver.
+    if (writable.initialRead.beforeJobs && stream.listenerCount("readable") > 1)
+      writable.initialRead.observers = stream.rawListeners("readable").slice(0, -1);
     return;
   }
   if (!state.buffer.length) {
+    if (state.endEmitted || state.readableListening) return;
     queueMicrotask(() => {
-      if (!state.destroyed) maybeEmitEnd(stream, true);
+      if (state.destroyed || state.endEmitted) return;
+      if (state.pendingEOF) {
+        state.pendingEOF = false;
+        stream.emit("readable");
+      }
+      maybeEmitEnd(stream, true);
     });
     return;
   }
@@ -410,6 +437,9 @@ function flow(stream) {
 // endEmitted is set before queueing the event. The actual delivery boundary
 // matters to compatibility HTTP/2 pipeline teardown with a queued EOF.
 const deliveredReadableEnds = new WeakSet();
+// Brand the state created by the constructors. A proxy can forward the
+// state without exposing its prototype or invoking reflection hooks.
+const duplexKinds = new WeakMap();
 function autoClosingDuplex(stream) {
   const state = stream._writableState;
   return state?.autoDestroy && ownsWritableClose(stream, state);
@@ -620,8 +650,16 @@ defineMethods(Writable, class extends Stream {
         if (!inline) return err ? failFinal(err) : done();
         // Deliver synchronous flush results after end() returns. A later
         // destroy cannot cancel a flush that already succeeded.
-        if (err) queueMicrotask(() => failFinal(err));
-        else {
+        if (err) {
+          // The failed hook owns the error and all accepted end callbacks.
+          // Claim destruction before returning to user code. Only delivery
+          // waits until end() returns.
+          const ends = state.endCallbacks.splice(0);
+          state.errored = err;
+          if (state.autoDestroy && usesGenericDestroy(this)) this.destroy(err);
+          else queueMicrotask(() => this.emit("error", err));
+          queueMicrotask(() => { for (const callback of ends) callback(err); });
+        } else {
           state.finishQueued = true;
           queueMicrotask(done);
         }
@@ -890,7 +928,7 @@ function queueWrite(stream, entry) {
   const state = stream._writableState;
   // Capture submission order before deferred dispatch. A later end()
   // may be in a different checkpoint from the write it waits for.
-  if (stream instanceof Duplex && !stream._readableState.disabled && autoClosingDuplex(stream))
+  if (duplexKinds.has(state) && !stream._readableState.disabled && autoClosingDuplex(stream))
     entry.tickOrigin = __asyncContext.captureTickOrigin();
   if (state.active) {
     state.pending.push(entry);
@@ -899,49 +937,47 @@ function queueWrite(stream, entry) {
   // An idle Transform starts its flush hook inside end(). Its work must
   // enter the queues before later subscriptions, even inside a tick.
   if (entry.kind === "finish" && entry.tickOrigin &&
-      stream instanceof Transform && "_flush" in stream && stream._final === Transform.prototype._final) {
+      duplexKinds.get(state) === Transform && "_flush" in stream && stream._final === Transform.prototype._final) {
     state.tickOrigin = entry.tickOrigin;
     entry.finish(true);
+    return;
+  }
+  // A synchronous write can leave EOF ready for an immediate read.
+  // Queue finish before that read's end notification, without an extra
+  // dispatch job after the readable side has already ended.
+  if (entry.kind === "finish" && entry.tickOrigin && stream._readableState.ended &&
+      duplexKinds.get(state) === Duplex) {
+    queueMicrotask(entry.finish);
     return;
   }
   startWrite(stream, state, entry);
 }
 
-// Inspect hooks without invoking accessors before their actual dispatch.
-function dataMethod(stream, name) {
-  for (let obj = stream; obj; obj = Object.getPrototypeOf(obj)) {
-    const desc = Object.getOwnPropertyDescriptor(obj, name);
-    if (desc) return desc.value;
-  }
-}
-function inlineTransform(stream) {
-  if (!(stream instanceof Transform)) return false;
-  const hook = dataMethod(stream, "_transform");
-  return typeof hook === "function" && hook !== Transform.prototype._transform &&
-    hook !== PassThrough.prototype._transform && dataMethod(stream, "_write") === Transform.prototype._write &&
-    dataMethod(stream, "_final") === Transform.prototype._final;
+function inlineDuplexWrite(state) {
+  const kind = duplexKinds.get(state);
+  return kind === Transform || (kind === Duplex && !state.destroyResource);
 }
 
 function startWrite(stream, state, entry, origin = entry.tickOrigin) {
-  // Invoke user transforms in submission order. Deferring the hook lets a
+  // Invoke duplex writes in submission order. Deferring the hook lets a
   // later subscription overtake jobs it queues. Drain synchronous successors
   // iteratively, stopping at an async write or a new checkpoint.
   while (entry) {
     state.active = entry;
     state.tickOrigin = entry.tickOrigin;
     if (!origin || origin.beforeJobs !== entry.tickOrigin?.beforeJobs ||
-        entry.kind !== "write" || !inlineTransform(stream)) {
+        entry.kind !== "write" || !inlineDuplexWrite(state)) {
       queueMicrotask(state.dispatch);
       return;
     }
     if (state.initialRead?.queued) state.initialRead.queued--;
     const readable = stream._readableState;
-    const previous = readable.inTransform;
-    readable.inTransform = true;
+    const previous = readable.inDuplexWrite;
+    readable.inDuplexWrite = true;
     try {
       entry = __asyncContext.withTickOrigin(entry.tickOrigin, () => dispatchWrite(stream, entry, true));
     } finally {
-      readable.inTransform = previous;
+      readable.inDuplexWrite = previous;
     }
   }
 }
@@ -1113,6 +1149,7 @@ function Duplex(opts) {
   if (opts === undefined) opts = {};
   Readable.call(this, opts);
   this._writableState = writableState(this, opts);
+  duplexKinds.set(this._writableState, Duplex);
   if (opts.readable === false) {
     this.readable = false;
     this._readableState.disabled = true;
@@ -1135,7 +1172,9 @@ defineMethods(Duplex, class extends Readable {
     const {encoding, highWaterMark} = this._readableState;
     this._readableState = new Readable({encoding, highWaterMark})._readableState;
     if (this.listenerCount("data")) this._readableState.flowing = true;
+    const kind = duplexKinds.get(this._writableState);
     this._writableState = writableState(this, {highWaterMark: this._writableState.highWaterMark});
+    duplexKinds.set(this._writableState, kind);
     this.readable = this.writable = true;
   }
 });
@@ -1150,6 +1189,7 @@ function Transform(opts) {
   if (!(this instanceof Transform)) return new Transform(opts);
   if (opts === undefined) opts = {};
   Duplex.call(this, opts);
+  duplexKinds.set(this._writableState, Transform);
   if (typeof opts.transform === "function") this._transform = opts.transform;
   if (typeof opts.flush === "function") this._flush = opts.flush;
 }
@@ -1161,7 +1201,7 @@ defineMethods(Transform, class extends Duplex {
       if (data != null) this.push(data);
       // Keep a full output buffer charged until write() reports pressure.
       const state = this._readableState;
-      if (state.inTransform && state.length && state.length >= state.highWaterMark)
+      if (state.inDuplexWrite && state.length && state.length >= state.highWaterMark)
         queueMicrotask(cb);
       else cb();
     });

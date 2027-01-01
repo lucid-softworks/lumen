@@ -105,7 +105,13 @@ fn writable_normalizes_chunks_before_queuing_writes() {
         new Writable({ write }).setDefaultEncoding("hex").end("ff");
         new Writable({ decodeStrings: false, write }).end("text");
         new Writable({ decodeStrings: false, write }).write("a", "buffer");
-        new Duplex({ writableObjectMode: true, write }).end("object", "hex");
+        // A Duplex can invoke its hook inline while unrelated Writable
+        // instances are queued. Check its normalization independently.
+        globalThis.duplexEvents = [];
+        new Duplex({
+            writableObjectMode: true,
+            write(chunk, encoding, done) { duplexEvents.push([chunk, encoding]); done(); },
+        }).end("object", "hex");
 
         const batch = new Writable({
             defaultEncoding: "latin1",
@@ -125,8 +131,9 @@ fn writable_normalizes_chunks_before_queuing_writes() {
         panic!("{name}: {message}");
     }
     let verify = r#"
+        assert.deepEqual(duplexEvents, [["object", "hex"]]);
         assert.deepEqual(events, [
-            ["c3a9", "buffer"], ["ff", "buffer"], ["text", "utf8"], ["a", "buffer"], ["object", "hex"],
+            ["c3a9", "buffer"], ["ff", "buffer"], ["text", "utf8"], ["a", "buffer"],
             ["e9", "buffer"], ["4142", "buffer"], ["ac20", "buffer"], ["43", "buffer"], ["4445", "buffer"]
         ]);
     "#;

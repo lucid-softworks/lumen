@@ -63,6 +63,24 @@ for (const mixed of [true, false]) {
   });
 }
 
+// A plain Duplex can also enqueue its EOF tick from a write microtask.
+{
+  const s = new Duplex({
+    read() {},
+    write(x, enc, cb) {
+      queueMicrotask(() => process.nextTick(() => { this.push(null); cb(); }));
+    },
+  });
+  const events = [];
+  finished(s, error => events.push(error ?? "callback"));
+  promises.finished(s).then(() => events.push("promise"));
+  s.end("x");
+  queueMicrotask(() => s.on("readable", () => {}));
+  setImmediate(() => {
+    assert.deepEqual(events, ["callback", "promise"]);
+    assert.equal(s.closed, true);
+  });
+}
 // A write already in _transform can finish in the same callback that
 // adds the listener. A release in a later microtask misses that read.
 for (const timing of ["sync", "promise", "later"]) {

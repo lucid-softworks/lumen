@@ -3,6 +3,8 @@
 // The timer wrappers bootstrap before node:async_hooks.
 
 const legacyPipeErrorPairs = new WeakSet();
+// Private dispatch shared by EventEmitter and stream EOF notifications.
+let emitListenerSnapshot;
 const activeTimerResources = globalThis.__timers.activeResources;
 const __node = globalThis.__node;
 const __os = globalThis.__os;

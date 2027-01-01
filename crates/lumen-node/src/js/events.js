@@ -162,6 +162,15 @@ function errorListeners() {
 function captureResult(result) {
   if (this[kCapture]) captureRejection(this, result);
 }
+// Use the same receiver and rejection policy as native emit when a
+// stream has already taken a listener snapshot at a checkpoint.
+const applyListener = Reflect.apply;
+emitListenerSnapshot = (target, listeners) => {
+  for (const listener of listeners) {
+    const result = applyListener(listener, target, []);
+    if (result != null) captureResult.call(target, result);
+  }
+};
 function unhandledError(err) {
   if (err instanceof Error) throw err;
   let text;
