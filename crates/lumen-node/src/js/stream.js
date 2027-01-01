@@ -154,12 +154,24 @@ defineMethods(Readable, class extends Stream {
     if (state.destroyed) return false;
     // A deferred write produced data. An earlier empty read cannot
     // cross that data, even if another read drains it before _final.
-    if (this._writableState?.readAfterEnd && (state.objectMode || chunk.length))
+    const hadReadAfterEnd = !!this._writableState?.readAfterEnd;
+    let clearedReadAfterEnd = false;
+    if (hadReadAfterEnd && (state.objectMode || chunk.length)) {
       this._writableState.readAfterEnd = false;
+      clearedReadAfterEnd = true;
+    }
     if (state.encoding && chunk instanceof Uint8Array) chunk = Buffer.from(chunk).toString(state.encoding);
-    if (state.flowing) {
+    if (state.flowing && !state.buffer.length) {
       state.dataEmitted = true;
       this.emit("data", chunk);
+    }
+    else if (state.flowing) {
+      // Flowing mode was activated between writes, but resume() only
+      // scheduled the drain. Queue behind the buffered chunks and drain
+      // them first so new output cannot overtake existing output.
+      state.buffer.push(chunk);
+      state.length += state.objectMode ? 1 : chunk.length;
+      flow(this);
     }
     else {
       state.buffer.push(chunk);
@@ -168,6 +180,14 @@ defineMethods(Readable, class extends Stream {
         if (state.objectMode || chunk.length) scheduleBufferedReadable(this, state, true);
       } else this.emit("readable");
     }
+    // A read made by a listener during this delivery belongs to the
+    // active write. Its marker must survive that write's callback,
+    // unlike an empty read made before the output existed. A marker
+    // that was absent, or that this push cleared, can only have been
+    // recreated by that listener.
+    const writable = this._writableState;
+    if ((!hadReadAfterEnd || clearedReadAfterEnd) && writable?.readAfterEnd && writable.active)
+      writable.deliveredReadFor = writable.active;
     return state.length < state.highWaterMark;
   }
 
@@ -1129,7 +1149,11 @@ function dispatchWrite(stream, entry, inline = false) {
       // after end() committed the writable side.
       if (state.ended) state.endWaitedForWrite = true;
       // Deferring pressure accounting does not make the transform async.
-      if (state.readAfterEnd && !entry.pressureDeferred) state.readAfterEnd = false;
+      // A read made during this write's own output delivery is exempt:
+      // it arrived with the data, not before it, and must reach EOF.
+      if (state.readAfterEnd && !entry.pressureDeferred && state.deliveredReadFor !== entry)
+        state.readAfterEnd = false;
+      if (state.deliveredReadFor === entry) state.deliveredReadFor = null;
       expireInitialRead(state);
     }
     // A writer can retain its callback. Drop the chunk as soon as it completes.

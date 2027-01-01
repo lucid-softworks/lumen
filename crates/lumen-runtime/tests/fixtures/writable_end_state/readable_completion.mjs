@@ -1021,4 +1021,60 @@ for (const direct of [true, false]) {
   assert.equal(s.writableFinished, false);
 }
 
+// Activating flowing mode between writes must drain buffered output
+// before exposing new output, and still complete both finished() APIs.
+for (const objectMode of [false, true]) {
+  const s = new PassThrough({ objectMode });
+  const seen = [];
+  const events = [];
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.write("a");
+  s.on("data", chunk => seen.push(chunk.toString()));
+  s.end("b");
+  await turn();
+  await turn();
+  assert.deepEqual(seen, ["a", "b"], objectMode);
+  assert.ok(events.includes("end"), objectMode);
+  assert.ok(events.includes("finish"), objectMode);
+  assert.ok(events.includes("close"), objectMode);
+  assert.ok(events.includes("callback"), objectMode);
+  assert.ok(events.includes("promise"), objectMode);
+  assert.equal(s.closed, true, objectMode);
+}
+
+// A read made while an asynchronous writer delivers its output must
+// survive that write's callback and consume the EOF from finalization.
+for (const kind of ["transform", "duplex"]) {
+  const s = kind === "transform"
+    ? new Transform({ transform(chunk, _encoding, cb) { setImmediate(() => cb(null, chunk)); } })
+    : new Duplex({
+        read() {},
+        write(chunk, _encoding, cb) { setImmediate(() => { this.push(chunk); cb(); }); },
+        final(cb) { this.push(null); cb(); },
+      });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end("x");
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x", kind);
+  assert.ok(events.includes("end"), kind);
+  assert.ok(events.includes("finish"), kind);
+  assert.ok(events.includes("close"), kind);
+  assert.ok(events.includes("callback"), kind);
+  assert.ok(events.includes("promise"), kind);
+  assert.equal(s.closed, true, kind);
+}
+
 globalThis.passed = true;
