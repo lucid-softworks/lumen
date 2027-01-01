@@ -163,9 +163,44 @@ pub(super) fn install_number(it: &mut Interp) {
 /// places for `Number.prototype.toFixed`. The spec rounds to nearest and, on an *exact* tie, picks
 /// the larger n (ties away from zero) — whereas Rust's `{:.*}` rounds ties to even. The tie must be
 /// judged on the true binary64 value: `0.15` is really `0.1499…` and must round down, while `0.5`
-/// is an exact tie and rounds up. We therefore expand `x` to its exact decimal digits and round
-/// half-up ourselves: round up iff the exact digit just past the cut is ≥ 5.
+/// is an exact tie and rounds up.
 fn to_fixed_magnitude(x: f64, digits: usize) -> String {
+    if digits > 16 {
+        return expanded_fixed_magnitude(x, digits);
+    }
+    // Scale the binary significand exactly. For x < 1e21 and at most 16
+    // places, both the 53-bit significand times 5^digits and the final
+    // scaled integer (< 1e37 before rounding) fit in u128.
+    let bits = x.to_bits();
+    let biased = (bits >> 52) as i32;
+    let fraction = bits & ((1 << 52) - 1);
+    let significand = if biased == 0 {
+        fraction
+    } else {
+        fraction | (1 << 52)
+    };
+    let scaled = u128::from(significand) * 5u128.pow(digits as u32);
+    let exponent = biased.max(1) - 1075 + digits as i32;
+    let rounded = if exponent >= 0 {
+        scaled << exponent
+    } else if exponent <= -128 {
+        // Even the largest scaled significand has fewer than 91 bits.
+        0
+    } else {
+        // The first discarded bit selects the larger integer on ties.
+        (scaled >> -exponent) + ((scaled >> (-exponent - 1)) & 1)
+    };
+    if digits == 0 {
+        return rounded.to_string();
+    }
+    let mut out = String::with_capacity(digits + 23);
+    use std::fmt::Write;
+    write!(out, "{rounded:0width$}", width = digits + 1).unwrap();
+    out.insert(out.len() - digits, '.');
+    out
+}
+
+fn expanded_fixed_magnitude(x: f64, digits: usize) -> String {
     // The exact decimal expansion of a finite f64 terminates. Its number of fractional digits is
     // `-e2` where `x = significand × 2^e2` with an integer significand — bounded by 1074 (the
     // smallest subnormal). Formatting to at least that many places incurs no rounding, so the digit
@@ -639,5 +674,43 @@ pub(crate) fn nf_bigint(i: &mut Interp, _: Value, a: &[Value]) -> Result<Value, 
         Value::Bool(b) => Ok(Value::BigInt(crate::bigint::JsBigInt::from_u64(b as u64))),
         Value::Str(s) => ab(i.to_bigint(&Value::Str(s))).map(Value::BigInt),
         _ => Err(i.make_error("TypeError", "Cannot convert value to a BigInt")),
+    }
+}
+
+#[cfg(test)]
+mod fixed_tests {
+    use super::*;
+
+    #[test]
+    fn short_fixed_matches_full_expansion() {
+        for digits in 0..=16 {
+            for x in [
+                0.0,
+                f64::from_bits(1),
+                f64::MIN_POSITIVE,
+                0.15,
+                1.005,
+                9.9999,
+                1e21_f64.next_down(),
+                1e18,
+                0.5,
+                1.25,
+                2.675,
+            ] {
+                assert_eq!(
+                    to_fixed_magnitude(x, digits),
+                    expanded_fixed_magnitude(x, digits),
+                    "{x} at {digits} places"
+                );
+            }
+            let tie = 1.0 / (1u64 << (digits + 1)) as f64;
+            for x in [tie.next_down(), tie, tie.next_up()] {
+                assert_eq!(
+                    to_fixed_magnitude(x, digits),
+                    expanded_fixed_magnitude(x, digits),
+                    "{x} at {digits} places"
+                );
+            }
+        }
     }
 }
