@@ -43,6 +43,10 @@ const JS_FILES: &[GlueFile] = &[
         wrap: false,
     },
     GlueFile {
+        name: "os_constants.js",
+        wrap: true,
+    },
+    GlueFile {
         name: "events.js",
         wrap: true,
     },
