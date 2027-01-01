@@ -30,6 +30,7 @@ struct ExactPath {
     prefix: [Option<Rc<BindingLayout>>; 2],
     // Pin only the allocation whose identity we compare. While that scope
     // is live its parent links keep every other guard alive.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     first: Weak<RefCell<Scope>>,
     guards: Box<[ExactGuard]>,
     binding: *const Binding,

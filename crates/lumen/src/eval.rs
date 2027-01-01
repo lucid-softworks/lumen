@@ -1749,52 +1749,67 @@ impl Interp {
         let (iterator, next) = self.get_iterator(value)?;
         let mut received = Resume::Next(Value::Undefined);
         loop {
-            let (result, returning) = match received {
-                Resume::Next(v) => (self.call(next.clone(), iterator.clone(), &[v])?, false),
-                Resume::Throw(e) => {
-                    // GetMethod(iterator, "throw"): a non-callable non-nullish value throws; an
-                    // absent method is a protocol violation — close the inner iterator (close
-                    // errors propagate) and then throw TypeError.
-                    let throw = self.get_member(&iterator, "throw")?;
-                    if matches!(throw, Value::Undefined | Value::Null) {
-                        self.iterator_close_normal(&iterator)?;
-                        return Err(
-                            self.throw("TypeError", "the delegated iterator has no 'throw' method")
-                        );
-                    }
-                    if !throw.is_callable() {
-                        return Err(self.throw("TypeError", "iterator 'throw' is not callable"));
-                    }
-                    (self.call(throw, iterator.clone(), &[e])?, false)
+            match self.delegate_step(&iterator, &next, received)? {
+                DelegateStep::Value(v) => return Ok(v),
+                DelegateStep::Return(v) => return Err(Abrupt::Return(v)),
+                DelegateStep::Yield(result) => {
+                    self.yield_raw_result = true;
+                    received = crate::coroutine::coroutine_yield(self, result);
                 }
-                Resume::Return(v) => {
-                    let ret = self.get_member(&iterator, "return")?;
-                    if matches!(ret, Value::Undefined | Value::Null) {
-                        return Err(Abrupt::Return(v));
-                    }
-                    if !ret.is_callable() {
-                        return Err(self.throw("TypeError", "iterator 'return' is not callable"));
-                    }
-                    (self.call(ret, iterator.clone(), &[v])?, true)
-                }
-            };
-            if !matches!(result, Value::Obj(_)) {
-                return Err(self.throw("TypeError", "iterator result is not an object"));
             }
-            let done = self.get_member(&result, "done")?;
-            if self.to_boolean(&done) {
-                let v = self.get_member(&result, "value")?;
-                return if returning {
-                    Err(Abrupt::Return(v))
-                } else {
-                    Ok(v)
-                };
-            }
-            // GeneratorYield forwards the inner result object as-is — its `value` is not read
-            // here, and the driver must not re-wrap it.
-            self.yield_raw_result = true;
-            received = crate::coroutine::coroutine_yield(self, result);
         }
+    }
+
+    /// Forward one resumption of a `yield*` to its inner iterator.
+    pub(crate) fn delegate_step(
+        &mut self,
+        iterator: &Value,
+        next: &Value,
+        received: crate::coroutine::Resume,
+    ) -> Result<DelegateStep, Abrupt> {
+        use crate::coroutine::Resume;
+        let (result, returning) = match received {
+            Resume::Next(v) => (self.call(next.clone(), iterator.clone(), &[v])?, false),
+            Resume::Throw(e) => {
+                // GetMethod(iterator, "throw"): a non-callable non-nullish value throws; an
+                // absent method is a protocol violation — close the inner iterator (close
+                // errors propagate) and then throw TypeError.
+                let throw = self.get_member(iterator, "throw")?;
+                if matches!(throw, Value::Undefined | Value::Null) {
+                    self.iterator_close_normal(iterator)?;
+                    return Err(
+                        self.throw("TypeError", "the delegated iterator has no 'throw' method")
+                    );
+                }
+                if !throw.is_callable() {
+                    return Err(self.throw("TypeError", "iterator 'throw' is not callable"));
+                }
+                (self.call(throw, iterator.clone(), &[e])?, false)
+            }
+            Resume::Return(v) => {
+                let ret = self.get_member(iterator, "return")?;
+                if matches!(ret, Value::Undefined | Value::Null) {
+                    return Ok(DelegateStep::Return(v));
+                }
+                if !ret.is_callable() {
+                    return Err(self.throw("TypeError", "iterator 'return' is not callable"));
+                }
+                (self.call(ret, iterator.clone(), &[v])?, true)
+            }
+        };
+        if !matches!(result, Value::Obj(_)) {
+            return Err(self.throw("TypeError", "iterator result is not an object"));
+        }
+        let done = self.get_member(&result, "done")?;
+        if !self.to_boolean(&done) {
+            return Ok(DelegateStep::Yield(result));
+        }
+        let v = self.get_member(&result, "value")?;
+        Ok(if returning {
+            DelegateStep::Return(v)
+        } else {
+            DelegateStep::Value(v)
+        })
     }
 
     /// AsyncIteratorClose for the inlined `for await` loop: fetch `return`, call it with no
@@ -3612,6 +3627,14 @@ impl Interp {
         if optional && matches!(func, Value::Undefined | Value::Null) {
             self.short_circuit = true;
             return Ok(Value::Undefined);
+        }
+        #[cfg(lumen_jit)]
+        if let [ArrayElem::Item(Expr::Func(callback))] = args {
+            if let Some(result) =
+                crate::bytecode::map_literal::inline_arrow(self, &func, &this, callback, env)
+            {
+                return result;
+            }
         }
         // Evaluate the arguments even when the callee is invalid. Small
         // ordinary calls can borrow a stack slice instead of allocating a Vec.
@@ -7638,6 +7661,16 @@ pub enum Hint {
     Default,
     Number,
     String,
+}
+
+/// Where one resumption of a `yield*` left its inner iterator.
+pub(crate) enum DelegateStep {
+    /// Still running. The result object passes to the outer driver unread.
+    Yield(Value),
+    /// Finished: the value of the `yield*` expression.
+    Value(Value),
+    /// Finished by `return()`: the outer body returns this value.
+    Return(Value),
 }
 
 enum LoopStep {

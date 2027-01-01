@@ -1690,7 +1690,9 @@ fn prepare(
     let ops = chunk.jit_ops();
     if ops.is_empty()
         || ops.len() > u32::MAX as usize
-        || ops.iter().any(|o| matches!(o, Op::Await | Op::Yield))
+        || ops
+            .iter()
+            .any(|o| matches!(o, Op::Await | Op::Yield | Op::YieldDelegate))
     {
         return None;
     }
@@ -1896,6 +1898,7 @@ fn emit_code(
             if bigint_loop::emit(&mut a, chunk, pc, jump)
                 || search::emit(&mut a, chunk, pc)
                 || range_fill::emit(&mut a, chunk, pc, jump)
+                || super::kernels::mutation_loop(&mut a, chunk, pc, jump)
             {
                 let resume = a.label();
                 a.bind(resume);

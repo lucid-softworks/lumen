@@ -392,6 +392,7 @@ pub struct JitLayout {
     #[cfg(lumen_arm64)]
     pub obj_extensible: usize,
     pub props_shape: usize,
+    #[cfg(lumen_x64)]
     pub props_len_slot: usize,
     #[cfg(lumen_arm64)]
     pub props_proto_flag: usize,
@@ -445,7 +446,9 @@ pub struct JitLayout {
     /// `Rc::as_ptr(env)` → the scope's `VarMap` generation counter (through the `RefCell`).
     pub scope_gen: usize,
     /// From the child RefCell to its stored parent Rc, then to the parent generation.
+    #[cfg(lumen_x64)]
     pub scope_parent: usize,
+    #[cfg(lumen_x64)]
     pub parent_gen: usize,
     /// `value` within a `Binding` (the LoadName template's 16-byte copy source).
     pub binding_value: usize,
@@ -594,10 +597,13 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
     let scope_gen = scope_refcell
         + offset_of!(crate::interpreter::Scope, vars)
         + crate::interpreter::VarMap::generation_offset();
+    #[cfg(lumen_x64)]
     let scope_parent = scope_refcell + offset_of!(crate::interpreter::Scope, parent);
+    #[cfg(lumen_x64)]
     let stored_parent = unsafe {
         *(&probe_env.borrow().parent as *const Option<crate::interpreter::Env> as *const usize)
     };
+    #[cfg(lumen_x64)]
     let parent_gen = Rc::as_ptr(&parent) as usize - stored_parent + scope_gen;
     let binding_value = offset_of!(crate::interpreter::Binding, value);
     let binding_mutable = offset_of!(crate::interpreter::Binding, mutable);
@@ -624,6 +630,7 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         #[cfg(lumen_arm64)]
         obj_extensible: offset_of!(Object, extensible),
         props_shape: offset_of!(Props, shape),
+        #[cfg(lumen_x64)]
         props_len_slot: offset_of!(Props, len_slot),
         #[cfg(lumen_arm64)]
         props_proto_flag: offset_of!(Props, proto_flag),
@@ -657,7 +664,9 @@ pub(crate) fn jit_layout(sample: &Gc) -> JitLayout {
         exotic_array_tag,
         exotic_strwrap_tag,
         scope_gen,
+        #[cfg(lumen_x64)]
         scope_parent,
+        #[cfg(lumen_x64)]
         parent_gen,
         binding_value,
         binding_mutable,
@@ -1071,12 +1080,12 @@ impl Object {
         let slot = match reg.free.pop() {
             Some(slot) => slot,
             None => {
-                let slot = reg.entries.len();
+                let slot =
+                    u32::try_from(reg.entries.len()).expect("object registry exceeded u32 slots");
                 reg.entries.push(std::ptr::null());
                 slot
             }
         };
-        let slot_u32: u32 = slot.try_into().expect("object registry exceeded u32 slots");
         let obj = Rc::new(RefCell::new(Object {
             proto,
             props,
@@ -1086,10 +1095,10 @@ impl Object {
             ic_plain: Cell::new(true),
             is_constructor: false,
             gc_mark: Cell::new(GcMark::Unmarked),
-            gc_internal: Cell::new(slot_u32),
+            gc_internal: Cell::new(slot),
             gc_owner: state.clone(),
         }));
-        reg.entries[slot] = Rc::as_ptr(&obj);
+        reg.entries[slot as usize] = Rc::as_ptr(&obj);
         obj
     }
 }
@@ -1099,39 +1108,39 @@ impl Drop for Object {
         // Remove the raw registry pointer before the surrounding RcBox is freed. Tombstone reuse
         // is O(1), does not touch another (possibly borrowed) object, and bounds registry memory
         // by peak simultaneously-live objects instead of cumulative allocation count.
-        let slot = self.gc_internal.get() as usize;
+        let slot = self.gc_internal.get();
         let state = &self.gc_owner;
         let mut reg = state.registry.borrow_mut();
-        debug_assert!(slot < reg.entries.len() && !reg.entries[slot].is_null());
-        reg.entries[slot] = std::ptr::null();
+        debug_assert!(!reg.entries[slot as usize].is_null());
+        reg.entries[slot as usize] = std::ptr::null();
         reg.free.push(slot);
         drop(reg);
         state.live.set(state.live.get() - 1);
-        // Drain all recursive ownership edges through one shared queue without holding a borrow across drop.
+        // All recursive edges share the same per-heap recursion budget.
         if matches!(&self.exotic, Exotic::Promise(p) if !p.reactions.is_empty() || matches!(p.value, Value::Obj(_)))
             || matches!(&self.exotic, Exotic::Proxy(_) | Exotic::DataView(_))
             // A property can hold the target as well, so its count doesn't tell who drops it last.
             || matches!(&self.exotic, Exotic::ArrayIterator(state) if matches!(state.target, Value::Obj(_)))
         {
-            drain(
-                &state.dropping,
-                DeferredDrop::Exotic(std::mem::replace(&mut self.exotic, Exotic::None)),
-            );
+            state
+                .dropping
+                .release(DeferredDrop::Exotic(std::mem::replace(
+                    &mut self.exotic,
+                    Exotic::None,
+                )));
         }
         // Built-ins and iterator helpers can own other objects through their slots.
         if let Exotic::IteratorHelper(slots) | Exotic::BuiltinSlots(slots) = &mut self.exotic {
-            drain(
-                &state.dropping,
-                DeferredDrop::Props(std::mem::take(&mut **slots)),
-            );
+            state
+                .dropping
+                .release(DeferredDrop::Props(std::mem::take(&mut **slots)));
         }
         // A deeply nested acyclic object/array graph can own its entire chain through `props`.
         // Drain those owners iteratively so dropping deep trees never overflows the native stack.
         if self.props.has_drop_children() {
-            drain(
-                &state.dropping,
-                DeferredDrop::Props(std::mem::take(&mut self.props)),
-            );
+            state
+                .dropping
+                .release(DeferredDrop::Props(std::mem::take(&mut self.props)));
         }
         // Bound functions, closures, wrapped callables, and native closures can form deep chains.
         if matches!(&self.call, Callable::Bound(_) | Callable::WrappedCross(_))
@@ -1139,10 +1148,12 @@ impl Drop for Object {
             || matches!(&self.call, Callable::WrappedShadow(w) if Rc::strong_count(w) == 1)
             || matches!(&self.call, Callable::NativeData(n) if Rc::strong_count(n) == 1)
         {
-            drain(
-                &state.dropping,
-                DeferredDrop::Callable(std::mem::replace(&mut self.call, Callable::None)),
-            );
+            state
+                .dropping
+                .release(DeferredDrop::Callable(std::mem::replace(
+                    &mut self.call,
+                    Callable::None,
+                )));
         }
         // The same for a long prototype chain. The properties and callable go first because they
         // can hold the other reference to the prototype.
@@ -1152,7 +1163,7 @@ impl Drop for Object {
             .is_some_and(|proto| Rc::strong_count(proto) == 1)
         {
             if let Some(proto) = self.proto.take() {
-                drain(&state.dropping, DeferredDrop::Object(proto));
+                state.dropping.release(DeferredDrop::Object(proto));
             }
         }
     }
@@ -1166,22 +1177,102 @@ enum DeferredDrop {
     Object(Gc),
 }
 
-/// Drop `owner`. What the drops inside it hand to the same `queue` is dropped here in a loop, so a
-/// chain of owners takes no native stack for its length.
-fn drain<T>(queue: &RefCell<Option<Vec<T>>>, owner: T) {
-    if let Some(queue) = queue.borrow_mut().as_mut() {
-        queue.push(owner);
-        return;
+/// Release shallow graphs directly. Queueing every child of a wide parent
+/// copies all of their property maps and grows a temporary Vec proportional
+/// to the parent's fan-out. Limit synchronous destruction to two edges,
+/// then drain deeper owners iteratively, without borrowing across a drop.
+#[derive(Default)]
+struct DropQueue {
+    depth: Cell<u8>,
+    pending: RefCell<Vec<DeferredDrop>>,
+}
+
+impl DropQueue {
+    fn release(&self, owner: DeferredDrop) {
+        // One root and one nested release. Further edges cost no additional
+        // native stack, including chains that alternate different owner types.
+        const MAX_DEPTH: u8 = 2;
+        const MAX_RETAINED_BYTES: usize = 16 * 1024;
+        let depth = self.depth.get();
+        if depth == MAX_DEPTH {
+            self.pending.borrow_mut().push(owner);
+            return;
+        }
+        self.depth.set(depth + 1);
+        drop(owner);
+        if depth == 0 {
+            // Keep the root active while draining. Nested releases can append
+            // work, but cannot start a second drain.
+            loop {
+                let Some(next) = self.pending.borrow_mut().pop() else {
+                    break;
+                };
+                drop(next);
+            }
+            // Avoid retaining a large transient worklist for the heap lifetime.
+            if self.pending.borrow().capacity()
+                > MAX_RETAINED_BYTES / std::mem::size_of::<DeferredDrop>()
+            {
+                self.pending.take();
+            }
+        }
+        self.depth.set(depth);
     }
-    queue.replace(Some(Vec::new()));
-    drop(owner);
-    loop {
-        // No borrow is held across the drop.
-        let next = queue.borrow_mut().as_mut().unwrap().pop();
-        let Some(next) = next else { break };
-        drop(next);
+}
+
+#[cfg(test)]
+mod drop_queue_tests {
+    use super::*;
+
+    fn parent(child: Gc) -> Gc {
+        let object = Object::new(None);
+        object
+            .borrow_mut()
+            .props
+            .insert_data("next", Value::Obj(child));
+        object
     }
-    queue.take();
+
+    fn array(children: impl ExactSizeIterator<Item = Gc>) -> Gc {
+        Object::new_with_parts(
+            None,
+            Props::packed_builtin_array(children.map(Value::Obj)),
+            Exotic::Array,
+        )
+    }
+
+    #[test]
+    fn wide_shallow_graph_needs_no_worklist() {
+        let state = gc_context().0;
+        let before = live_objects();
+        let retained = Object::new(None);
+        let root = array((0..1024).map(|_| parent(retained.clone())));
+        assert_eq!(Rc::strong_count(&retained), 1025);
+        drop(root);
+        assert_eq!(state.dropping.pending.borrow().capacity(), 0);
+        assert_eq!(Rc::strong_count(&retained), 1);
+        drop(retained);
+        assert_eq!(live_objects(), before);
+    }
+
+    #[test]
+    fn mixed_edges_drain_iteratively_and_release_oversized_storage() {
+        let state = gc_context().0;
+        let before = live_objects();
+        let mut root = Object::new(None);
+        let leaf = Rc::downgrade(&root);
+        for _ in 0..10000 {
+            root = Object::new(Some(parent(root)));
+        }
+        drop(root);
+        assert!(leaf.upgrade().is_none());
+        assert!(state.dropping.pending.borrow().capacity() > 0);
+        let root = parent(array((0..1024).map(|_| parent(Object::new(None)))));
+        drop(root);
+        assert_eq!(state.dropping.pending.borrow().capacity(), 0);
+        assert_eq!(state.dropping.depth.get(), 0);
+        assert_eq!(live_objects(), before);
+    }
 }
 
 // The GC is a refcount-based cycle collector (lumen has no tracing GC). Every heap object is
@@ -1190,12 +1281,13 @@ fn drain<T>(queue: &RefCell<Option<Vec<T>>>, owner: T) {
 // objects — see interpreter.rs.
 struct GcRegistry {
     entries: Vec<*const RefCell<Object>>,
-    free: Vec<usize>,
+    // Same width as Object::gc_internal, including on 64-bit hosts.
+    free: Vec<u32>,
 }
 
 struct GcState {
     registry: RefCell<GcRegistry>,
-    dropping: RefCell<Option<Vec<DeferredDrop>>>,
+    dropping: DropQueue,
     live: Cell<i64>,
     #[cfg(feature = "embed")]
     allocated: Cell<u64>,
@@ -1212,7 +1304,7 @@ thread_local! {
         live: Cell::new(0),
         #[cfg(feature = "embed")]
         allocated: Cell::new(0),
-        dropping: RefCell::new(None),
+        dropping: DropQueue::default(),
         scopes: RefCell::new(Vec::new()),
         iterator_result: std::cell::OnceCell::new(),
     }));

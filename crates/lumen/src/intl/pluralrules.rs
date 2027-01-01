@@ -295,7 +295,7 @@ fn select(i: &mut Interp, this: &Value, n: &Value) -> Result<Value, Value> {
 }
 
 /// PluralRules.prototype.selectRange: both endpoints are required and must be numbers (NaN throws
-/// RangeError). Apply language-specific range exceptions after selecting both endpoints.
+/// RangeError). `range_category` combines their categories.
 fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Result<Value, Value> {
     let o = brand_slot(i, this, "__pr")?;
     if matches!(start, Value::Undefined) || matches!(end, Value::Undefined) {
@@ -309,7 +309,16 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
     let start_cat = x.as_ref().map_or("other", |v| category(&o, v));
     let end_cat = y.as_ref().map_or("other", |v| category(&o, v));
     let locale = get_str(&o, "__pr_locale");
-    let cat = match (locale.split('-').next().unwrap_or("en"), start_cat, end_cat) {
+    Ok(Value::str(range_category(&locale, start_cat, end_cat)))
+}
+
+/// The plural category of a range from the categories of its endpoints.
+pub(super) fn range_category(
+    locale: &str,
+    start_cat: &'static str,
+    end_cat: &'static str,
+) -> &'static str {
+    match (locale.split('-').next().unwrap_or("en"), start_cat, end_cat) {
         ("en", _, _) => "other",
         ("tr", "one", "one") => "other",
         ("ro", "few", "one") => "few",
@@ -321,9 +330,8 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
         | ("cy", "few", "many") => end_cat,
         ("cy", _, _) => "other",
         ("ro" | "he" | "cs" | "sk", _, _) => end_cat,
-        _ => data::plural_range(data::plural_language(&locale), start_cat, end_cat),
-    };
-    Ok(Value::str(cat))
+        _ => data::plural_range(data::plural_language(locale), start_cat, end_cat),
+    }
 }
 
 fn resolved_options(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {

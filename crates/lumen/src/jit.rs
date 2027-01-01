@@ -737,6 +737,7 @@ pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
 #[cfg(target_arch = "x86_64")]
 pub const H_GET_ELEM: usize = 31;
+#[cfg(lumen_x64)]
 pub const H_PROBE_OUTER: usize = 32;
 #[cfg(lumen_x64)]
 pub const H_ITER_STEP: usize = 33;
@@ -1682,7 +1683,10 @@ pub fn compile(
         return None; // op index must fit one movz
     }
     // Async bodies suspend; the VM's coroutine runs them.
-    if ops.iter().any(|o| matches!(o, Op::Await | Op::Yield)) {
+    if ops
+        .iter()
+        .any(|o| matches!(o, Op::Await | Op::Yield | Op::YieldDelegate))
+    {
         return None;
     }
     let cfg = crate::jit_ir::Cfg::build(chunk).ok()?;
@@ -1959,6 +1963,7 @@ pub fn compile(
             retry_labels[pc] = a.new_label();
             if !kernels::bigint_loop::emit(&mut a, &source, pc, jump)
                 && !kernels::search::emit(&mut a, &source, pc)
+                && !kernels::mutation_loop(&mut a, &source, pc, jump)
             {
                 kernels::range_fill::emit(&mut a, &source, pc, jump);
             }
@@ -2602,7 +2607,9 @@ pub fn compile(
                 // The generic executor sets ctx.error and returns null.
                 emit_exec(&mut a, pc as u32, l_unwind);
             }
-            Op::Await | Op::Yield => unreachable!("suspending chunks are rejected above"),
+            Op::Await | Op::Yield | Op::YieldDelegate => {
+                unreachable!("suspending chunks are rejected above")
+            }
             // ---- inline property cache: shape-validated read (`this.x`, proto constants) ----
             Op::GetProp(n, cache) if fast & 256 != 0 && get_method_inlinable(layout) => {
                 let arr_ok = !chunk

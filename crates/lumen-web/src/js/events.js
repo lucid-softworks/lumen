@@ -122,6 +122,7 @@ function defineTypeTag(interfaceObject) {
 defineTypeTag(CustomEvent);
 
 const dispatchingEvents = new WeakSet();
+const nodePortMessages = new WeakMap();
 
 function removeListenerAt(target, type, list, index) {
   list[index].removed = true;
@@ -176,13 +177,18 @@ class EventTarget {
     try {
       event.target = this;
       event.currentTarget = this;
-      // At the target, capture listeners run first. Each phase checks propagation and takes its own
-      // listener snapshot (DOM "invoke").
+      // DOM "invoke" snapshots each phase separately. Node ports take both
+      // snapshots before capture so new listeners start with the next message.
+      let nonCapture;
       for (const capture of [true, false]) {
         if (event._propagationStopped) break;
         const type = event.type;
         const list = this._listeners.get(type) ?? [];
-        for (const entry of list.filter((l) => l.capture === capture)) {
+        const listeners = nonCapture ?? list.filter((l) => l.capture === capture);
+        if (capture && type === "message" && nodePortMessages.get(event) === this) {
+          nonCapture = list.filter((l) => !l.capture);
+        }
+        for (const entry of listeners) {
           if (event._immediateStopped) break;
           if (entry.removed) continue;
           if (entry.once) {

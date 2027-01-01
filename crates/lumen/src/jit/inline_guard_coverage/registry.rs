@@ -9,6 +9,8 @@ use std::{
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) fn unique_id() -> u64 {
+    // try_update requires Rust 1.95. Keep the Rust 1.88-compatible spelling.
+    #[allow(deprecated)]
     NEXT_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .expect("diagnostic ID space exhausted")

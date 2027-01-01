@@ -17,7 +17,8 @@ pub enum Val {
     I64(i64),
     F32(f32),
     F64(f64),
-    Ref(Option<u32>), // funcref/externref: a function index or null
+    Ref(Option<u32>), // function index or null
+    External(usize),  // handle in the traced realm registry
 }
 
 impl Val {
@@ -96,7 +97,7 @@ pub struct Label {
 pub enum TableSlot {
     Null,
     Function(usize),
-    External { start: usize, fill: bool },
+    External(usize),
 }
 
 /// A growth operation establishes one default for the new range. Keeping
@@ -111,6 +112,25 @@ pub struct TableEntity {
 }
 
 impl TableEntity {
+    fn slot(&self, value: Val) -> Result<TableSlot, String> {
+        match value {
+            Val::Ref(None) => Ok(TableSlot::Null),
+            Val::Ref(Some(addr)) if !self.external => Ok(TableSlot::Function(addr as usize)),
+            Val::External(id) if self.external => Ok(TableSlot::External(id)),
+            _ => Err("wasm: incompatible table value".into()),
+        }
+    }
+
+    pub fn external_roots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.writes
+            .values()
+            .chain(self.fills.values())
+            .filter_map(|slot| match slot {
+                TableSlot::External(id) => Some(*id),
+                _ => None,
+            })
+    }
+
     pub fn get(&self, i: usize) -> Option<TableSlot> {
         if i >= self.len {
             return None;
@@ -324,7 +344,7 @@ fn skip_immediates(code: &[u8], op: u8, ip: &mut usize) -> Result<(), String> {
         // no immediates
         0x00 | 0x01 | 0x0f | 0x1a | 0x1b => Ok(()),
         // single LEB immediate (branch depth, call, local/global idx, ref.func)
-        0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0xd2 => {
+        0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0xd2 => {
             read_uleb(code, ip)?;
             Ok(())
         }
@@ -401,9 +421,9 @@ fn skip_immediates(code: &[u8], op: u8, ip: &mut usize) -> Result<(), String> {
                     read_uleb(code, ip)?;
                     *ip += 1;
                 } // memory.init: dataidx, mem
-                9 => {
+                9 | 15 | 16 => {
                     read_uleb(code, ip)?;
-                } // data.drop
+                } // data.drop, table.grow, table.size
                 10 => {
                     *ip += 2;
                 } // memory.copy: two mem indices
@@ -665,6 +685,39 @@ impl Store {
                     let v = stack.pop().ok_or("wasm: stack underflow")?;
                     self.globals[addr].val = v;
                 }
+                0x25 | 0x26 => {
+                    let idx = read_uleb(code, &mut ip)? as usize;
+                    let addr = *inst.table_addrs.get(idx).ok_or("wasm: bad table index")?;
+                    let table = &mut self.tables[addr];
+                    if op == 0x25 {
+                        let index = stack.pop().ok_or("wasm: missing index")?.i32() as u32;
+                        let slot = table
+                            .get(index as usize)
+                            .ok_or("wasm: table index out of bounds")?;
+                        stack.push(match slot {
+                            TableSlot::Null => Val::Ref(None),
+                            TableSlot::External(id) => Val::External(id),
+                            TableSlot::Function(addr) => Val::Ref(Some(addr as u32)),
+                        });
+                    } else {
+                        let slot = table.slot(stack.pop().ok_or("wasm: missing reference")?)?;
+                        let index = stack.pop().ok_or("wasm: missing index")?.i32() as u32;
+                        table.set(index as usize, slot)?;
+                    }
+                }
+                0xd0 => {
+                    read_sleb(code, &mut ip)?;
+                    stack.push(Val::Ref(None));
+                }
+                0xd1 => {
+                    let value = stack.pop().ok_or("wasm: missing reference")?;
+                    stack.push(Val::I32(matches!(value, Val::Ref(None)) as i32));
+                }
+                0xd2 => {
+                    let idx = read_uleb(code, &mut ip)? as usize;
+                    let addr = *inst.func_addrs.get(idx).ok_or("wasm: bad function index")?;
+                    stack.push(Val::Ref(Some(addr as u32)));
+                }
                 // memory loads/stores
                 0x28..=0x3e => {
                     let ma = mem_addr.ok_or("wasm: no memory")?;
@@ -694,7 +747,7 @@ impl Store {
                     stack.push(Val::F64(f64::from_le_bytes(bytes)));
                 }
                 0xfc => {
-                    self.op_fc(mem_addr, code, &mut ip, &mut stack)?;
+                    self.op_fc(&inst.table_addrs, mem_addr, code, &mut ip, &mut stack)?;
                 }
                 _ => numeric(op, &mut stack)?,
             }
@@ -990,6 +1043,7 @@ impl Store {
 
     fn op_fc(
         &mut self,
+        tables: &[usize],
         mem_addr: Option<usize>,
         code: &[u8],
         ip: &mut usize,
@@ -1055,6 +1109,21 @@ impl Store {
                 for b in &mut mem[dst..dst + n] {
                     *b = val;
                 }
+            }
+            15 | 16 => {
+                let idx = read_uleb(code, ip)? as usize;
+                let addr = *tables.get(idx).ok_or("wasm: bad table index")?;
+                let table = &mut self.tables[addr];
+                let size = if sub == 15 {
+                    let delta = stack.pop().ok_or("wasm: missing delta")?.i32() as u32;
+                    let fill = table.slot(stack.pop().ok_or("wasm: missing reference")?)?;
+                    table
+                        .grow(delta as usize, fill)
+                        .map_or(-1, |old| old as i32)
+                } else {
+                    table.len as i32
+                };
+                stack.push(Val::I32(size));
             }
             other => return Err(format!("wasm: unsupported 0xfc op {other}")),
         }

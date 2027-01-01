@@ -1,11 +1,14 @@
 //! Numeric loop optimizations. For script-level counter loops no call, property
 //! lookup, implicit conversion or allocation can occur inside a committed
-//! plan. Every referenced name must still resolve to an own data property
-//! on the ordinary global after the initializer has executed.
+//! plan. Resolve inputs after the initializer and guard every intrinsic call.
+#[cfg(lumen_jit)]
+mod search;
 use super::*;
 
 #[derive(Clone, Copy)]
 enum Op {
+    #[cfg(lumen_jit)]
+    Search(&'static str),
     Copy,
     Add,
     Sub,
@@ -38,8 +41,11 @@ impl Op {
         })
     }
 
+    #[inline(always)]
     fn apply(self, a: f64, b: f64) -> f64 {
         match self {
+            #[cfg(lumen_jit)]
+            Self::Search(_) => unreachable!("search requires a guarded receiver"),
             Self::Copy => b,
             Self::Add => a + b,
             Self::Sub => a - b,
@@ -168,7 +174,7 @@ impl<'a> Fold<'a> {
     /// On a miss even the first iteration is still safe to execute normally.
     pub(super) fn dense(&mut self, i: &Interp, env: &Env, array: &Gc) -> Option<Value> {
         // Bound nested shared borrows independently of source expression depth.
-        if i.short_circuit || self.fields.len() > 16 || !array.borrow().props.eager_storage() {
+        if i.short_circuit || self.fields.len() > 16 {
             return None;
         }
         let len = crate::bytecode::array_destructure::array_length(array)?;
@@ -181,7 +187,21 @@ impl<'a> Fold<'a> {
         let Value::Num(mut acc) = slot.value else {
             return None;
         };
-        let complete = array.borrow().props.all_indexed_data(len, |_, element| {
+        let array = array.borrow();
+        #[cfg(lumen_jit)]
+        if let Some(values) = array
+            .props
+            .record_column(len, self.fields.iter().rev().map(|f| f.name))
+        {
+            // Preserve JS left-to-right rounding, including for repeated reads.
+            acc = values.iter().fold(acc, |a, &n| self.op.apply(a, n));
+            slot.value = Value::Num(acc);
+            return Some(Value::Num(acc));
+        }
+        if !array.props.eager_storage() {
+            return None;
+        }
+        let complete = array.props.all_indexed_data(len, |_, element| {
             let Some(n) = Field::number(&mut self.fields, element) else {
                 return false;
             };
@@ -220,6 +240,8 @@ impl<'a> Fold<'a> {
 
 #[derive(Default)]
 struct Plan<'a> {
+    #[cfg(lumen_jit)]
+    arrays: Vec<&'a str>,
     names: Vec<(&'a str, usize)>,
     values: Vec<f64>,
     code: Vec<(usize, Op, usize, usize)>,
@@ -259,6 +281,22 @@ impl<'a> Plan<'a> {
                 self.code.push((slot, op, lhs, rhs));
                 Some(slot)
             }
+            #[cfg(lumen_jit)]
+            Expr::Call { .. } => {
+                let (name, method, key) = crate::bytecode::array_fold::search_operand(e)?;
+                let key = self.input(key)?;
+                let array = self
+                    .arrays
+                    .iter()
+                    .position(|&s| s == name)
+                    .unwrap_or_else(|| {
+                        self.arrays.push(name);
+                        self.arrays.len() - 1
+                    });
+                let out = self.slot(0.);
+                self.code.push((out, Op::Search(method), key, array));
+                Some(out)
+            }
             _ => self.input(e),
         }
     }
@@ -274,6 +312,15 @@ impl<'a> Plan<'a> {
         let start = self.code.len();
         let rhs = self.expr(value, 32)?;
         if **op == "=" && self.code.len() > start {
+            // Booleans and a missing find result are numbers only after
+            // arithmetic coercion. Never store them directly in a numeric slot.
+            #[cfg(lumen_jit)]
+            if matches!(
+                self.code.last()?.1,
+                Op::Search("find" | "some" | "every" | "includes")
+            ) {
+                return None;
+            }
             // The root temporary has no other consumers.
             self.code.last_mut()?.0 = dest;
         } else {
@@ -296,11 +343,6 @@ pub(super) fn run(
     body: &Stmt,
 ) -> Option<Completion> {
     if i.tier != crate::bytecode::Tier::Jit
-        || !env
-            .borrow()
-            .parent
-            .as_ref()
-            .is_some_and(|p| Rc::ptr_eq(p, &i.global_env))
         || env.borrow().under_with
         || i.multi_realm()
         || !i.ordinary_get_ptr(Rc::as_ptr(&i.global) as usize)
@@ -327,6 +369,18 @@ pub(super) fn run(
         result = Some(p.assign(e)?);
     }
     let result = result?;
+    #[cfg(lumen_jit)]
+    if !p.arrays.is_empty() {
+        return search::run(i, env, p, (a, b, inclusive), result, update);
+    }
+    if !env
+        .borrow()
+        .parent
+        .as_ref()
+        .is_some_and(|p| Rc::ptr_eq(p, &i.global_env))
+    {
+        return None;
+    }
     let Expr::Update { op, arg, .. } = update else {
         return None;
     };
