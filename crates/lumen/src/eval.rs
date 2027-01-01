@@ -669,6 +669,22 @@ impl Interp {
         self.run_list_at(body, env, entry, None)
     }
 
+    // Only asynchronous graph evaluation establishes a module checkpoint.
+    // Synchronous require and deferred namespace access run on the caller's
+    // stack. Their module keys are still needed for locations and frames.
+    pub(crate) fn run_module_job(
+        &mut self,
+        body: &[Stmt],
+        env: &Env,
+        entry: Option<crate::snapshot::aot::Body>,
+        key: &str,
+    ) -> Completion {
+        let previous = std::mem::replace(&mut self.module_body, true);
+        let result = self.run_list_at(body, env, entry, Some(key));
+        self.module_body = previous;
+        result
+    }
+
     pub(crate) fn run_list_at(
         &mut self,
         body: &[Stmt],
@@ -676,8 +692,6 @@ impl Interp {
         entry: Option<crate::snapshot::aot::Body>,
         module: Option<&str>,
     ) -> Completion {
-        let previous_module = self.module_body;
-        self.module_body |= module.is_some();
         let has_using = body.iter().any(stmt_declares_using);
         if has_using {
             self.using_stack.push(Vec::new());
@@ -734,7 +748,6 @@ impl Interp {
             let frame = self.using_stack.pop().unwrap_or_default();
             result = self.dispose_frame(frame, result);
         }
-        self.module_body = previous_module;
         result?;
         Ok(last)
     }

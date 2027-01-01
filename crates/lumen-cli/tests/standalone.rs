@@ -330,6 +330,65 @@ fn compare_native(entry: &str, files: &[(&str, &str)], expected: &str) {
     }
 }
 
+const REQUIRED_TRANSFORM: &str = r#"
+    const { Transform, finished, promises } = globalThis.stream;
+    const s = new Transform({ flush: cb => process.nextTick(() => process.nextTick(cb)) });
+    let callback = false, promise = false;
+    finished(s, err => { callback = !err; });
+    promises.finished(s).then(() => { promise = true; });
+    s.end();
+    queueMicrotask(() => s.on("readable", () => {}));
+    setImmediate(() => console.log(s.closed, callback, promise));
+"#;
+
+const REQUIRE_STREAM: &str =
+    "globalThis.stream = require('node:stream'); require('./subject.mjs');";
+
+#[test]
+fn synchronous_module_graph_inherits_the_callers_checkpoint() {
+    let dir = Fixture::new();
+    fs::write(dir.0.join("subject.mjs"), REQUIRED_TRANSFORM).unwrap();
+    fs::write(dir.0.join("graph.mjs"), "import './subject.mjs';").unwrap();
+    for (source, expected) in [
+        ("require('./subject.mjs')", "true true true"),
+        ("require('./graph.mjs')", "true true true"),
+        (
+            "Promise.resolve().then(() => require('./subject.mjs'))",
+            "false false false",
+        ),
+        ("import('./subject.mjs')", "false false false"),
+    ] {
+        let entry = format!("globalThis.stream = require('node:stream'); {source}");
+        fs::write(dir.0.join("entry.cjs"), entry).unwrap();
+        for tier in ["interp", "bytecode", "jit"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+                .current_dir(&dir.0)
+                .args([&format!("--tier={tier}"), "--tier-threshold=0", "entry.cjs"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{source} {tier} {out:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                expected,
+                "{source} {tier}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "links a release runtime with the external Rust toolchain"]
+fn native_require_inherits_the_commonjs_checkpoint() {
+    compare_native(
+        "entry.cjs",
+        &[
+            ("entry.cjs", REQUIRE_STREAM),
+            ("subject.mjs", REQUIRED_TRANSFORM),
+        ],
+        "true true true",
+    );
+}
+
 #[test]
 #[ignore = "links a release runtime with the external Rust toolchain"]
 fn native_module_initial_read_waits_for_promise_jobs() {

@@ -1710,7 +1710,7 @@ impl Interp {
                     let saved_strict = i.strict;
                     i.import_meta = Some(meta);
                     i.strict = true;
-                    let result = i.run_list_at(&body, &env, native, Some(&module_key));
+                    let result = i.run_module_job(&body, &env, native, &module_key);
                     i.import_meta = saved_meta;
                     i.strict = saved_strict;
                     match result {
@@ -1761,7 +1761,7 @@ impl Interp {
         self.import_meta = Some(meta);
         self.strict = true;
         self.module_recs.get_mut(key).unwrap().evaluating = true;
-        let result = self.run_list_at(&body, &env, native, Some(key));
+        let result = self.run_module_job(&body, &env, native, key);
         self.import_meta = saved_meta;
         self.strict = saved_strict;
         self.module_recs.get_mut(key).unwrap().evaluating = false;

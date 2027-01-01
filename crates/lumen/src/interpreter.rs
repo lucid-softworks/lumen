@@ -1239,7 +1239,7 @@ pub struct Interp {
     pub(crate) short_circuit: bool,
     /// The `import.meta` object for the module currently executing (None in script code).
     pub(crate) import_meta: Option<Value>,
-    /// Active module execution, independent of import.meta retained across suspension.
+    /// Active module job, independent of import.meta retained across suspension.
     pub(crate) module_body: bool,
     /// Default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub(crate) import_base: String,
@@ -2941,7 +2941,7 @@ impl Interp {
         self.track_async_jobs = true;
     }
 
-    /// Whether the current synchronous evaluation is running a module body.
+    /// Whether execution is inside a module job. Synchronous requires inherit their caller.
     pub fn evaluating_module(&self) -> bool {
         self.module_body
     }
