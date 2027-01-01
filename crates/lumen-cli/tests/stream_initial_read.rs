@@ -77,6 +77,29 @@ function checkOrder(inPromise) {
     }
   }
 }
+// A finish listener can synchronously supply EOF if end() queued
+// finish before the initial read. Promises created in finish run later.
+function checkFinish() {
+  for (const earlier of [false, true]) {
+    for (const deferred of [false, true]) {
+      const s = new Duplex({ read() {} });
+      s.on("finish", () => {
+        if (deferred) Promise.resolve().then(() => s.push(null));
+        else s.push(null);
+      });
+      if (earlier) s.end();
+      s.on("readable", () => {});
+      if (!earlier) s.end();
+      setImmediate(() => {
+        assert.equal(s.closed, earlier && !deferred);
+        if (!s.closed) s.read();
+      });
+    }
+  }
+}
+checkFinish();
+process.nextTick(checkFinish);
+Promise.resolve().then(checkFinish);
 checkOrder(false);
 Promise.resolve().then(() => checkOrder(true));
 process.nextTick(() => checkOrder(false));

@@ -115,8 +115,7 @@ defineMethods(Readable, class extends Stream {
   push(chunk) {
     const state = this._readableState;
     if (chunk === null) {
-      if (this._writableState?.initialRead && __asyncContext.inMicrotaskCheckpoint())
-        this._writableState.initialRead = null;
+      expireInitialRead(this._writableState);
       state.ended = true;
       // Notification alone does not consume EOF. An idle Duplex waits for
       // read() or resume(), including a read made by the listener itself.
@@ -262,6 +261,14 @@ defineMethods(Readable, class extends Stream {
   }
 });
 
+// Outside ESM/promise jobs Node runs ticks before promises. Lumen drains
+// jobs first, so a promise cannot extend a read registered outside them.
+function expireInitialRead(writable) {
+  const pending = writable?.initialRead;
+  if (pending && !pending.allowMicrotasks && (pending.tickPassed || __asyncContext.inMicrotaskCheckpoint()))
+    writable.initialRead = null;
+}
+
 function readableListenerAdded(stream, event) {
   if (event === "data" && stream._readableState.flowing !== false) stream.resume();
   const state = stream._readableState;
@@ -275,17 +282,23 @@ function readableListenerAdded(stream, event) {
     // Take our place in the tick queue. Earlier ticks can still enqueue
     // writes, while later ticks must not satisfy this one-shot read.
     const writable = stream._writableState;
-    const checkpoint = __asyncContext.inMicrotaskCheckpoint();
-    if (!checkpoint) writable.initialRead = initialRead;
+    const pending = {
+      read: initialRead,
+      allowMicrotasks: __asyncContext.inMicrotaskCheckpoint(),
+      afterEnd: writable.ended && !writable.finished,
+    };
+    writable.initialRead = pending;
     process.nextTick(() => {
-      if (!checkpoint && writable.initialRead !== initialRead) return;
-      // Lumen dispatches even synchronous writes through microtasks.
-      if (!state.ended && writable.ended && writable.active && !writable.active.dispatched && "_final" in stream) {
-        writable.initialRead = initialRead;
-      } else {
-        writable.initialRead = null;
-        initialRead();
+      if (writable.initialRead !== pending) return;
+      // Follow a synchronous finalizer or a finish queued before the read.
+      pending.allowMicrotasks = false;
+      if (!state.ended && writable.ended && writable.active && !writable.active.dispatched &&
+          (pending.afterEnd || "_final" in stream)) {
+        pending.tickPassed = true;
+        return;
       }
+      writable.initialRead = null;
+      initialRead();
     });
     return;
   }
@@ -442,9 +455,7 @@ defineMethods(Writable, class extends Stream {
       }
       return this;
     }
-    // Outside ESM/promise jobs Node runs the initial tick before promises.
-    // Lumen drains jobs first, so a promise cannot extend that read.
-    if (state.initialRead && __asyncContext.inMicrotaskCheckpoint()) state.initialRead = null;
+    expireInitialRead(state);
     state.ended = true;
     if (cb) state.endCallbacks.push(cb);
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
@@ -456,8 +467,17 @@ defineMethods(Writable, class extends Stream {
       const done = () => {
         if (state.finished || finishCanceled(state)) return;
         state.finished = true;
+        // A finish queued before subscription can supply EOF synchronously
+        // in an end callback or finish listener, but not in a later promise.
+        const pending = state.initialRead;
+        if (pending) pending.allowMicrotasks = pending.afterEnd;
         settle(null);
         this.emit("finish");
+        if (pending) pending.allowMicrotasks = false;
+        if (pending?.tickPassed && state.initialRead === pending) {
+          state.initialRead = null;
+          pending.read();
+        }
         maybeAutoDestroy(this);
       };
       if (this._final) this._final((err) => {
@@ -679,12 +699,12 @@ function writableState(stream, opts) {
   state.dispatch = () => {
     const entry = state.active;
     if (entry && !finishCanceled(state)) dispatchWrite(stream, entry);
-    if (!state.initialRead) return;
+    if (!state.initialRead || state.initialRead.allowMicrotasks) return;
     // A held write outlives the read. A queued finalizer can still push
     // synchronous EOF, so run the read immediately behind that finalizer.
     if (state.active?.dispatched) state.initialRead = null;
     else if (entry?.kind === "finish" && "_final" in stream) {
-      queueMicrotask(state.initialRead);
+      queueMicrotask(state.initialRead.read);
       state.initialRead = null;
     }
   };
@@ -728,8 +748,7 @@ function dispatchWrite(stream, entry) {
   let synchronous = true;
   const done = err => {
     if (!entry) return;
-    if (state.initialRead && !synchronous && __asyncContext.inMicrotaskCheckpoint())
-      state.initialRead = null;
+    if (!synchronous) expireInitialRead(state);
     // A writer can retain its callback. Drop the chunk as soon as it completes.
     const current = entry;
     entry = null;
