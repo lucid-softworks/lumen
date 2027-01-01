@@ -503,6 +503,111 @@ fn web_worker_close_finishes_current_turn_and_cancels_timers() {
 }
 
 #[test]
+fn transferred_port_preserves_aliases_and_queued_messages() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const { port1, port2 } = new MessageChannel();
+        const worker = new Worker(`
+            const { parentPort, MessagePort, receiveMessageOnPort } = require("node:worker_threads");
+            parentPort.once("message", ({ port, aliases }) => {
+                if (!(port instanceof MessagePort) || aliases.get(port) !== port) throw Error("identity");
+                port.postMessage(receiveMessageOnPort(port).message + 1);
+                port.on("message", n => {
+                    port.postMessage(n + 1);
+                    if (n === 2) port.close();
+                });
+            });
+        `, { eval: true });
+        worker.on("error", e => console.log(String(e)));
+        port1.on("message", n => console.log("reply", n));
+        port1.on("close", () => console.log("closed"));
+        port1.postMessage(1);
+        worker.postMessage({ port: port2, aliases: new Map([[port2, port2]]) }, [port2]);
+        port2.postMessage("detached");
+        port1.postMessage(2);
+        "#,
+    );
+    assert_eq!(lines, ["reply 2", "reply 3", "closed"]);
+}
+
+#[test]
+fn worker_data_and_parent_port_transfer_in_opposite_directions() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const { port1, port2 } = new MessageChannel();
+        const worker = new Worker(`
+            const { workerData, parentPort, MessageChannel } = require("node:worker_threads");
+            const channel = new MessageChannel();
+            channel.port1.on("message", value => {
+                workerData.postMessage(value);
+                channel.port1.close();
+                workerData.close();
+            });
+            parentPort.postMessage(channel.port2, { transfer: [channel.port2] });
+        `, { eval: true, workerData: port2, transferList: [port2] });
+        worker.on("error", e => console.log(String(e)));
+        worker.on("message", port => port.postMessage("round trip"));
+        port1.on("message", value => console.log(value));
+        "#,
+    );
+    assert_eq!(lines, ["round trip"]);
+}
+
+#[test]
+fn rejected_worker_messages_do_not_detach_ports() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel, receiveMessageOnPort } = require("node:worker_threads");
+        const worker = new Worker("0", { eval: true });
+        const { port1, port2 } = new MessageChannel();
+        for (const send of [
+            () => worker.postMessage(port1),
+            () => worker.postMessage(port1, [port1, port1]),
+            () => worker.postMessage([port1, () => {}], [port1]),
+        ]) {
+            try { send(); } catch (e) { console.log(e.name); }
+        }
+        port2.postMessage("still attached");
+        console.log(receiveMessageOnPort(port1).message);
+        "#,
+    );
+    assert_eq!(
+        lines,
+        [
+            "DataCloneError",
+            "DataCloneError",
+            "DataCloneError",
+            "still attached"
+        ]
+    );
+}
+
+#[test]
+fn a_transferred_port_can_carry_another_port() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel } = require("node:worker_threads");
+        const control = new MessageChannel();
+        const data = new MessageChannel();
+        const worker = new Worker(`
+            const { workerData } = require("node:worker_threads");
+            workerData.on("message", ({ reply }) => {
+                reply.postMessage("ready");
+                reply.close();
+                workerData.close();
+            });
+        `, { eval: true, workerData: control.port2, transferList: [control.port2] });
+        worker.on("error", e => console.log(String(e)));
+        data.port1.on("message", value => console.log(value));
+        control.port1.postMessage({ reply: data.port2 }, [data.port2]);
+        "#,
+    );
+    assert_eq!(lines, ["ready"]);
+}
+
+#[test]
 fn worker_views_track_shared_buffer_growth_after_startup() {
     let lines = run_script(
         r#"
@@ -536,4 +641,36 @@ fn worker_views_track_shared_buffer_growth_after_startup() {
         "#,
     );
     assert_eq!(lines, ["8,8,99", "4,8,42,4,42,true"]);
+}
+
+#[test]
+fn port_queues_reflect_getters_after_the_port_in_worker_data() {
+    let lines = run_script(
+        r#"
+        const { Worker, MessageChannel, receiveMessageOnPort } = require("node:worker_threads");
+        const a = new MessageChannel(), b = new MessageChannel();
+        a.port1.postMessage("before");
+        b.port1.postMessage("drained");
+        const worker = new Worker(`
+            const { workerData, receiveMessageOnPort, parentPort } = require("node:worker_threads");
+            const take = p => receiveMessageOnPort(p)?.message;
+            const { added, removed } = workerData;
+            parentPort.postMessage([take(added), take(added), take(added), take(removed)]);
+            added.close();
+            removed.close();
+        `, {
+            eval: true,
+            workerData: {
+                added: a.port2, removed: b.port2,
+                get trigger() {
+                    a.port1.postMessage("during");
+                    return receiveMessageOnPort(b.port2).message;
+                }
+            },
+            transferList: [b.port2, a.port2]
+        });
+        worker.on("message", values => console.log(JSON.stringify(values)));
+        "#,
+    );
+    assert_eq!(lines, [r#"["before","during",null,null]"#]);
 }

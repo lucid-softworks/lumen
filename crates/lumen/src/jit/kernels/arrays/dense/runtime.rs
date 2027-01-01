@@ -24,44 +24,89 @@ fn length(o: &Gc) -> Option<usize> {
     super::super::natural(n)
 }
 
+struct Array {
+    // Keep borrowed mirrors rooted until the synchronous kernel returns.
+    // Only private copies can receive speculative stores.
+    owner: Gc,
+    base: *const f64,
+    copy: Vec<f64>,
+    write: bool,
+}
+
 #[derive(Default)]
 struct Buffers {
-    arrays: Vec<(Gc, Vec<f64>, bool)>,
+    arrays: Vec<Array>,
     tables: Vec<Vec<*const f64>>,
+    // A matrix may have thousands of distinct rows. Keep the small
+    // linear scan for plain vectors and index larger transactions.
+    owners: Option<crate::fasthash::FastMap<usize, usize>>,
     elements: usize,
 }
 impl Buffers {
     fn snapshot(&mut self, o: &Gc, write: bool) -> Option<*const f64> {
         // Reuse read-only rows. Reject writable aliases across distinct
         // roots. Reads and writes via one root use the same backing store.
-        if let Some((_, data, w)) = self.arrays.iter().find(|(v, ..)| Rc::ptr_eq(v, o)) {
-            return (!*w && !write).then_some(data.as_ptr());
+        let owner = Rc::as_ptr(o) as usize;
+        let existing = match &self.owners {
+            Some(ids) => ids.get(&owner).map(|&id| &self.arrays[id]),
+            None => self.arrays.iter().find(|a| Rc::ptr_eq(&a.owner, o)),
+        };
+        if let Some(array) = existing {
+            return (!array.write && !write).then_some(array.base);
         }
         let len = length(o)?;
         self.elements += len;
         if self.elements > 1 << 23 || self.arrays.len() >= 4096 {
             return None;
         }
+        // Preserve the exclusive-borrow guard for the later commit.
         let mut b = o.try_borrow_mut().ok()?;
-        let data = if let Some(view) = b.props.jit_numeric_range(0, len, false) {
-            // The mirror contains only own, writable numeric data properties.
-            unsafe { std::slice::from_raw_parts(view[0].cast::<f64>(), len) }.to_vec()
-        } else {
-            let mut data = Vec::with_capacity(len);
-            for k in 0..len {
-                let p = b.props.get_index(k as u32)?;
-                if p.accessor() || (write && !p.writable()) {
-                    return None;
-                }
-                let Value::Num(n) = p.value() else {
-                    return None;
-                };
-                data.push(n);
+        let mut copy = Vec::new();
+        let base = if let Some(input) = b.props.numeric_prefix(len) {
+            if write {
+                copy = input.to_vec();
+                copy.as_mut_ptr().cast_const()
+            } else {
+                // No user code or structural mutation can run during input
+                // collection or the kernel. Aliasing outputs are rejected.
+                input.as_ptr()
             }
-            data
+        } else {
+            // Resolve packed vs indexed storage once for the whole prefix.
+            // Packed numbers are IEEE doubles with canonical NaNs. All
+            // object and primitive tags lie above that range in magnitude.
+            copy.reserve_exact(len);
+            if !b.props.all_indexed_data(len, |_, p| {
+                let bits = p.packed_bits();
+                if (write && !p.writable())
+                    || bits & (u64::MAX >> 1) >= crate::value::PACK_UNDEFINED
+                {
+                    return false;
+                }
+                copy.push(f64::from_bits(bits));
+                true
+            }) {
+                return None;
+            }
+            // The input is already a snapshot of every indexed value.
+            // Reuse its allocation on future kernel entries. Writes
+            // always remain private until the transaction commits.
+            if !write && b.props.promote_numeric_input(&mut copy) {
+                b.props.numeric_prefix(len)?.as_ptr()
+            } else {
+                copy.as_mut_ptr().cast_const()
+            }
         };
-        self.arrays.push((o.clone(), data, write));
-        Some(self.arrays.last_mut()?.1.as_mut_ptr())
+        if let Some(ids) = &mut self.owners {
+            ids.insert(owner, self.arrays.len());
+        }
+        self.arrays.push(Array {
+            owner: o.clone(),
+            base,
+            copy,
+            write,
+        });
+        Some(base)
     }
     fn rows(&mut self, o: &Gc, slot: &mut Slot) -> Option<()> {
         let len = length(o)?;
@@ -69,6 +114,15 @@ impl Buffers {
             return None;
         }
         let b = o.try_borrow().ok()?;
+        if len > 16 && self.owners.is_none() {
+            let mut ids = crate::fasthash::FastMap::default();
+            ids.reserve(self.arrays.len() + len);
+            for (id, a) in self.arrays.iter().enumerate() {
+                ids.insert(Rc::as_ptr(&a.owner) as usize, id);
+            }
+            self.owners = Some(ids);
+            self.arrays.reserve(len);
+        }
         let mut table = Vec::with_capacity(len);
         for k in 0..len {
             let p = b.props.get_index(k as u32)?;
@@ -181,10 +235,10 @@ fn execute(ctx: &mut JitCtx, plan: &Plan, kernel: Kernel) -> Option<()> {
     HITS.set(HITS.get() + 1);
     // No user code or structural mutation can intervene between validation
     // and commit. Use the normal setter to maintain packed and mirror state.
-    for (o, data, write) in buffers.arrays {
-        if write {
-            let mut b = o.borrow_mut();
-            for (k, n) in data.into_iter().enumerate() {
+    for array in buffers.arrays {
+        if array.write {
+            let mut b = array.owner.borrow_mut();
+            for (k, n) in array.copy.into_iter().enumerate() {
                 assert!(b.props.set_index_value(k as u32, Value::Num(n)).is_ok());
             }
         }
@@ -202,4 +256,34 @@ fn execute(ctx: &mut JitCtx, plan: &Plan, kernel: Kernel) -> Option<()> {
         }
     }
     Some(())
+}
+
+#[test]
+fn dense_inputs_borrow_the_mirror_and_outputs_stay_private() {
+    let engine = crate::Engine::new();
+    let Value::Obj(array) = engine.interp.make_array(vec![Value::Num(2.5); 64]) else {
+        panic!()
+    };
+    let ptr = array.borrow().props.numeric_prefix(64).unwrap().as_ptr();
+    let mut reads = Buffers::default();
+    assert_eq!(reads.snapshot(&array, false), Some(ptr));
+    assert_eq!(reads.snapshot(&array, false), Some(ptr));
+    assert!(reads.arrays[0].copy.is_empty());
+    assert!(reads.snapshot(&array, true).is_none());
+    drop(reads);
+
+    let mut writes = Buffers::default();
+    assert_ne!(writes.snapshot(&array, true).unwrap(), ptr);
+    assert!(writes.snapshot(&array, false).is_none());
+    writes.arrays[0].copy[3] = 4.0;
+    drop(writes);
+    assert_eq!(array.borrow().props.mirror_get(3), Some(2.5));
+
+    let Value::Obj(mixed) = engine
+        .interp
+        .make_array(vec![Value::Num(3.0), Value::Obj(array)])
+    else {
+        panic!()
+    };
+    assert!(Buffers::default().snapshot(&mixed, false).is_none());
 }

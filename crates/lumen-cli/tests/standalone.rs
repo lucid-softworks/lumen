@@ -1419,3 +1419,27 @@ fn bundle_rebuilds_statement_ranges_when_undefined_is_a_binding() {
     assert!(run.status.success(), "{run:?}");
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
 }
+
+#[test]
+fn bundle_preserves_typescript_locations_and_reports_unsupported_syntax() {
+    let dir = Fixture::new();
+    dir.sources(&[
+        (
+            "main.ts",
+            "interface X {\n  n: number\n}\nconst x: X = { n: 42 };",
+        ),
+        ("bad.ts", "export enum E { A }"),
+    ]);
+    let result = dir.cli(&["build", "src/main.ts", "-o", "out.js"]);
+    assert!(result.status.success(), "{result:?}");
+    let bundle = fs::read_to_string(dir.0.join("out.js")).unwrap();
+    assert!(bundle.contains("             \n           \n \nconst x    = { n: 42 };"));
+    let result = dir.cli(&["build", "src/bad.ts", "-o", "bad.js"]);
+    assert!(!result.status.success());
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        error.contains("bad.ts: SyntaxError: TypeScript enum declarations require transformation"),
+        "{error}"
+    );
+    assert!(!dir.0.join("bad.js").exists());
+}

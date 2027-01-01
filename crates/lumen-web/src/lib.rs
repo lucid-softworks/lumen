@@ -9,7 +9,7 @@
 //! - [x] `TextEncoder` / `TextDecoder` (utf-8 only; `fatal` supported)
 //! - [x] `atob` / `btoa`
 //! - [x] `structuredClone` (objects/arrays/cycles, Date, RegExp, Map, Set, Error,
-//!   ArrayBuffer, typed arrays; no transfer list)
+//!   ArrayBuffer, typed arrays; ArrayBuffer transfer)
 //! - [x] `URL` / `URLSearchParams` (see url.rs for the parser's declared subset — no IDNA)
 //! - [x] `performance.now()` (+`timeOrigin`), `navigator.userAgent`
 //! - [x] `crypto.getRandomValues` / `crypto.randomUUID` (OS randomness), `crypto.subtle.digest` (SHA-256 only)
@@ -28,12 +28,12 @@ use std::time::Instant;
 
 use lumen_host::{ops, sha256, Ctx, Extension, OpState, SpawnHandle, TaskRegistry, Value};
 
+mod encoding;
 mod http;
 pub use http::{PendingArchive, RegistryClient};
 mod server;
 #[cfg(target_os = "linux")]
 pub use server::{enable_idle_servers, prepare_server_guards};
-mod sha1;
 mod sse;
 mod url;
 pub use url::serialize_file_url_suffix;
@@ -159,8 +159,11 @@ pub fn extension() -> Extension {
                 "__encoding",
                 ops![
                     "encode" (1) => op_encode,
-                    "isProxy" (1) => op_is_proxy,
+                    "structuredClone" (5) => op_structured_clone,
                     "decode" (4) => op_decode,
+                    "encodeInto" (2) => encoding::encode_into,
+                    "atob" (1) => encoding::atob,
+                    "btoa" (1) => encoding::btoa,
                     "nativeEndings" (0) => |_, _, _| Ok(Value::str(if cfg!(windows) { "\r\n" } else { "\n" })),
                 ],
             ),
@@ -294,10 +297,17 @@ fn op_time_origin(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value,
 
 // ---- encoding ----
 
-fn op_is_proxy(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
-    Ok(Value::Bool(
-        ctx.is_proxy_value(args.first().unwrap_or(&Value::Undefined)),
-    ))
+fn op_structured_clone(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [value, excluded, exception, copy_error, transfers] = args else {
+        return Err(ctx.make_error("TypeError", "Invalid structured clone arguments"));
+    };
+    ctx.structured_clone(
+        value.clone(),
+        excluded,
+        exception.clone(),
+        copy_error.clone(),
+        transfers,
+    )
 }
 
 fn scalar_text(s: &str) -> std::borrow::Cow<'_, str> {

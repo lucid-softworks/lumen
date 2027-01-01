@@ -59,3 +59,34 @@ return result;`;
         ]
     );
 }
+
+#[test]
+fn validates_options_and_preserves_syntax_errors() {
+    let mut runtime = Runtime::new();
+    let script = r#"
+        const strip = require('node:module').stripTypeScriptTypes;
+        function throws(code, options, kind, message, errorCode) {
+            try { strip(code, options); }
+            catch (e) {
+                if (e instanceof kind && e.message === message && e.code === errorCode) return;
+                throw e;
+            }
+            throw new Error('unexpected success');
+        }
+        throws(1, null, TypeError, 'The "code" argument must be of type string');
+        throws('', null, TypeError, 'The "options" argument must be of type object');
+        throws('', {mode:'transform'}, TypeError, 'Only TypeScript strip mode is supported');
+        throws('', {sourceMap:true}, TypeError, 'sourceMap is not available in TypeScript strip mode');
+        throws('namespace N {}', {}, SyntaxError, 'TypeScript namespace declarations require transformation',
+               'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX');
+        throws('let x: = 1', {}, SyntaxError, 'Empty TypeScript type annotation');
+        throws('function f(', {}, SyntaxError, "Unterminated '(' in TypeScript source");
+        const lone = "let x: '" + String.fromCharCode(0xd800) + "';";
+        if (strip(lone).length !== lone.length) throw new Error('surrogate column shifted');
+        const result = strip('let x: T;', {mode:'strip', sourceMap:false, sourceUrl:42});
+        if (result !== 'let x   ;\n\n//# sourceURL=42;') throw new Error(result);
+    "#;
+    if let Completion::Throw { name, message } = runtime.eval(script).unwrap() {
+        panic!("{name}: {message}");
+    }
+}

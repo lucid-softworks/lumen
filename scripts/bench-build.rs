@@ -111,11 +111,12 @@ console.log(<p>{inc({n:41})}</p>);"#,
     // Also build real JavaScript from the runtime, with a small observable
     // use of the exported function so the comparator must retain its body.
     fs::write(
-        dir.0.join("eraser.js"),
+        dir.0.join("punycode.js"),
         concat!(
-            include_str!("../crates/lumen-node/src/js/typescript_strip.js"),
+            "const __builtins = new Map();\n",
+            include_str!("../crates/lumen-node/src/js/punycode.js"),
             r#"
-console.log(globalThis.__lumenStripTypeScriptTypes("const n: number = 42;").includes(": number"));"#
+console.log(__builtins.get("punycode").toASCII("bücher"));"#
         ),
     )
     .unwrap();
@@ -123,7 +124,7 @@ console.log(globalThis.__lumenStripTypeScriptTypes("const n: number = 42;").incl
     for (entry, expected) in [
         ("cli.ts", "42"),
         ("view.tsx", "42"),
-        ("eraser.js", "false"),
+        ("punycode.js", "xn--bcher-kva"),
         ("graph.ts", "4950"),
         ("flat.ts", "4095"),
     ] {

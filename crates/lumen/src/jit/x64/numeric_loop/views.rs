@@ -30,8 +30,9 @@ impl Views {
         jump: usize,
         miss: usize,
         exit: usize,
+        interrupted: usize,
     ) {
-        range::emit(a, source, plan, head, jump, miss, exit);
+        range::emit(a, source, plan, head, jump, miss, exit, interrupted);
     }
     pub(super) fn active(&self) -> bool {
         !self.accesses.is_empty()

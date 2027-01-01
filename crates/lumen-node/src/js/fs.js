@@ -282,8 +282,7 @@ function validateReadFileBuffer(buffer) {
 }
 
 // Read into the caller's view without allocating the entire file a second time.
-function readFileInto(fd, options) {
-  const stat = nodeFs.fstatSync(fd);
+function fileReadView(stat, options) {
   const size = stat.isFile() ? stat.size : 0;
   const allocate = typeof options.buffer === "function";
   const view = allocate ? options.buffer(size) : options.buffer;
@@ -299,6 +298,16 @@ function readFileInto(fd, options) {
   });
   if (size > buffer.length) throw tooSmall();
   const limit = size || buffer.length;
+  return { buffer, limit, size, tooSmall };
+}
+function fileReadResult(buffer, pos, options) {
+  const result = new Buffer(buffer.buffer, buffer.byteOffset, pos);
+  return options.encoding ? result.toString(options.encoding) : result;
+}
+
+function readFileInto(fd, options) {
+  const stat = nodeFs.fstatSync(fd);
+  const { buffer, limit, size, tooSmall } = fileReadView(stat, options);
   let pos = 0;
   while (pos < limit) {
     const n = nodeFs.readSync(fd, buffer, pos, Math.min(65536, limit - pos), null);
@@ -307,8 +316,21 @@ function readFileInto(fd, options) {
   }
   // Pipes and virtual files can report size zero. Only probe if the view filled up.
   if (!size && pos === limit && nodeFs.readSync(fd, Buffer.alloc(1), 0, 1, null)) throw tooSmall();
-  const result = new Buffer(view.buffer, view.byteOffset, pos);
-  return options.encoding ? result.toString(options.encoding) : result;
+  return fileReadResult(buffer, pos, options);
+}
+
+async function readFileIntoAsync(fd, options) {
+  const stat = await asyncStat("fstat", fd);
+  const { buffer, limit, size, tooSmall } = fileReadView(stat, options);
+  let pos = 0;
+  while (pos < limit) {
+    const n = await readAsync(fd, buffer, pos, Math.min(65536, limit - pos), null);
+    if (n === 0) break;
+    pos += n;
+  }
+  // Pipes and virtual files can report size zero. Only probe if the view filled up.
+  if (!size && pos === limit && await readAsync(fd, Buffer.alloc(1), 0, 1, null)) throw tooSmall();
+  return fileReadResult(buffer, pos, options);
 }
 
 // Keep one mutable binding so libraries can intercept path reads.
@@ -318,16 +340,12 @@ const fsBinding = {
   readFileUtf8(path) { return Buffer.from(__node.readBytes(toPath(path))).toString("utf8"); },
   open(path, flags, mode, req) {
     if (!req) return nodeFs.openSync(path, flags, mode);
-    process.nextTick(() => {
-      let fd;
-      try { fd = nodeFs.openSync(path, flags, mode); }
-      catch (error) { req.oncomplete(error); return; }
-      req.oncomplete(null, fd);
-    });
+    openAsync(path, flags, mode).then(fd => req.oncomplete(null, fd), error => req.oncomplete(error));
   },
 };
 
 const defaultFsOpen = fsBinding.open;
+const defaultReadFileUtf8 = fsBinding.readFileUtf8;
 
 class ReadFileContext {
   constructor(callback, encoding) {
@@ -337,14 +355,23 @@ class ReadFileContext {
     this.buffers = [];
   }
   read() {
-    try { this.result = nodeFs.readFileSync(this.fd, this.encoding); }
-    catch (error) { return this.close(error); }
-    this.close();
+    readFileAsync(this.fd, this.encoding).then(result => {
+      this.result = result;
+      this.close();
+    }, error => this.close(error));
   }
   close(error) {
-    try { nodeFs.closeSync(this.fd); }
-    catch (closeError) { error ||= closeError; }
-    this.callback(error || null, this.result);
+    nodeFs.close(this.fd, closeError => this.callback(error || closeError || null, this.result));
+  }
+}
+
+function checkStdin(fd, len) {
+  // The stream pump owns the blocking stdin lock until its read completes.
+  if (fd === 0 && len > 0 && process.stdin?._readableState?.reading) {
+    const error = new Error("EAGAIN: resource temporarily unavailable, read");
+    error.code = "EAGAIN";
+    error.syscall = "read";
+    throw error;
   }
 }
 
@@ -507,13 +534,7 @@ const nodeFs = {
   readSync(fd, buffer, offset, length, position) {
     const [off, len, pos] = resolveReadParams(buffer, offset, length, position);
     validateReadBounds(buffer, off, len);
-    // The stream pump owns the blocking stdin lock until its read completes.
-    if (fd === 0 && len > 0 && process.stdin?._readableState?.reading) {
-      const error = new Error("EAGAIN: resource temporarily unavailable, read");
-      error.code = "EAGAIN";
-      error.syscall = "read";
-      throw error;
-    }
+    checkStdin(fd, len);
     const bytes = __fs_native.preadSync(fd, len, pos == null ? -1 : pos);
     new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(bytes, off);
     return bytes.length;
@@ -572,31 +593,97 @@ function toUnixSeconds(time) {
 }
 nodeFs._toUnixTimestamp = toUnixSeconds;
 
-// Callback style: run the sync op, deliver (err, result) on the next tick (Node never calls the
-// callback synchronously). A trailing options argument before the callback is tolerated.
-function callbackify(syncFn) {
+// Native completions use Node's (error, value) convention. Keep all argument
+// coercion, Buffer views and JS result objects on the originating realm.
+function fsRequest(native, op, ...args) {
+  return new Promise((resolve, reject) => {
+    native((error, value) => error ? reject(error) : resolve(value), op, ...args);
+  });
+}
+const fileOp = (op, ...args) => fsRequest(__node.fileAsync, op, ...args);
+const pathOp = (op, ...args) => fsRequest(__node.pathAsync, op, ...args);
+
+async function openAsync(path, flags, mode) {
+  return fileOp("open", openPath(path), flagToMode(flags), parseMode(mode));
+}
+async function withFile(path, flags, mode, fn) {
+  if (path instanceof FileHandle) path = path.fd;
+  if (typeof path === "number") return fn(path);
+  const fd = await openAsync(path, flags, mode);
+  try { return await fn(fd); }
+  finally { await fileOp("close", fd); }
+}
+async function readAsync(fd, buffer, offset, length, position) {
+  const [off, len, pos] = resolveReadParams(buffer, offset, length, position);
+  validateReadBounds(buffer, off, len);
+  checkStdin(fd, len);
+  const bytes = await fileOp("read", fd, len, pos ?? -1);
+  new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength).set(bytes, off);
+  return bytes.length;
+}
+async function writeAsync(fd, data, a, b, c) {
+  if (typeof data === "string") return fileOp("write", fd, Buffer.from(data, b || "utf8"), a ?? -1);
+  const buf = toBuffer(data);
+  const offset = a || 0;
+  return fileOp("write", fd, buf.subarray(offset, offset + (b ?? buf.length - offset)), c ?? -1);
+}
+async function vectorAsync(write, fd, buffers, position) {
+  let total = 0;
+  let pos = position ?? -1;
+  for (const buf of buffers) {
+    const n = write ? await fileOp("write", fd, buf, pos) : await readAsync(fd, buf, 0, buf.byteLength, pos);
+    total += n;
+    if (pos >= 0) pos += n;
+    if (!write && n < buf.byteLength) break;
+  }
+  return total;
+}
+async function writeFileAsync(path, data, options, append) {
+  const bytes = toBuffer(data, encOf(options));
+  if (path instanceof FileHandle) path = path.fd;
+  if (typeof path === "number") {
+    await fileOp("write", path, bytes, -1);
+    return;
+  }
+  const flags = append ? "a" : flagToMode(options?.flag || "w");
+  await fileOp("writeFile", openPath(path), flags, parseMode(options?.mode), bytes);
+}
+async function asyncStat(op, path, options) {
+  const bigint = !!options?.bigint;
+  const raw = op === "fstat" ? await fileOp(op, path, bigint)
+    : await pathOp(op, toPath(path), options?.throwIfNoEntry === false, bigint);
+  return raw === undefined ? undefined : makeStats(raw, bigint);
+}
+async function readdirAsync(path, options) {
+  const p = toPath(path);
+  const entries = await pathOp("scandir", p, true);
+  if (options?.withFileTypes) return entries.map(([name, kind]) => makeDirent(name, kind, p));
+  const binary = encOf(options) === "buffer";
+  return entries.map(([name]) => binary ? Buffer.from(name, "utf8") : name);
+}
+
+// Invoke user callbacks outside promise reactions so thrown errors reach the
+// uncaught-exception handler and can never trigger a second callback.
+function deliverFs(promise, cb, ...extra) {
+  promise.then(value => process.nextTick(() => cb(null, value, ...extra)),
+               error => process.nextTick(() => cb(error)));
+}
+function callbackify(fn) {
   return function (...args) {
     const cb = args.pop();
     assertCallback(cb);
-    process.nextTick(() => {
-      let result;
-      try {
-        result = syncFn(...args);
-      } catch (err) {
-        cb(err);
-        return;
-      }
-      cb(null, result);
-    });
+    let promise;
+    try { promise = fn(...args); }
+    catch (error) { process.nextTick(() => cb(error)); return; }
+    deliverFs(promise, cb);
   };
 }
 
-const readFileCallback = callbackify(nodeFs.readFileSync);
+const readFileCallback = callbackify(readFileAsync);
 nodeFs.readFile = function (...args) {
   // Like Node, reject a bad path before returning, whichever read path is taken below.
   if (typeof args[0] !== "number" && typeof args[args.length - 1] === "function") toPath(args[0]);
-  // Ordinary path reads use the pool. Keep descriptor position, caller-owned
-  // buffers and intercepted low-level bindings on their existing paths.
+  // Ordinary Buffer reads can use the native callback directly.
   if (fsBinding.open === defaultFsOpen && typeof args[0] === "string" &&
       !args[0].startsWith("file://")) {
     if (args.length === 2 && typeof args[1] === "function") {
@@ -621,73 +708,54 @@ nodeFs.readFile = function (...args) {
   };
   fsBinding.open(path, 0, 0o666, req);
 };
-nodeFs.writeFile = callbackify(nodeFs.writeFileSync);
-nodeFs.appendFile = callbackify(nodeFs.appendFileSync);
-const mkdirCallback = callbackify(__node.mkdir);
+for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
+                    "link", "stat", "lstat", "statfs", "readlink", "symlink", "access", "chown",
+                    "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
+  nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
+}
+nodeFs.realpath.native = nodeFs.realpath;
+// These overloads validate before returning, including when the I/O will fail.
 nodeFs.mkdir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }
-  return mkdirCallback(...mkdirArgs(path, options), cb);
+  const args = mkdirArgs(path, options);
+  assertCallback(cb);
+  deliverFs(pathOp("mkdir", ...args), cb);
 };
-nodeFs.rmdir = callbackify(nodeFs.rmdirSync);
-nodeFs.rm = callbackify(nodeFs.rmSync);
-nodeFs.readdir = callbackify(nodeFs.readdirSync);
-nodeFs.unlink = callbackify(nodeFs.unlinkSync);
-nodeFs.rename = callbackify(nodeFs.renameSync);
-const copyFileCallback = callbackify(__node.copyFile);
 nodeFs.copyFile = function (from, to, mode, cb) {
   if (typeof mode === "function") { cb = mode; mode = undefined; }
-  return copyFileCallback(openPath(from), openPath(to), parseCopyMode(mode), cb);
+  const args = [openPath(from), openPath(to), parseCopyMode(mode)];
+  assertCallback(cb);
+  deliverFs(pathOp("copyfile", ...args), cb);
 };
-nodeFs.link = callbackify(nodeFs.linkSync);
-nodeFs.stat = callbackify(nodeFs.statSync);
-// Only synchronous lstat supports throwIfNoEntry.
-const lstatRequired = (path, options) => nodeFs.lstatSync(path, { bigint: options?.bigint });
-nodeFs.lstat = callbackify(lstatRequired);
-nodeFs.fstat = callbackify(nodeFs.fstatSync);
-nodeFs.statfs = callbackify(nodeFs.statfsSync);
-nodeFs.readlink = callbackify(nodeFs.readlinkSync);
-nodeFs.symlink = callbackify(nodeFs.symlinkSync);
-nodeFs.access = callbackify(nodeFs.accessSync);
-// Validate modes at call time, while keeping filesystem errors in the callback.
-const chmodCallback = callbackify((path, mode) => __node.chmod(path, mode));
-const fchmodCallback = callbackify((fd, mode) => __fs_native.fchmodSync(fd, mode));
-const lchmodCallback = callbackify((path, mode) => __node.lchmod(path, mode));
-nodeFs.chmod = (path, mode, cb) => chmodCallback(toPath(path), parseRequiredMode(mode), cb);
-nodeFs.fchmod = (fd, mode, cb) => fchmodCallback(fd, parseRequiredMode(mode), cb);
+nodeFs.chmod = (path, mode, cb) => {
+  const args = [toPath(path), parseRequiredMode(mode)];
+  assertCallback(cb);
+  deliverFs(pathOp("chmod", ...args), cb);
+};
+nodeFs.fchmod = (fd, mode, cb) => {
+  const bits = parseRequiredMode(mode);
+  assertCallback(cb);
+  deliverFs(fileOp("fchmod", fd, bits), cb);
+};
 nodeFs.lchmod = (path, mode, cb) => {
   assertCallback(cb);
-  const parsedMode = parseRequiredMode(mode);
-  return lchmodCallback(toPath(path), parsedMode, cb);
+  const bits = parseRequiredMode(mode);
+  deliverFs(pathOp("lchmod", toPath(path), bits), cb);
 };
-nodeFs.chown = callbackify(nodeFs.chownSync);
-nodeFs.lchown = callbackify(nodeFs.lchownSync);
-nodeFs.fchown = callbackify(nodeFs.fchownSync);
-nodeFs.utimes = callbackify(nodeFs.utimesSync);
-nodeFs.lutimes = callbackify(nodeFs.lutimesSync);
-nodeFs.futimes = callbackify(nodeFs.futimesSync);
-nodeFs.mkdtemp = callbackify(nodeFs.mkdtempSync);
-nodeFs.realpath = callbackify(nodeFs.realpathSync);
-nodeFs.realpath.native = nodeFs.realpath;
-// Node makes close's callback optional.
-const closeCallback = callbackify(nodeFs.closeSync);
-nodeFs.close = (fd, cb = (error) => { if (error) throw error; }) => closeCallback(fd, cb);
-nodeFs.truncate = callbackify(nodeFs.truncateSync);
-nodeFs.ftruncate = callbackify(nodeFs.ftruncateSync);
-nodeFs.fsync = callbackify(nodeFs.fsyncSync);
-nodeFs.fdatasync = callbackify(nodeFs.fdatasyncSync);
-
-// open takes (path, flags?, mode?, cb) — flags/mode are optional before the callback.
-nodeFs.open = function (path, flags, mode, cb) {
-  if (typeof flags === "function") { cb = flags; flags = "r"; mode = undefined; }
-  else if (typeof mode === "function") { cb = mode; mode = undefined; }
+nodeFs.fchown = callbackify((fd, uid, gid) => fileOp("fchown", fd, Number(uid), Number(gid)));
+nodeFs.futimes = callbackify((fd, a, m) => fileOp("futimes", fd, toUnixSeconds(a), toUnixSeconds(m)));
+nodeFs.fstat = callbackify((fd, options) => asyncStat("fstat", fd, options));
+nodeFs.ftruncate = callbackify((fd, len) => fileOp("ftruncate", fd, Number(len) || 0));
+nodeFs.fsync = callbackify(fd => fileOp("fsync", fd));
+nodeFs.fdatasync = callbackify(fd => fileOp("fdatasync", fd));
+nodeFs.close = (fd, cb = (error) => { if (error) throw error; }) => {
   assertCallback(cb);
-  process.nextTick(() => {
-    try { cb(null, nodeFs.openSync(path, flags, mode)); } catch (e) { cb(e); }
-  });
+  deliverFs(fileOp("close", fd), cb);
 };
+nodeFs.open = callbackify(openAsync);
 nodeFs.exists = function (path, cb) {
   assertCallback(cb);
-  process.nextTick(() => cb(nodeFs.existsSync(path)));
+  fsPromises.access(path).then(() => process.nextTick(() => cb(true)), () => process.nextTick(() => cb(false)));
 };
 
 // read(fd, buffer, offset, length, position, cb) | read(fd, options, cb) | read(fd, cb).
@@ -711,10 +779,7 @@ nodeFs.read = function (fd, a, b, c, d, e) {
   }
   validateReadBounds(buffer, offset, length);
   assertCallback(cb);
-  process.nextTick(() => {
-    try { const n = nodeFs.readSync(fd, buffer, offset, length, position); cb(null, n, buffer); }
-    catch (err) { cb(err); }
-  });
+  deliverFs(readAsync(fd, buffer, offset, length, position), cb, buffer);
 };
 
 // write(fd, buffer, offset, length, position, cb) | write(fd, string, position, encoding, cb).
@@ -722,25 +787,18 @@ nodeFs.read = function (fd, a, b, c, d, e) {
 nodeFs.write = function (fd, data, ...rest) {
   const cb = rest.pop();
   assertCallback(cb);
-  process.nextTick(() => {
-    try { const n = nodeFs.writeSync(fd, data, rest[0], rest[1], rest[2]); cb(null, n, data); }
-    catch (err) { cb(err); }
-  });
+  deliverFs(writeAsync(fd, data, rest[0], rest[1], rest[2]), cb, data);
 };
 
 nodeFs.readv = function (fd, buffers, position, cb) {
   if (typeof position === "function") { cb = position; position = null; }
   assertCallback(cb);
-  process.nextTick(() => {
-    try { const n = nodeFs.readvSync(fd, buffers, position); cb(null, n, buffers); } catch (e) { cb(e); }
-  });
+  deliverFs(vectorAsync(false, fd, buffers, position), cb, buffers);
 };
 nodeFs.writev = function (fd, buffers, position, cb) {
   if (typeof position === "function") { cb = position; position = null; }
   assertCallback(cb);
-  process.nextTick(() => {
-    try { const n = nodeFs.writevSync(fd, buffers, position); cb(null, n, buffers); } catch (e) { cb(e); }
-  });
+  deliverFs(vectorAsync(true, fd, buffers, position), cb, buffers);
 };
 
 // ---- cp / cpSync (recursive copy) ----
@@ -812,11 +870,18 @@ function cpReferent(path) {
   catch { return undefined; }
 }
 
-function copyEntry(src, dest, o, asyncCopy) {
+// The same copy policy drives both APIs. Each yield hands the driver either
+// a completed synchronous result or a worker promise.
+function* copyEntry(src, dest, o, asyncCopy) {
   const p = pathMod();
-  const stat = o.dereference ? nodeFs.statSync : nodeFs.lstatSync;
-  const srcIdentity = stat(src, { bigint: true });
-  const destIdentity = stat(dest, optionalCpStat);
+  const io = asyncCopy ? fsPromises : nodeFs;
+  const call = (name, ...args) => io[asyncCopy ? name : name + "Sync"](...args);
+  const stat = asyncCopy
+    ? (path, options) => asyncStat(o.dereference ? "stat" : "lstat", path, options)
+    : (o.dereference ? nodeFs.statSync : nodeFs.lstatSync);
+  const referent = asyncCopy ? path => asyncStat("stat", path, optionalCpStat).catch(() => undefined) : cpReferent;
+  const srcIdentity = yield stat(src, { bigint: true });
+  const destIdentity = yield stat(dest, optionalCpStat);
   const directory = srcIdentity.isDirectory();
   const copyLink = srcIdentity.isSymbolicLink() && !o.dereference;
   const same = () => cpError(asyncCopy, "ERR_FS_CP_EINVAL", 22, dest, "src and dest cannot be the same");
@@ -826,12 +891,12 @@ function copyEntry(src, dest, o, asyncCopy) {
   // a destination symlink to the source, but it cannot replace the very file
   // needed by a source link.
   if (!o.dereference && destIdentity && (copyLink || destIdentity.isSymbolicLink())) {
-    const srcTarget = copyLink ? cpReferent(src) : srcIdentity;
-    const destTarget = destIdentity.isSymbolicLink() ? cpReferent(dest) : destIdentity;
+    const srcTarget = copyLink ? (yield referent(src)) : srcIdentity;
+    const destTarget = destIdentity.isSymbolicLink() ? (yield referent(dest)) : destIdentity;
     if (sameCpEntry(srcTarget, destTarget)) {
       if (!asyncCopy) throw same();
       if (copyLink && !destIdentity.isSymbolicLink()) {
-        const target = p.resolve(p.dirname(src), nodeFs.readlinkSync(src));
+        const target = p.resolve(p.dirname(src), (yield call("readlink", src)));
         throw Object.assign(fsError("EEXIST", "symlink", target, "file already exists"), {
           errno: -17,
           dest,
@@ -853,7 +918,7 @@ function copyEntry(src, dest, o, asyncCopy) {
     let insideSource = relative === "" ||
       (relative !== ".." && !relative.startsWith(".." + p.sep) && !p.isAbsolute(relative));
     for (let ancestor = p.resolve(parent); !insideSource;) {
-      insideSource = sameCpEntry(srcIdentity, nodeFs.statSync(ancestor, optionalCpStat));
+      insideSource = sameCpEntry(srcIdentity, (yield call("stat", ancestor, optionalCpStat)));
       const next = p.dirname(ancestor);
       if (next === ancestor) break;
       ancestor = next;
@@ -863,8 +928,8 @@ function copyEntry(src, dest, o, asyncCopy) {
     }
     if (!o.recursive) throw cpError(asyncCopy, "ERR_FS_EISDIR", 21, src, "recursive option not set for a directory");
     if (destIdentity && !o.force && o.errorOnExist) throw alreadyExists();
-    nodeFs.mkdirSync(dest, { recursive: true });
-    return __fs_native.readdirSync(src);
+    yield call("mkdir", dest, { recursive: true });
+    return yield call("readdir", src);
   }
 
   // A pipe or socket must not reach the unlink step. Stats exposes POSIX mode
@@ -882,38 +947,44 @@ function copyEntry(src, dest, o, asyncCopy) {
   if (copyLink) {
     // Keep existing link-copy semantics; the data copy rules below apply to a
     // regular file or a dereferenced source.
-    const target = nodeFs.readlinkSync(src);
-    if (destIdentity) nodeFs.unlinkSync(dest);
-    nodeFs.symlinkSync(target, dest);
+    const target = (yield call("readlink", src));
+    if (destIdentity) yield call("unlink", dest);
+    yield call("symlink", target, dest);
     return;
   }
-  if (parent !== ".") nodeFs.mkdirSync(parent, { recursive: true });
+  if (parent !== ".") yield call("mkdir", parent, { recursive: true });
   // With force, replace the directory entry, not the data behind a link or
   // the inode of a read-only file. Windows Stats do not identify hard links;
   // retain the old behavior there until we can safely compare file identities.
-  const srcStat = o.preserveTimestamps ? nodeFs.statSync(src) : undefined;
-  if (destIdentity && process.platform !== "win32") nodeFs.unlinkSync(dest);
+  const srcStat = o.preserveTimestamps ? (yield call("stat", src)) : undefined;
+  if (destIdentity && process.platform !== "win32") yield call("unlink", dest);
   // A dangling link is a missing referent with dereference:true. In that
   // mode copyFile follows the link, just as it did before.
   // Until Windows can compare file identities, it still copies into an existing
   // file directly. Only that path needs to mask COPYFILE_EXCL on forced copies.
   const mode = destIdentity && process.platform === "win32"
     ? o.mode & ~nodeFs.constants.COPYFILE_EXCL : o.mode;
-  nodeFs.copyFileSync(src, dest, mode);
+  yield call("copyFile", src, dest, mode);
   if (srcStat) {
-    nodeFs.utimesSync(dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
+    yield call("utimes", dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
   }
 }
 function cpSyncImpl(src, dest, o) {
   if (o.filter && !o.filter(src, dest)) return;
-  const entries = copyEntry(src, dest, o, false);
+  const steps = copyEntry(src, dest, o, false);
+  let step = steps.next();
+  while (!step.done) step = steps.next(step.value);
+  const entries = step.value;
   if (!entries) return;
   const p = pathMod();
   for (const entry of entries) cpSyncImpl(p.join(src, entry), p.join(dest, entry), o);
 }
 async function cpAsyncImpl(src, dest, o) {
   if (o.filter && !await o.filter(src, dest)) return;
-  const entries = copyEntry(src, dest, o, true);
+  const steps = copyEntry(src, dest, o, true);
+  let step = steps.next();
+  while (!step.done) step = steps.next(await step.value);
+  const entries = step.value;
   if (!entries) return;
   const p = pathMod();
   for (const entry of entries) await cpAsyncImpl(p.join(src, entry), p.join(dest, entry), o);
@@ -933,9 +1004,7 @@ nodeFs.cp = function (src, dest, options, cb) {
   // to the caller instead of escaping the asynchronous callback.
   src = toPath(src);
   dest = toPath(dest);
-  process.nextTick(() => {
-    cpAsyncImpl(src, dest, o).then(() => cb(null), cb);
-  });
+  deliverFs(cpAsyncImpl(src, dest, o), cb);
 };
 
 // ---- glob / globSync ----
@@ -968,7 +1037,7 @@ function globToRegExp(glob) {
   return new RegExp("^" + re + "$");
 }
 
-function globSyncImpl(pattern, options) {
+function globWalker(pattern, options) {
   const o = options || {};
   const p = pathMod();
   const cwd = o.cwd ? toPath(o.cwd) : process.cwd();
@@ -977,29 +1046,41 @@ function globSyncImpl(pattern, options) {
   const excludes = typeof o.exclude === "function" ? o.exclude : null;
   const withTypes = !!o.withFileTypes;
   const results = [];
-  const walk = (absDir, rel) => {
-    let entries;
-    try { entries = __node.readdirTypes(absDir); } catch { return; }
+  function* walk(absDir, rel) {
+    const entries = yield absDir;
     for (const [name, kind] of entries) {
       const relPath = rel ? rel + "/" + name : name;
       const matched = regexes.some((r) => r.test(relPath));
       if (matched && !(excludes && excludes(withTypes ? makeDirent(name, kind, absDir) : relPath))) {
         results.push(withTypes ? makeDirent(name, kind, absDir) : relPath);
       }
-      if (kind === "dir") walk(p.join(absDir, name), relPath);
+      if (kind === "dir") yield* walk(p.join(absDir, name), relPath);
     }
-  };
-  walk(cwd, "");
+  }
+  return { walk: walk(cwd, ""), results };
+}
+function globSyncImpl(pattern, options) {
+  const { walk, results } = globWalker(pattern, options);
+  let step = walk.next();
+  while (!step.done) {
+    let entries;
+    try { entries = __node.readdirTypes(step.value); } catch { entries = []; }
+    step = walk.next(entries);
+  }
+  return results;
+}
+async function globAsync(pattern, options) {
+  const { walk, results } = globWalker(pattern, options);
+  let step = walk.next();
+  while (!step.done) {
+    let entries;
+    try { entries = await pathOp("scandir", step.value, false); } catch { entries = []; }
+    step = walk.next(entries);
+  }
   return results;
 }
 nodeFs.globSync = function (pattern, options) { return globSyncImpl(pattern, options); };
-nodeFs.glob = function (pattern, options, cb) {
-  if (typeof options === "function") { cb = options; options = {}; }
-  assertCallback(cb);
-  process.nextTick(() => {
-    try { cb(null, globSyncImpl(pattern, options)); } catch (e) { cb(e); }
-  });
-};
+nodeFs.glob = callbackify(globAsync);
 
 // ---- opendir / Dir ----
 function dirClosedError() {
@@ -1053,22 +1134,14 @@ function opendirSyncImpl(path) {
   return new Dir(p, entries);
 }
 nodeFs.opendirSync = function (path, options) { return opendirSyncImpl(path); };
-nodeFs.opendir = function (path, options, cb) {
-  if (typeof options === "function") { cb = options; options = {}; }
-  assertCallback(cb);
-  process.nextTick(() => {
-    try { cb(null, opendirSyncImpl(path)); } catch (e) { cb(e); }
-  });
-};
-
 // ---- openAsBlob ----
-nodeFs.openAsBlob = function (path, options) {
+nodeFs.openAsBlob = async function (path, options) {
   try {
     const file = pathMod().resolve(toPath(path));
-    const original = nodeFs.statSync(file);
-    function checkFile() {
+    const original = await fsPromises.stat(file);
+    async function checkFile() {
       let current;
-      try { current = nodeFs.statSync(file); } catch { /* removed or inaccessible */ }
+      try { current = await fsPromises.stat(file); } catch { /* removed or inaccessible */ }
       if (!current || current.dev !== original.dev || current.ino !== original.ino ||
           current.size !== original.size || current.mtimeMs !== original.mtimeMs ||
           current.ctimeMs !== original.ctimeMs) {
@@ -1078,18 +1151,18 @@ nodeFs.openAsBlob = function (path, options) {
     // Keep the buffered Blob representation, including for slices, but check
     // the original file when a consumer actually reads the snapshot.
     class FileBlob extends Blob {
-      async text() { checkFile(); return super.text(); }
-      async arrayBuffer() { checkFile(); return super.arrayBuffer(); }
-      async bytes() { checkFile(); return super.bytes(); }
+      async text() { await checkFile(); return super.text(); }
+      async arrayBuffer() { await checkFile(); return super.arrayBuffer(); }
+      async bytes() { await checkFile(); return super.bytes(); }
       slice(start, end, type) {
         const part = super.slice(start, end, type);
         return new FileBlob([part], { type: part.type });
       }
       stream() {
         return new ReadableStream({
-          pull: controller => {
+          pull: async controller => {
             try {
-              checkFile();
+              await checkFile();
               const chunk = super.stream().getReader()._readSync();
               if (!chunk.done) controller.enqueue(chunk.value);
               controller.close();
@@ -1100,7 +1173,7 @@ nodeFs.openAsBlob = function (path, options) {
         });
       }
     }
-    const bytes = __node.readBytes(file);
+    const bytes = await readFileAsync(file);
     return Promise.resolve(new FileBlob([bytes], { type: (options && options.type) || "" }));
   } catch (e) {
     return Promise.reject(e);
@@ -1115,8 +1188,8 @@ function zeroStats(kind) {
     blksize: 0, blocks: 0, atimeMs: 0, mtimeMs: 0, ctimeMs: 0, birthtimeMs: 0, kind,
   });
 }
-function pollStat(p) {
-  try { return nodeFs.statSync(p); } catch { return zeroStats("other"); }
+async function pollStat(p) {
+  try { return await asyncStat("stat", p); } catch { return zeroStats("other"); }
 }
 class StatWatcher extends __builtins.get("events") {
   constructor() { super(); this._handle = null; }
@@ -1132,28 +1205,42 @@ nodeFs.watchFile = function (filename, options, listener) {
   let entry = fileWatchers.get(p);
   if (!entry) {
     const watcher = new StatWatcher();
-    entry = { watcher, listeners: new Set(), prev: pollStat(p) };
-    entry.timer = setInterval(() => {
-      const cur = pollStat(p);
-      if (cur.mtimeMs !== entry.prev.mtimeMs || cur.size !== entry.prev.size) {
-        const prev = entry.prev;
-        entry.prev = cur;
-        for (const l of entry.listeners) l(cur, prev);
-        entry.watcher.emit("change", cur, prev);
-      }
-    }, interval);
-    if (entry.timer && entry.timer.unref) entry.timer.unref();
+    entry = { watcher, listeners: new Set(), polling: false };
     fileWatchers.set(p, entry);
+    const poll = () => {
+      if (entry.polling) return;
+      entry.polling = true;
+      deliverFs(pollStat(p), (_, cur) => {
+        entry.polling = false;
+        // An unwatch followed by a new watch must discard the old result.
+        if (fileWatchers.get(p) !== entry) return;
+        const prev = entry.prev;
+        if (!prev || cur.mtimeMs !== prev.mtimeMs || cur.size !== prev.size) {
+          entry.prev = cur;
+          if (prev) watcher.emit("change", cur, prev);
+        }
+      });
+    };
+    poll();
+    entry.timer = setInterval(poll, interval);
+    if (entry.timer && entry.timer.unref) entry.timer.unref();
   }
-  if (listener) { entry.listeners.add(listener); entry.watcher.on("change", listener); }
+  if (listener && !entry.listeners.has(listener)) {
+    entry.listeners.add(listener);
+    entry.watcher.on("change", listener);
+  }
   return entry.watcher;
 };
 nodeFs.unwatchFile = function (filename, listener) {
   const p = toPath(filename);
   const entry = fileWatchers.get(p);
   if (!entry) return;
-  if (listener) entry.listeners.delete(listener);
-  else entry.listeners.clear();
+  for (const registered of entry.listeners) {
+    if (!listener || registered === listener) {
+      entry.watcher.removeListener("change", registered);
+      entry.listeners.delete(registered);
+    }
+  }
   if (entry.listeners.size === 0) {
     if (entry.timer) clearInterval(entry.timer);
     fileWatchers.delete(p);
@@ -1171,6 +1258,40 @@ function normalizeStreamOpts(options) {
   return options || {};
 }
 
+// Open and announce the descriptor before dispatching even an empty end().
+// A destroy during open still needs the resulting descriptor for cleanup.
+function openStream(stream, options, state) {
+  stream._ownFd = options.fd == null;
+  stream._autoClose = options.autoClose !== false;
+  stream.fd = options.fd ?? null;
+  const opening = stream._ownFd ? openAsync(stream.path, stream.flags, options.mode)
+    : Promise.resolve(stream.fd);
+  stream._opening = new Promise(resolve => {
+    deliverFs(opening, (error, fd) => {
+      if (error) stream.destroy(error);
+      else {
+        stream.fd = fd;
+        if (!state.destroyed) stream.emit("open", fd);
+        if (!state.destroyed) stream.emit("ready");
+      }
+      resolve();
+    });
+  });
+}
+
+async function closeStream(stream) {
+  await stream._opening;
+  // A worker may still be using a duplicate with a shared cursor. Even for
+  // borrowed descriptors, wait until the caller can safely reuse it.
+  if (stream._io) {
+    try { await stream._io; } catch {} // reported by the operation
+  }
+  if (!stream._ownFd || !stream._autoClose || stream.fd == null) return;
+  const fd = stream.fd;
+  stream.fd = null;
+  await fileOp("close", fd);
+}
+
 function ReadStream(path, options) {
   if (!(this instanceof ReadStream)) return new ReadStream(path, options);
   const o = normalizeStreamOpts(options);
@@ -1181,107 +1302,103 @@ function ReadStream(path, options) {
   this.pos = o.start;
   this._end = o.end == null ? Infinity : o.end;
   this._chunk = o.highWaterMark || 65536;
-  this._autoClose = o.autoClose !== false;
-  this._ownFd = o.fd == null;
-  try {
-    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-  } catch (e) {
-    this.fd = null;
-    process.nextTick(() => this.emit("error", e));
-    return;
-  }
-  process.nextTick(() => {
-    if (this.fd == null) return;
-    this.emit("open", this.fd);
-    this.emit("ready");
+  this._wanted = 0;
+  openStream(this, o, this._readableState);
+  this._opening.then(() => {
+    this._ready = true;
     this._pump();
   });
+  this.once("end", () => this.destroy());
 }
 defineMethods(ReadStream, class extends StreamMod.Readable {
-  _pump() {
-    try {
-      // Without start, use the shared cursor and count end from the first byte read.
-      while ((this.pos ?? this.bytesRead) <= this._end) {
-        let want = this._chunk;
-        if (this._end !== Infinity) want = Math.min(want, this._end - (this.pos ?? this.bytesRead) + 1);
-        const bytes = __fs_native.preadBufferSync(this.fd, want, this.pos ?? -1, Buffer.prototype);
-        if (bytes.length === 0) break;
-        if (this.pos != null) this.pos += bytes.length;
-        this.bytesRead += bytes.length;
-        this.push(bytes);
-      }
-      this.push(null);
-      this._closeStream(null);
-    } catch (e) {
-      this._closeStream(e);
-    }
+  resume() {
+    super.resume();
+    // Let Readable drain any buffered data first.
+    queueMicrotask(() => this._pump());
+    return this;
   }
-  _closeStream(err) {
-    if (this._ownFd && this._autoClose && this.fd != null) {
-      try { nodeFs.closeSync(this.fd); } catch {}
+  read(size) {
+    const chunk = super.read(size);
+    this._wanted = chunk === null ? Number(size || 0) : 0;
+    this._pump();
+    return chunk;
+  }
+  _pump() {
+    const state = this._readableState;
+    if (!this._ready || this._io || state.destroyed || state.ended) return;
+    if (!state.flowing && state.length >= this._wanted) {
+      if (state.flowing === false || state.length >= this._chunk) return;
     }
-    this.fd = null;
-    if (err) process.nextTick(() => this.emit("error", err));
-    process.nextTick(() => this.emit("close"));
+    // Without start, use the shared cursor and count end from the first byte read.
+    const remaining = this._end - (this.pos ?? this.bytesRead) + 1;
+    if (remaining <= 0) { this.push(null); return; }
+    this._io = fileOp("read", this.fd, Math.min(this._chunk, remaining), this.pos ?? -1);
+    deliverFs(this._io, (error, bytes) => {
+      this._io = null;
+      if (state.destroyed) return;
+      if (error) { this.destroy(error); return; }
+      if (!bytes.length) { this.push(null); return; }
+      if (this.pos != null) this.pos += bytes.length;
+      this.bytesRead += bytes.length;
+      this.push(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length));
+      this._pump();
+    });
+  }
+  destroy(error) {
+    const state = this._readableState;
+    if (state.destroyed) return this;
+    state.destroyed = true;
+    this.readable = false;
+    if (error) state.errored = error;
+    deliverFs(closeStream(this), closeError => {
+      const reason = error || closeError;
+      if (reason) this.emit("error", reason);
+      this.emit("close");
+    });
+    return this;
   }
   close(cb) {
     if (cb) this.once("close", cb);
-    if (this.fd != null && this._ownFd) { try { nodeFs.closeSync(this.fd); } catch {} this.fd = null; }
+    this._autoClose = true;
+    this.destroy();
   }
 });
 
 function WriteStream(path, options) {
   if (!(this instanceof WriteStream)) return new WriteStream(path, options);
   const o = normalizeStreamOpts(options);
-  StreamMod.Writable.call(this, { defaultEncoding: o.encoding });
+  StreamMod.Writable.call(this, { defaultEncoding: o.encoding, highWaterMark: o.highWaterMark });
   this._writableState.cancelFileWrites = true;
   this.path = path;
   this.flags = o.flags || "w";
   this.bytesWritten = 0;
   this.pos = o.start;
-  this._autoClose = o.autoClose !== false;
-  this._ownFd = o.fd == null;
-  try {
-    this.fd = o.fd != null ? o.fd : nodeFs.openSync(path, this.flags, o.mode);
-  } catch (e) {
-    this.fd = null;
-    process.nextTick(() => this.emit("error", e));
-    return;
-  }
+  openStream(this, o, this._writableState);
   this.on("finish", () => {
     if (this._autoClose) this.destroy();
-  });
-  process.nextTick(() => {
-    if (this.fd == null || this._writableState.destroyed) return;
-    this.emit("open", this.fd);
-    if (!this._writableState.destroyed) this.emit("ready");
   });
 }
 defineMethods(WriteStream, class extends StreamMod.Writable {
   _write(chunk, encoding, cb) {
-    try {
-      const buf = toBuffer(chunk, encoding);
-      if (this._writableState.destroyed) {
-        cb(this._destroyedWriteError());
-        return;
-      }
-      const pos = this.pos == null ? -1 : this.pos;
-      const n = __fs_native.pwriteSync(this.fd, buf, pos);
-      this.bytesWritten += n;
-      if (this.pos != null) this.pos += n;
-      cb();
-    } catch (e) { cb(e); }
+    const buf = toBuffer(chunk, encoding);
+    this._opening.then(() => {
+      if (this._writableState.destroyed) return;
+      this._io = fileOp("write", this.fd, buf, this.pos ?? -1).then(n => {
+        this.bytesWritten += n;
+        if (this.pos != null) this.pos += n;
+      });
+      deliverFs(this._io, error => {
+        this._io = null;
+        // File destruction owns the active and queued callbacks after cancellation.
+        if (!this._writableState.destroyed) cb(error);
+      });
+    });
   }
   _closeOwnedFd() {
-    if (!this._ownFd || !this._autoClose || this.fd == null) return;
-    const fd = this.fd;
-    this.fd = null;
-    nodeFs.closeSync(fd);
+    return this._closing ??= closeStream(this);
   }
   _final(cb) {
-    let error;
-    try { this._closeOwnedFd(); } catch (e) { error = e; }
-    cb(error);
+    deliverFs(this._closeOwnedFd(), cb);
   }
   close(cb) {
     if (cb) this.once("close", cb);
@@ -1430,140 +1547,141 @@ nodeFs.Utf8Stream = Utf8Stream;
 // A FileHandle over an open fd, mirroring node:fs/promises' FileHandle.
 class FileHandle {
   constructor(fd) { this.fd = fd; }
-  read(buffer, offset, length, position) {
-    return new Promise((resolve, reject) => {
-      try {
-        if (buffer != null && typeof buffer === "object" && !ArrayBuffer.isView(buffer)) {
-          const opts = buffer;
-          buffer = opts.buffer || Buffer.alloc(16384);
-          [offset, length, position] = resolveReadParams(buffer, opts);
-        }
-        const bytesRead = nodeFs.readSync(this.fd, buffer, offset, length, position);
-        resolve({ bytesRead, buffer });
-      } catch (e) { reject(e); }
-    });
+  async read(buffer, offset, length, position) {
+    if (buffer != null && typeof buffer === "object" && !ArrayBuffer.isView(buffer)) {
+      const opts = buffer;
+      buffer = opts.buffer || Buffer.alloc(16384);
+      [offset, length, position] = resolveReadParams(buffer, opts);
+    }
+    const bytesRead = await readAsync(this.fd, buffer, offset, length, position);
+    return { bytesRead, buffer };
   }
-  write(buffer, offset, length, position) {
-    return new Promise((resolve, reject) => {
-      try {
-        const bytesWritten = nodeFs.writeSync(this.fd, buffer, offset, length, position);
-        resolve({ bytesWritten, buffer });
-      } catch (e) { reject(e); }
-    });
+  async write(buffer, offset, length, position) {
+    const bytesWritten = await writeAsync(this.fd, buffer, offset, length, position);
+    return { bytesWritten, buffer };
   }
-  readv(buffers, position) {
-    return new Promise((resolve, reject) => {
-      try { resolve({ bytesRead: nodeFs.readvSync(this.fd, buffers, position), buffers }); }
-      catch (e) { reject(e); }
-    });
+  async readv(buffers, position) {
+    return { bytesRead: await vectorAsync(false, this.fd, buffers, position), buffers };
   }
-  writev(buffers, position) {
-    return new Promise((resolve, reject) => {
-      try { resolve({ bytesWritten: nodeFs.writevSync(this.fd, buffers, position), buffers }); }
-      catch (e) { reject(e); }
-    });
+  async writev(buffers, position) {
+    return { bytesWritten: await vectorAsync(true, this.fd, buffers, position), buffers };
   }
-  readFile(options) {
-    return readFilePromise(this.fd, options);
+  readFile(options) { return readFilePromise(this.fd, options); }
+  writeFile(data, options) { return writeFileAsync(this.fd, data, options, false); }
+  appendFile(data, options) { return writeFileAsync(this.fd, data, options, true); }
+  async chmod(mode) { return fileOp("fchmod", this.fd, parseRequiredMode(mode)); }
+  async chown(uid, gid) { return fileOp("fchown", this.fd, Number(uid), Number(gid)); }
+  stat(options) { return asyncStat("fstat", this.fd, options); }
+  async truncate(len) { return fileOp("ftruncate", this.fd, Number(len) || 0); }
+  async utimes(a, m) { return fileOp("futimes", this.fd, toUnixSeconds(a), toUnixSeconds(m)); }
+  sync() { return fileOp("fsync", this.fd); }
+  datasync() { return fileOp("fdatasync", this.fd); }
+  async close() {
+    if (this.fd == null) return;
+    const fd = this.fd;
+    this.fd = null;
+    await fileOp("close", fd);
   }
-  writeFile(data, options) {
-    return new Promise((resolve, reject) => {
-      try { nodeFs.writeSync(this.fd, toBuffer(data, encOf(options)), 0, undefined, null); resolve(); }
-      catch (e) { reject(e); }
-    });
-  }
-  appendFile(data, options) {
-    return new Promise((resolve, reject) => {
-      try { nodeFs.writeSync(this.fd, toBuffer(data, encOf(options))); resolve(); }
-      catch (e) { reject(e); }
-    });
-  }
-  chmod(mode) { return promisedCall(() => nodeFs.fchmodSync(this.fd, mode)); }
-  chown(uid, gid) { return promisedCall(() => nodeFs.fchownSync(this.fd, uid, gid)); }
-  stat(options) { return promisedCall(() => nodeFs.fstatSync(this.fd, options)); }
-  truncate(len) { return promisedCall(() => nodeFs.ftruncateSync(this.fd, len || 0)); }
-  utimes(atime, mtime) { return promisedCall(() => nodeFs.futimesSync(this.fd, atime, mtime)); }
-  sync() { return promisedCall(() => nodeFs.fsyncSync(this.fd)); }
-  datasync() { return promisedCall(() => nodeFs.fdatasyncSync(this.fd)); }
-  close() { return promisedCall(() => { if (this.fd != null) { nodeFs.closeSync(this.fd); this.fd = null; } }); }
   createReadStream(options) { return new ReadStream(null, { ...normalizeStreamOpts(options), fd: this.fd, autoClose: false }); }
   createWriteStream(options) { return new WriteStream(null, { ...normalizeStreamOpts(options), fd: this.fd, autoClose: false }); }
   [Symbol.asyncDispose]() { return this.close(); }
 }
 
-function promisedCall(fn) {
-  return new Promise((resolve, reject) => {
-    try { resolve(fn()); } catch (e) { reject(e); }
-  });
+async function readFileAsync(path, options) {
+  if (path instanceof FileHandle) path = path.fd;
+  const enc = encOf(options);
+  if (options?.buffer !== undefined) {
+    validateReadFileBuffer(options.buffer);
+    return withFile(path, options.flag || "r", undefined, fd => readFileIntoAsync(fd, options));
+  }
+  let bytes;
+  if (typeof path === "number" || (path instanceof Uint8Array && process.platform !== "win32")) {
+    bytes = await withFile(path, options?.flag || "r", undefined, fd => fileOp("readFile", fd));
+    bytes = new Buffer(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  } else {
+    const p = toPath(path);
+    if ((enc === "utf8" || enc === "utf-8") && fsBinding.readFileUtf8 !== defaultReadFileUtf8) {
+      return fsBinding.readFileUtf8(p, 0);
+    }
+    bytes = await new Promise((resolve, reject) => {
+      __node.readBytesAsync(p, (error, data) => error ? reject(error) : resolve(data), Buffer.prototype);
+    });
+  }
+  return enc ? bytes.toString(enc) : bytes;
 }
-const promised = (syncFn) => (...args) => promisedCall(() => syncFn(...args));
 
 let pendingFileReads = 0;
 async function readFilePromise(path, options) {
   pendingFileReads++;
-  try {
-    return await promisedCall(() => nodeFs.readFileSync(path instanceof FileHandle ? path.fd : path, options));
-  } finally {
-    pendingFileReads--;
-  }
+  try { return await readFileAsync(path, options); }
+  finally { pendingFileReads--; }
 }
-
 async function writeStream(path, source, options) {
-  const own = !(path instanceof FileHandle);
-  const fd = own ? nodeFs.openSync(path, options?.flag || "w", options?.mode) : path.fd;
+  // The source open can fail before the destination open has completed and
+  // the async iterator has installed its error listener.
+  let sourceError;
+  const rememberError = error => { sourceError = error; };
+  if (source instanceof ReadStream) source.once("error", rememberError);
   try {
-    for await (const chunk of source) {
-      nodeFs.writeFileSync(fd, chunk, options);
-    }
+    await withFile(path, options?.flag || "w", options?.mode, async fd => {
+      if (sourceError) throw sourceError;
+      for await (const chunk of source) await writeFileAsync(fd, chunk, options, false);
+    });
   } finally {
-    if (own) nodeFs.closeSync(fd);
+    if (source instanceof ReadStream) source.removeListener("error", rememberError);
   }
 }
 
 const fsPromises = {
   readFile: readFilePromise,
-  writeFile(path, data, options) {
+  async writeFile(path, data, options) {
     if (typeof data?.[Symbol.asyncIterator] === "function") return writeStream(path, data, options);
-    return path instanceof FileHandle
-      ? path.writeFile(data, options)
-      : promisedCall(() => nodeFs.writeFileSync(path, data, options));
+    return writeFileAsync(path, data, options, false);
   },
-  appendFile: (path, data, options) =>
-    promisedCall(() => nodeFs.appendFileSync(path instanceof FileHandle ? path.fd : path, data, options)),
-  open: (path, flags, mode) => promisedCall(() => new FileHandle(nodeFs.openSync(path, flags, mode))),
-  mkdir: promised(nodeFs.mkdirSync),
-  rmdir: promised(nodeFs.rmdirSync),
-  rm: promised(nodeFs.rmSync),
-  readdir: promised(nodeFs.readdirSync),
-  unlink: promised(nodeFs.unlinkSync),
-  rename: promised(nodeFs.renameSync),
-  copyFile: promised(nodeFs.copyFileSync),
-  link: promised(nodeFs.linkSync),
+  appendFile: (path, data, options) => writeFileAsync(path, data, options, true),
+  async open(path, flags, mode) { return new FileHandle(await openAsync(path, flags, mode)); },
+  async mkdir(path, options) { return pathOp("mkdir", ...mkdirArgs(path, options)); },
+  async rmdir(path, options) { return pathOp("rm", toPath(path), !!options?.recursive, false, true); },
+  async rm(path, options) { return pathOp("rm", toPath(path), !!options?.recursive, !!options?.force); },
+  readdir: readdirAsync,
+  async unlink(path) { return pathOp("unlink", toPath(path)); },
+  async rename(from, to) { return pathOp("rename", toPath(from), toPath(to)); },
+  async copyFile(from, to, mode) { return pathOp("copyfile", openPath(from), openPath(to), parseCopyMode(mode)); },
+  async link(from, to) { return pathOp("link", toPath(from), toPath(to)); },
   cp: cpPromise,
-  stat: promised(nodeFs.statSync),
-  lstat: promised(lstatRequired),
-  statfs: promised(nodeFs.statfsSync),
-  readlink: promised(nodeFs.readlinkSync),
-  symlink: promised(nodeFs.symlinkSync),
-  access: promised(nodeFs.accessSync),
-  chmod: promised(nodeFs.chmodSync),
-  lchmod: promised(nodeFs.lchmodSync),
-  chown: promised(nodeFs.chownSync),
-  lchown: promised(nodeFs.lchownSync),
-  utimes: promised(nodeFs.utimesSync),
-  lutimes: promised(nodeFs.lutimesSync),
-  truncate: promised(nodeFs.truncateSync),
-  mkdtemp: promised(nodeFs.mkdtempSync),
-  async mkdtempDisposable(prefix, options) {
-    const dir = nodeFs.mkdtempDisposableSync(prefix, options);
-    const remove = promised(dir.remove);
-    return { __proto__: null, path: dir.path, remove, [Symbol.asyncDispose]: remove };
+  stat: (path, options) => asyncStat("stat", path, options),
+  async lstat(path, options) { return asyncStat("lstat", path, { bigint: options?.bigint }); },
+  async statfs(path) { return pathOp("statfs", toPath(path)); },
+  async readlink(path) { return pathOp("readlink", toPath(path)); },
+  async symlink(target, path) { return pathOp("symlink", toPath(target), toPath(path)); },
+  async access(path) { return pathOp("access", toPath(path)); },
+  async chmod(path, mode) { return pathOp("chmod", toPath(path), parseRequiredMode(mode)); },
+  async lchmod(path, mode) { return pathOp("lchmod", toPath(path), parseRequiredMode(mode)); },
+  async chown(path, uid, gid) { return pathOp("chown", toPath(path), Number(uid), Number(gid)); },
+  async lchown(path, uid, gid) { return pathOp("lchown", toPath(path), Number(uid), Number(gid)); },
+  async utimes(path, a, m) { return pathOp("utimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
+  async lutimes(path, a, m) { return pathOp("lutimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
+  async truncate(path, len) {
+    return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, Number(len) || 0));
   },
-  realpath: promised(nodeFs.realpathSync),
-  opendir: promised(opendirSyncImpl),
+  async mkdtemp(prefix, options) {
+    const dir = await pathOp("mkdtemp", toPath(prefix));
+    return encOf(options) === "buffer" ? Buffer.from(dir, "utf8") : dir;
+  },
+  async mkdtempDisposable(prefix, options) {
+    const path = await fsPromises.mkdtemp(prefix, options);
+    const fullPath = pathMod().resolve(toPath(path));
+    const remove = () => fsPromises.rm(fullPath, { recursive: true });
+    return { __proto__: null, path, remove, [Symbol.asyncDispose]: remove };
+  },
+  async realpath(path) { return pathOp("realpath", toPath(path)); },
+  async opendir(path) {
+    const p = toPath(path);
+    const entries = await pathOp("scandir", p, false);
+    return new Dir(p, entries.map(([name, kind]) => makeDirent(name, kind, p)));
+  },
   glob: (pattern, options) => {
-    const matches = globSyncImpl(pattern, options);
-    return (async function* () { for (const m of matches) yield m; })();
+    return (async function* () { for (const m of await globAsync(pattern, options)) yield m; })();
   },
   watch: (filename, options) => {
     throw fsError("ENOSYS", "watch", toPath(filename), "fs.watch requires a filesystem-event backend that is not available");

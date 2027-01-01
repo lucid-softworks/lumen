@@ -387,6 +387,8 @@ try {
     server.stop(true);
     assert.equal(early.aborted, true);
     assert.equal(unread.signal.aborted, true);
+    assert.equal(unread.signal.reason.name, "AbortError");
+    assert.equal(unread.signal, unread.signal);
     finish();
     await graceful;
   });

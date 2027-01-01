@@ -1,6 +1,6 @@
 //! Enter on a backward Jump, after the ordinary templates ran the first iteration.
-//! XMM0..5 are volatile on both x64 ABIs. Stack temporaries grow up from XMM0,
-//! local slots grow down from XMM5 (XMM7 for SysV loops with external inputs).
+//! Low XMM registers hold stack temporaries, followed by local slots. Pure local
+//! loops can use all sixteen volatile SysV registers, including loop constants.
 //! Guards run before any changes. No JS can run until all writes are committed.
 #[path = "numeric_loop/guards.rs"]
 mod guards;
@@ -8,6 +8,9 @@ mod guards;
 mod integer;
 #[path = "numeric_loop/views.rs"]
 mod views;
+#[cfg(not(windows))]
+#[path = "numeric_loop/words.rs"]
+mod words;
 use super::{Asm, Op, Source, UpdKind};
 
 struct Input {
@@ -344,7 +347,13 @@ impl Plan {
         // Only one externally visible location may be written. With no other
         // heap inputs, aliasing cannot make a hoisted read stale.
         let regs = if !memory && inputs.is_empty() && call.is_none() {
-            6
+            // Conversion, remainder and side-exit templates address only
+            // XMM0..7. High registers are reserved for locals and literals.
+            let needed = peak as usize + slots.len();
+            if peak > 8 || needed > LOCAL_REGS as usize {
+                return None;
+            }
+            needed as u8
         } else {
             8
         };
@@ -397,20 +406,57 @@ impl Plan {
             a.bytes(&[0x49, 0x89, 0x10]);
         }
         for &slot in &self.slots {
-            a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x87 | self.reg(slot) << 3]);
-            a.bytes(&(i32::from(slot) * 16 + 8).to_le_bytes());
+            frame_number(a, 0x11, self.reg(slot), slot);
         }
+    }
+}
+
+// Win64 requires preservation of XMM6..15.
+const LOCAL_REGS: u8 = if cfg!(windows) { 6 } else { 16 };
+
+pub(super) fn frame_number(a: &mut Asm, opcode: u8, reg: u8, slot: u16) {
+    let rex = 0x41 | (reg >> 3) << 2;
+    a.mem(
+        &[0xf2, rex, 0x0f, opcode],
+        0x87 | (reg & 7) << 3,
+        i32::from(slot) * 16 + 8,
+    );
+}
+
+// Register-register SSE2. The REX prefix follows the mandatory prefix.
+pub(super) fn xmm(a: &mut Asm, prefix: u8, opcode: u8, dst: u8, src: u8) {
+    a.bytes(&[prefix]);
+    let rex = 0x40 | (dst >> 3) << 2 | (src >> 3);
+    if rex != 0x40 {
+        a.bytes(&[rex]);
+    }
+    a.bytes(&[0x0f, opcode, 0xc0 | (dst & 7) << 3 | (src & 7)]);
+}
+
+pub(super) fn arithmetic(op: Op) -> Option<u8> {
+    match op {
+        Op::Add => Some(0x58),
+        Op::Sub => Some(0x5c),
+        Op::Mul => Some(0x59),
+        Op::Div => Some(0x5e),
+        _ => None,
     }
 }
 
 pub(super) fn constant(a: &mut Asm, dst: u8, bits: u64) {
     if bits == 0 {
-        a.bytes(&[0x0f, 0x57, 0xc0 | dst << 3 | dst]); // xorps produces positive zero
+        xmm(a, 0x66, 0x57, dst, dst); // xorpd produces positive zero
         return;
     }
     a.bytes(&[0x48, 0xb8]); // movabs rax,bits
     a.bytes(&bits.to_le_bytes());
-    a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | dst << 3]); // movq xmm,rax
+    a.bytes(&[
+        0x66,
+        0x48 | (dst >> 3) << 2,
+        0x0f,
+        0x6e,
+        0xc0 | (dst & 7) << 3,
+    ]); // movq xmm,rax
 }
 
 pub(super) fn emit(
@@ -448,6 +494,22 @@ pub(super) fn emit(
         a.jcc(0x85, pcs[jump + 1]);
         // Keep existing numeric lowering for unsupported entry values.
     }
+    #[cfg(not(windows))]
+    if !interruptible && layout.valid {
+        if let Some(plan) = words::Plan::parse(chunk, head, jump) {
+            plan.emit(a, chunk, layout, pcs[head], pcs[jump], pcs[jump + 1]);
+            return true;
+        }
+        if let Some(plan) = super::ssa::stencil::Stencil::parse(chunk, head, jump) {
+            let mut views = views::Views::default();
+            views.access(head, Some(plan.input), 0).unwrap();
+            views.access(jump, Some(plan.output), 0).unwrap();
+            if views.guard(a, chunk, layout, borrow, pcs[head]) {
+                plan.emit(a, pcs[head], pcs[jump], pcs[jump + 1]);
+                return true;
+            }
+        }
+    }
     let Some(plan) = Plan::build(chunk, head, jump) else {
         return false;
     };
@@ -468,16 +530,16 @@ pub(super) fn emit(
         a.load_byte_r15(off);
         a.bytes(&[0x83, 0xf8, 4]); // Number
         a.jcc(0x85, pcs[head]);
-        a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x87 | plan.reg(slot) << 3]);
-        a.bytes(&(off + 8).to_le_bytes());
+        frame_number(a, 0x10, plan.reg(slot), slot);
     }
-    let start = a.label();
+    let double_entry = a.label();
     let exit = a.label();
     let mut bailouts = Vec::new();
-    if plan.views.active() {
-        plan.views.range(a, chunk, &plan, head, jump, start, exit);
-    }
     let interrupted = a.label();
+    if plan.views.active() {
+        plan.views
+            .range(a, chunk, &plan, head, jump, double_entry, exit, interrupted);
+    }
     if interruptible {
         // One ordinary iteration has already run since the last header poll.
         // Use a separate budget, independent of the JS induction variable
@@ -490,13 +552,42 @@ pub(super) fn emit(
             chunk,
             &plan,
             &chunk.jit_ops()[head..jump],
-            start,
+            double_entry,
             exit,
             interrupted,
         );
     }
+    // Integer speculation can branch directly to the double path. Bind
+    // its fallback before materializing literals, outside the hot backedge.
+    a.bind(double_entry);
+    let mut constants = Vec::new();
+    if local_only {
+        for &op in &chunk.jit_ops()[head..jump] {
+            let reg = plan.regs + constants.len() as u8;
+            if reg == LOCAL_REGS {
+                break;
+            }
+            let bits = match op {
+                Op::Const(k) => chunk.jit_const_num(k).unwrap(),
+                Op::UpdateLocal(..) => 1f64.to_bits(),
+                _ => continue,
+            };
+            if bits != 0 && !constants.contains(&bits) {
+                constant(a, reg, bits);
+                constants.push(bits);
+            }
+        }
+    }
+    let literal = |bits| {
+        constants
+            .iter()
+            .position(|&b| b == bits)
+            .map(|i| plan.regs + i as u8)
+    };
     let retry = a.label();
+    let start = a.label();
     a.bind(start);
+    let mut fused = false;
     let mut depth = 0u8;
     for pc in head..jump {
         if let Some(call) = &plan.call {
@@ -522,6 +613,27 @@ pub(super) fn emit(
             }
         }
         let op = chunk.jit_ops()[pc];
+        if fused {
+            fused = false;
+            continue;
+        }
+        // Consume a local or invariant RHS directly. Neither bytecode can
+        // throw after the entry guards, and the stack depth is unchanged.
+        let resident = match op {
+            Op::LoadLocal(s) if local_only => Some(plan.reg(s)),
+            Op::Const(k) if local_only => literal(chunk.jit_const_num(k).unwrap()),
+            _ => None,
+        };
+        if let Some(src) = resident {
+            if let Some(opcode) = arithmetic(chunk.jit_ops()[pc + 1]) {
+                xmm(a, 0xf2, opcode, depth - 1, src);
+                fused = true;
+            } else {
+                xmm(a, 0x66, 0x28, depth, src);
+                depth += 1;
+            }
+            continue;
+        }
         match op {
             Op::Const(k) => {
                 constant(a, depth, chunk.jit_const_num(k).unwrap());
@@ -550,7 +662,7 @@ pub(super) fn emit(
             }
             Op::StoreLocal(s) => {
                 depth -= 1;
-                a.bytes(&[0x66, 0x0f, 0x28, 0xc0 | plan.reg(s) << 3 | depth]);
+                xmm(a, 0x66, 0x28, plan.reg(s), depth);
             }
             Op::SetPropLocalDrop(..) => {
                 depth -= 1;
@@ -561,13 +673,16 @@ pub(super) fn emit(
                     Op::UpdateLocal(s, _) => plan.reg(s),
                     _ => plan.input(0),
                 };
-                constant(a, depth, 1f64.to_bits());
+                let one = literal(1f64.to_bits()).unwrap_or_else(|| {
+                    constant(a, depth, 1f64.to_bits());
+                    depth
+                });
                 let opcode = if matches!(kind, UpdKind::IncDiscard) {
                     0x58
                 } else {
                     0x5c
                 };
-                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | dst << 3 | depth]);
+                xmm(a, 0xf2, opcode, dst, one);
             }
             Op::GetElem => {
                 let receiver = plan
@@ -636,13 +751,7 @@ pub(super) fn emit(
             }
             Op::Add | Op::Sub | Op::Mul | Op::Div => {
                 depth -= 1;
-                let opcode = match op {
-                    Op::Add => 0x58,
-                    Op::Sub => 0x5c,
-                    Op::Mul => 0x59,
-                    _ => 0x5e,
-                };
-                a.bytes(&[0xf2, 0x0f, opcode, 0xc0 | (depth - 1) << 3 | depth]);
+                xmm(a, 0xf2, arithmetic(op).unwrap(), depth - 1, depth);
             }
             Op::BitAnd | Op::BitOr | Op::BitXor | Op::Shl | Op::Shr | Op::UShr => {
                 if plan.views.active() {

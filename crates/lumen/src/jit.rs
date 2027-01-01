@@ -4114,6 +4114,25 @@ pub fn compile(
 #[path = "jit_x64.rs"]
 pub(crate) mod x64;
 
+#[cfg(lumen_x64)]
+fn nested_loop(ops: &[crate::bytecode::Op]) -> bool {
+    if !(128..=8192).contains(&ops.len()) {
+        return false;
+    }
+    let mut previous = None;
+    for (pc, op) in ops.iter().enumerate() {
+        if let crate::bytecode::Op::Jump(head) = *op {
+            if (head as usize) < pc {
+                if previous.is_some_and(|inner| head < inner) {
+                    return true;
+                }
+                previous = Some(head);
+            }
+        }
+    }
+    false
+}
+
 /// The outer None keeps a pending chunk in the bytecode VM. An inner None
 /// permanently records an unsupported chunk. Forced-immediate JIT, small
 /// bodies and exceptionally large snapshots stay synchronous.
@@ -4123,6 +4142,10 @@ pub(crate) fn compile_hot(
     ilayout: &crate::interpreter::InterpLayout,
     _allow_background: bool,
 ) -> Option<Option<JitCode>> {
+    // A worker can only publish on a subsequent invocation. A nested
+    // loop can do most of a program's work in its first (and only) call.
+    #[cfg(lumen_x64)]
+    let _allow_background = _allow_background && !nested_loop(chunk.jit_ops());
     // The tree walker has no bytecode ICs. On a hot transition give
     // field reads one chance to collect a shape before lowering. Do not
     // delay forced compilation or small cold functions entered for a loop.
