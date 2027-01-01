@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 mod parse;
 #[cfg(test)]
 mod tests;
+mod virtual_array;
 
 const METHODS: &[(&str, &str)] = &[
     ("map", "%ArrayMap%"),
@@ -154,13 +155,7 @@ pub(crate) struct Plan {
 
 enum Operation {
     Pipeline(Pipeline),
-    Slice(Vec<(usize, Addend)>),
-}
-
-enum Addend {
-    Constant(f64),
-    Argument,
-    Offset(f64),
+    Virtual(virtual_array::Reduction),
 }
 
 struct Pipeline {
@@ -175,7 +170,8 @@ struct Pipeline {
 impl Plan {
     pub(crate) fn run(&self, i: &mut Interp, env: &RefCell<Scope>, arg: f64) -> Option<f64> {
         let a = arg as i32;
-        if (a as f64).to_bits() != arg.to_bits()
+        if (matches!(self.operation, Operation::Pipeline(_))
+            && (a as f64).to_bits() != arg.to_bits())
             || i.constructing
             || i.multi_realm()
             || i.depth + 4 >= crate::interpreter::MAX_EVAL_DEPTH
@@ -218,7 +214,7 @@ impl Plan {
         }
         let (result, cost) = match &self.operation {
             Operation::Pipeline(p) => (p.run(data, a)?, if p.sort_desc.is_some() { 64 } else { 5 }),
-            Operation::Slice(writes) => (slice_sum(data, writes, arg)?, 1),
+            Operation::Virtual(plan) => (plan.run(data, arg)?, 2),
         };
         // Include callback, iterator, species and comparison calls. A possible
         // collection always returns to ordinary dispatch before any JS effects.
@@ -231,23 +227,6 @@ impl Plan {
         tests::HITS.set(tests::HITS.get() + 1);
         Some(result)
     }
-}
-
-/// Each overwrite replaces an existing own element of the private copy.
-/// Sum untouched spans in order so fractional offsets retain JS rounding.
-fn slice_sum(data: &[f64], writes: &[(usize, Addend)], arg: f64) -> Option<f64> {
-    let mut start = 0;
-    let mut sum = 0.0;
-    for &(index, ref value) in writes {
-        sum = data.get(start..index)?.iter().fold(sum, |s, x| s + x);
-        sum += match value {
-            Addend::Argument => arg,
-            Addend::Constant(x) => *x,
-            Addend::Offset(x) => arg + x,
-        };
-        start = index + 1;
-    }
-    Some(data.get(start..)?.iter().fold(sum, |s, x| s + x))
 }
 
 impl Pipeline {

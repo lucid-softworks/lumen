@@ -210,3 +210,70 @@ fn scatter_sum_reuses_lexical_counter_and_skips_holes() {
     assert_eq!(eval(source, Tier::Jit), "3600");
     assert!(HITS.get() > 0);
 }
+
+#[test]
+fn private_copies_lower_independent_producers_and_consumers() {
+    for body in [
+        "const v = data.slice(); let product = t; for (let x of v) product *= x; return product",
+        "const v = [...data]; v[3] = t * 2; v[3] = 1 - t; let left = 20; for (let j = 0; j < v.length; ++j) left -= v[j]; return left",
+        "const v = data.slice(); v[2] = t / 3; return v.reduce((h, n) => (h * 5 + n) % 23, t)",
+        "const v = [...data]; v[1] = {cost: t, count: 3}; return v.reduce((a, x) => a + ('object' === typeof x ? x.cost * x.count : x * 2), 7)",
+        "const v = data.slice(); v[3] = {w: t + 1}; let a = t; for (const x of v) a = a * 2 - (typeof x !== 'object' ? x : x.w); return a",
+        "const v = data.slice(); v[2] = 'skip'; let a = 1; for (const x of v) a += typeof x === 'string' ? 0 : x; return a",
+    ] {
+        let source = format!(r#"
+            const data = Array.from({{length: 11}}, (_, i) => i+1);
+            function calculate(t) {{ {body} }}
+            function drive() {{
+                let out = [];
+                for(let i = 1; i <= 32; ++i) {{
+                    data[4] = i;
+                    out.push(calculate(i / 4));
+                }}
+                return out.join();
+            }}
+            drive()
+        "#);
+        assert_eq!(eval(&source, Tier::Interp), eval(&source, Tier::Jit), "{body}");
+        assert!(HITS.get() > 0, "missed {body}");
+    }
+}
+
+#[test]
+fn private_copy_rejects_observable_stores_and_escapes() {
+    for stores in [
+        "v[1] = bump(); v[1] = 0",
+        "v[1] = { get w() { return bump() } }",
+        "v[2] = {w:t, extra:bump()}",
+        "escaped = v; v[1] = t",
+        "v[1] = {other:t}",
+        "v[1] = t; v[4] = 3",
+    ] {
+        let source = format!(
+            r#"
+            const data = Array.from({{length:4}}, (_,i) => i);
+            let hits = 0, escaped = [];
+            function bump() {{return ++hits}}
+            function calculate(t) {{
+                const v = data.slice();
+                {stores};
+                let n = 0;
+                for(const x of v) n += typeof x === 'object' ? x.w : x;
+                return n;
+            }}
+            function drive() {{
+                let out = [];
+                for(let i = 0; i < 24; i++) out.push(calculate(i));
+                return out.join() + ':' + hits + ':' + escaped.join();
+            }}
+            drive()
+        "#
+        );
+        assert_eq!(
+            eval(&source, Tier::Interp),
+            eval(&source, Tier::Jit),
+            "{stores}"
+        );
+        assert_eq!(HITS.get(), 0, "{stores}");
+    }
+}

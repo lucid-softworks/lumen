@@ -1,15 +1,15 @@
 //! Recognize a producer, optional selection or ordering, and a scalar
 //! consumer. Reject any unaccounted expression or shadowed binding.
-use super::{Addend, Fold, Operation, Pipeline, Plan, Scalar, Transform};
+use super::{Fold, Operation, Pipeline, Plan, Scalar, Transform};
 use crate::ast::{ArrayElem, DeclKind, Expr, ForInit, Function, Pattern, Stmt};
 
-fn bare(mut e: &Expr) -> &Expr {
+pub(super) fn bare(mut e: &Expr) -> &Expr {
     while let Expr::Paren(inner) = e {
         e = inner
     }
     e
 }
-fn ident(e: &Expr) -> Option<&str> {
+pub(super) fn ident(e: &Expr) -> Option<&str> {
     if let Expr::Ident(n) = bare(e) {
         Some(n.as_str())
     } else {
@@ -104,7 +104,7 @@ fn block(s: &Stmt) -> &[Stmt] {
         std::slice::from_ref(s)
     }
 }
-fn indexed(e: &Expr, n: &str, index: &str) -> bool {
+pub(super) fn indexed(e: &Expr, n: &str, index: &str) -> bool {
     matches!(bare(e),Expr::Index{obj,index:i,optional:false,..} if named(obj,n)&&named(i,index))
 }
 fn loop_counter<'a>(
@@ -313,8 +313,16 @@ impl Plan {
         };
         if let [first, rest @ ..] = mut_body {
             if let Some((dst, expr)) = decl(first) {
-                if let Some((src, [])) = method(expr, "slice") {
-                    return slice_plan(ident(src)?, dst, arg, rest, result, names);
+                let copy = match bare(expr) {
+                    Expr::Array(items) => match items.as_slice() {
+                        [ArrayElem::Spread(src)] => Some((src, true)),
+                        _ => None,
+                    },
+                    _ => method(expr, "slice")
+                        .and_then(|(src, args)| args.is_empty().then_some((src, false))),
+                };
+                if let Some((src, spread)) = copy {
+                    return virtual_fold(ident(src)?, dst, spread, arg, rest, result, names);
                 }
             }
         }
@@ -628,139 +636,6 @@ fn loop_fold<'a>(s: &'a Stmt, acc: &str, names: &mut Names<'a>) -> Option<(&'a E
     Some((arr, op, reverse))
 }
 
-/// A private copy can hold numbers or single-field records when the only
-/// consumer projects both to numbers. No write may read or expose the copy.
-fn slice_plan<'a>(
-    source: &'a str,
-    dst: &'a str,
-    arg: &str,
-    body: &'a [Stmt],
-    result: &Expr,
-    mut names: Names<'a>,
-) -> Option<Plan> {
-    names.add(source)?;
-    names.add(dst)?;
-    let [stores @ .., init, Stmt::ForInOf {
-        decl: Some(DeclKind::Const | DeclKind::Let),
-        left,
-        right,
-        of: true,
-        is_await: false,
-        body,
-    }] = body
-    else {
-        return None;
-    };
-    let (acc, zero) = decl(init)?;
-    names.add(acc)?;
-    if !matches!(
-        init,
-        Stmt::VarDecl {
-            kind: DeclKind::Let,
-            ..
-        }
-    ) || integer(zero)? != 0
-        || !named(result, acc)
-        || !named(right, dst)
-    {
-        return None;
-    }
-    let Pattern::Ident(item) = &**left else {
-        return None;
-    };
-    names.add(item)?;
-    let [Stmt::Expr(Expr::Assign { op, target, value })] = block(body) else {
-        return None;
-    };
-    if **op != "+=" || !named(target, acc) {
-        return None;
-    }
-    let Expr::Cond { test, cons, alt } = bare(value) else {
-        return None;
-    };
-    let (ty, tag) = binary(test, "===")?;
-    let Expr::Unary { op, arg: operand } = bare(ty) else {
-        return None;
-    };
-    let Expr::Member {
-        obj,
-        prop,
-        optional: false,
-        ..
-    } = bare(alt)
-    else {
-        return None;
-    };
-    if **op != "typeof"
-        || !named(operand, item)
-        || !matches!(bare(tag), Expr::Str(s) if s == "number")
-        || !named(cons, item)
-        || !named(obj, item)
-    {
-        return None;
-    }
-
-    let mut writes = Vec::new();
-    for store in stores {
-        let Stmt::Expr(Expr::Assign { op, target, value }) = store else {
-            return None;
-        };
-        let Expr::Index {
-            obj,
-            index,
-            optional: false,
-            ..
-        } = bare(target)
-        else {
-            return None;
-        };
-        if **op != "=" || !named(obj, dst) {
-            return None;
-        }
-        let index = usize::try_from(integer(index)?).ok()?;
-        writes.push((index, addend(value, arg, prop)?));
-    }
-    writes.sort_unstable_by_key(|w| w.0);
-    if writes.windows(2).any(|w| w[0].0 == w[1].0) {
-        return None;
-    }
-    Some(Plan {
-        source: source.into(),
-        methods: vec!["slice"],
-        iterates: true,
-        operation: Operation::Slice(writes),
-    })
-}
-
-fn addend(expr: &Expr, arg: &str, field: &str) -> Option<Addend> {
-    use crate::ast::{PropDef, PropKey};
-    let expr = match bare(expr) {
-        Expr::Object(props) => {
-            let [PropDef::KeyValue {
-                key: PropKey::Ident(key),
-                value,
-            }] = props.as_slice()
-            else {
-                return None;
-            };
-            if key != field || key == "__proto__" {
-                return None;
-            }
-            bare(value)
-        }
-        other => other,
-    };
-    match expr {
-        Expr::Num(x) => Some(Addend::Constant(*x)),
-        _ if named(expr, arg) => Some(Addend::Argument),
-        _ => {
-            let (lhs, rhs) = binary(expr, "+")?;
-            let Expr::Num(x) = bare(rhs) else { return None };
-            named(lhs, arg).then_some(Addend::Offset(*x))
-        }
-    }
-}
-
 /// A private array populated by key, then read from zero through at least
 /// its length. Both loop variables are lexical and may reuse the same name.
 fn scatter_sum<'a>(
@@ -883,6 +758,153 @@ fn scatter_sum<'a>(
             reverse: false,
             init: scalar(initial, arg)?,
             fold: Fold::ScatterSum { stride, padding },
+        }),
+    })
+}
+
+/// The copy may only be used as a write target and by a single reduction.
+/// Keep the producer independent of the consumer's iteration syntax.
+fn virtual_fold<'a>(
+    source: &'a str,
+    dst: &'a str,
+    spread: bool,
+    arg: &str,
+    body: &'a [Stmt],
+    result: &'a Expr,
+    mut names: Names<'a>,
+) -> Option<Plan> {
+    use super::virtual_array::{Context, Item, Number, Op, Reduction, Scalar};
+    names.add(source)?;
+    names.add(dst)?;
+    let mut methods = if spread { vec![] } else { vec!["slice"] };
+    let mut iterates = spread;
+    let (stores, initial, acc, item, update, compound) = if let Some((
+        obj,
+        [ArrayElem::Item(cb), ArrayElem::Item(start)],
+    )) = method(result, "reduce")
+    {
+        if !named(obj, dst) {
+            return None;
+        }
+        methods.push("reduce");
+        let f = arrow(cb, 2)?;
+        let acc = param(f, 0)?;
+        let x = param(f, 1)?;
+        names.add(acc)?;
+        names.add(x)?;
+        (body, start, acc, Item::Binding(x), returned(f)?, None)
+    } else {
+        let [stores @ .., init @ Stmt::VarDecl {
+            kind: DeclKind::Let,
+            ..
+        }, access] = body
+        else {
+            return None;
+        };
+        let (acc, start) = decl(init)?;
+        names.add(acc)?;
+        if !named(result, acc) {
+            return None;
+        }
+        let (item, stmts) = match access {
+            Stmt::ForInOf {
+                decl: Some(DeclKind::Let | DeclKind::Const),
+                left,
+                right,
+                of: true,
+                is_await: false,
+                body,
+            } => {
+                if !named(right, dst) {
+                    return None;
+                }
+                let Pattern::Ident(x) = &**left else {
+                    return None;
+                };
+                names.add(x)?;
+                iterates = true;
+                (Item::Binding(x), block(body))
+            }
+            Stmt::For {
+                init: Some(init),
+                test: Some(test),
+                update: Some(update),
+                body,
+            } => {
+                let (index, zero) = loop_counter(init, update, "++")?;
+                names.add(index)?;
+                let (lhs, rhs) = binary(test, "<")?;
+                if integer(zero)? != 0 || !named(lhs, index) || !named(member(rhs, "length")?, dst)
+                {
+                    return None;
+                }
+                (Item::Indexed(dst, index), block(body))
+            }
+            _ => return None,
+        };
+        let [Stmt::Expr(Expr::Assign { op, target, value })] = stmts else {
+            return None;
+        };
+        if !named(target, acc) {
+            return None;
+        }
+        let compound = if **op == "=" {
+            None
+        } else {
+            Some(Op::parse(op.strip_suffix('=')?)?)
+        };
+        (stores, start, acc, item, &**value, compound)
+    };
+
+    let outer = Context {
+        arg,
+        bindings: None,
+    };
+    let init = outer.lower(initial)?.number()?;
+    let mut slots = std::collections::BTreeMap::new();
+    for stmt in stores {
+        let Stmt::Expr(Expr::Assign { op, target, value }) = stmt else {
+            return None;
+        };
+        let Expr::Index {
+            obj,
+            index,
+            optional: false,
+            ..
+        } = bare(target)
+        else {
+            return None;
+        };
+        if **op != "=" || !named(obj, dst) {
+            return None;
+        }
+        // Validate even overwritten initializers before eliminating dead stores.
+        slots.insert(usize::try_from(integer(index)?).ok()?, outer.lower(value)?);
+    }
+    let lower_step = |value: &Scalar| {
+        let context = Context {
+            arg,
+            bindings: Some((acc, &item, value)),
+        };
+        let rhs = context.lower(update)?.number()?;
+        Some(match compound {
+            None => rhs,
+            Some(op) => Number::Binary(op, Box::new(Number::Acc), Box::new(rhs)),
+        })
+    };
+    let step = lower_step(&Scalar::Numeric(Number::Item))?;
+    let replacements = slots
+        .into_iter()
+        .map(|(k, v)| Some((k, lower_step(&v)?)))
+        .collect::<Option<_>>()?;
+    Some(Plan {
+        source: source.into(),
+        methods,
+        iterates,
+        operation: Operation::Virtual(Reduction {
+            init,
+            step,
+            replacements,
         }),
     })
 }
