@@ -929,12 +929,7 @@ impl Interp {
         match dispose {
             None => {
                 self.bind_pattern(left, v, iter_env, mode)?;
-                // `return f()` closes the iterator after the call, so it is not a tail call.
-                // Deferring it would run `f` late and hand its value to the iterator's `return`.
-                let saved_tco = std::mem::replace(&mut self.tco_ok, false);
-                let result = self.exec_stmt(body, iter_env);
-                self.tco_ok = saved_tco;
-                result
+                self.exec_stmt(body, iter_env)
             }
             Some(is_async) => {
                 self.using_stack.push(Vec::new());
@@ -1607,6 +1602,9 @@ impl Interp {
                 _ => None,
             };
             let mut spare: Option<Env> = None;
+            // `return f()` closes the iterator after the call, so it is not a tail call. Deferring
+            // it would run `f` late and hand its value to the iterator's `return`.
+            let saved_tco = std::mem::replace(&mut self.tco_ok, false);
             let result = self.run_loop(labels, env, |me, env| {
                 step_failed = true;
                 // Only a deferred intrinsic iterator starts with a numeric
@@ -1679,6 +1677,7 @@ impl Interp {
                 }
                 Ok(LoopStep::Continue(bv))
             });
+            self.tco_ok = saved_tco;
             if !(exhausted || step_failed && result.is_err()) {
                 let iter_close = array_iterator_step::for_close(self, &slots, 0);
                 match &result {
