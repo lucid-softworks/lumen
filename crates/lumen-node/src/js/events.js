@@ -156,6 +156,9 @@ Object.defineProperty(EventEmitter.prototype, "constructor", { value: EventEmitt
 
 // Native dispatch forwards the original argument slice to each listener.
 function lookupEvent(type) { return this[type]; }
+function errorListeners() {
+  return legacyPipeErrorPairs.has(this) ? this : this.slice();
+}
 function captureResult(result) {
   if (this[kCapture]) captureRejection(this, result);
 }
@@ -170,7 +173,7 @@ function unhandledError(err) {
   throw Object.assign(codedError(Error, "ERR_UNHANDLED_ERROR", `Unhandled error. (${text})`), { context: err });
 }
 Object.defineProperty(EventEmitter.prototype, "emit", {
-  value: __node.makeEmit(lookupEvent, unhandledError, captureResult),
+  value: __node.makeEmit(lookupEvent, unhandledError, captureResult, errorListeners),
   enumerable: true, writable: true, configurable: true
 });
 EventEmitter.prototype.off = EventEmitter.prototype.removeListener;
