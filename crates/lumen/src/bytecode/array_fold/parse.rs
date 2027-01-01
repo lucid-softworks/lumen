@@ -319,6 +319,12 @@ impl Plan {
                 }
             }
         }
+        if let [array, write @ Stmt::ForInOf { body, .. }, init, read @ Stmt::For { .. }] = mut_body
+        {
+            if matches!(block(body), [Stmt::Expr(Expr::Assign { .. })]) {
+                return scatter_sum(array, write, init, read, result, arg, names);
+            }
+        }
         let mut body = mut_body;
         let mut methods = Vec::new();
         let mut sort_desc = None;
@@ -621,4 +627,130 @@ fn loop_fold<'a>(s: &'a Stmt, acc: &str, names: &mut Names<'a>) -> Option<(&'a E
         _ => return None,
     };
     Some((arr, op, reverse))
+}
+
+/// A private array populated by key, then read from zero through at least
+/// its length. Both loop variables are lexical and may reuse the same name.
+fn scatter_sum<'a>(
+    array: &'a Stmt,
+    write: &'a Stmt,
+    init: &'a Stmt,
+    read: &'a Stmt,
+    result: &Expr,
+    arg: &str,
+    mut names: Names<'a>,
+) -> Option<Plan> {
+    let (dst, literal) = decl(array)?;
+    let (acc, initial) = decl(init)?;
+    names.add(dst)?;
+    names.add(acc)?;
+    if !matches!(bare(literal), Expr::Array(v) if v.is_empty())
+        || !matches!(
+            init,
+            Stmt::VarDecl {
+                kind: DeclKind::Let,
+                ..
+            }
+        )
+        || !named(result, acc)
+    {
+        return None;
+    }
+    let Stmt::ForInOf {
+        decl: Some(DeclKind::Const | DeclKind::Let),
+        left,
+        right,
+        of: true,
+        is_await: false,
+        body,
+    } = write
+    else {
+        return None;
+    };
+    let Pattern::Ident(item) = &**left else {
+        return None;
+    };
+    let source = ident(right)?;
+    names.add(source)?;
+    names.add(item)?;
+    let [Stmt::Expr(Expr::Assign { op, target, value })] = block(body) else {
+        return None;
+    };
+    let Expr::Index {
+        obj,
+        index,
+        optional: false,
+        ..
+    } = bare(target)
+    else {
+        return None;
+    };
+    if **op != "=" || !named(obj, dst) {
+        return None;
+    }
+    let stride = if named(index, item) {
+        1
+    } else {
+        let (key, scale) = binary(index, "*")?;
+        if !named(key, item) {
+            return None;
+        }
+        integer(scale).filter(|&x| x > 0)? as usize
+    };
+    let transform = transform(value, arg, |e| named(e, item))?;
+
+    let Stmt::For {
+        init: Some(init),
+        test: Some(test),
+        update: Some(update),
+        body,
+    } = read
+    else {
+        return None;
+    };
+    let (counter, start) = loop_counter(init, update, "++")?;
+    if counter != item {
+        names.add(counter)?;
+    }
+    let (lhs, limit) = binary(test, "<")?;
+    let (length, padding) = if let Some((length, extra)) = binary(limit, "+") {
+        (length, usize::try_from(integer(extra)?).ok()?)
+    } else {
+        (limit, 0)
+    };
+    if integer(start)? != 0 || !named(lhs, counter) || !named(member(length, "length")?, dst) {
+        return None;
+    }
+    let [Stmt::Expr(Expr::Assign { op, target, value })] = block(body) else {
+        return None;
+    };
+    let Expr::Logical {
+        op: logical,
+        left,
+        right,
+    } = bare(value)
+    else {
+        return None;
+    };
+    if **op != "+="
+        || !named(target, acc)
+        || **logical != "??"
+        || !indexed(left, dst, counter)
+        || integer(right)? != 0
+    {
+        return None;
+    }
+    Some(Plan {
+        source: source.into(),
+        methods: Vec::new(),
+        iterates: true,
+        operation: Operation::Pipeline(Pipeline {
+            transform,
+            filter: None,
+            sort_desc: None,
+            reverse: false,
+            init: scalar(initial, arg)?,
+            fold: Fold::ScatterSum { stride, padding },
+        }),
+    })
 }

@@ -145,6 +145,7 @@ enum Fold {
     Sum,
     Rolling(i32),
     Pair(usize, usize),
+    ScatterSum { stride: usize, padding: usize },
 }
 
 pub(crate) struct Plan {
@@ -262,6 +263,25 @@ impl Pipeline {
     fn consume(&self, data: &[f64], arg: i32, map: impl Fn(i32) -> i64) -> Option<f64> {
         let seq = data.iter().map(|&x| map(x as i32));
         let init = self.init.get(arg);
+        if let Fold::ScatterSum { stride, padding } = self.fold {
+            // Positive stride preserves index order. Compress out the intervening
+            // holes (each contributes +0), keeping the last write to each key.
+            // Bound both the original scan and the scratch space before allocating.
+            let max_key = crate::interpreter::MAX_ARRAY_OP_LEN.checked_sub(padding + 1)? / stride;
+            let mut len = 0;
+            for &x in data {
+                let key = usize::try_from(x as i32).ok()?;
+                if key > max_key {
+                    return None;
+                }
+                len = len.max(key + 1);
+            }
+            let mut slots = vec![0i64; len];
+            for &x in data {
+                slots[x as usize] = map(x as i32);
+            }
+            return Some(slots.into_iter().fold(init as f64, |sum, x| sum + x as f64));
+        }
         if let Some(desc) = self.sort_desc {
             let mut sorted: Vec<_> = seq.collect();
             // All keys are exact integers. Equal keys are indistinguishable
@@ -300,7 +320,7 @@ impl Pipeline {
             Fold::Sum => seq.fold(init as f64, |a, x| a + x as f64),
             Fold::Rolling(k) if self.reverse => seq.rfold(init, |a, x| step(a, x, k)) as f64,
             Fold::Rolling(k) => seq.fold(init, |a, x| step(a, x, k)) as f64,
-            Fold::Pair(..) => unreachable!(),
+            Fold::Pair(..) | Fold::ScatterSum { .. } => unreachable!(),
         }
     }
 }
