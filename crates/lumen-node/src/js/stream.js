@@ -847,12 +847,12 @@ function finished(stream, opts, cb) {
   let writableDone = !wantWritable || wState.finished;
   let called = false;
 
-  const cleanup = () => {
+  const cleanup = (keepError = false) => {
     if (!stream.removeListener) return;
     stream.removeListener("end", onend);
     stream.removeListener("finish", onfinish);
     stream.removeListener("close", onclose);
-    stream.removeListener("error", onerror);
+    if (!keepError) stream.removeListener("error", onerror);
   };
   // A destroy hook can still fail after finish. Observe the close event
   // when watching both sides of a generic auto-closing stream.
@@ -861,7 +861,9 @@ function finished(stream, opts, cb) {
   const settle = (err, fromEvent = false) => {
     if (called) return;
     called = true;
-    cleanup();
+    // Without a close event, finish settles the callback before _destroy
+    // runs. Keep its error observer until the caller explicitly cleans up.
+    cleanup(generic && !wState.emitClose && !err);
     if (generic && fromEvent) cb(err);
     else queueMicrotask(() => cb(err || null));
   };
@@ -873,19 +875,24 @@ function finished(stream, opts, cb) {
   const onend = () => { readableDone = true; check(true); };
   const onfinish = () => { writableDone = true; check(true); };
   const onerror = (err) => settle(err || prematureClose(), true);
-  const onclose = () => settle(readableDone && writableDone ? undefined : prematureClose(), true);
+  const recordedError = () => rState?.errored || wState?.errored;
+  const onclose = () => {
+    // A destroy hook may call cb() without forwarding its input error.
+    settle(recordedError() || (readableDone && writableDone ? undefined : prematureClose()), true);
+  };
 
   stream.on("end", onend);
   stream.on("finish", onfinish);
   stream.on("close", onclose);
   stream.on("error", onerror);
   // Already errored/destroyed before we attached — fire on the next tick.
-  if ((rState && rState.errored) || (wState && wState.errored)) {
-    settle((rState && rState.errored) || (wState && wState.errored));
+  const error = recordedError();
+  if (error) {
+    settle(error);
   } else {
     check();
   }
-  return cleanup;
+  return () => cleanup();
 }
 
 function isNodeStream(x) {
@@ -1004,7 +1011,13 @@ function runPipeline(args, cb, drainOutput) {
 
 const streamPromises = {
   finished(stream, opts) {
-    return new Promise((resolve, reject) => finished(stream, opts || {}, (err) => (err ? reject(err) : resolve())));
+    return new Promise((resolve, reject) => {
+      const cleanup = finished(stream, opts || {}, err => {
+        if (opts?.cleanup) cleanup();
+        if (err) reject(err);
+        else resolve();
+      });
+    });
   },
   pipeline(...args) {
     return new Promise((resolve, reject) => runPipeline(args, (err) => (err ? reject(err) : resolve()), true));

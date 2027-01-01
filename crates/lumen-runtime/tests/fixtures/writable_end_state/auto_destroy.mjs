@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { Writable, Duplex, PassThrough, finished } from "node:stream";
+import { finished as finishedPromise } from "node:stream/promises";
+import { Writable, Duplex, PassThrough, Readable, finished, pipeline } from "node:stream";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const flags = s => [s.writable, s.writableEnded, s.writableFinished, s.destroyed, s.closed, s.errored];
@@ -146,6 +147,73 @@ for (const size of [1, "1"]) {
   assert.equal(s.closed, true);
   await turn();
   assert.deepEqual(events, [reason, failure]);
+}
+
+// With no public close, finished() succeeds at finish but keeps observing
+// errors until the caller detaches it. No separate error listener is installed.
+for (const delayed of [false, true]) {
+  const events = [];
+  const failure = new Error("cleanup");
+  let release;
+  const s = new Writable({ emitClose: false, destroy(error, cb) {
+    events.push(["destroy", error]);
+    if (delayed) release = cb;
+    else cb(failure);
+  } });
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  const cleanup = finished(s, error => events.push(["finished", error, s.closed]));
+  s.end(() => events.push("end"));
+  await turn();
+  if (delayed) {
+    assert.equal(s.closed, false);
+    release(failure);
+    await turn();
+  }
+  assert.deepEqual(events, ["end", "finish", ["finished", undefined, false], ["destroy", null]]);
+  assert.equal(s.errored, failure);
+  assert.equal(s.closed, true);
+  assert.equal(s.listenerCount("error"), 1);
+  cleanup();
+  assert.equal(s.listenerCount("error"), 0);
+}
+
+// The promise API can explicitly opt out of retaining listeners.
+{
+  const s = new Writable({ emitClose: false });
+  const completion = finishedPromise(s, { cleanup: true });
+  s.end();
+  await completion;
+  assert.equal(s.listenerCount("error"), 0);
+}
+
+// A hook can acknowledge destruction without re-emitting the original error.
+// Both finished() and pipeline() must still receive that exact object on close.
+for (const mode of ["destroy", "final", "pipeline", "afterFinish", "bare"]) {
+  const reason = new Error(mode);
+  const events = [];
+  const s = new Writable({
+    write(chunk, encoding, cb) { cb(); },
+    final(cb) { cb(mode === "afterFinish" ? null : reason); },
+    destroy(error, cb) { events.push(["destroy", error]); cb(); },
+  });
+  s.on("close", () => events.push("close"));
+  s.on("error", () => events.push("unexpected error"));
+  const observe = error => events.push(["result", error === reason ? "original" : error?.code]);
+  if (mode === "pipeline") pipeline(Readable.from(["data"]), s, observe);
+  else {
+    finished(s, observe);
+    if (mode === "afterFinish") {
+      s.once("finish", () => s.destroy(reason));
+      s.end();
+    } else if (mode === "final") s.end();
+    else s.destroy(mode === "bare" ? undefined : reason);
+  }
+  await turn();
+  assert.deepEqual(events, [
+    ["destroy", mode === "bare" ? null : reason], "close",
+    ["result", mode === "bare" ? "ERR_STREAM_PREMATURE_CLOSE" : "original"],
+  ]);
 }
 
 globalThis.passed = true;

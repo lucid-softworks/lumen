@@ -468,8 +468,7 @@ __builtins.set("sys", __builtins.get("util"));
 {
   const stream = __builtins.get("stream");
   __builtins.set("stream/promises", {
-    finished: (s, opts) =>
-      new Promise((resolve, reject) => stream.finished(s, opts || {}, (err) => (err ? reject(err) : resolve()))),
+    finished: stream.promises.finished,
     pipeline: stream.promises.pipeline,
   });
 }
