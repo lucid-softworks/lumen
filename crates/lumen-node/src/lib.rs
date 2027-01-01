@@ -1918,10 +1918,6 @@ fn op_os_info(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Val
         "windows" => "Windows_NT",
         other => other,
     };
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    let tmpdir = std::env::temp_dir().to_string_lossy().into_owned();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -1932,8 +1928,8 @@ fn op_os_info(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Val
         ("platform", platform.to_string()),
         ("arch", arch.to_string()),
         ("type", os_type.to_string()),
-        ("homedir", home),
-        ("tmpdir", tmpdir),
+        ("homedir", os::home()),
+        ("tmpdir", os::tmpdir()),
         ("release", release),
         ("version", version),
         (
