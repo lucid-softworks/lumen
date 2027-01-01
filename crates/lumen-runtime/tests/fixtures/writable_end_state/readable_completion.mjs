@@ -1325,4 +1325,100 @@ for (const once of [false, true]) {
   s.destroy();
 }
 
+// A fresh generic Duplex whose finalizer pushes output must not
+// emit data before the chained .end() call returns.
+for (const buffered of [false, true]) {
+  const events = [];
+  const seen = [];
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) { this.push(chunk); cb(); },
+    final(cb) { this.push("x"); this.push("y"); this.push(null); cb(); },
+  });
+  if (buffered) s.write("a");
+  s.on("data", chunk => { seen.push(chunk.toString()); events.push("data"); });
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  events.push("returned");
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(events[0], "returned", String(buffered));
+  assert.deepEqual(seen, buffered ? ["a", "x", "y"] : ["x", "y"], String(buffered));
+  assert.ok(events.includes("end"), String(buffered));
+  assert.ok(events.includes("close"), String(buffered));
+  assert.ok(events.includes("callback"), String(buffered));
+  assert.ok(events.includes("promise"), String(buffered));
+  assert.equal(s.closed, true, String(buffered));
+}
+{
+  const events = [];
+  const s = new Duplex({
+    read() {},
+    final(cb) { this.push("x"); this.push(null); cb(); },
+  }).on("data", chunk => events.push("data:" + chunk)).end();
+  s.on("end", () => events.push("end"));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  await turn();
+  assert.ok(events.includes("data:x"));
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
+// An active exact-sized reader gets a separate EOF wake-up when the
+// finalizer runs behind an earlier write's queued notification.
+{
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) { this.push(chunk); cb(); },
+    final(cb) { this.push(null); cb(); },
+  });
+  const events = [];
+  const chunks = [];
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.on("readable", () => { const chunk = s.read(1); if (chunk !== null) chunks.push(chunk.toString()); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  s.end("x");
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(chunks, ["x"]);
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("finish"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
+// Without EOF, a one-shot exact read still waits for another read.
+{
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) { this.push(chunk); cb(); },
+    final(cb) { cb(); },
+  });
+  let delivered = null;
+  s.once("readable", () => { delivered = s.read(1); });
+  await turn();
+  s.end("x");
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x");
+  assert.equal(s.closed, false);
+  s.destroy();
+}
+
 globalThis.passed = true;

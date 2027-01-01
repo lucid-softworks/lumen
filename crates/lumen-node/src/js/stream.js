@@ -117,7 +117,7 @@ defineMethods(Readable, class extends Stream {
     const state = this._readableState;
     if (state.initialReadWaiting) state.initialReadWaiting = false;
     if (chunk === null) {
-      expireInitialRead(this._writableState);
+      expireInitialRead(this._writableState, true);
       state.ended = true;
       // A canceled producer can report EOF for finished() without waking readers.
       if (state.destroyed) return false;
@@ -134,8 +134,12 @@ defineMethods(Readable, class extends Stream {
           // Let a custom emitter retain control of its own dispatch.
           if (!earlierTick && state.inDuplexHook) {
             // Transform exposes EOF separately from its last output.
-            // A plain Duplex coalesces both into one notification.
-            scheduleBufferedReadable(this, state, true, duplexKinds.get(writable) === Transform);
+            // A plain Duplex coalesces both into one notification,
+            // unless the queued data notification came from an
+            // earlier hook than this finalizer: an exact-sized read
+            // then needs a separate EOF wake-up to consume it.
+            scheduleBufferedReadable(this, state, true, duplexKinds.get(writable) === Transform ||
+              (state.readableScheduled && state.readableHookSeq !== state.duplexHookSeq));
           } else if (!earlierTick || (pending.observers && this.emit !== EventEmitter.prototype.emit))
             this.emit("readable");
           else if (pending.observers) {
@@ -167,7 +171,18 @@ defineMethods(Readable, class extends Stream {
       clearedReadAfterEnd = true;
     }
     if (state.encoding && chunk instanceof Uint8Array) chunk = Buffer.from(chunk).toString(state.encoding);
-    if (state.flowing && !state.buffer.length) {
+    // A generic Duplex created and ended in the same turn still has
+    // resume()'s flow job queued. Emitting data inline from its
+    // finalizer would reach a data listener before the caller's
+    // assignment (a TDZ for chained construction), so buffer the
+    // chunk behind that pending flow job instead.
+    const deferFlow = state.flowing && state.inDuplexHook && state.flowScheduled &&
+      this._writableState && duplexKinds.get(this._writableState) === Duplex;
+    if (deferFlow) {
+      state.buffer.push(chunk);
+      state.length += state.objectMode ? 1 : chunk.length;
+    }
+    else if (state.flowing && !state.buffer.length) {
       state.dataEmitted = true;
       this.emit("data", chunk);
     }
@@ -183,7 +198,10 @@ defineMethods(Readable, class extends Stream {
       state.buffer.push(chunk);
       state.length += state.objectMode ? 1 : chunk.length;
       if (state.inDuplexHook) {
-        if (state.objectMode || chunk.length) scheduleBufferedReadable(this, state, true);
+        if (state.objectMode || chunk.length) {
+          state.readableHookSeq = state.duplexHookSeq || 0;
+          scheduleBufferedReadable(this, state, true);
+        }
       } else this.emit("readable");
     }
     // A read made by a listener during this delivery belongs to the
@@ -266,7 +284,7 @@ defineMethods(Readable, class extends Stream {
     const state = this._readableState;
     if (state.flowing) return this;
     state.flowing = true;
-    queueMicrotask(state.flowTask ??= () => flow(this));
+    scheduleFlow(this);
     return this;
   }
   pause() {
@@ -340,12 +358,17 @@ defineMethods(Readable, class extends Stream {
 
 // Outside ESM/promise jobs Node runs ticks before promises. Lumen drains
 // jobs first, so a promise cannot extend a read registered outside them.
-function expireInitialRead(writable) {
+function expireInitialRead(writable, fromEOF = false) {
   const pending = writable?.initialRead;
   // Past the read tick, only descendants of the earlier submission qualify.
   if (pending?.onlyPreJobTicks && !__asyncContext.inPreJobTick())
     writable.initialRead = null;
-  else if (pending?.onlyOrigin && __asyncContext.tickOrigin() !== writable.tickOrigin)
+  // onlyOrigin is set immediately before the check job is queued, so
+  // any job running in a checkpoint before that check was queued
+  // ahead of it. An EOF from such a job precedes the handoff and
+  // must reach the read instead of expiring on tick ancestry alone.
+  else if (pending?.onlyOrigin && __asyncContext.tickOrigin() !== writable.tickOrigin &&
+           !(fromEOF && pending.beforeJobs && __asyncContext.inMicrotaskCheckpoint()))
     writable.initialRead = null;
   else if (pending && !pending.allowMicrotasks && (pending.tickPassed || __asyncContext.inMicrotaskCheckpoint()))
     writable.initialRead = null;
@@ -482,6 +505,16 @@ function scheduleBufferedReadable(stream, state, pushed = false, separateEOF = f
     } finally {
       state.readableDispatch = null;
     }
+  });
+}
+
+function scheduleFlow(stream) {
+  const state = stream._readableState;
+  if (state.flowScheduled) return;
+  state.flowScheduled = true;
+  queueMicrotask(() => {
+    state.flowScheduled = false;
+    flow(stream);
   });
 }
 
@@ -1142,11 +1175,17 @@ function startWrite(stream, state, entry, origin = entry.tickOrigin) {
 function runDuplexHook(stream, origin, hook) {
   const readable = stream._readableState;
   const previous = readable.inDuplexHook;
+  const previousSeq = readable.duplexHookSeq;
   readable.inDuplexHook = true;
+  // Every hook invocation gets a fresh sequence from a monotonic
+  // counter; restoring the enclosing sequence on exit keeps nested
+  // hooks distinguishable from the hook that contains them.
+  readable.duplexHookSeq = (readable.duplexHookCounter = (readable.duplexHookCounter || 0) + 1);
   try {
     return __asyncContext.withTickOrigin(origin, hook);
   } finally {
     readable.inDuplexHook = previous;
+    readable.duplexHookSeq = previousSeq;
   }
 }
 

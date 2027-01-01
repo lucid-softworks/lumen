@@ -392,6 +392,22 @@ for (const mode of ["tick", "microtask", "promise"]) {
     else run();
   }
 }
+// A flush tick that enqueues a microtask callback ahead of the
+// initial-read check must still deliver EOF to that read.
+{
+  const events = [];
+  const s = new Transform({
+    flush(cb) { process.nextTick(() => queueMicrotask(cb)); },
+  });
+  finished(s, error => events.push(error ?? "done"));
+  promises.finished(s).then(() => events.push("promise"));
+  s.end();
+  queueMicrotask(() => s.on("readable", () => {}));
+  setImmediate(() => {
+    assert.equal(s.closed, true);
+    assert.deepEqual(events, ["done", "promise"]);
+  });
+}
 // A successful flush queues finish even if the hook then tears down.
 for (const failure of [undefined, new Error("after flush")]) {
   const events = [];
