@@ -347,7 +347,9 @@ fn op_metrics(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Val
         ));
     }
     let usage = unsafe { usage.assume_init() };
-    let micros = |time: ffi::TimeVal| time.sec * 1_000_000 + time.usec;
+    // Unix c_long is only 32 bits on armv7. Widen before multiplying
+    // and keep the counters in their final JavaScript Number format.
+    let micros = |time: ffi::TimeVal| time.sec as f64 * 1_000_000.0 + time.usec as f64;
     #[cfg(target_os = "macos")]
     let max_rss_kib = usage.max_rss / 1024;
     #[cfg(not(target_os = "macos"))]
@@ -365,25 +367,25 @@ fn op_metrics(ctx: &mut Ctx, _this: Value, _args: &[Value]) -> Result<Value, Val
     let (available_memory, constrained_memory) = system_memory(rss_bytes);
     Ok(ctx.make_array(
         [
-            rss_bytes as i64,
-            max_rss_kib,
+            rss_bytes as f64,
+            max_rss_kib as f64,
             micros(usage.user),
             micros(usage.system),
-            usage.minor_faults,
-            usage.major_faults,
-            usage.swaps,
-            usage.block_inputs,
-            usage.block_outputs,
-            usage.messages_sent,
-            usage.messages_received,
-            usage.signals,
-            usage.voluntary_switches,
-            usage.involuntary_switches,
-            available_memory as i64,
-            constrained_memory as i64,
+            usage.minor_faults as f64,
+            usage.major_faults as f64,
+            usage.swaps as f64,
+            usage.block_inputs as f64,
+            usage.block_outputs as f64,
+            usage.messages_sent as f64,
+            usage.messages_received as f64,
+            usage.signals as f64,
+            usage.voluntary_switches as f64,
+            usage.involuntary_switches as f64,
+            available_memory as f64,
+            constrained_memory as f64,
         ]
         .into_iter()
-        .map(|value| Value::Num(value as f64))
+        .map(Value::Num)
         .collect(),
     ))
 }
@@ -802,6 +804,8 @@ mod ffi {
         pub signals: c_long,
         pub voluntary_switches: c_long,
         pub involuntary_switches: c_long,
+        #[cfg(any(target_env = "musl", target_env = "ohos"))]
+        _reserved: [c_long; 16],
     }
 
     #[cfg(target_os = "macos")]

@@ -105,6 +105,42 @@ pub(super) fn emit(a: &mut Asm, arms: &[Arm], layout: &JitLayout, offsets: [i32;
     }
     a.jmp(miss);
     a.bind(invoke);
+    invoke_method(a, layout, offsets, u32::MAX, miss);
+}
+
+// A distinct negative encoding requests the read-only, register-only
+// character entry. Only the matching leaf accepts it. The caller retains
+// ownership of the receiver and commits the depth and tick checks.
+pub(super) const CHARACTER: u32 = u32::MAX - 1;
+
+pub(super) fn character(
+    a: &mut Asm,
+    source: &Source<'_>,
+    layout: &JitLayout,
+    offsets: [i32; 11],
+    receiver: i32,
+    miss: usize,
+) {
+    // It is safe to borrow the argument first. A getter on either read
+    // resumes the original method before any externally visible effect.
+    field(
+        a,
+        layout,
+        offsets,
+        source.site(2).cache,
+        Some(receiver),
+        0,
+        miss,
+    );
+    a.mem(&[0x4d, 0x8b], 0x9d, receiver + 8); // r11 = receiver
+    a.bytes(&[0x49, 0xb9]);
+    a.bytes(&source.site(1).cache.to_le_bytes()); // r9 = property cache
+    a.bytes(&[0x48, 0xba]);
+    a.bytes(&source.site(3).cache.to_le_bytes()); // rdx = call cache
+    invoke_method(a, layout, offsets, CHARACTER, miss);
+}
+
+fn invoke_method(a: &mut Asm, layout: &JitLayout, offsets: [i32; 11], encoding: u32, miss: usize) {
     // Preserve the receiver and the outer argument encoding. Match
     // only the primary property way, on the object or its direct prototype.
     let restore = a.label();
@@ -159,7 +195,8 @@ pub(super) fn emit(a: &mut Asm, arms: &[Arm], layout: &JitLayout, offsets: [i32;
     a.bytes(&[CALL_IC_NUMERIC]);
     a.jcc(0x84, restore);
     a.mem(&[0x48, 0x8b], 0x82, offset_of!(CallIc, code) as i32);
-    a.bytes(&[0x41, 0x5b, 0xb9, 0xff, 0xff, 0xff, 0xff]); // pop r11, ecx=-1
+    a.bytes(&[0x41, 0x5b, 0xb9]); // pop r11, mov ecx, encoding
+    a.bytes(&encoding.to_le_bytes());
     a.mem(&[0xff], 0x90, offset_of!(JitCode, numeric_entry) as i32);
     a.bytes(&[0x59, 0x85, 0xc0]); // restore outer encoding, test result
     a.jcc(0x84, miss);

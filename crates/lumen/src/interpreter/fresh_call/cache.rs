@@ -20,6 +20,10 @@ pub(super) fn rebind(
     ic.callee = key;
     ic.env = Rc::as_ptr(&user.env);
     ic.code_mem = code.mem_ptr();
+    #[cfg(lumen_x64)]
+    {
+        ic.compiled_frame = chunk.needs_compiled_frame();
+    }
     ic.max_stack = code.max_stack.try_into().unwrap_or(u32::MAX);
     #[cfg(not(target_arch = "x86_64"))]
     {

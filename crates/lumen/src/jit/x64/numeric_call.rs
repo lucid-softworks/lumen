@@ -5,7 +5,7 @@
 #[path = "numeric_call/branches.rs"]
 pub(super) mod branches;
 #[path = "numeric_call/classify.rs"]
-mod classify;
+pub(super) mod classify;
 #[path = "numeric_call/closure_sum.rs"]
 mod closure_sum;
 #[path = "numeric_call/effects.rs"]
@@ -88,6 +88,31 @@ fn condition(test: &Op) -> Option<u8> {
     })
 }
 
+// A strict identity test at method entry can return a constant without
+// touching the rest of the function. The other branch may run arbitrary JS.
+// Return the identity required for the fast edge, and its boolean result.
+fn identity_exit(source: &Source<'_>) -> Option<(bool, bool)> {
+    let ops = source.jit_ops();
+    let [Op::GetPropThis(..), Op::LoadLocal(0), op, Op::JumpIfFalse(target), ..] = ops else {
+        return None;
+    };
+    let equal = match op {
+        Op::StrictEq => true,
+        Op::StrictNotEq => false,
+        _ => return None,
+    };
+    for (at, required) in [(*target as usize, !equal), (4, equal)] {
+        if let Some([Op::Const(k), Op::Return, ..]) = ops.get(at..) {
+            match source.constant(*k) {
+                Some((0x003, _)) => return Some((required, false)),
+                Some((0x103, _)) => return Some((required, true)),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn emit(
     a: &mut Asm,
     source: &Source<'_>,
@@ -104,9 +129,27 @@ pub(super) fn emit(
     if argc > 4 || !ilayout.valid {
         return None;
     }
-    let table = match source {
-        Source::Live(chunk) if argc != 0 => classify::table(chunk),
-        _ => None,
+    let forward_char = argc == 0
+        && matches!(
+            ops,
+            [
+                Op::LoadThis,
+                Op::GetMethod(..),
+                Op::GetPropThis(..),
+                Op::CallWithThis(1, _),
+                Op::Return,
+                ..
+            ]
+        )
+        && [1, 2, 3].iter().all(|&pc| source.site(pc).cache != 0);
+    let ascii_sites = (argc == 1)
+        .then(|| super::string_call::ascii_return(source))
+        .flatten();
+    let ascii = ascii_sites.is_some();
+    let table = if argc != 0 {
+        classify::table(source)
+    } else {
+        None
     };
     let flow = match source {
         Source::Live(chunk) if table.is_none() => branches::depths(chunk, argc),
@@ -139,6 +182,18 @@ pub(super) fn emit(
         }
         _ => None,
     };
+    let identity = if argc == 1
+        && flow.is_none()
+        && early.is_none()
+        && !nested
+        && table.is_none()
+        && effects.is_none()
+        && extended.is_none()
+    {
+        identity_exit(source)
+    } else {
+        None
+    };
     let mut setter = None;
     // On a true own boolean the RHS of || is unreachable. A false
     // value, getter, or any other type resumes at the original call.
@@ -157,6 +212,7 @@ pub(super) fn emit(
     let mut indexed = false;
     let tail = &ops[first..];
     let body = match tail {
+        _ if ascii || forward_char || identity.is_some() => &ops[..0],
         _ if flow.is_some() => ops,
         _ if effects.is_some() || extended.is_some() => &ops[..0],
         [body @ .., Op::SetElemDrop, Op::ReturnUndef]
@@ -195,14 +251,21 @@ pub(super) fn emit(
     let strong = offsets[10];
     let depth_off = i32::try_from(ilayout.depth).ok()?;
     let tick = i32::try_from(ilayout.gc_tick).ok()?;
-    let mut depth = u8::from(table.is_some() || flow.is_some() || extended.is_some());
+    let mut depth =
+        u8::from(forward_char || ascii || table.is_some() || flow.is_some() || extended.is_some());
     let returns_this = effects.as_ref().is_some_and(|plan| plan.returns_this);
-    let mut reads_this = (effects.is_some() && (argc == 0 || returns_this))
+    let mut reads_this = forward_char
+        || ascii
+        || (effects.is_some() && (argc == 0 || returns_this))
         || extended.as_ref().is_some_and(|p| p.reads_this);
     let mut objects = extended.as_ref().map_or(
         u8::from(effects.is_some() && !returns_this && argc == 1),
         |p| p.objects,
     );
+    if identity.is_some() {
+        reads_this = true;
+        objects = 1;
+    }
     let mut numbers = 0u8;
     if first != 0 {
         match ops[0] {
@@ -269,7 +332,7 @@ pub(super) fn emit(
     let result_depth = if indexed {
         view_fields |= 1u32 << producers[0]?;
         3
-    } else if empty || nested || effects.is_some() {
+    } else if empty || nested || effects.is_some() || identity.is_some() {
         0
     } else if early.is_some() || comparison.is_some() {
         2
@@ -281,6 +344,17 @@ pub(super) fn emit(
     }
     let start = a.code.len();
     let miss = a.label();
+    if let Some(caches) = ascii_sites {
+        // A forwarding method passes its borrowed receiver in r11 and
+        // numeric argument in xmm0. Only return a number on pure success.
+        let normal = a.label();
+        a.bytes(&[0x81, 0xf9]);
+        a.bytes(&forward::CHARACTER.to_le_bytes());
+        a.jcc(0x85, normal);
+        super::string_call::borrowed_ascii(a, caches, layout, ilayout, offsets, None, miss);
+        a.bytes(&[0xb8, 1, 0, 0, 0, 0xc3]);
+        a.bind(normal);
+    }
     if argc == 0 {
         forward::predicate(a, source, layout, offsets, early, miss);
     }
@@ -325,12 +399,52 @@ pub(super) fn emit(
     }
     let borrowed = (0..argc).filter(|i| objects & (1 << i) != 0);
     for i in 0..argc {
+        // The classifier proved the returned value independent of the
+        // remaining arguments. They may be any non-owning primitives.
+        if table.is_some() && i != 0 {
+            a.cmp_byte_r13(argument(i), 4);
+            a.jcc(0x87, miss);
+            continue;
+        }
         a.cmp_byte_r13(argument(i), if objects & (1 << i) != 0 { 8 } else { 4 });
         a.jcc(0x85, miss);
     }
     if let Some(entry) = registers {
         a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x75, 0xf8]); // xmm6 = first argument
         a.bind(entry);
+    }
+    if let Some(caches) = ascii_sites {
+        super::string_call::borrowed_ascii(
+            a,
+            caches,
+            layout,
+            ilayout,
+            offsets,
+            Some(receiver),
+            miss,
+        );
+    } else if forward_char {
+        forward::character(a, source, layout, offsets, receiver, miss);
+    }
+    if let Some((required, _)) = identity {
+        // Only object arguments reach this point. Compare against the live
+        // packed field, including the tag. A different tag cannot be ===.
+        own_entry(
+            a,
+            layout,
+            offsets,
+            source.site(0).cache,
+            Some(receiver),
+            miss,
+        );
+        a.mem(&[0x49, 0x8b], 0x95, argument(0) + 8); // rdx = argument
+        a.bytes(&[0x49, 0x89, 0xd1, 0x49, 0xc1, 0xe9, 48]); // reject a pointer wider than the payload
+        a.jcc(0x85, miss);
+        a.bytes(&[0x49, 0xb9]);
+        a.bytes(&crate::value::PACK_OBJ.to_le_bytes());
+        a.bytes(&[0x4c, 0x09, 0xca]); // or rdx,r9
+        a.mem(&[0x48, 0x39], 0x90, offsets[9]);
+        a.jcc(if required { 0x85 } else { 0x84 }, miss);
     }
     let table_label = table.as_ref().map(|_| {
         let label = a.label();
@@ -499,10 +613,15 @@ pub(super) fn emit(
         a.bind(ordinary);
     }
     poll(a, depth_off, tick, miss);
-    if nested {
-        // A forwarded leaf still consumes a second frame and poll.
+    // Count each elided call, including an intrinsic inside a forwarded leaf.
+    let additional_calls = if forward_char {
+        2
+    } else {
+        u32::from(nested || ascii)
+    };
+    for extra in 1..=additional_calls {
         a.mem(&[0x41, 0x81], 0xbb, depth_off);
-        a.bytes(&(crate::interpreter::MAX_EVAL_DEPTH - 1).to_le_bytes());
+        a.bytes(&(crate::interpreter::MAX_EVAL_DEPTH - extra).to_le_bytes());
         a.jcc(0x83, miss);
         a.bytes(&[0xff, 0xc0, 0xa9]);
         a.bytes(&crate::interpreter::GC_CALL_POLL_MASK.to_le_bytes());
@@ -617,6 +736,19 @@ pub(super) fn emit(
         || setter.is_some()
     {
         a.bytes(&[0x41, 0xc6, 0x45, 0xf0, 0]); // Value::Undefined
+    } else if let Some((_, result)) = identity {
+        a.bytes(&[
+            0x41,
+            0xc6,
+            0x45,
+            0xf0,
+            3,
+            0x41,
+            0xc6,
+            0x45,
+            0xf1,
+            u8::from(result),
+        ]);
     } else if let Some(cc) = comparison {
         // No call or floating-point operation since the ordered check.
         a.bytes(&[0x66, 0x0f, 0x2e, 0xc1, 0x0f, cc + 0x10, 0xc0]); // setcc al

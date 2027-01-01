@@ -4,6 +4,7 @@
 // stream backed by a *synchronous* source can also be drained synchronously (see `_readSync`, used
 // by the Request/Response body interop in fetch.js).
 
+const kSyncRead = Symbol("syncRead");
 const kStream = Symbol("stream");
 const kWatchClosed = Symbol("watchClosed");
 
@@ -216,6 +217,20 @@ class ReadableStreamDefaultReader {
     if (s._chunks.length) return Promise.resolve({ value: s._chunks.shift(), done: false });
     if (s._state === "errored") return Promise.reject(s._storedError);
     if (s._state === "closed") return Promise.resolve({ value: undefined, done: true });
+    // A native, synchronous source always settles exactly one read. No
+    // pending request, controller queue or pull continuation is needed.
+    const read = s[kSyncRead];
+    if (read) {
+      let value;
+      try { value = read(); }
+      catch (err) {
+        s._controller.error(err);
+        return Promise.reject(err);
+      }
+      if (value !== null) return Promise.resolve({ value, done: false });
+      s._controller.close();
+      return Promise.resolve({ value: undefined, done: true });
+    }
     // Queue the request first: a chunk that `pull` enqueues belongs to it even if `pull` then fails.
     const result = new Promise((resolve, reject) => this._readRequests.push({ resolve, reject }));
     s._maybePull();
@@ -268,6 +283,19 @@ class ReadableStreamDefaultReader {
 }
 
 class ReadableStream {
+  static _fromSyncReader(read) {
+    const stream = new ReadableStream({
+      // Keep the controller path for synchronous body draining.
+      pull(controller) {
+        const chunk = read();
+        if (chunk === null) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel() { read(true); },
+    });
+    stream[kSyncRead] = read;
+    return stream;
+  }
   constructor(underlyingSource = {}, _strategy = {}) {
     underlyingSource = underlyingSource || {};
     this._chunks = [];

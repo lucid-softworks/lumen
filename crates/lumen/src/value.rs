@@ -1801,18 +1801,24 @@ impl Property {
         self.packed.tag() == PACK_STR
     }
 
+    /// Read a packed string without creating a temporary owner.
+    #[inline]
+    pub(crate) fn with_string<R>(&self, visit: impl FnOnce(&crate::lstr::LStr) -> R) -> Option<R> {
+        if !self.is_string() {
+            return None;
+        }
+        // SAFETY: the string tag proves a live LStr payload. The property
+        // owns it throughout the callback. Never release the borrowed word.
+        let text =
+            std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<crate::lstr::LStr>() });
+        Some(visit(&text))
+    }
+
     /// Compare a data property without creating a temporary string owner.
     #[inline]
     #[cfg(lumen_jit)]
     pub(crate) fn string_equals(&self, other: &crate::lstr::LStr) -> bool {
-        if !self.is_string() {
-            return false;
-        }
-        // The tag proves this is an LStr word. The borrowed property owns
-        // it throughout the comparison, so this view must never drop it.
-        let text =
-            std::mem::ManuallyDrop::new(unsafe { self.packed.read_word::<crate::lstr::LStr>() });
-        *text == *other
+        self.with_string(|text| text == other).unwrap_or(false)
     }
 
     #[inline]

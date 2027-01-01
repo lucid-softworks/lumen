@@ -829,22 +829,9 @@ pub(super) fn code_unit_stub(
     a.bytes(&(lstr::DATA_OFF as i32).to_le_bytes());
     a.jmp(loaded);
     a.bind(cached);
-    use crate::interpreter::HotUnits;
-    use std::mem::offset_of;
-    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11 = interp
-    a.mem(&[0x49, 0x8b], 0x83, interp.hot_units as i32);
-    a.bytes(&[0x48, 0x85, 0xc0]);
-    a.jcc(0x84, miss);
-    a.mem(&[0x4c, 0x3b], 0x88, offset_of!(HotUnits, source) as i32);
-    a.jcc(0x85, miss);
-    a.mem(&[0x48, 0x3b], 0x88, offset_of!(HotUnits, len) as i32);
-    a.jcc(0x83, miss);
-    a.mem(&[0x48, 0x8b], 0x80, offset_of!(HotUnits, data) as i32);
-    a.bytes(&[0x0f, 0xb7, 0x0c, 0x48]); // movzx ecx,word [rax+rcx*2]
-                                        // All three methods agree in this range. Larger units may require
-                                        // surrogate pairing for codePointAt or allocation for charAt.
-    a.bytes(&[0x81, 0xf9, 0xff, 0, 0, 0]);
-    a.jcc(0x87, miss);
+    // All three methods agree on Latin-1. Larger units may need a
+    // surrogate pair for codePointAt or an allocation for charAt.
+    cached_unit(a, interp, 255, miss);
     a.bind(loaded);
     a.bytes(&[0x49, 0x8b, 0x55, 0xe8]); // rdx = callee
     a.mem(&[0x49, 0x83], 0xb9, 0); // LStr strong count
@@ -998,4 +985,30 @@ mod unary_tests {
             }
         }
     }
+}
+
+// r9 is a borrowed LStr, rcx a truncated index. HotUnits retains the
+// source and backing units. Neither can change during this leaf probe.
+// Return the bounded UTF-16 unit in ecx, clobbering rax and r11.
+pub(super) fn cached_unit(
+    a: &mut Asm,
+    interp: &crate::interpreter::InterpLayout,
+    limit: u8,
+    miss: usize,
+) {
+    use crate::interpreter::HotUnits;
+    use std::mem::offset_of;
+    a.bytes(&[0x4d, 0x8b, 0x5c, 0x24, 0x48]); // r11 = interp
+    a.mem(&[0x49, 0x8b], 0x83, interp.hot_units as i32);
+    a.bytes(&[0x48, 0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    a.mem(&[0x4c, 0x3b], 0x88, offset_of!(HotUnits, source) as i32);
+    a.jcc(0x85, miss);
+    a.mem(&[0x48, 0x3b], 0x88, offset_of!(HotUnits, len) as i32);
+    a.jcc(0x83, miss);
+    a.mem(&[0x48, 0x8b], 0x80, offset_of!(HotUnits, data) as i32);
+    a.bytes(&[0x0f, 0xb7, 0x0c, 0x48]); // movzx ecx,word [rax+rcx*2]
+    a.bytes(&[0x81, 0xf9]);
+    a.bytes(&u32::from(limit).to_le_bytes());
+    a.jcc(0x87, miss);
 }

@@ -47,6 +47,7 @@ pub(in crate::jit) fn mutation_loop(
     true
 }
 pub(in crate::jit) mod search;
+pub(in crate::jit) mod reductions;
 pub(crate) mod trace;
 
 #[cfg(lumen_arm64)]

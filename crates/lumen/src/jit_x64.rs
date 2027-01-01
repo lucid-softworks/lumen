@@ -12,6 +12,7 @@ mod call_sites;
 mod closure_read;
 #[path = "jit/x64/direct.rs"]
 mod direct;
+pub(crate) use direct::forward_call;
 #[path = "jit/x64/elements.rs"]
 mod elements;
 #[path = "jit/x64/fast_paths.rs"]
@@ -875,7 +876,8 @@ fn prop_probe_offsets(layout: &crate::value::JitLayout) -> Option<[i32; 11]> {
 }
 
 const STORE_PROBES: usize = 8;
-const FIELD_PROBES: usize = STORE_PROBES + 3;
+const BORROW_FIELD: usize = STORE_PROBES + 3;
+const FIELD_PROBES: usize = BORROW_FIELD + 1;
 type ProbeAddresses = [usize; FIELD_PROBES + call_sites::COUNT];
 
 // Each compiled chunk pins the executable probe allocation it calls. The thread-local
@@ -941,6 +943,10 @@ impl PropProbes {
             let mut entries = [0; FIELD_PROBES + call_sites::COUNT];
             for (key, entry) in entries[..FIELD_PROBES].iter_mut().enumerate() {
                 *entry = a.code.len();
+                if key == BORROW_FIELD {
+                    predicates::borrow_field(&mut a, layout);
+                    continue;
+                }
                 if key >= STORE_PROBES {
                     fast_paths::emit_store(&mut a, layout, key - STORE_PROBES);
                     continue;
@@ -1821,6 +1827,7 @@ fn emit_code(
     }
     let output_head = trace::candidate(ops);
     let mut pc_offsets = Vec::with_capacity(ops.len());
+    let mut classifier_end = 0;
     let mut switch_end = 0;
     let mut field_run_end = 0;
     let mut string_call_end = 0;
@@ -1989,6 +1996,30 @@ fn emit_code(
                     a.jcc(0x85, pcs[end]);
                     a.bind(miss);
                 }
+            }
+        }
+        if !ilayout.interruptible
+            && matches!(
+                op,
+                Op::GetPropThis(..) | Op::GetPropLocal(..) | Op::LoadLocal(_)
+            )
+        {
+            if let Some(probes) = prop_probes.as_ref() {
+                predicates::identity(&mut a, chunk, &pcs, pc, probes);
+            }
+        }
+        if pc >= classifier_end && !ilayout.interruptible && matches!(op, Op::LoadNameForCall(..)) {
+            if let Some(entries) = prop_probes {
+                if let Some(end) =
+                    numeric_call::classify::named(&mut a, chunk, layout, &pcs, pc, entries[6])
+                {
+                    classifier_end = end;
+                }
+            }
+        }
+        if pc >= classifier_end && !ilayout.interruptible && matches!(op, Op::LoadLocal(_)) {
+            if let Some(end) = numeric_call::classify::inline(&mut a, chunk, &pcs, pc) {
+                classifier_end = end;
             }
         }
         if pc >= string_call_end
@@ -2445,6 +2476,9 @@ fn emit_code(
                 }
                 a.bytes(&[0xf2, 0x41, 0x0f, 0x10, 0x87]);
                 a.bytes(&(off + 8).to_le_bytes()); // xmm0=old
+                // Legacy CVTSI2SD preserves the upper lane. Break its false
+                // dependency on the last expression before updating a loop index.
+                a.bytes(&[0x66, 0x0f, 0x57, 0xc9]); // xorpd xmm1,xmm1
                 a.bytes(&[0xb8, 1, 0, 0, 0, 0xf2, 0x0f, 0x2a, 0xc8]); // xmm1=1
                 a.bytes(&[
                     0xf2,
@@ -2587,6 +2621,7 @@ fn emit_code(
                     a.bytes(&(JIT_CTX_INTERRUPT_OFF as u32).to_le_bytes());
                     a.bytes(&[0x80, 0x38, 0x00]);
                     a.jcc(0x85, interrupt);
+                    super::kernels::reductions::emit(&mut a, chunk, *target as usize, pc);
                     if super::loop_creates_objects(ops, *target as usize, pc) {
                         a.helper_spflag(super::H_POLL, pc as u32, unwind);
                     }

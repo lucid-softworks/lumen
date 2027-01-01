@@ -47,6 +47,8 @@ pub(crate) enum Literal {
     Primitive(Value),
     Text(usize),
     Array(Rc<Props>),
+    // A JSON array can itself contain objects. Only share its recipe.
+    List(Rc<[Literal]>),
     Object(Rc<LiteralObject>),
 }
 
@@ -155,6 +157,35 @@ impl FunctionEntries {
     }
 }
 
+impl Literal {
+    pub(crate) fn instantiate_value(
+        &self,
+        object: &Gc,
+        array: &Gc,
+        strings: &Rc<Strings>,
+    ) -> Value {
+        match self {
+            Self::Primitive(v) => v.clone(),
+            Self::Text(n) => Value::Str(strings.get(*n)),
+            Self::Array(t) => Value::Obj(Object::new_with_parts(
+                Some(array.clone()),
+                t.instantiate_array_literal(),
+                Exotic::Array,
+            )),
+            Self::List(items) => Value::Obj(Object::new_with_parts(
+                Some(array.clone()),
+                Props::packed_builtin_array(
+                    items
+                        .iter()
+                        .map(|t| t.instantiate_value(object, array, strings)),
+                ),
+                Exotic::Array,
+            )),
+            Self::Object(t) => Value::Obj(t.instantiate(object, array, strings)),
+        }
+    }
+}
+
 impl LiteralObject {
     pub(crate) fn instantiate(
         self: &Rc<Self>,
@@ -194,20 +225,11 @@ impl Pending {
                 .fields
                 .iter()
                 .map(|(key, literal)| {
-                    let value = match literal {
-                        Literal::Primitive(v) => v.clone(),
-                        Literal::Text(n) => Value::Str(self.strings.get(*n)),
-                        Literal::Array(t) => Value::Obj(Object::new_with_parts(
-                            Some(self.array_proto.clone()),
-                            t.instantiate_array_literal(),
-                            Exotic::Array,
-                        )),
-                        Literal::Object(t) => Value::Obj(t.instantiate(
-                            &self.object_proto,
-                            &self.array_proto,
-                            &self.strings,
-                        )),
-                    };
+                    let value = literal.instantiate_value(
+                        &self.object_proto,
+                        &self.array_proto,
+                        &self.strings,
+                    );
                     (key.clone(), Property::plain(value))
                 })
                 .collect()

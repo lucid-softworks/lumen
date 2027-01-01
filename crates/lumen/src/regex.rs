@@ -84,6 +84,23 @@ struct AsciiLiteral {
     end: bool,
 }
 
+// Exact whole-string alternatives such as /^(?:and|or|not)$/.
+// Build only after compilation has validated the original pattern.
+fn word_set(pattern: &str, flags: &str) -> Option<Box<crate::fasthash::FastSet<Box<str>>>> {
+    if flags.contains(['i', 'm']) || pattern.len() > 65536 {
+        return None;
+    }
+    let words = pattern.strip_prefix("^(?:")?.strip_suffix(")$")?;
+    if !words.contains('|')
+        || !words
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'|' | b'-' | b' '))
+    {
+        return None;
+    }
+    Some(Box::new(words.split('|').map(Box::from).collect()))
+}
+
 /// A compiled regular expression.
 pub struct Regex {
     identity: Rc<()>,
@@ -100,6 +117,7 @@ pub struct Regex {
     /// Capture-free ASCII literal program, used only on ASCII subjects. Searching it directly is equivalent
     /// to executing the literal and any non-multiline boundary assertions in the VM.
     literal_ascii: Option<AsciiLiteral>,
+    words: Option<Box<crate::fasthash::FastSet<Box<str>>>>,
     /// [`FirstFilter::Atoms`] baked into a byte-indexed table (elements < 256): the scan loop
     /// becomes one load per position.
     first_lut: Option<Box<[bool; 256]>>,
@@ -1053,6 +1071,7 @@ impl Regex {
             first_byte,
             prefix_tail: prefix.get(1..).unwrap_or_default().into(),
             literal_ascii,
+            words: word_set(pattern, flags),
             first_lut: None,
             prog,
             ngroups,
@@ -1126,8 +1145,17 @@ impl Regex {
         self.global && self.ngroups < INLINE_CAPTURES && self.literal_ascii.is_none()
     }
 
+    pub(crate) fn matches_word(&self, input: &str) -> Option<bool> {
+        Some(self.words.as_ref()?.contains(input))
+    }
+
     /// Match a prepared subject and return shared capture spans.
     pub fn exec_text_shared(&self, text: &ReText, start: usize) -> Search<Captures> {
+        if let (Some(words), Some(s)) = (&self.words, &text.ascii_src) {
+            return Ok(
+                (start == 0 && words.contains(s.as_str())).then(|| Captures::one((0, s.len())))
+            );
+        }
         match &text.ascii_src {
             Some(s) => {
                 if let Some(literal) = &self.literal_ascii {
@@ -3899,6 +3927,32 @@ mod internal_engine_diagnostics {
             sticky.exec_text_shared(&text, 10).unwrap().unwrap()[0],
             Some((10, 16))
         );
+    }
+
+    #[test]
+    fn exact_alternatives_match_the_general_engine() {
+        for flags in ["", "y", "u", "g", "i", "m"] {
+            let mut r = super::Regex::new("^(?:hello|hi|high||one-two|hello)$", flags).unwrap();
+            let words = r.words.take();
+            assert_eq!(words.is_some(), !matches!(flags, "i" | "m"));
+            for s in [
+                "hello", "hi", "high", "", "hey", "hello\n", "HI", "one-two", "🍩",
+            ] {
+                let text = super::ReText::new_rc(r.unicode, &s.into());
+                for at in [0, 1] {
+                    let expected = r.exec_text_shared(&text, at).unwrap().map(|x| x[0]);
+                    r.words = words.clone();
+                    assert_eq!(
+                        r.exec_text_shared(&text, at).unwrap().map(|x| x[0]),
+                        expected
+                    );
+                    r.words = None;
+                }
+            }
+        }
+        for source in ["^(?:a+|b)$", "(?:foo|baz)$", "^(a|b)$", "^(?:a.|b)$"] {
+            assert!(super::Regex::new(source, "").unwrap().words.is_none());
+        }
     }
 
     #[test]

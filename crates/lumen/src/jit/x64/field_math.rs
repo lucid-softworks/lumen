@@ -134,6 +134,25 @@ pub(super) fn emit(
     expression(a, source, layout, pcs, pc, end, name_probe, miss, false)
 }
 
+// The comparison in a compound assignment may select the amount to
+// add. Both arms must be numeric literals and join at the same store.
+// Leave all other branches (including short-circuit effects) alone.
+fn conditional_add(source: &Source<'_>, at: usize) -> Option<(u8, u64, u64)> {
+    let [op, Op::JumpIfFalse(other), Op::Const(yes), Op::Jump(end), Op::Const(no), Op::AppendProp(..), _, ..] =
+        source.jit_ops().get(at..)?
+    else {
+        return None;
+    };
+    if *other as usize != at + 4 || *end as usize != at + 5 {
+        return None;
+    }
+    Some((
+        condition(*op)?,
+        source.jit_const_num(*yes)?,
+        source.jit_const_num(*no)?,
+    ))
+}
+
 // Lower an unused compound assignment as a single checked read/modify/write.
 // Only pure numeric RHS instructions can run while r8 holds the destination.
 // If any guard fails the original receiver and both operands are evaluated
@@ -160,6 +179,14 @@ pub(super) fn compound(
     let pc = start + 2;
     let mut depth = 1;
     for i in (pc + 1..ops.len().saturating_sub(1)).take(24) {
+        // The two comparison operands become a single RHS. Validate the
+        // destination below exactly as for an unconditional addition.
+        let i = if depth == 3 && conditional_add(source, i).is_some() {
+            depth = 2;
+            i + 5
+        } else {
+            i
+        };
         match ops[i] {
             Op::LoadLocal(_) => depth += 1,
             Op::Const(k) if source.jit_const_num(k).is_some() => depth += 1,
@@ -330,6 +357,25 @@ impl Group {
     }
 }
 
+// A running total can consume the updated number directly. Require the
+// exact base and key, and retain every ordinary bytecode entry for jumps.
+fn accumulator(ops: &[Op], read: usize, end: usize) -> Option<u16> {
+    let [Op::LoadLocal(sum), field, Op::Add, Op::StoreLocal(dest), _, ..] = &ops[end + 1..] else {
+        return None;
+    };
+    if sum != dest {
+        return None;
+    }
+    let Op::GetProp(key, _) = ops[read] else {
+        return None;
+    };
+    match (ops[read - 2], *field) {
+        (Op::LoadThis, Op::GetPropThis(k, _)) if k == key => Some(*sum),
+        (Op::LoadLocal(x), Op::GetPropLocal(y, k, _)) if x == y && k == key => Some(*sum),
+        _ => None,
+    }
+}
+
 fn expression(
     a: &mut Asm,
     source: &Source<'_>,
@@ -429,6 +475,21 @@ fn expression(
                 depth -= 1;
                 a.bitop_result(&op, depth);
             }
+            _ if append => {
+                let (cc, yes, no) = conditional_add(source, i).unwrap();
+                debug_assert_eq!((depth, end), (3, i + 5));
+                // xmm1 holds the old field. Compare xmm2 with xmm3 and
+                // select the literal bits in a GPR, preserving signed zero.
+                a.bytes(&[0x66, 0x0f, 0x2e, 0xd3]);
+                a.jcc(0x8a, miss); // unordered
+                a.bytes(&[0x48, 0xb8]);
+                a.bytes(&yes.to_le_bytes());
+                a.bytes(&[0x48, 0xba]);
+                a.bytes(&no.to_le_bytes());
+                a.bytes(&[0x48, 0x0f, cc - 0x40, 0xd0]); // cmovcc rdx,rax
+                a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xd2]); // movq xmm2,rdx
+                break;
+            }
             _ => {
                 let cc = condition(op).unwrap();
                 a.bytes(&[0x66, 0x0f, 0x2e, 0xca]);
@@ -491,6 +552,20 @@ fn expression(
         a.bytes(&[0x66, 0x0f, 0x2e, 0xc9]);
         a.jcc(0x8a, miss); // canonicalize NaN on the generic path
         a.bytes(&[0xf2, 0x41, 0x0f, 0x11, 0x08]); // movsd [r8],xmm1
+        if let Some(slot) = accumulator(ops, pc, end) {
+            // The field is committed. A non-number resumes at the next
+            // instruction so the update cannot run twice. No JS can run
+            // between the store and the read of the identical own field.
+            let off = 16 * i32::from(slot);
+            a.mem(&[0x41, 0x80], 0xbf, off);
+            a.bytes(&[4]);
+            a.jcc(0x85, pcs[end + 1]);
+            a.mem(&[0xf2, 0x41, 0x0f, 0x10], 0x97, off + 8); // xmm2 = sum
+            a.bytes(&[0xf2, 0x0f, 0x58, 0xd1]); // addsd xmm2,xmm1
+            a.mem(&[0xf2, 0x41, 0x0f, 0x11], 0x97, off + 8);
+            a.jmp(pcs[end + 5]);
+            return true;
+        }
         a.jmp(pcs[end + 1]);
         return true;
     }

@@ -115,6 +115,26 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    // Stable AVX-512BW intrinsics arrived one release after our MSRV.
+    // Unknown toolchains keep the SSE2 / AVX2 and portable implementations.
+    println!("cargo:rustc-check-cfg=cfg(lumen_avx512)");
+    if arch == "x86_64" {
+        let version = std::process::Command::new(std::env::var_os("RUSTC").unwrap())
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok());
+        let release = version.as_deref().and_then(|s| {
+            let mut fields = s.split_whitespace().nth(1)?.split('.');
+            Some((
+                fields.next()?.parse::<u32>().ok()?,
+                fields.next()?.parse::<u32>().ok()?,
+            ))
+        });
+        if release.is_some_and(|v| v >= (1, 89)) {
+            println!("cargo:rustc-cfg=lumen_avx512");
+        }
+    }
     for (name, enabled) in [
         ("lumen_jit", matches!(arch.as_str(), "x86_64" | "aarch64")),
         ("lumen_x64", arch == "x86_64"),

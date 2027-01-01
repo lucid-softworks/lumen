@@ -256,6 +256,21 @@ impl Planner<'_> {
                 Ok(chunk) => chunk,
                 Err(why) => skip!(log, idx, why),
             };
+            // In larger callers, copying a wrapper also duplicates its
+            // nested dispatch and the outer guard's fallback call. Outside
+            // loops, spend the budget on leaves instead. Preserve the
+            // existing pipeline and explicit tuning paths.
+            #[cfg(lumen_x64)]
+            if !in_loop
+                && !self.pipeline
+                && chunk.ops.len() >= 48
+                && (!callee_chunk.call_caches.is_empty()
+                    || !callee_chunk.construct_caches.is_empty())
+                && std::env::var_os("LUMEN_INLINE_MAX_OPS").is_none()
+                && std::env::var_os("LUMEN_INLINE_BUDGET").is_none()
+            {
+                skip!(log, idx, "non-leaf in a large caller");
+            }
             // Call probes and guarded property operations expand to many more
             // bytes than simple bytecodes. Outside loops, prefer reusing a
             // sizeable compiled body over copying it into each caller. Preserve

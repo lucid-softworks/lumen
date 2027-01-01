@@ -30,6 +30,9 @@ pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 pub(crate) mod array_search;
 mod async_inline;
+pub(crate) mod reductions;
+#[cfg(feature = "embed")]
+pub(crate) mod text_index;
 pub(crate) mod cache;
 mod call_site;
 mod call_spread;
@@ -342,6 +345,10 @@ pub struct CallIc {
     /// bit 1 = the chunk needs the realm's
     /// global body pointer (the sequence requires the caller's `ctx.global_body` to be live).
     pub direct: u8,
+    /// The callee's immutable compiled-frame requirement. Occupies byte 47,
+    /// padding before the function pointer in the x64 call-cache layout.
+    #[cfg(lumen_x64)]
+    pub(crate) compiled_frame: bool,
     /// `Rc::as_ptr` of the callee's `ast::Function` (alive while the callee object is: `call`
     /// is never reassigned) — the inline-recompile trigger needs the AST.
     pub func: *const crate::ast::Function,
@@ -521,6 +528,8 @@ impl CallIc {
         n_params: 0,
         n_slots: 0,
         direct: 0,
+        #[cfg(lumen_x64)]
+        compiled_frame: false,
         func: std::ptr::null(),
         epoch: 0,
         max_stack: 0,
@@ -1010,6 +1019,9 @@ pub struct Chunk {
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
     /// One [`CallSite`] per `Call`/`CallWithThis` site (the JIT→JIT fast call's callee cache).
     call_caches: Vec<CallSite>,
+    /// Separate from the identity of Function.prototype.call itself.
+    #[cfg(lumen_x64)]
+    pub(crate) forwarded_calls: std::cell::OnceCell<Box<CallSite>>,
     /// Lazy, bounded runtime pins; never used to authorize baked optimizer pointers.
     call_refresh_pins: std::cell::RefCell<crate::fasthash::FastMap<u32, Option<CallPin>>>,
     /// One monomorphic identity cache per `New` site.
@@ -2785,6 +2797,8 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chu
         numeric_trace: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
+        #[cfg(lumen_x64)]
+        forwarded_calls: Default::default(),
         call_refresh_pins: Default::default(),
         construct_caches: c.construct_caches,
         call_pins: std::cell::RefCell::new(c.call_pins),
@@ -6219,6 +6233,9 @@ fn run_vm(
                     i.check_interrupt()?;
                     // A loop that allocates cycles without a call has no other safe point.
                     i.gc_check_amortized()?;
+                    if *pc >= 12 && matches!(chunk.ops[*pc - 2], Op::UpdateLocal(_, UpdKind::IncDiscard)) {
+                        reductions::advance(i, chunk, Some(env), slots, t as usize, *pc - 1);
+                    }
                 }
                 if chunk.affine_loops.is_empty() || !affine_loop::run(chunk, *pc - 1, i, env, slots)
                 {
@@ -8348,6 +8365,16 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     sp: *mut Value,
 ) -> crate::jit::SpFlag {
     (*(*ctx).chunk).record_jit_inline_location(&*ctx, (packed & 0xffff) as usize);
+    #[cfg(lumen_x64)]
+    if (packed >> 16) as u8 == INTRINSIC_FUNCTION_CALL {
+        if let Some(result) = crate::jit::x64::forward_call(ctx, sp, (packed >> 24) as usize) {
+            if result.flag != 0 {
+                let error = (*ctx).error.take().unwrap();
+                jit_error(&mut *ctx, packed & 0xffff, error);
+            }
+            return result;
+        }
+    }
     let ctx = &mut *ctx;
     let i = &mut *ctx.interp;
     let intrinsic = (packed >> 16) as u8;
@@ -8502,13 +8529,18 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                         .map_err(Abrupt::Throw)
                 }
                 INTRINSIC_FUNCTION_CALL => {
-                    // `target.call(thisArg, arg)`: transfer thisArg + the single forwarded argument
-                    // directly into a compiled target frame. A failed applicability probe has no
-                    // side effects, so proxies, native targets, and unusual closures invoke the
-                    // exact Function.prototype.call builtin.
+                    // Cache only guarded user functions. Proxies and native targets
+                    // continue through the builtin with the original operands.
                     debug_assert!(call_argc >= 1);
                     let forwarded = call_argc - 1;
-                    match i.call_jit_fast(&*base, base.add(2), base.add(3), forwarded, None) {
+                    #[cfg(lumen_x64)]
+                    let site = {
+                        let owner = &*ctx.chunk;
+                        owner.forwarded_site(&*base).map(|s| (s, &owner.call_pins))
+                    };
+                    #[cfg(not(lumen_x64))]
+                    let site = None;
+                    match i.call_jit_fast(&*base, base.add(2), base.add(3), forwarded, site) {
                         Some(r) => {
                             this_moved = true;
                             call_args_moved = forwarded;

@@ -1,6 +1,9 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
 use super::*;
+mod cache;
+mod scan;
+pub(crate) use cache::Cache;
 
 pub(super) fn install_json(it: &mut Interp) {
     let j = it.new_object();
@@ -80,8 +83,13 @@ pub(super) fn install_json(it: &mut Interp) {
             && gap.is_empty()
             && matches!(value, Value::Obj(_))
         {
+            if let Some(hit) = cache::encoded(i, &value) {
+                return Ok(hit);
+            }
             if write_json_data(i, &value, &mut out, &mut DataWalk::default()).is_some() {
-                return Ok(Value::from_string(out));
+                let result = Value::from_string(out);
+                cache::remember_rows(i, &value, &result);
+                return Ok(result);
             }
             out.clear();
         }
@@ -113,11 +121,17 @@ pub(super) fn install_json(it: &mut Interp) {
             set_data(&root, "", v);
             return internalize_json_property(i, &Value::Obj(root), "", &reviver, Some(&record));
         }
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        if let Some(hit) = cache::parsed(i, &text) {
+            return Ok(hit);
+        }
         let v = json_parse_value(i, &text, &mut pos)?;
         json_skip_ws(text.as_bytes(), &mut pos);
         if pos != text.len() {
             return Err(i.make_error("SyntaxError", "Unexpected non-whitespace after JSON"));
         }
+        #[cfg(any(target_arch = "x86_64", lumen_arm64))]
+        cache::remember_input(i, text, &v);
         Ok(v)
     });
     it.def_method(&j, "rawJSON", 1, |i, _t, args| {
@@ -168,14 +182,16 @@ fn push_unicode_escape(out: &mut String, u: u16) {
 
 fn write_json_quote(out: &mut String, s: &str) {
     out.push('"');
-    // Copy ordinary spans together. The first non-ASCII byte starts a
-    // character, so the Unicode path still sees both halves of a pair.
     let mut rest = s;
     loop {
-        let Some(index) = rest
-            .bytes()
-            .position(|b| !(0x20..0x80).contains(&b) || matches!(b, b'"' | b'\\'))
-        else {
+        let index = scan::span::<true>(rest.as_bytes());
+        if index == rest.len() {
+            // Leave room for quotes and closing delimiters. Otherwise
+            // a large last value can trigger another full-size growth
+            // on the very next byte.
+            if index >= 4096 {
+                out.reserve(index + 64);
+            }
             out.push_str(rest);
             out.push('"');
             return;
@@ -227,7 +243,46 @@ struct DataWalk {
     seen: Vec<usize>,
     // No JavaScript runs on this path. A checked prototype chain remains
     // valid for siblings until this walk ends or restarts on the general path.
-    checked_proto: Option<Gc>,
+    checked_proto: [Option<Gc>; 2],
+    // An ordinary shape identifies the ordered name sequence. Only remember
+    // names that need no escaping, reordering, filtering or hook checks.
+    // Property attributes and values are still read for every object.
+    plain_keys: [[u32; 32]; 4],
+}
+
+// Reserve once per token. This common path receives a name already checked
+// for escapes, or a string whose bytes have just passed the same test.
+#[inline(always)]
+fn append_token(out: &mut String, prefix: &str, text: &str, suffix: &str) {
+    out.reserve(prefix.len() + text.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(text);
+    out.push_str(suffix);
+}
+
+#[inline(always)]
+fn data_key(out: &mut String, key: &str, first: &mut bool, simple: bool) {
+    let initial = std::mem::replace(first, false);
+    if simple {
+        append_token(out, if initial { "\"" } else { ",\"" }, key, "\":");
+    } else {
+        if !initial {
+            out.push(',');
+        }
+        write_json_quote(out, key);
+        out.push(':');
+    }
+}
+
+#[inline(always)]
+fn append_text(out: &mut String, s: &str) {
+    // Limit this shortcut to short fields to avoid a second scan of
+    // long escaped strings. The full serializer handles surrogate pairs.
+    if s.len() <= 32 && scan::portable::<true>(s.as_bytes()) == s.len() {
+        append_token(out, "\"", s, "\"");
+    } else {
+        write_json_quote(out, s);
+    }
 }
 
 /// Compact JSON for data trees. No user code may run here: if any read could
@@ -253,8 +308,8 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
                 return None;
             }
             if let Some(proto) = &obj.proto {
-                if !walk
-                    .checked_proto
+                let slot = usize::from(matches!(obj.exotic, Exotic::Array));
+                if !walk.checked_proto[slot]
                     .as_ref()
                     .is_some_and(|prior| Rc::ptr_eq(prior, proto))
                 {
@@ -273,7 +328,7 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
                     if current.is_some() {
                         return None;
                     }
-                    walk.checked_proto = Some(proto.clone());
+                    walk.checked_proto[slot] = Some(proto.clone());
                 }
             }
             walk.seen.push(ptr);
@@ -300,32 +355,63 @@ fn write_json_data(i: &Interp, value: &Value, out: &mut String, walk: &mut DataW
                 out.push(']');
             } else {
                 out.push('{');
+                let shape = obj.props.shape();
+                let slot = shape as usize % 128;
+                let known = shape != 0 && walk.plain_keys[slot / 32][slot % 32] == shape;
+                let mut plain = !known;
                 let mut first = true;
                 for (key, prop) in obj.props.iter() {
-                    // Fold the own hook checks into the data walk. Even a
-                    // non-enumerable hook must restart the whole operation.
-                    if matches!(&**key, "toJSON" | "\0raw_json") {
-                        return None;
-                    }
-                    if !prop.enumerable() || Interp::is_sym_key(key) || Interp::is_private_key(key)
-                    {
+                    if !known {
+                        if matches!(&**key, "toJSON" | "\0raw_json") {
+                            return None;
+                        }
+                        if !prop.enumerable()
+                            || Interp::is_sym_key(key)
+                            || Interp::is_private_key(key)
+                        {
+                            plain = false;
+                            continue;
+                        }
+                        if canonical_index(key).is_some() {
+                            return None;
+                        }
+                        plain &= scan::span::<true>(key.as_bytes()) == key.len();
+                    } else if !prop.enumerable() {
                         continue;
                     }
-                    // Indexed keys need numeric ordering, not insertion order.
-                    if prop.accessor() || canonical_index(key).is_some() {
+                    if prop.accessor() {
                         return None;
+                    }
+                    // Packed property tags occupy NaN encodings. Finite
+                    // numbers can be emitted without unpacking a JS value.
+                    let n = f64::from_bits(prop.packed_bits());
+                    if n.is_finite() {
+                        data_key(out, key, &mut first, known || plain);
+                        if let Some(text) = crate::jstr::integer_digits(n, &mut [0; 11]) {
+                            out.push_str(text);
+                        } else {
+                            Interp::write_finite_number(out, n);
+                        }
+                        continue;
+                    }
+                    if prop
+                        .with_string(|text| {
+                            data_key(out, key, &mut first, known || plain);
+                            append_text(out, text);
+                        })
+                        .is_some()
+                    {
+                        continue;
                     }
                     let v = prop.value();
                     if matches!(v, Value::Undefined | Value::Empty | Value::Sym(_)) {
                         continue;
                     }
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    write_json_quote(out, key);
-                    out.push(':');
+                    data_key(out, key, &mut first, known || plain);
                     write_json_data(i, &v, out, walk)?;
+                }
+                if plain {
+                    walk.plain_keys[slot / 32][slot % 32] = shape;
                 }
                 out.push('}');
             }
@@ -1013,7 +1099,9 @@ fn json_parse_string<'a>(
     *pos += 1;
     let mut start = *pos;
     let mut out = String::new();
-    while let Some(&c) = bytes.get(*pos) {
+    while *pos < bytes.len() {
+        *pos += scan::span::<false>(&bytes[*pos..]);
+        let Some(&c) = bytes.get(*pos) else { break };
         *pos += 1;
         match c {
             b'"' => {

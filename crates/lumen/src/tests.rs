@@ -258,6 +258,51 @@ fn jit_constructor_after_large_function_body() {
 }
 
 #[test]
+fn jit_constructor_rechecks_every_conditional_and_retains_store_order() {
+    assert_eq!(
+        run_jit(
+            r#"
+            function Item(o,v) {
+                this.value=v;
+                this.copy=v;
+                if(o.opts.first) this.a=1;
+                if(o.opts.second!==null) this.b=o.opts.second;
+                if(o.other.enabled) this.c=3;
+            }
+            function make(o,v) {return new Item(o,v)}
+            const base={first:false,second:null};
+            const input={opts:base,other:{enabled:false}};
+            for(let i=0;i<2000;++i) make(input,{n:i});
+            const log=[], v={};
+            const item=make(input,v);
+            log.push(item.value===v,item.copy===v,Object.keys(item));
+            base.second=7;
+            log.push(make(input,0).b);
+            input.other.enabled=true;
+            log.push(make(input,0).c);
+            input.other.enabled=false;
+            input.opts={second:null,first:true};
+            log.push(make(input,0).a);
+            input.opts=Object.create({first:true,second:null});
+            log.push(make(input,0).a);
+            input.opts=new Proxy(base,{get(t,k){log.push(k);return t[k]}});
+            log.push(make(input,0).b);
+            input.opts=base;
+            base.second=null;
+            for(let i=0;i<1000;++i) make(input,v);
+            Object.defineProperty(Item.prototype,"value",{set(x){log.push("set");base.first=true}});
+            Object.defineProperty(input,"opts",{get(){log.push("opts");return base}});
+            log.push(make(input,v).a);
+            Object.defineProperty(base,"first",{get(){throw Error("stop")}});
+            try {make(input,v)} catch(e) {log.push(e.message)}
+            log.join("/")
+            "#,
+        ),
+        "true/true/value,copy/7/3/1/1/first/second/second/7/set/opts/opts/1/set/opts/stop"
+    );
+}
+
+#[test]
 fn jit_constructor_creation_cache_deopts_on_prototype_changes() {
     assert_eq!(
         run_jit(
@@ -19897,6 +19942,98 @@ fn run_jit(src: &str) -> String {
         Completion::Value(v) => v,
         Completion::Throw { name, message } => panic!("threw {name}: {message}"),
     }
+}
+
+#[test]
+fn jit_conditional_add_preserves_conversion_and_store_order() {
+    let source = r#"
+        function advance(x) { this.pos += x <= 127 ? 1 : 2; }
+        function update(o,x) { o.pos += x === 17 ? 0.125 : 0.5; }
+        function strict(o,x) { "use strict"; o.pos += x !== 0 ? 2 : 1; }
+        function state(n) {
+          const x={pos:0, advance};
+          for(let i=0;i<n;++i) {
+            x.advance(i&255);
+            update(x,i&31);
+            strict(x,i&3);
+          }
+          return x;
+        }
+        const a=state(10000), log=[a.pos];
+        for(const v of [127,128,NaN,Infinity,-Infinity,null,"1",17]) {
+          a.advance(v);
+          update(a,v);
+          log.push(a.pos);
+        }
+        a.pos="s";
+        a.advance(127);
+        log.push(a.pos);
+        a.pos=5;
+        a.advance({valueOf(){log.push("value");a.pos=30;return 0}});
+        log.push(a.pos);
+        let val=10;
+        Object.defineProperty(a,"pos",{get(){log.push("read");return val},set(v){log.push("write");val=v}});
+        a.advance({valueOf(){log.push("convert");return 128}});
+        log.push(val);
+        const b=Object.create({pos:11});
+        update(b,17);
+        log.push(b.pos);
+        const c=new Proxy({pos:1},{get(t,k){log.push("get");return t[k]},set(t,k,v){log.push("set");t[k]=v;return true}});
+        update(c,1);
+        log.push(c.pos);
+        try { strict(Object.freeze({pos:1}), 0) } catch(e) {log.push(e.name)}
+        log.join("/");
+    "#;
+    assert_eq!(
+        run_jit(source),
+        "37375/37376.5/37379/37381.5/37384/37385.5/37387/37388.5/37389.625/s1/value/6/read/convert/write/12/11.125/get/set/get/1.5/TypeError"
+    );
+}
+
+#[test]
+fn jit_running_total_only_reuses_the_same_field_after_commit() {
+    let source = r#"
+        function tally(o,x,sum) {
+            o.count += x >= 0 ? 1 : 0.5;
+            sum += o.count;
+            return sum;
+        }
+        function different(a,b,sum) {
+            a.count += 2;
+            sum += b.count;
+            return sum;
+        }
+        function key(o,sum) {
+            o.count += 3;
+            sum += o.other;
+            return sum;
+        }
+        function step(n,sum) {
+            this.count += n;
+            sum += this.count;
+            return sum;
+        }
+        const a={count:0,other:7,step}, b={count:13}, log=[];
+        let sum=0;
+        for(let i=0;i<2000;++i) {
+            sum=tally(a,i&1?1:-1,sum);
+            sum=different(a,b,sum);
+            sum=key(a,sum);
+            sum=a.step(1,sum);
+        }
+        log.push(sum,a.count);
+        log.push(tally(a,1,"x"),a.count);
+        log.push(tally(a,0,{valueOf(){log.push(a.count);return 1}}),a.count);
+        try{tally(a,0,Symbol())}catch(e){log.push(e.name,a.count)}
+        let v=26;
+        const seen={get count(){log.push("get");return v++},set count(x){log.push("set");v=x+1}};
+        log.push(tally(seen,-1,100),v);
+        log.join("/");
+    "#;
+    assert_eq!(
+        run_jit(source),
+        "27041000/13500/x13501/13501/13502/13503/13502/TypeError/13503/get/set/get/127.5/28.5"
+    );
 }
 
 #[test]

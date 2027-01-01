@@ -21,3 +21,58 @@ fn cookie_map_scan() {
         )
         .unwrap();
 }
+
+#[test]
+fn lazy_cookie_lookup_is_independent_and_guards_overrides() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            const C = Bun.CookieMap;
+            const source = "a=old; a=🍪; z=%3B%20; empty=; invalid=%xz; __proto__=yes";
+            const a = new C(source), b = new C(source);
+            if (a.get("a") !== "🍪" || a.get("__proto__") !== "yes" ||
+                a.get("missing") !== undefined || a.get("empty") !== "" ||
+                a.get("z") !== "; " || a.get("invalid") !== "%xz") throw Error("raw lookup");
+            Object.freeze(b);
+            b.set("a","changed");
+            if (a.get("a") !== "🍪" || b.get("a") !== "changed") throw Error("shared state");
+            if (new C([["a",3]]).get("a") !== "3" || new C({b:"4"}).get("b") !== "4" ||
+                new C().size !== 0 || !(a instanceof C)) throw Error("construction");
+            class Jar extends C {}
+            const jar = new Jar(source);
+            if (!(jar instanceof Jar) || jar.get("a") !== "🍪") throw Error("subclass");
+            async function sum(api, input, key) {
+                await 0;
+                let n = 0;
+                for(let i = 0; i < 400; i++) {
+                    const x = new api.C(input);
+                    n += x.get(key).length + x.get("a").length;
+                }
+                return n;
+            }
+            if (await sum({C}, source, "empty") !== 800) throw Error("UTF-16");
+            async function batch(api, headers){
+                await 0;
+                let n=0;
+                for(let i=0;i<headers.length;i++){
+                    const x=new api.C(headers[i]);
+                    n+=x.get("a").length+x.get("b").length;
+                }
+                return n;
+            }
+            const headers=Array.from({length:400},(_,i)=>"a="+i+"; b=🍞");
+            if (await batch({C},headers)!==1890) throw Error("changing headers");
+            let reads=0;
+            Object.defineProperty(headers,320,{get(){reads++;return "a=%31;b=ok"}});
+            if (await batch({C},headers)!==1888 || reads!==1) throw Error("index accessor");
+            let calls = 0;
+            const api = {get C() { calls++; return C; }};
+            if (await sum(api, source, "a") !== 1600 || calls !== 400) throw Error("getter");
+            calls = 0;
+            C.prototype.get = function() { calls++; return "xyz"; };
+            if (await sum({C},source,"a") !== 2400 || calls !== 800) throw Error("method");
+            "#,
+            "lazy_cookie.mjs",
+        )
+        .unwrap();
+}

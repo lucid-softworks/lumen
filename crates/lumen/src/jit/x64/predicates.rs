@@ -710,6 +710,111 @@ pub(super) fn consume_field(
     true
 }
 
+// Read an ordinary own data field into rdx without acquiring an owner.
+// On failure set carry. Both arms preserve xmm1 and all operand slots.
+pub(super) fn borrow_field(a: &mut Asm, layout: &JitLayout) {
+    let [.., flags, value, _] = prop_probe_offsets(layout).unwrap();
+    let miss = a.label();
+    super::first_entry(a, layout, false, miss);
+    super::load_packed(a, flags, value, miss);
+    a.bytes(&[0xf8, 0xc3]);
+    a.bind(miss);
+    a.bytes(&[0xf9, 0xc3]);
+}
+
+// Compare an object or scalar with a field of a live binding. Each borrowed
+// reference stays rooted by the original frame or property until the
+// branch. Any lookup that could invoke JS restarts at the left operand.
+pub(super) fn identity(
+    a: &mut Asm,
+    source: &super::Source<'_>,
+    pcs: &[usize],
+    pc: usize,
+    probes: &super::ProbeAddresses,
+) {
+    use crate::value::PACK_OBJ;
+    let ops = source.jit_ops();
+    let [lhs, Op::LoadName(..), Op::GetProp(..), op @ (Op::StrictEq | Op::StrictNotEq), next, ..] =
+        &ops[pc..]
+    else {
+        return;
+    };
+    let recv = match lhs {
+        Op::GetPropThis(..) => super::PropRecv::This,
+        Op::GetPropLocal(slot, ..) => super::PropRecv::Slot(*slot),
+        Op::LoadLocal(slot) if !source.site(pc).forward_args => super::PropRecv::Slot(*slot),
+        _ => return,
+    };
+    let local = matches!(lhs, Op::LoadLocal(..));
+    let name = source.site(pc + 1).cache;
+    let right = source.site(pc + 2).cache;
+    let left = source.site(pc).cache;
+    if name == 0 || right == 0 || (!local && left == 0) {
+        return;
+    }
+    let miss = a.label();
+    let probe = |a: &mut Asm, cache: usize, address: usize| {
+        a.bytes(&[0x49, 0xb8]); // r8 = cache
+        a.bytes(&cache.to_le_bytes());
+        a.bytes(&[0x48, 0xb8]);
+        a.bytes(&address.to_le_bytes());
+        a.bytes(&[0xff, 0xd0]);
+    };
+    super::emit_prop_receiver(a, recv, miss);
+    if local {
+        a.bytes(&[0x4c, 0x89, 0xd0, 0x48, 0xc1, 0xe8, 48]); // pointer must fit in the payload
+        a.jcc(0x85, miss);
+        a.bytes(&[0x48, 0xba]);
+        a.bytes(&PACK_OBJ.to_le_bytes());
+        a.bytes(&[0x4c, 0x09, 0xd2]); // rdx = packed r10
+    } else {
+        probe(a, left, probes[super::BORROW_FIELD]);
+        a.jcc(0x82, miss);
+        // A nonzero finite number has exactly one representation. The
+        // object and undefined tags differ only by the sign bit. Also
+        // accept null and bool, which have canonical payloads. In
+        // particular, symbol equality uses IDs, not allocation addresses.
+        use crate::value::{PACK_BOOL, PACK_NULL, PACK_UNDEFINED};
+        const _: () = {
+            assert!(PACK_OBJ ^ PACK_UNDEFINED == 1 << 63);
+            assert!(PACK_BOOL >> 48 == (PACK_NULL >> 48) + 1);
+        };
+        let comparable = a.label();
+        a.bytes(&[0x48, 0x89, 0xd0, 0x48, 0x01, 0xc0]); // discard sign bit
+        a.jcc(0x84, miss); // +0 and -0
+        a.bytes(&[0x48, 0xc1, 0xe8, 49, 0x3d]); // tag without sign
+        a.bytes(&((f64::INFINITY.to_bits() >> 48) as u32).to_le_bytes());
+        a.jcc(0x82, comparable);
+        a.bytes(&[0x3d]);
+        a.bytes(&((PACK_UNDEFINED >> 48) as u32).to_le_bytes());
+        a.jcc(0x84, comparable);
+        a.bytes(&[0x2d]);
+        a.bytes(&((PACK_NULL >> 48) as u32).to_le_bytes());
+        a.bytes(&[0x83, 0xf8, 1]);
+        a.jcc(0x87, miss);
+        a.bind(comparable);
+    }
+    a.bytes(&[0x66, 0x48, 0x0f, 0x6e, 0xca]); // xmm1 = packed lhs
+    probe(a, name, probes[6]);
+    a.bytes(&[0x48, 0x85, 0xc0]);
+    a.jcc(0x84, miss);
+    a.bytes(&[0x49, 0x89, 0xc2]); // r10 = borrowed object binding
+    probe(a, right, probes[super::BORROW_FIELD]);
+    a.jcc(0x82, miss);
+    a.bytes(&[0x66, 0x48, 0x0f, 0x7e, 0xc8, 0x48, 0x39, 0xd0]);
+    let equal = matches!(op, Op::StrictEq);
+    if let Op::JumpIfFalse(t) = next {
+        a.jcc(if equal { 0x85 } else { 0x84 }, pcs[*t as usize]);
+        a.jmp(pcs[pc + 5]);
+    } else {
+        a.bytes(&[0x41, 0xc6, 0x45, 0, 3]); // Bool
+        a.bytes(&[0x41, 0x0f, if equal { 0x94 } else { 0x95 }, 0x45, 1]);
+        a.add_sp(16);
+        a.jmp(pcs[pc + 4]);
+    }
+    a.bind(miss);
+}
+
 /// Unpack a borrowed object field into r10 without creating a temporary
 /// owner. The original frame retains the root until all guards succeed.
 pub(super) fn unpack_object(a: &mut Asm, retry: usize) {
@@ -832,4 +937,61 @@ pub(super) fn typeof_stack(a: &mut Asm, tag: u8, cmp: Op, next: usize, slow: usi
     a.bytes(&[0x0f, 0xb6, 0xc0, 0xc1, 0xe0, 8, 0x83, 0xc8, 3, 0x31, 0xd2]);
     a.store_pair_r13(-16);
     a.jmp(next);
+}
+
+#[test]
+fn borrowed_identity_preserves_coercion_free_equality_and_getter_order() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(8);
+    let result = engine
+        .eval(
+            r#"
+        var a = {}, b = {}, table = {selected:a};
+        function Item(v) { this.tag = v; }
+        Item.prototype.matches = function() { return this.tag === table.selected; };
+        function branch(o) { if (o.tag !== table.selected) return 0; return 1; }
+        function local(x) { return x === table.selected; }
+        var o = new Item(a), count = 0;
+        for (var i = 0; i < 5000; ++i) {
+            o.tag = i % 2 ? a : b;
+            if (o.matches()) ++count;
+            count += branch(o);
+            if (local(o.tag)) ++count;
+        }
+        var out = [count], log = "";
+        function check(x,y) {
+            table.selected = y;
+            o.tag = x;
+            out.push([+o.matches(),branch(o),+local(x)].join(""));
+        }
+        check(a,b);
+        check(-0,0);
+        check(NaN,NaN);
+        check("ab","a"+"b");
+        check(4n,4n);
+        check(Symbol.for("k"),Symbol.for("k"));
+        check(null,undefined);
+        check(true,1);
+        check(7,7);
+        check(Infinity,Infinity);
+        table = Object.create({selected:b});
+        o.tag = b;
+        out.push(branch(o));
+        Object.defineProperty(o,"tag",{get:function(){
+            log += "L";
+            table = {get selected(){log += "R"; return a;}};
+            return a;
+        }});
+        out.push(branch(o),+o.matches(),log);
+        table = {get selected(){ throw "caught"; }};
+        try { local(a); } catch (e) {out.push(e);}
+        out.join("/")
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result,Completion::Value(ref v)
+        if v=="7500/000/111/000/111/111/111/000/000/111/111/1/1/1/LRLR/caught"));
 }

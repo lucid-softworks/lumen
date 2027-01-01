@@ -37,6 +37,8 @@ pub(in crate::jit) struct Site {
     pub length: bool,
     pub typeof_tag: Option<u8>,
     pub view: Option<crate::value::TaKind>,
+    #[cfg(not(windows))]
+    pub integer_ctor: Option<crate::value::TaKind>,
 }
 
 impl Site {
@@ -83,6 +85,18 @@ impl Site {
             | Op::StoreNameCached(_, c) => {
                 site.cache = chunk.jit_name_cache_ptr(c);
                 site.view = chunk.jit_name_view(c);
+                #[cfg(not(windows))]
+                if let Op::LoadName(n, _) = chunk.jit_ops()[pc] {
+                    use crate::value::TaKind;
+                    // A hint only. The generated entry checks the actual view.
+                    site.integer_ctor = match chunk.jit_name(n) {
+                        "Uint8Array" => Some(TaKind::U8),
+                        "Uint16Array" => Some(TaKind::U16),
+                        "Int32Array" => Some(TaKind::I32),
+                        "Uint32Array" => Some(TaKind::U32),
+                        _ => None,
+                    };
+                }
             }
             Op::GetProp(_, c)
             | Op::GetMethod(_, c)

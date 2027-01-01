@@ -27,6 +27,7 @@ use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 use lumen_fs::dispatch;
 mod async_context;
 mod buffer;
+mod bun_file;
 mod bunhash;
 mod child;
 mod crypto;
@@ -124,6 +125,11 @@ pub fn extension() -> Extension {
                 ops![
                     "captureBuiltinExports" (3) => capture_builtin_exports,
                     "vmTimeout" (2) => op_vm_timeout,
+                    "bunReader" (2) => bun_file::reader,
+                    "bunCopy" (3) => bun_file::copy,
+                    "cookieIndex" (1) => |ctx, _, args| {
+                        ctx.make_text_index("CookieMap", args.first().unwrap_or(&Value::Undefined), cookie_lookup)
+                    },
                     "cookieFields" (1) => op_cookie_fields,
                     "setPortRef" (1) => |ctx, _, args| {
                         ctx.op_state().put(PortRef(matches!(args.first(), Some(Value::Bool(true)))));
@@ -301,19 +307,34 @@ fn arg_path(ctx: &mut Ctx, args: &[Value]) -> Result<String, Value> {
         .to_string())
 }
 
+fn cookie_pairs(header: &str) -> impl DoubleEndedIterator<Item = (&str, &str)> {
+    let whitespace = |c: char| c.is_whitespace() || c == '\u{feff}';
+    header.split(';').filter_map(move |field| {
+        let (key, value) = field.split_once('=')?;
+        Some((key.trim_matches(whitespace), value.trim_matches(whitespace)))
+    })
+}
+
+// A duplicate updates the existing value without changing iteration order.
+// Single-key reads can therefore stop at the last matching field.
+fn cookie_lookup<'a>(header: &'a str, key: &str) -> Option<Option<&'a str>> {
+    match cookie_pairs(header).rfind(|(k, _)| *k == key) {
+        Some((_, value)) if value.contains('%') => None,
+        Some((_, value)) => Some(Some(value)),
+        None => Some(None),
+    }
+}
+
 // Return alternating names and values to avoid allocating a JS array per field.
 // Keep decoding in JS so malformed escapes retain their original spelling.
 fn op_cookie_fields(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     let Some(Value::Str(header)) = args.first() else {
         return Err(ctx.make_error("TypeError", "Expected a cookie header"));
     };
-    let whitespace = |c: char| c.is_whitespace() || c == '\u{feff}';
     let mut fields = Vec::new();
-    for field in header.split(';') {
-        if let Some((name, value)) = field.split_once('=') {
-            fields.push(Value::str(name.trim_matches(whitespace)));
-            fields.push(Value::str(value.trim_matches(whitespace)));
-        }
+    for (name, value) in cookie_pairs(header) {
+        fields.push(Value::str(name));
+        fields.push(Value::str(value));
     }
     Ok(ctx.make_array(fields))
 }
