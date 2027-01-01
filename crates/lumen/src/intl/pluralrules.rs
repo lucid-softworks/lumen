@@ -129,8 +129,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         .unwrap_or("en")
         .to_string();
     // Preserve the unrounded fallback for unsupported requests and compact increments.
-    let supported = (kind == "cardinal" || resolved_lang == "en")
-        && (notation != "compact" || rounding_increment == 1)
+    let supported = (notation != "compact" || rounding_increment == 1)
         && (requested.is_empty()
             || requested.iter().any(|tag| {
                 tags::parse(tag).is_some_and(|parsed| parsed.language == resolved_lang)
@@ -315,7 +314,13 @@ fn select_range(i: &mut Interp, this: &Value, start: &Value, end: &Value) -> Res
         ("tr", "one", "one") => "other",
         ("ro", "few", "one") => "few",
         ("ro", _, "one") => "other",
-        ("ro" | "cy" | "he" | "cs" | "sk", _, _) => end_cat,
+        // Welsh ranges retain the end category only for these CLDR pairs.
+        ("cy", "zero" | "other", "one" | "two" | "few" | "many")
+        | ("cy", "one", "two" | "few" | "many")
+        | ("cy", "two", "few" | "many")
+        | ("cy", "few", "many") => end_cat,
+        ("cy", _, _) => "other",
+        ("ro" | "he" | "cs" | "sk", _, _) => end_cat,
         _ => data::plural_range(data::plural_language(&locale), start_cat, end_cat),
     };
     Ok(Value::str(cat))

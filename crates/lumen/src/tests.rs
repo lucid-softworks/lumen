@@ -18903,6 +18903,11 @@ fn pluralrules_cldr_operands_and_type() {
     assert_eq!(select("cy", "", "0, 1e21"), "zero,other");
     assert_eq!(select("ro", "", "0, 1e21"), "few,other");
     let ordinal = "type:'ordinal'";
+    assert_eq!(select("fr", ordinal, "0.9999, 1.0001"), "one,one");
+    assert_eq!(
+        select("fr", "type:'ordinal',maximumFractionDigits:0", "0.6, 1.4"),
+        "one,one"
+    );
     assert_eq!(select("uk", ordinal, "3, 13, 23"), "few,other,few");
     assert_eq!(select("ro", ordinal, "1, 2"), "one,other");
     assert_eq!(
@@ -19034,6 +19039,11 @@ fn pluralrules_rounding_options_and_ranges() {
     assert_eq!(
         range("en", "type:'ordinal'", "[1, 2], [1, 1]"),
         "other,other"
+    );
+    assert_eq!(select("cy", "type:'ordinal'", "5"), "many");
+    assert_eq!(
+        range("cy", "type:'ordinal'", "[5, 5], [3, 5], [2, 1], [10, 2]"),
+        "other,many,other,two"
     );
     assert_eq!(range("fr", "type:'ordinal'", "[1, 1], [1, 2]"), "one,other");
 }
