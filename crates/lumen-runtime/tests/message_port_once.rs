@@ -172,3 +172,136 @@ fn aborting_a_duplicate_registration_leaves_the_message_queued() {
             .unwrap();
     }
 }
+
+#[test]
+fn event_target_once_listener_unrefs_and_preserves_queued_message() {
+    use lumen_host::Tier;
+
+    let source = r#"
+        import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+
+        // Case 1: single EventTarget { once: true } handleEvent listener (#1684).
+        {
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                const log = [];
+                let refInCb = null;
+                p.addEventListener("message", {
+                    handleEvent(ev) {
+                        refInCb = p.hasRef();
+                        log.push(ev.data);
+                    },
+                }, { once: true });
+                q.postMessage("first");
+                q.postMessage("next");
+                await new Promise(r => setTimeout(r, 50));
+                if (
+                    JSON.stringify(log) !== '["first"]'
+                    || refInCb !== false
+                    || p.hasRef() !== false
+                    || receiveMessageOnPort(p)?.message !== "next"
+                ) {
+                    throw Error(`case1: log=${JSON.stringify(log)} refInCb=${refInCb} hasRef=${p.hasRef()}`);
+                }
+            } finally {
+                p.close();
+                q.close();
+            }
+        }
+
+        // Case 2: control with a second active listener keeps port referenced and drains.
+        {
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                const log = [];
+                const stay = ev => log.push("stay:" + ev.data);
+                p.addEventListener("message", {
+                    handleEvent(ev) { log.push("once:" + ev.data); },
+                }, { once: true });
+                p.addEventListener("message", stay);
+                q.postMessage("first");
+                q.postMessage("next");
+                await new Promise(r => setTimeout(r, 50));
+                if (
+                    JSON.stringify(log) !== '["once:first","stay:first","stay:next"]'
+                    || p.hasRef() !== true
+                    || receiveMessageOnPort(p) !== undefined
+                ) {
+                    throw Error(`case2: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
+                }
+                p.removeEventListener("message", stay);
+                if (p.hasRef() !== false) throw Error("case2: active removal did not unref");
+            } finally {
+                p.close();
+                q.close();
+            }
+        }
+
+        // Case 3: explicit ref() inside once callback survives while port stays stopped.
+        {
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                p.addEventListener("message", () => { p.ref(); }, { once: true });
+                q.postMessage("a");
+                q.postMessage("b");
+                await new Promise(r => setTimeout(r, 50));
+                if (p.hasRef() !== true || receiveMessageOnPort(p)?.message !== "b") {
+                    throw Error(`case3: hasRef=${p.hasRef()}`);
+                }
+            } finally {
+                p.close();
+                q.close();
+            }
+        }
+
+        // Case 4: re-adding a listener inside once callback keeps port referenced and drains.
+        {
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                const log = [];
+                const next = ev => log.push(ev.data);
+                p.addEventListener("message", () => { p.addEventListener("message", next); }, { once: true });
+                q.postMessage("first");
+                q.postMessage("next");
+                await new Promise(r => setTimeout(r, 50));
+                if (
+                    JSON.stringify(log) !== '["next"]'
+                    || p.hasRef() !== true
+                    || receiveMessageOnPort(p) !== undefined
+                ) {
+                    throw Error(`case4: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
+                }
+            } finally {
+                p.close();
+                q.close();
+            }
+        }
+
+        // Case 5: single { capture: true, once: true } listener also unrefs and stops.
+        {
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                const log = [];
+                p.addEventListener("message", ev => log.push(ev.data), { capture: true, once: true });
+                q.postMessage("first");
+                q.postMessage("next");
+                await new Promise(r => setTimeout(r, 50));
+                if (
+                    JSON.stringify(log) !== '["first"]'
+                    || p.hasRef() !== false
+                    || receiveMessageOnPort(p)?.message !== "next"
+                ) {
+                    throw Error(`case5: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
+                }
+            } finally {
+                p.close();
+                q.close();
+            }
+        }
+        "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        Runtime::with_tier(Some(tier))
+            .eval_module(source, "port_event_target_once.mjs")
+            .unwrap();
+    }
+}

@@ -127,6 +127,7 @@ function removeListenerAt(target, type, list, index) {
   list[index].removed = true;
   list.splice(index, 1);
   if (type === "abort") updateAbortSignalRetention(target);
+  if (type === "message" && !list.length) target._onMessageListenersEmpty?.();
 }
 
 class EventTarget {
