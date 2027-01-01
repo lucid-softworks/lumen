@@ -294,12 +294,20 @@ fn resolve(
     let specifier = decoded_specifier.as_deref().unwrap_or(specifier);
     let identify = |(path, src): (String, String), suffix: &str| {
         if suffix.is_empty() {
+            return (path, src);
+        }
+        let suffix = lumen_web::serialize_file_url_suffix(suffix);
+        // Node's file resolution retains the URL search and hash values, but
+        // empty delimiters are not part of the canonical module identity.
+        let (query, fragment) = suffix.split_at(suffix.find('#').unwrap_or(suffix.len()));
+        let query = if query == "?" { "" } else { query };
+        let fragment = if fragment == "#" { "" } else { fragment };
+        if query.is_empty() && fragment.is_empty() {
             (path, src)
         } else {
             // A NUL cannot occur in a filesystem path. Keep the cache key distinct
             // even from a real file whose name ends in the literal suffix.
-            let suffix = lumen_web::serialize_file_url_suffix(suffix);
-            let key = format!("{path}\0{suffix}");
+            let key = format!("{path}\0{query}{fragment}");
             paths.files.borrow_mut().insert(key.clone(), path);
             (key, src)
         }
@@ -1352,9 +1360,11 @@ fn export_target(target: &str, capture: Option<&str>) -> Option<ExportTarget> {
                     Some(text) => path.replace('*', text),
                     None => path,
                 };
-                // Split before decoding so %23 and %3F stay literal filename characters.
-                let (path, suffix) = split_url_suffix(&path);
-                if valid_export_path(path) {
+                // Validate the full target before splitting its URL components:
+                // invalid segments in the suffix must still reject this alternative.
+                if valid_export_path(&path) {
+                    // Split before decoding so %23 and %3F stay literal filename characters.
+                    let (path, suffix) = split_url_suffix(&path);
                     // Selection is final. An encoded separator is a URL error, not
                     // an invalid alternative that can fall through to another file.
                     return Some(match decode_url_path(path, true) {
