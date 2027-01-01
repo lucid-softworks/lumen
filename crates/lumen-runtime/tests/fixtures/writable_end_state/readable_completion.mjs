@@ -594,6 +594,52 @@ for (const api of ["callback", "promise"]) {
     assert.deepEqual(events, ["finish", "pipeline", "end", "close", "done"]);
   }
 }
+// An intermediate writer can end its readable side before its finalizer
+// settles. The caller still owns any output at the finished destination.
+for (const api of ["callback", "promise"]) {
+  for (const failure of [undefined, new Error("upstream final")]) {
+    let release;
+    const middle = new Duplex({
+      read() {},
+      write(chunk, enc, cb) { this.push(chunk); cb(); },
+      final(cb) { this.push(null); release = cb; },
+    });
+    const output = new PassThrough();
+    const results = [];
+    const done = error => results.push(error ?? "done");
+    const input = Readable.from(["x"]);
+    if (api === "callback") pipeline(input, middle, output, done);
+    else pipelinePromise(input, middle, output).then(done, done);
+    await turn();
+    assert.equal(output.writableFinished, true);
+    assert.deepEqual(results, []);
+    release(failure);
+    await turn();
+    assert.deepEqual(results, [failure ?? "done"]);
+    assert.equal(output.destroyed, false);
+    assert.equal(output.read().toString(), "x");
+    await turn();
+    assert.equal(results.length, 1);
+  }
+}
+
+// A generator can intentionally stop consuming the preceding writer.
+{
+  const middle = new Duplex({
+    read() {},
+    write(chunk, enc, cb) { this.push(chunk); cb(); },
+    final(cb) { this.push(null); cb(); },
+  });
+  const results = [];
+  const output = new PassThrough();
+  pipelinePromise(Readable.from(["x", "y", "z"]), middle, async function* (source) {
+    for await (const chunk of source) { yield chunk; return; }
+  }, output).then(() => results.push("done"), error => results.push(error));
+  await turn();
+  assert.deepEqual(results, ["done"]);
+  output.resume();
+}
+
 // With no readable side at all, the destination still owns its teardown.
 for (const api of ["callback", "promise"]) {
   const failure = new Error("cleanup");

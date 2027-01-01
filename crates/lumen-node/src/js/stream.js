@@ -260,10 +260,11 @@ defineMethods(Readable, class extends Stream {
     });
     if (opts.end !== false) this.on("end", () => dest.end());
     this.on("error", (err) => {
-      // Once a compatibility response genuinely finished, stopping its
-      // upstream must not reset the already completed HTTP/2 response.
-      if (dest.destroy && !(http2CompatibilityDestinations.has(dest) && dest._writableState.finished))
-        dest.destroy(err);
+      // Late upstream errors do not own a completed response or the
+      // caller's unread output after the pipe has delivered EOF.
+      if (dest._writableState?.finished && (http2CompatibilityDestinations.has(dest) ||
+          (deliveredReadableEnds.has(this._readableState) && ownsWritableClose(dest._writableState)))) return;
+      if (dest.destroy) dest.destroy(err);
     });
     if (dest.emit) dest.emit("pipe", this);
     return dest;
@@ -661,12 +662,13 @@ defineMethods(Writable, class extends Stream {
         }
         maybeAutoDestroy(this);
       };
+      const deliverFinish = () => {
+        if (ownsWritableClose(state)) state.finishScheduled = entry;
+        try { done(); } finally { state.finishScheduled = null; }
+      };
       if (!(entry.hasFinal ?? this._final)) {
         if (state.readAfterEnd) finishDeferredRead(this, state);
-        if (!inline) {
-          try { done(); } finally { state.finishScheduled = null; }
-          return;
-        }
+        if (!inline) return deliverFinish();
         state.finalPending = true;
         queueMicrotask(() => {
           state.finalPending = false;
@@ -681,6 +683,7 @@ defineMethods(Writable, class extends Stream {
       // The finish entry has left the queue, but _final still owns a
       // callback. Cancellation suppresses finish, not callback retirement.
       state.finalPending = true;
+      state.finishScheduled = null;
       const failFinal = err => {
         if (state.cancelFileWrites) { this.destroy(err); settle(err); }
         else {
@@ -690,6 +693,7 @@ defineMethods(Writable, class extends Stream {
           else this.emit("error", err);
         }
       };
+      const inlineWritable = inline && !state.tickOrigin;
       let inHook = true;
       const finalCallback = err => {
         if (!state.finalPending) {
@@ -717,14 +721,20 @@ defineMethods(Writable, class extends Stream {
           // Commit finish now, but let the hook return before automatic
           // destruction can preempt a subsequent destroy(error).
           state.finishQueued = true;
-          if (!inHook) queueMicrotask(done);
+          // A plain writer can reserve its finish position at callback
+          // time. It has no remaining readable output to coordinate.
+          if (inlineWritable) {
+            entry.finishTick = __asyncContext.inMicrotaskCheckpoint();
+            if (entry.finishTick) process.nextTick(deliverFinish);
+            else queueMicrotask(deliverFinish);
+          } else if (!inHook) queueMicrotask(done);
         }
       };
       try {
         const invoke = () => entry.finalHook
           ? applyFinal(entry.finalHook, this, [finalCallback])
           : this._final(finalCallback);
-        if (inline) runDuplexHook(this, state.tickOrigin, invoke);
+        if (inline && state.tickOrigin) runDuplexHook(this, state.tickOrigin, invoke);
         else if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, invoke);
         else invoke();
       } catch (error) {
@@ -742,6 +752,7 @@ defineMethods(Writable, class extends Stream {
         if (state.destroyed && !state.endWaitedForWrite) finalError = state.errored;
         // Deferred hooks already run off the caller's stack. In a promise
         // checkpoint, an open reader can still read before the finish tick.
+        if (inlineWritable) return;
         if (!inline) done();
         else if (!state.tickOrigin?.beforeJobs && !this._readableState.ended && !state.destroyed)
           process.nextTick(done);
@@ -1013,10 +1024,11 @@ function queueWrite(stream, entry) {
     state.pending.push(entry);
     return;
   }
-  // Enter idle Duplex finalizers and Transform flush hooks in submission
-  // order so later subscriptions cannot overtake jobs they schedule.
+  // Enter idle user finalizers in submission order. Only the hook can
+  // establish whether its callback is still outstanding after end().
   // Native writers keep deferred dispatch for both writes and finish.
-  if (entry.kind === "finish" && entry.tickOrigin && inlineDuplexWrite(state)) {
+  if (entry.kind === "finish" && (entry.tickOrigin && inlineDuplexWrite(state) ||
+      !duplexKinds.has(state) && ownsWritableClose(state) && !state.destroyResource)) {
     const duplex = duplexKinds.get(state) === Duplex;
     // Reuse this lookup when running the hook. A getter must not be
     // consulted an extra time just to decide when to dispatch.
@@ -1046,15 +1058,15 @@ function startWrite(stream, state, entry, origin = entry.tickOrigin) {
   // later subscription overtake jobs it queues. Drain synchronous successors
   // iteratively, stopping at an async write or a new checkpoint.
   while (entry) {
-    // A no-hook finish owns a pending callback from submission until
-    // the finish job retires, even after destruction clears active.
+    // A queued finish owns its callback until it retires or hands
+    // ownership to the finalizer, even when active has been cleared.
     if (entry.kind === "finish" && ownsWritableClose(state)) {
       if (entry.hasFinal === undefined) {
         // Keep the selected method and receiver together across dispatch.
         entry.hasFinal = typeof stream._final === "function";
         if (entry.hasFinal) entry.finalHook = stream._final;
       }
-      if (!entry.hasFinal) state.finishScheduled = entry;
+      if (!entry.hasFinal || entry.finalHook) state.finishScheduled = entry;
       if (!entry.hasFinal && entry.finishTick) {
         state.tickOrigin = entry.tickOrigin;
         process.nextTick(entry.finish);
@@ -1483,13 +1495,13 @@ function runPipeline(args, cb, drainOutput) {
   let latestGeneratorOutput = 0;
   let done = false;
   let cleanupDestination = () => {};
-  let completedCompatibilityDestination;
+  let completedDestination;
   let observeCompatibilityCompletion;
   const finish = (err) => {
     if (done) return;
     done = true;
     cleanupDestination();
-    if (err) for (const n of nodes) if (isNodeStream(n) && !isDestroyed(n) && n !== completedCompatibilityDestination) n.destroy(err);
+    if (err) for (const n of nodes) if (isNodeStream(n) && !isDestroyed(n) && n !== completedDestination) n.destroy(err);
     queueMicrotask(() => cb(err || null));
   };
 
@@ -1542,7 +1554,7 @@ function runPipeline(args, cb, drainOutput) {
         observeCompatibilityCompletion = () => {
           settingUp = false;
           finished(part, err => {
-            if (!err && part._writableState.finished) completedCompatibilityDestination = part;
+            if (!err && part._writableState.finished) completedDestination = part;
             // finished() may report a previously recorded destination error
             // before its synthetic finish; reset-first pipeline semantics
             // still report premature close. Upstream error listeners invoke
@@ -1563,14 +1575,28 @@ function runPipeline(args, cb, drainOutput) {
     // A terminal Duplex can retain unread output for its caller. Generator
     // outputs have no writable side, so keep watching their readable end.
     else if (current._writableState) {
-      // A finish listener can destroy the destination. Leave the
-      // pipeline error listeners in control until that teardown runs.
-      // Enqueue our tick after listeners have scheduled theirs. A destroy
-      // in one of those ticks can record an error before emitting it.
-      finished(current, { readable: false }, err => {
-        if (err) finish(err);
-        else queueMicrotask(() => process.nextTick(() => finish(current._writableState.errored)));
-      });
+      // EOF can reach the destination while a piped writer still owns
+      // its final callback. A generator may have stopped its input early.
+      let remaining = 0;
+      const observers = [];
+      const observe = (node, opts) => {
+        remaining++;
+        observers.push(finished(node, opts, err => {
+          if (err) return finish(err);
+          if (node === current) completedDestination = current;
+          // Leave queued teardown errors from finish listeners in control.
+          if (--remaining === 0)
+            queueMicrotask(() => process.nextTick(() => finish(current._writableState.errored)));
+        }));
+      };
+      // Observe the two sides independently. An intermediate can still
+      // be cleaning up after both of its pipe endpoints have completed.
+      for (const node of nodes.slice(latestGeneratorOutput + 1)) {
+        if (node !== current && node._readableState && !node._readableState.disabled)
+          observe(node, { writable: false });
+        if (node._writableState) observe(node, { readable: false });
+      }
+      cleanupDestination = () => { for (const cleanup of observers) cleanup(); };
     } else finished(current, finish);
   }
   return current || nodes[nodes.length - 1];

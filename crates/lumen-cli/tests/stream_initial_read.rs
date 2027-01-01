@@ -235,6 +235,17 @@ for (const inJob of [false, true]) {
   else run();
   setImmediate(() => assert.deepEqual(events, inJob ? ["close"] : ["finish", "close"]));
 }
+// A plain finalizer reserves the finish position when it calls back.
+// A later destroy job cannot overtake that completion in CommonJS.
+{
+  const events = [];
+  const s = new Writable({ final(cb) { cb(); queueMicrotask(() => this.destroy(new Error("late"))); } });
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.on("error", error => events.push(error));
+  s.end();
+  setImmediate(() => assert.deepEqual(events, ["finish", "close"]));
+}
 // A CommonJS tick chain can submit end() before the subscribing job.
 // A chain started by a job does not have that priority.
 for (const inJob of [false, true]) {

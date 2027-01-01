@@ -340,6 +340,40 @@ for (const Stream of [Writable, Duplex]) {
   assert.deepEqual(events, [true, "finish"]);
 }
 
+// A late observer distinguishes an outstanding finalizer from one that
+// already called back, even before the queued finish is delivered.
+for (const mode of ["sync", "job", "held"]) {
+  let finish, close;
+  const failure = new Error("cleanup");
+  const s = new Writable({
+    emitClose: false,
+    final(cb) {
+      finish = cb;
+      if (mode === "sync") cb();
+      if (mode === "job") queueMicrotask(cb);
+    },
+    destroy(error, cb) { close = cb; },
+  });
+  const results = [];
+  s.end();
+  queueMicrotask(() => {
+    s.destroy();
+    const opts = { readable: false };
+    finished(s, opts, error => results.push(error ?? "done"));
+    finishedPromise(s, opts).then(() => results.push("done"), error => results.push(error));
+  });
+  await turn();
+  assert.equal(typeof finish, "function");
+  assert.deepEqual(results, mode === "held" ? [] : ["done", "done"]);
+  close(failure);
+  if (mode === "held") finish();
+  await turn();
+  const expected = mode === "held" ? failure : "done";
+  assert.deepEqual(results, [expected, expected]);
+  assert.equal(s.closed, true);
+  assert.equal(s.writableFinished, mode !== "held");
+}
+
 // The final callback outlives its queue entry. A late observer must
 // still see a destroy error even when no public close will follow.
 for (const Stream of [Writable, Duplex]) {
