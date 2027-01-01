@@ -145,3 +145,41 @@ fn format_to_parts_labels_percent_unit_and_arabic_symbols() {
         }
     }
 }
+
+#[test]
+fn range_preserves_distinct_endpoint_signs() {
+    let source = r#"
+        const usd = { style: "currency", currency: "USD" };
+        const eur = { style: "currency", currency: "EUR" };
+        const failures = [];
+        for (const [locale, options, start, end, expected] of [
+            ["en", usd, -5, 2, "-$5.00 – $2.00"],
+            ["en", { ...usd, signDisplay: "always" }, 5, -2, "+$5.00 – -$2.00"],
+            ["en", { ...usd, signDisplay: "always" }, -5, 2, "-$5.00 – +$2.00"],
+            ["en", usd, -5, -2, "-$5.00–2.00"],
+            ["en", { ...usd, signDisplay: "always" }, 1, Infinity, "+$1.00–∞"],
+            ["pt-PT", eur, -Infinity, -2, "-∞ - 2,00\u00a0€"],
+            ["pt-PT", eur, -5, 2, "-5,00\u00a0€ - 2,00\u00a0€"],
+            ["pt-PT", { ...eur, signDisplay: "always" }, 5, -2, "+5,00\u00a0€ - -2,00\u00a0€"],
+            ["pt-PT", eur, 2, 5, "2,00 - 5,00\u00a0€"],
+            ["pt-PT", {}, -5, -2, "-5 - -2"],
+        ]) {
+            const f = new Intl.NumberFormat(locale, options);
+            const text = f.formatRange(start, end);
+            const parts = f.formatRangeToParts(start, end);
+            if (text !== expected || parts.map(p => p.value).join("") !== expected)
+                failures.push(text + " expected " + expected);
+            if (start > 0 && end < 0 && !parts.some(p => p.type === "minusSign" && p.source === "endRange"))
+                failures.push("missing endRange minusSign: " + text);
+        }
+        failures.join("\n") || "passed"
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}

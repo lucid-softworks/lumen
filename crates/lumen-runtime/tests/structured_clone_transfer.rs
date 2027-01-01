@@ -7,7 +7,7 @@ fn structured_clone_transfer() {
         const b = new ArrayBuffer(4);
         let reads = 0;
         const value = {get x() { reads++; return 1; }};
-        for (const entry of [{}, a, Object.create(ArrayBuffer.prototype), new Uint8Array(a)]) {
+        for (const entry of [{}, a, a.sliceToImmutable(), Object.create(ArrayBuffer.prototype), new Uint8Array(a)]) {
             try { structuredClone(value, {transfer: [a, entry]}); throw Error("accepted invalid list"); }
             catch (e) { if (e.name !== "DataCloneError") throw e; }
             if (reads || a.byteLength !== 4) throw Error("validation side effects");

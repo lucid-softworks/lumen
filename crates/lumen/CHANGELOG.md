@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/lucid-softworks/lumen/compare/v0.1.26...v0.2.0) - 2026-12-31
+
+### Added
+
+- *(fs)* run Node promise and callback filesystem I/O on Rust workers ([#1654](https://github.com/lucid-softworks/lumen/pull/1654))
+
+### Fixed
+
+- *(node)* report promise hook errors before execution resumes ([#1555](https://github.com/lucid-softworks/lumen/pull/1555))
+- *(util)* show the properties and cause of errors in inspect ([#1649](https://github.com/lucid-softworks/lumen/pull/1649))
+- *(events)* report the value of an unhandled error event ([#1647](https://github.com/lucid-softworks/lumen/pull/1647))
+- *(node)* write whole characters in Buffer.write and check its arguments ([#1646](https://github.com/lucid-softworks/lumen/pull/1646))
+- *(web)* add legacy codes and cause to DOMException ([#1648](https://github.com/lucid-softworks/lumen/pull/1648))
+- *(runtime)* reject exhausted ESM export conditions ([#1641](https://github.com/lucid-softworks/lumen/pull/1641))
+- *(web)* preserve ports on whitespace and encode URL query and fragment delimiters ([#1539](https://github.com/lucid-softworks/lumen/pull/1539))
+
+### Performance
+
+- *(web)* move structuredClone graph traversal and copying to Rust ([#1658](https://github.com/lucid-softworks/lumen/pull/1658))
+- *(typescript)* share native type erasure across runtime and bundler ([#1655](https://github.com/lucid-softworks/lumen/pull/1655))
+- *(web)* move Base64 and TextEncoder.encodeInto to Rust ([#1652](https://github.com/lucid-softworks/lumen/pull/1652))
+- *(runtime)* share intrinsic prototype maps across realm snapshots ([#1643](https://github.com/lucid-softworks/lumen/pull/1643))
+- *(buffer)* move codecs, search, comparison and validation to native operations ([#1656](https://github.com/lucid-softworks/lumen/pull/1656))
+
 ## [0.1.26](https://github.com/lucid-softworks/lumen/compare/v0.1.25...v0.1.26) - 2026-12-31
 
 ### Added

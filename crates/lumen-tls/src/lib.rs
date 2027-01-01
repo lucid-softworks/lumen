@@ -7,6 +7,7 @@
 #![cfg(any(unix, windows))]
 
 pub mod aead;
+pub mod crypto;
 pub mod ec;
 #[cfg(unix)]
 mod ticket;

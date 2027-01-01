@@ -261,6 +261,26 @@ MCowBQYDK2VuAyEACwAhLK8q3ay66f9tHbdmuMqRoumN7fcqxx9lglsFfHU=
 
         const x = c.createPrivateKey(xPriv);
         console.log(x.asymmetricKeyType, c.createPublicKey(x).equals(c.createPublicKey(xPub)));
+
+        // Interoperability vectors from Node v24.22.3 using the fixture keys above.
+        const assert = require("node:assert");
+        for (const [privateKey, expected] of [
+            [ec, "e8265621abe3f41a76fe5e77872bcfb7690464c18880e0166ed475d6edb680c2"],
+            [x, "a19793113507bb565062398d8d21f146758c5a7222430d03011664fd1e7d3521"],
+        ]) {
+            const publicKey = c.createPublicKey(privateKey);
+            assert.strictEqual(c.diffieHellman({ privateKey, publicKey }).toString("hex"), expected);
+        }
+        const data = Buffer.from("fixture");
+        const sig = Buffer.from("7c8224ada2697ddfdb6b61b3e70cb8207480f44e8c0051c49c6029b3e28a937e68ccf8f9ca6878d64d7e970b7fa1f72f14790121c2e772deb81969b3b6c52f9c", "hex");
+        const pub = { key: ecPub, dsaEncoding: "ieee-p1363" };
+        assert.ok(c.verify("sha256", data, pub, sig));
+        assert.ok(!c.verify("sha256", Buffer.from("changed"), pub, sig));
+        for (const key of [ec, rsa]) {
+            const signed = c.sign("sha256", data, key);
+            assert.ok(c.verify("sha256", data, c.createPublicKey(key), signed));
+        }
+        assert.ok(c.privateDecrypt(rsa, c.publicEncrypt(rsaPub, data)).equals(data));
         "#,
     );
     assert_eq!(
