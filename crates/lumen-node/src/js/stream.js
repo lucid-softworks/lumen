@@ -157,8 +157,9 @@ defineMethods(Readable, class extends Stream {
     else {
       state.buffer.push(chunk);
       state.length += state.objectMode ? 1 : chunk.length;
-      if (state.inDuplexWrite) scheduleBufferedReadable(this, state);
-      else this.emit("readable");
+      if (state.inDuplexWrite) {
+        if (state.objectMode || chunk.length) scheduleBufferedReadable(this, state, true);
+      } else this.emit("readable");
     }
     return state.length < state.highWaterMark;
   }
@@ -167,6 +168,7 @@ defineMethods(Readable, class extends Stream {
     const state = this._readableState;
     state.readStarted = true;
     if (state.objectMode) {
+      if (state.readableDispatch && size !== 0) state.readableDispatch.read = true;
       if (size === 0 || state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
       state.dataEmitted = true;
       state.length--;
@@ -177,6 +179,8 @@ defineMethods(Readable, class extends Stream {
     const requested = size == null ? undefined : Number(size);
     let wanted = requested ?? state.length;
     if (!Number.isInteger(wanted) || wanted < 0) throw new RangeError("The value of size is out of range");
+    // A read can request more data even when the buffer is too short.
+    if (state.readableDispatch && requested !== 0) state.readableDispatch.read = true;
     if (wanted === 0 || state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
     if (state.length < wanted) {
       if (!state.ended) return null;
@@ -412,15 +416,20 @@ function readableListenerAdded(stream, event) {
   scheduleBufferedReadable(stream, state);
 }
 
-function scheduleBufferedReadable(stream, state) {
+function scheduleBufferedReadable(stream, state, pushed = false) {
   if (state.readableScheduled) return;
+  // During delivery, only a read followed by new data warrants another
+  // notification. Re-arming once() must not replay the remaining bytes.
+  if (state.readableDispatch && !(pushed && state.readableDispatch.read)) return;
   state.readableScheduled = true;
   queueMicrotask(() => {
-    // Re-registering once() inside the listener must not replay the same data.
+    state.readableScheduled = false;
+    if (state.destroyed || !state.length) return;
+    state.readableDispatch = { read: false };
     try {
-      if (!state.destroyed && state.buffer.length) stream.emit("readable");
+      stream.emit("readable");
     } finally {
-      state.readableScheduled = false;
+      state.readableDispatch = null;
     }
   });
 }
@@ -1010,6 +1019,7 @@ function dispatchWrite(stream, entry, inline = false) {
   }
   let synchronous = true;
   let successor;
+  let completed = false;
   const done = err => {
     if (!entry) return;
     if (!synchronous) {
@@ -1029,6 +1039,12 @@ function dispatchWrite(stream, entry, inline = false) {
     if (current.kind === "batch") {
       for (const item of current.batch) completeWrite(stream, item, err, inline && synchronous);
     } else completeWrite(stream, current, err, inline && synchronous);
+    // A synchronous hook can still push output, enqueue work or destroy
+    // the stream after cb(). Keep its queue position until it returns.
+    if (inline && synchronous) completed = true;
+    else advance();
+  };
+  const advance = (defer = false) => {
     state.active = null;
     if (state.cancelDestroyedWrites) {
       cancelPendingWrites(state);
@@ -1045,12 +1061,11 @@ function dispatchWrite(stream, entry, inline = false) {
         state.pending = pending.slice(state.pendingIndex);
         state.pendingIndex = 0;
       }
-      if (inline && next.kind === "finish") {
+      if (defer) startWrite(stream, state, next, null);
+      else if (inline && next.kind === "finish") {
         state.tickOrigin = next.tickOrigin;
         next.finish(true);
       } else if (inline && synchronous) {
-        // The hook can still call write(), end() or destroy() after cb().
-        // Keep the successor visible to those operations until it returns.
         successor = state.active = next;
       } else startWrite(stream, state, next, inline ? state.tickOrigin : null);
     }
@@ -1060,9 +1075,15 @@ function dispatchWrite(stream, entry, inline = false) {
       stream._writev(entry.batch.map(item => ({ chunk: item.chunk, encoding: item.encoding })), done);
     } else stream._write(entry.chunk, entry.encoding, done);
   } catch (err) {
-    if (!entry) throw err;
+    if (!entry) {
+      // A throw after cb() exits the iterative dispatch loop. Release the
+      // completed write and leave any successor runnable before rethrowing.
+      if (completed) advance(true);
+      throw err;
+    }
     done(err);
   }
+  if (completed) advance();
   synchronous = false;
   // A synchronous write can supply EOF itself, or hand the read on to
   // the next queued write or finalizer. A held callback ends that window.

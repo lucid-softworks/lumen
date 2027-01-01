@@ -319,6 +319,130 @@ for (const method of ["on", "once"]) {
   assert.equal(s.closed, true);
 }
 
+// A queued synchronous hook can still produce output after calling back.
+// The finalizer must not push EOF until the hook has returned.
+for (const mode of ["write", "writev", "transform", "cancel"]) {
+  const events = [];
+  const tail = function (cb) {
+    cb();
+    if (mode === "cancel") this.destroy();
+    else this.push("last");
+  };
+  const write = function (chunk, encoding, cb) {
+    if (chunk.toString() === "first") setImmediate(cb);
+    else tail.call(this, cb);
+  };
+  const s = mode === "transform"
+    ? new Transform({ transform: write })
+    : new Duplex({
+        read() {},
+        write,
+        writev(entries, cb) { tail.call(this, cb); },
+        final(cb) { this.push(null); cb(); },
+      });
+  s.on("data", chunk => events.push(chunk.toString()));
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  let callback, promise;
+  finished(s, error => { callback = error?.code ?? "ok"; });
+  finishedPromise(s).then(() => { promise = "ok"; }, error => { promise = error.code; });
+  s.write("first");
+  if (mode === "writev") s.cork();
+  s.write("second");
+  if (mode === "writev") s.write("third");
+  s.end();
+  await turn();
+  await turn();
+  if (mode === "cancel") {
+    assert.deepEqual(events, []);
+    assert.equal(callback, "ERR_STREAM_PREMATURE_CLOSE");
+  } else {
+    assert.deepEqual(events.filter(e => e !== "finish"), ["last", "end"]);
+    assert.equal(callback, "ok");
+  }
+  assert.equal(promise, callback);
+  assert.equal(s.readableLength, 0);
+  assert.equal(s.closed, true);
+}
+
+// Writing inside readable must wake the reader again without recursion.
+for (const mode of ["on", "once", "partial", "object"]) {
+  const s = new PassThrough({ objectMode: mode === "object" });
+  const seen = [];
+  let callback = false, promise = false;
+  finished(s, error => { callback = !error; });
+  finishedPromise(s).then(() => { promise = true; });
+  let writing = false;
+  function listen() {
+    assert.equal(writing, false);
+    const chunk = s.read(mode === "partial" && !seen.length ? 1 : undefined);
+    if (chunk === null) return;
+    seen.push(chunk.toString());
+    if (seen.length === 1) {
+      if (mode === "once") s.once("readable", listen);
+      writing = true;
+      s.write("b");
+      writing = false;
+    } else {
+      if (mode === "partial") {
+        const rest = s.read();
+        if (rest !== null) seen.push(rest.toString());
+      }
+      s.end();
+      if (mode === "once") s.read();
+    }
+  }
+  s[mode === "once" ? "once" : "on"]("readable", listen);
+  s.write(mode === "partial" ? "aa" : "a");
+  await turn();
+  await turn();
+  assert.equal(seen.join(""), mode === "partial" ? "aab" : "ab");
+  assert.equal(s.readableLength, 0);
+  assert.deepEqual([callback, promise], [true, true]);
+}
+
+// A thrown hook still releases the write that already called back.
+for (const queued of [false, true]) {
+  const calls = [];
+  const failure = new Error("after callback");
+  const s = new Duplex({
+    read() {},
+    write(chunk, encoding, cb) {
+      if (chunk.toString() === "a") {
+        if (queued) this.write("b");
+        cb();
+        throw failure;
+      }
+      calls.push(chunk.toString());
+      cb();
+    },
+    final(cb) { this.push(null); cb(); },
+  });
+  s.resume();
+  assert.throws(() => s.write("a"), error => error === failure);
+  s.end(queued ? undefined : "b", () => calls.push("end"));
+  await turn();
+  await turn();
+  assert.deepEqual(calls, ["b", "end"]);
+  assert.equal(s.writableLength, 0);
+}
+
+// A partial read followed by a new subscription is not a new push.
+{
+  const s = new PassThrough();
+  s.end("ab");
+  await turn();
+  let calls = 0;
+  s.once("readable", () => {
+    calls++;
+    assert.equal(s.read(1).toString(), "a");
+    s.once("readable", () => calls++);
+  });
+  await turn();
+  assert.equal(calls, 1);
+  assert.equal(s.read().toString(), "b");
+}
+
 // Re-arming a one-shot listener does not announce the same bytes twice.
 {
   const s = new PassThrough();
