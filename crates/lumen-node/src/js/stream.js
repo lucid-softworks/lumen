@@ -121,12 +121,18 @@ defineMethods(Readable, class extends Stream {
       // read() or resume(), including a read made by the listener itself.
       if (!state.flowing && autoClosingDuplex(this)) {
         if (this.listenerCount("readable")) this.emit("readable");
+        const writable = this._writableState;
+        if (writable.finalPending && writable.readAfterEnd) maybeEmitEnd(this, true);
         return false;
       }
       maybeEmitEnd(this);
       return false;
     }
     if (state.destroyed) return false;
+    // A deferred write produced data. An earlier empty read cannot
+    // cross that data, even if another read drains it before _final.
+    if (this._writableState?.readAfterEnd && (state.objectMode || chunk.length))
+      this._writableState.readAfterEnd = false;
     if (state.encoding && chunk instanceof Uint8Array) chunk = Buffer.from(chunk).toString(state.encoding);
     if (state.flowing) {
       state.dataEmitted = true;
@@ -139,7 +145,7 @@ defineMethods(Readable, class extends Stream {
   read(size) {
     const state = this._readableState;
     if (state.objectMode) {
-      if (state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
+      if (size === 0 || state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
       state.dataEmitted = true;
       state.length--;
       const value = state.buffer.shift();
@@ -149,12 +155,11 @@ defineMethods(Readable, class extends Stream {
     const requested = size == null ? undefined : Number(size);
     let wanted = requested ?? state.length;
     if (!Number.isInteger(wanted) || wanted < 0) throw new RangeError("The value of size is out of range");
-    if (wanted === 0) { maybeEmitEnd(this, true); return null; }
+    if (wanted === 0 || state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
     if (state.length < wanted) {
       if (!state.ended) return null;
       wanted = state.length;
     }
-    if (state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
     const chunks = [];
     let remaining = wanted;
     while (remaining > 0 && state.buffer.length) {
@@ -380,6 +385,13 @@ function maybeEndAfterRead(stream, size, count) {
 
 function maybeEmitEnd(stream, consumed = false) {
   const state = stream._readableState;
+  // An empty read after end() sees synchronous EOF in Node. Remember
+  // it only across our deferred dispatch, never across user async work.
+  if (consumed && !state.ended && !state.destroyed && !state.buffer.length && autoClosingDuplex(stream)) {
+    const writable = stream._writableState;
+    if (writable.ended && !writable.finished && !writable.finalPending)
+      writable.readAfterEnd = true;
+  }
   if (!state.destroyed && state.ended && !state.endEmitted && state.buffer.length === 0 &&
       (state.flowing !== false || (consumed && autoClosingDuplex(stream)))) {
     state.endEmitted = true;
@@ -549,6 +561,8 @@ defineMethods(Writable, class extends Stream {
         // as a finish listener, and must not complete the finalizer twice.
         if (!state.finalPending) throw error;
         finalCallback(error);
+      } finally {
+        if (state.readAfterEnd) state.readAfterEnd = false;
       }
       if (pending?.afterEnd && !state.destroyed && !state.initialRead)
         scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
@@ -835,7 +849,10 @@ function dispatchWrite(stream, entry) {
   let synchronous = true;
   const done = err => {
     if (!entry) return;
-    if (!synchronous) expireInitialRead(state);
+    if (!synchronous) {
+      if (state.readAfterEnd) state.readAfterEnd = false;
+      expireInitialRead(state);
+    }
     // A writer can retain its callback. Drop the chunk as soon as it completes.
     const current = entry;
     entry = null;

@@ -3,6 +3,76 @@ import { Duplex, PassThrough, Readable, Transform, Writable, finished, pipeline 
 import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
+// A read observes EOF from synchronous finalization even when the runtime
+// defers dispatch. It cannot consume a later write, flush or buffered data.
+for (const mode of ["empty", "object", "filter", "duplex", "before", "buffer", "asyncFlush", "asyncWrite"]) {
+  for (const size of mode === "buffer" ? [0] : [0, 1, undefined]) {
+    let s;
+    if (mode === "duplex") {
+      s = new Duplex({ read() {}, final(cb) { this.push(null); cb(); } });
+    } else if (mode === "asyncFlush") {
+      s = new Transform({ flush(cb) { setImmediate(cb); } });
+    } else if (mode === "filter" || mode === "asyncWrite") {
+      s = new Transform({
+        transform(chunk, encoding, cb) {
+          if (mode === "asyncWrite") setImmediate(cb);
+          else cb();
+        },
+      });
+    } else {
+      s = new PassThrough({ objectMode: mode === "object" });
+    }
+    const events = [];
+    for (const name of ["finish", "end", "close"]) s.on(name, () => events.push(name));
+    finished(s, error => events.push(error ?? "callback"));
+    finishedPromise(s).then(() => events.push("promise"));
+    if (mode === "before") s.read(size);
+    if (["filter", "asyncWrite", "buffer"].includes(mode)) s.end("abc");
+    else s.end();
+    if (mode !== "before") s.read(size);
+    await turn();
+    await turn();
+    if (["before", "buffer", "asyncFlush", "asyncWrite"].includes(mode)) {
+      assert.deepEqual(events, ["finish"], mode);
+      if (mode === "buffer") assert.equal(s.read().toString(), "abc");
+      else s.read(0);
+      await turn();
+    }
+    assert.deepEqual(events, ["finish", "end", "close", "callback", "promise"], mode);
+  }
+}
+
+// Draining exactly the buffered chunk still requires another read.
+for (const objectMode of [false, true]) {
+  const s = new PassThrough({ objectMode });
+  s.end("x");
+  s.read(0);
+  queueMicrotask(() => {
+    assert.equal(s.read(0), null);
+    assert.equal(s.readableLength, 1);
+    s.read(1);
+  });
+  await turn();
+  assert.equal(s.readableLength, 0);
+  assert.equal(s.closed, false);
+  s.read(0);
+  await turn();
+  assert.equal(s.closed, true);
+}
+
+// EOF supplied by a finish listener is later than the explicit read.
+{
+  const s = new Duplex({ read() {}, final(cb) { cb(); } });
+  s.on("finish", () => s.push(null));
+  s.end();
+  s.read(0);
+  await turn();
+  assert.equal(s.closed, false);
+  s.read(0);
+  await turn();
+  assert.equal(s.closed, true);
+}
+
 // A late subscriber cannot turn cancellation into a successful EOF.
 for (const buffered of [false, true]) {
   for (const timing of ["before", "after", "close", "later"]) {
