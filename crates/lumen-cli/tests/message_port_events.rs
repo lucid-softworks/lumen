@@ -35,3 +35,114 @@ fn node_listener_lifetime_and_queue() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"first true\nheld\nfalse\n");
 }
+
+#[test]
+fn node_listener_objects_receive_raw_messages_and_remove_by_identity() {
+    let script = r#"
+        const { MessageChannel } = require("node:worker_threads");
+        const { port1: a, port2: b } = new MessageChannel();
+        const observed = [];
+        const watchdog = setTimeout(() => {
+            console.log("timed out");
+            a.close();
+            b.close();
+        }, 2000);
+        const listener = { handleEvent() { observed.push("stale"); } };
+        const removed = { handleEvent() { observed.push("removed"); } };
+        const once = { handleEvent(data) { observed.push([this === once, data, "once"]); } };
+        let getterReads = 0;
+        const getter = { get handleEvent() {
+            const access = ++getterReads;
+            return function(data) {
+                observed.push([this === getter, data, access]);
+            };
+        } };
+        const close = { handleEvent(event) {
+            console.log(this === close, event.type);
+            clearTimeout(watchdog);
+        } };
+        if (b.on("message", listener) !== b) throw Error("on returns port");
+        b.addListener("message", listener).on("message", removed).once("message", once);
+        b.once("message", getter);
+        if (b.off("message", removed) !== b) throw Error("off returns port");
+        if (!b.hasRef()) throw Error("registered object ref");
+        listener.handleEvent = function(data) {
+            observed.push([this === listener, data]);
+            if (data === "again") {
+                setImmediate(() => {
+                    console.log(JSON.stringify(observed), b.hasRef(), getterReads);
+                    b.off("message", listener);
+                    console.log(b.hasRef());
+                    b.once("close", close);
+                    b.on("close", function(...args) {
+                        console.log(this === b, args.length, args[0]?.type);
+                    });
+                    a.close();
+                    b.close();
+                });
+            }
+        };
+        a.postMessage("hi");
+        a.postMessage("again");
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        output.stdout,
+        b"[[true,\"hi\"],[true,\"hi\",\"once\"],[true,\"hi\",3],[true,\"again\"]] true 3\nfalse\ntrue close\ntrue 1 close\n"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[test]
+fn node_listener_nullish_values_warn_and_numbers_throw() {
+    let script = r#"
+        const { port1: a, port2: b } = new (require("node:worker_threads").MessageChannel)();
+        const warnings = [];
+        process.on("warning", warning => { warnings.push(warning.name); });
+        for (const method of ["on", "once", "addListener"]) {
+            if (b[method]("message", null) !== b ||
+                b[method]("message", undefined) !== b || b.hasRef()) throw Error(method + " nullish");
+            let error;
+            try { b[method]("message", 42); } catch (caught) { error = caught; }
+            if (!(error instanceof TypeError) || error.code !== "ERR_INVALID_ARG_TYPE" ||
+                b.hasRef()) throw Error(method + " number");
+        }
+        for (const method of ["off", "removeListener"]) {
+            if (b[method]("message", null) !== b ||
+                b[method]("message", undefined) !== b || b.hasRef()) throw Error(method + " nullish");
+            let error;
+            try { b[method]("message", 42); } catch (caught) { error = caught; }
+            if (!(error instanceof TypeError) || error.code !== "ERR_INVALID_ARG_TYPE" ||
+                b.hasRef()) throw Error(method + " number");
+        }
+        for (const method of ["on", "once", "off", "addListener", "removeListener"]) {
+            const sentinel = Error("getter");
+            let reads = 0;
+            const listener = { get handleEvent() { reads++; throw sentinel; } };
+            let error;
+            try { b[method]("message", listener); } catch (caught) { error = caught; }
+            if (error !== sentinel || reads !== 1 || b.hasRef()) throw Error(method + " getter");
+        }
+        for (const listener of [{}, { handleEvent: null }]) {
+            b.on("message", listener);
+            if (!b.hasRef()) throw Error("non-callable object ref");
+            b.off("message", listener);
+            if (b.hasRef()) throw Error("non-callable object unref");
+        }
+        setTimeout(() => {
+            console.log(warnings.length, warnings.every(name => name === "AddEventListenerArgumentTypeWarning"));
+            a.close();
+            b.close();
+        }, 0);
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"6 true\n");
+}

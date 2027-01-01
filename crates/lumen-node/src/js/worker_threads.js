@@ -376,13 +376,36 @@
       registeredCapture === capture && (callback === fn || originalListener.get(callback) === fn)
     );
   }
+  function validatePortListener(fn) {
+    if (fn != null && typeof fn !== "function" && typeof fn !== "object") {
+      throw Object.assign(new TypeError("listener must be an EventListener"), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    // Node validates listener objects before mutating the list. A getter
+    // may throw, while a missing or non-callable handleEvent is allowed.
+    if (fn != null && typeof fn === "object") void fn.handleEvent;
+  }
   function addPortListener(port, type, fn, once) {
-    if (typeof fn !== "function") throw new TypeError("listener must be a function");
+    validatePortListener(fn);
+    if (fn == null) {
+      process.emitWarning(
+        "addEventListener called with " + fn + " which has no effect.",
+        "AddEventListenerArgumentTypeWarning",
+      );
+      return port;
+    }
     if (portListener(port, type, fn)) return port;
     const wrapped = event => {
       if (once) port.removeEventListener(type, wrapped);
-      if (type === "close") fn.call(port);
-      else fn.call(port, type === "message" ? event.data : event);
+      const data = type === "message" ? event.data : event;
+      if (typeof fn === "function") {
+        fn.call(port, data);
+      } else {
+        // EventListener objects resolve handleEvent at dispatch time and
+        // receive the same raw message value as a function listener.
+        if (typeof fn.handleEvent === "function") fn.handleEvent(data);
+      }
     };
     originalListener.set(wrapped, fn);
     port.addEventListener(type, wrapped);
@@ -462,6 +485,8 @@
       return addPortListener(this, type, fn, true);
     }
     off(type, fn) {
+      validatePortListener(fn);
+      if (fn == null) return this;
       this.removeEventListener(type, fn);
       return this;
     }
