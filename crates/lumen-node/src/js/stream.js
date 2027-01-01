@@ -612,7 +612,9 @@ function queueWrite(stream, entry) {
 }
 function startWrite(stream, state, entry) {
   state.active = entry;
-  if (entry.kind !== "finish" && !state.cancelFileWrites && usesGenericDestroy(stream)) {
+  // Dispatch timing belongs to the writer implementation, not the identity
+  // of its public destroy method (which callers may bind or wrap).
+  if (entry.kind !== "finish" && !state.cancelFileWrites && !state.deferWriteDispatch) {
     dispatchWrite(stream, entry, true);
   } else queueMicrotask(state.dispatch);
 }

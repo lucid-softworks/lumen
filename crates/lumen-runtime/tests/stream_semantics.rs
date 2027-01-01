@@ -217,6 +217,54 @@ fn writable_runs_idle_hooks_before_return_but_defers_callbacks() {
 }
 
 #[test]
+fn writable_bound_destroy_preserves_idle_hook_timing() {
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { Writable, Duplex } = require("node:stream");
+        globalThis.logs = [];
+        class CustomWritable extends Writable {
+            destroy(error) { return super.destroy(error); }
+        }
+        for (const Writer of [Writable, Duplex, CustomWritable]) {
+            for (const wrap of ["none", "bound", "forwarding"]) {
+                const log = [];
+                logs.push(log);
+                const w = new Writer({
+                    highWaterMark: 1,
+                    write(chunk, encoding, done) {
+                        log.push("hook:" + chunk);
+                        done();
+                    }
+                });
+                if (wrap === "bound") w.destroy = w.destroy.bind(w);
+                if (wrap === "forwarding") {
+                    const original = w.destroy;
+                    w.destroy = function(error) { return original.call(this, error); };
+                }
+                assert.equal(w.write("x", () => log.push("callback:x")), true);
+                log.push("after:x");
+                assert.equal(w.writableLength, 0);
+                assert.deepEqual(log, ["hook:x", "after:x"]);
+            }
+        }
+    "#;
+    let verify = r#"
+        for (const log of logs) {
+            assert.deepEqual(log, ["hook:x", "after:x", "callback:x"]);
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn writable_serializes_reentrant_writes_and_waits_for_final() {
     let mut runtime = Runtime::new();
     let source = r#"
