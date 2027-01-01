@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/lucid-softworks/lumen/compare/v0.2.0...v0.2.1) - 2027-01-01
+
+### Fixed
+
+- *(intl)* pick unit plurals from the displayed magnitude ([#1014](https://github.com/lucid-softworks/lumen/pull/1014))
+- *(intl)* preserve number range signs and infinite endpoints ([#1662](https://github.com/lucid-softworks/lumen/pull/1662))
+- *(node)* support one-shot MessagePort listeners ([#1566](https://github.com/lucid-softworks/lumen/pull/1566))
+- *(stream)* add legacy Stream.prototype.pipe ([#1634](https://github.com/lucid-softworks/lumen/pull/1634))
+- *(url)* resolve relative sources in url.resolve ([#1645](https://github.com/lucid-softworks/lumen/pull/1645))
+- *(node)* match ArrayBuffer bounds and ASCII transcoding in Buffer ([#1540](https://github.com/lucid-softworks/lumen/pull/1540))
+- *(runtime)* follow ordered ESM package export arrays ([#1599](https://github.com/lucid-softworks/lumen/pull/1599))
+- *(web)* preserve externrefs across WebAssembly table operations and calls ([#1677](https://github.com/lucid-softworks/lumen/pull/1677))
+
+### Performance
+
+- *(jit)* scalar-replace private array copies across numeric reductions ([#1668](https://github.com/lucid-softworks/lumen/pull/1668))
+- *(jit)* batch numeric array mutations in counted loops ([#1670](https://github.com/lucid-softworks/lumen/pull/1670))
+- *(lumen)* accelerate dense numeric array searches in builtins and loops ([#1671](https://github.com/lucid-softworks/lumen/pull/1671))
+- *(bytecode)* fold strided sparse array writes and nullish sums ([#1669](https://github.com/lucid-softworks/lumen/pull/1669))
+
 ## [0.2.0](https://github.com/lucid-softworks/lumen/compare/v0.1.26...v0.2.0) - 2026-12-31
 
 ### Added
