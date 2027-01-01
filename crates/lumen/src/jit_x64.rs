@@ -1896,6 +1896,7 @@ fn emit_code(
             if bigint_loop::emit(&mut a, chunk, pc, jump)
                 || search::emit(&mut a, chunk, pc)
                 || range_fill::emit(&mut a, chunk, pc, jump)
+                || super::kernels::mutation_loop(&mut a, chunk, pc, jump)
             {
                 let resume = a.label();
                 a.bind(resume);

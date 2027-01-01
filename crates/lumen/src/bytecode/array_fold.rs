@@ -6,17 +6,29 @@ use crate::{interpreter::Scope, value::Gc};
 use std::{cell::RefCell, rc::Rc};
 
 mod parse;
+pub(crate) use parse::search_operand;
 #[cfg(test)]
 mod tests;
+mod virtual_array;
 
-const METHODS: &[(&str, &str)] = &[
+pub(super) const METHODS: &[(&str, &str)] = &[
     ("map", "%ArrayMap%"),
     ("filter", "%ArrayFilter%"),
     ("reduce", "%ArrayReduce%"),
     ("reduceRight", "%ArrayReduceRight%"),
     ("sort", "%ArraySort%"),
     ("push", "%ArrayPush%"),
+    ("slice", "%ArraySlice%"),
     ("pop", "%ArrayPop%"),
+    ("shift", "%ArrayShift%"),
+    ("unshift", "%ArrayUnshift%"),
+    ("splice", "%ArraySplice%"),
+    ("find", "%ArrayFind%"),
+    ("findIndex", "%ArrayFindIndex%"),
+    ("some", "%ArraySome%"),
+    ("every", "%ArrayEvery%"),
+    ("includes", "%ArrayIncludes%"),
+    ("indexOf", "%ArrayIndexOf%"),
 ];
 
 pub(crate) fn remember(i: &mut Interp, proto: &Gc) {
@@ -48,6 +60,18 @@ pub(super) fn own(o: &Gc, key: &str) -> Option<Gc> {
         return None;
     }
     p.value().as_obj().cloned()
+}
+
+pub(crate) fn check_methods(i: &Interp, b: &crate::value::Object, methods: &[&str]) -> Option<()> {
+    for &name in methods {
+        let key = METHODS.iter().find(|m| m.0 == name)?.1;
+        if b.props.contains(name)
+            || !Rc::ptr_eq(&own(&i.array_proto, name)?, i.extra_protos.get(key)?)
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Dense arrays returned to JS (including Promise.all results) cannot use
@@ -141,16 +165,26 @@ enum Fold {
     Sum,
     Rolling(i32),
     Pair(usize, usize),
+    ScatterSum { stride: usize, padding: usize },
 }
 
 pub(crate) struct Plan {
     source: String,
     methods: Vec<&'static str>,
+    iterates: bool,
+    operation: Operation,
+}
+
+enum Operation {
+    Pipeline(Pipeline),
+    Virtual(virtual_array::Reduction),
+}
+
+struct Pipeline {
     transform: Transform,
     filter: Option<(u32, bool)>,
     sort_desc: Option<bool>,
     reverse: bool,
-    iterates: bool,
     init: Scalar,
     fold: Fold,
 }
@@ -158,7 +192,8 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn run(&self, i: &mut Interp, env: &RefCell<Scope>, arg: f64) -> Option<f64> {
         let a = arg as i32;
-        if (a as f64).to_bits() != arg.to_bits()
+        if (matches!(self.operation, Operation::Pipeline(_))
+            && (a as f64).to_bits() != arg.to_bits())
             || i.constructing
             || i.multi_realm()
             || i.depth + 4 >= crate::interpreter::MAX_EVAL_DEPTH
@@ -188,18 +223,30 @@ impl Plan {
         if data.len() > crate::interpreter::MAX_ARRAY_OP_LEN {
             return None;
         }
-        if self.methods.contains(&"map") {
+        if self.methods.contains(&"map") || self.methods.contains(&"slice") {
             default_species(i, src)?;
         }
-        for &name in &self.methods {
-            let key = METHODS.iter().find(|m| m.0 == name)?.1;
-            if b.props.contains(name)
-                || !Rc::ptr_eq(&own(&i.array_proto, name)?, i.extra_protos.get(key)?)
-            {
-                return None;
-            }
+        check_methods(i, &b, &self.methods)?;
+        let (result, cost) = match &self.operation {
+            Operation::Pipeline(p) => (p.run(data, a)?, if p.sort_desc.is_some() { 64 } else { 5 }),
+            Operation::Virtual(plan) => (plan.run(data, arg)?, 2),
+        };
+        // Include callback, iterator, species and comparison calls. A possible
+        // collection always returns to ordinary dispatch before any JS effects.
+        let n = u32::try_from(data.len()).ok()?;
+        let calls = n.checked_mul(cost)?.checked_add(10)?;
+        if !i.try_batch_calls(calls) {
+            return None;
         }
-        let result = match self.transform {
+        #[cfg(test)]
+        tests::HITS.set(tests::HITS.get() + 1);
+        Some(result)
+    }
+}
+
+impl Pipeline {
+    fn run(&self, data: &[f64], a: i32) -> Option<f64> {
+        match self.transform {
             Transform::Xor(rhs) => self.consume(data, a, |x| (x ^ rhs.get(a)) as i64),
             Transform::Linear {
                 scale,
@@ -221,24 +268,31 @@ impl Plan {
                     self.consume(data, a, map)
                 }
             }
-        }?;
-        // Include callback, iterator, species and comparison calls. A possible
-        // collection always returns to ordinary dispatch before any JS effects.
-        let n = u32::try_from(data.len()).ok()?;
-        let calls = n
-            .checked_mul(if self.sort_desc.is_some() { 64 } else { 5 })?
-            .checked_add(10)?;
-        if !i.try_batch_calls(calls) {
-            return None;
         }
-        #[cfg(test)]
-        tests::HITS.set(tests::HITS.get() + 1);
-        Some(result)
     }
 
     fn consume(&self, data: &[f64], arg: i32, map: impl Fn(i32) -> i64) -> Option<f64> {
         let seq = data.iter().map(|&x| map(x as i32));
         let init = self.init.get(arg);
+        if let Fold::ScatterSum { stride, padding } = self.fold {
+            // Positive stride preserves index order. Compress out the intervening
+            // holes (each contributes +0), keeping the last write to each key.
+            // Bound both the original scan and the scratch space before allocating.
+            let max_key = crate::interpreter::MAX_ARRAY_OP_LEN.checked_sub(padding + 1)? / stride;
+            let mut len = 0;
+            for &x in data {
+                let key = usize::try_from(x as i32).ok()?;
+                if key > max_key {
+                    return None;
+                }
+                len = len.max(key + 1);
+            }
+            let mut slots = vec![0i64; len];
+            for &x in data {
+                slots[x as usize] = map(x as i32);
+            }
+            return Some(slots.into_iter().fold(init as f64, |sum, x| sum + x as f64));
+        }
         if let Some(desc) = self.sort_desc {
             let mut sorted: Vec<_> = seq.collect();
             // All keys are exact integers. Equal keys are indistinguishable
@@ -277,7 +331,7 @@ impl Plan {
             Fold::Sum => seq.fold(init as f64, |a, x| a + x as f64),
             Fold::Rolling(k) if self.reverse => seq.rfold(init, |a, x| step(a, x, k)) as f64,
             Fold::Rolling(k) => seq.fold(init, |a, x| step(a, x, k)) as f64,
-            Fold::Pair(..) => unreachable!(),
+            Fold::Pair(..) | Fold::ScatterSum { .. } => unreachable!(),
         }
     }
 }

@@ -469,6 +469,8 @@
       }
     }
     removeEventListener(type, fn, options) {
+      validatePortListener(fn);
+      if (fn == null) return;
       const hadMessages = this._listeners.get("message")?.length;
       const capture = options === true || !!options?.capture;
       if (!capture) fn = portListener(this, type, fn)?.callback ?? fn;
@@ -485,7 +487,6 @@
       return addPortListener(this, type, fn, true);
     }
     off(type, fn) {
-      validatePortListener(fn);
       if (fn == null) return this;
       this.removeEventListener(type, fn);
       return this;

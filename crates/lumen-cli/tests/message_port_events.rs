@@ -146,3 +146,55 @@ fn node_listener_nullish_values_warn_and_numbers_throw() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"6 true\n");
 }
+
+#[test]
+fn node_listener_removal_validates_before_mutating() {
+    let script = r#"
+        const {MessageChannel} = require("node:worker_threads");
+        const methods = ["off", "removeListener", "removeEventListener"];
+        function next(index) {
+            if (index === methods.length) {
+                console.log("removal validation passed");
+                return;
+            }
+            const method = methods[index];
+            const {port1: a, port2: b} = new MessageChannel();
+            const sentinel = Error("getter");
+            let reads = 0, fail = false;
+            const received = [];
+            const listener = {
+                get handleEvent() {
+                    reads++;
+                    if (fail) throw sentinel;
+                    return data => received.push(data);
+                },
+            };
+            b.on("message", listener);
+            fail = true;
+            reads = 0;
+            let error;
+            try { b[method]("message", listener); } catch (caught) { error = caught; }
+            if (error !== sentinel || reads !== 1 || !b.hasRef()) {
+                throw Error(method + " mutated or failed to validate the listener");
+            }
+            fail = false;
+            a.postMessage("retained");
+            setTimeout(() => {
+                if (JSON.stringify(received) !== '["retained"]') throw Error(method + " lost delivery");
+                reads = 0;
+                b[method]("message", listener);
+                if (reads !== 1 || b.hasRef()) throw Error(method + " successful removal");
+                a.close();
+                b.close();
+                next(index + 1);
+            }, 40);
+        }
+        next(0);
+    "#;
+    let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"removal validation passed\n");
+}

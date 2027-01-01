@@ -28,6 +28,24 @@ pub(crate) mod integer;
 pub(in crate::jit) mod math_expr;
 pub(in crate::jit) mod pair;
 pub(in crate::jit) mod range_fill;
+pub(in crate::jit) fn mutation_loop(
+    a: &mut Asm,
+    source: &Source<'_>,
+    head: usize,
+    jump: usize,
+) -> bool {
+    let ops = &source.jit_ops()[head..jump];
+    if !crate::bytecode::array_mutation::candidate(ops) {
+        return false;
+    }
+    call_loop(
+        a,
+        crate::bytecode::array_mutation::run as *const () as usize,
+        head as u64,
+        jump as u32,
+    );
+    true
+}
 pub(in crate::jit) mod search;
 pub(crate) mod trace;
 

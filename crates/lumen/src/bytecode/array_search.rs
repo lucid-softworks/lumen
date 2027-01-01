@@ -7,6 +7,46 @@ use crate::{
 };
 use std::rc::Rc;
 
+/// Scan the dense numeric mirror without unpacking a Property for every read.
+/// The block comparison is independent across lanes. Resolve the first match
+/// in source order only in the block that contains it.
+#[cfg(lumen_jit)]
+pub(crate) fn position(data: &[f64], key: f64) -> Option<usize> {
+    let mut chunks = data.chunks_exact(8);
+    for (block, chunk) in chunks.by_ref().enumerate() {
+        let mut found = false;
+        for &n in chunk {
+            found |= n == key;
+        }
+        if found {
+            return chunk.iter().position(|&n| n == key).map(|k| block * 8 + k);
+        }
+    }
+    let tail = chunks.remainder();
+    tail.iter()
+        .position(|&n| n == key)
+        .map(|k| data.len() - tail.len() + k)
+}
+
+#[cfg(lumen_jit)]
+pub(crate) fn numeric_index(
+    o: &Gc,
+    target: &Value,
+    from: usize,
+    len: usize,
+    includes: bool,
+) -> Option<Option<usize>> {
+    let key = target.as_num_opt()?;
+    let b = o.try_borrow().ok()?;
+    let data = b.props.numeric_prefix(len)?.get(from..)?;
+    let index = if includes && key.is_nan() {
+        data.iter().position(|n| n.is_nan())
+    } else {
+        position(data, key)
+    };
+    Some(index.map(|k| k + from))
+}
+
 // A unary arrow comparing its argument to a constant or lexical binding
 // cannot observe dispatch. Reject globals (possibly accessors), imports,
 // with-environments and uninitialized bindings. Never cache a closure value
@@ -81,6 +121,15 @@ pub(crate) fn search(
     if !array.props.eager_storage() {
         return None;
     }
+    #[cfg(lumen_jit)]
+    if !reverse && equal != every {
+        if let (Value::Num(key), Some(data)) = (&target, array.props.numeric_prefix(len)) {
+            let hit = position(data, *key);
+            return i
+                .try_batch_calls(hit.map_or(len, |k| k + 1) as u32)
+                .then(|| hit.map(|k| (k, Value::Num(data[k]))));
+        }
+    }
     for step in 0..len {
         let k = if reverse { len - 1 - step } else { step };
         let p = array.props.get_index(k as u32)?;
@@ -133,4 +182,42 @@ fn unary_comparisons_use_live_bindings_and_stop_before_getters() {
         .unwrap();
     assert!(matches!(result, Completion::Value(ref v) if v == "1"));
     assert!(HITS.with(|n| n.get()) > 30);
+}
+
+#[cfg(lumen_jit)]
+#[test]
+fn numeric_search_preserves_first_match_offsets_and_equality() {
+    use crate::{Completion, Engine};
+    for len in 0..40 {
+        let mut data = vec![f64::NAN; len];
+        for k in (0..len).rev() {
+            data[k] = -0.0;
+            assert_eq!(position(&data, 0.0), Some(k));
+            assert_eq!(position(&data, f64::NAN), None);
+        }
+    }
+    let mut e = Engine::new();
+    e.set_tier(Tier::Jit);
+    e.set_tier_threshold(0);
+    let result = e
+        .eval(
+            r#"
+        const a = Array.from({length: 40}, (_,j) => j%9);
+        a[10] = NaN;
+        a[12] = -0;
+        if (!a.includes(NaN, 7) || a.includes(NaN, 11) || a.indexOf(NaN) !== -1) throw 1;
+        if (a.indexOf(0, 11) !== 12 || a.indexOf(0, -10) !== 36) throw 2;
+        if (!Object.is(a.find(x=>x===0), 0)) throw 3;
+        let reads = 0;
+        const from = {valueOf() {
+            Object.defineProperty(a, 4, {get(){++reads;return 99}});
+            return 2;
+        }};
+        if (a.indexOf(99, from) !== 4 || !a.includes(99) || reads !== 2) throw 4;
+        'ok'
+    "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result, Completion::Value(v) if v == "ok"));
 }
