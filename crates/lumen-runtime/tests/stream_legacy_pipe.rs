@@ -239,3 +239,36 @@ fn legacy_stream_pipe_cleans_up_on_error_and_rethrows_when_unhandled() {
         "#,
     );
 }
+
+#[test]
+fn legacy_pipe_accepts_destinations_without_prepend_listener() {
+    run_in_all_tiers(
+        r#"
+        const assert = require("node:assert/strict");
+        const { Stream } = require("node:stream");
+        const src = new Stream();
+        const events = new Stream();
+        const log = [];
+        const dest = {
+            writable: true,
+            on: events.on.bind(events),
+            emit: events.emit.bind(events),
+            removeListener: events.removeListener.bind(events),
+            write: chunk => log.push(chunk),
+            end: () => log.push("ended"),
+        };
+        src.pipe(dest);
+        src.emit("data", "hello");
+        src.emit("end");
+        assert.deepStrictEqual(log, ["hello", "ended"]);
+        assert.strictEqual(src.listenerCount("data"), 0);
+        assert.strictEqual(events.listenerCount("error"), 0);
+
+        events.prependListener = undefined;
+        events.once("error", () => log.push(src.listenerCount("data")));
+        src.pipe(events);
+        events.emit("error", new Error("handled"));
+        assert.deepStrictEqual(log, ["hello", "ended", 0]);
+        "#,
+    );
+}

@@ -68,8 +68,20 @@ defineMethods(Stream, class extends EventEmitter {
       if (count === 0) throw er;
     }
 
-    source.prependListener("error", onerror);
-    dest.prependListener("error", onerror);
+    function prependErrorHandler(stream) {
+      if (typeof stream.prependListener === "function") {
+        stream.prependListener("error", onerror);
+        return;
+      }
+      // Older emitters may expose only on(). Keep cleanup ahead of existing
+      // once handlers when the emitter exposes its listener table.
+      const errors = stream._events?.error;
+      if (Array.isArray(errors)) errors.unshift(onerror);
+      else if (typeof errors === "function") stream._events.error = [onerror, errors];
+      else stream.on("error", onerror);
+    }
+    prependErrorHandler(source);
+    prependErrorHandler(dest);
     source.on("end", cleanup);
     source.on("close", cleanup);
     dest.on("close", cleanup);
