@@ -5,7 +5,7 @@ fn initial_read_respects_microtask_checkpoints() {
     let path = std::env::temp_dir().join(format!("lumen-initial-read-{}.cjs", std::process::id()));
     let source = r#"
 const assert = require("node:assert/strict");
-const { PassThrough, Transform, finished, promises } = require("node:stream");
+const { Duplex, PassThrough, Transform, finished, promises } = require("node:stream");
 for (const mode of ["before", "after", "promise", "syncFilter", "asyncFilter"]) {
   const filter = mode.endsWith("Filter");
   const s = filter ? new Transform({
@@ -51,18 +51,36 @@ for (const timing of ["sync", "promise", "later"]) {
     });
   });
 }
-// The same entry file can register a listener in either context.
-function check(expected) {
-  const s = new PassThrough();
-  s.on("readable", () => {});
-  Promise.resolve().then(() => s.end());
-  setImmediate(() => {
-    assert.equal(s.closed, expected);
-    if (!s.closed) s.read();
-  });
+// The initial read has a position in the tick queue. Promises precede
+// that queue only when the listener itself is added during a checkpoint.
+function checkOrder(inPromise) {
+  for (const tick of [false, true]) {
+    for (const earlier of [false, true]) {
+      for (const Stream of [PassThrough, Duplex]) {
+        const s = new Stream({ read() {} });
+        if (Stream === Duplex) s.end();
+        const end = () => Stream === Duplex ? s.push(null) : s.end();
+        const post = () => tick ? process.nextTick(end) : Promise.resolve().then(end);
+        if (earlier) post();
+        s.on("readable", () => {});
+        if (!earlier) post();
+        const events = [];
+        finished(s, error => events.push(error ?? "done"));
+        promises.finished(s).then(() => events.push("promise"));
+        setImmediate(() => {
+          const complete = tick ? earlier : inPromise;
+          assert.equal(s.closed, complete);
+          assert.deepEqual(events, complete ? ["done", "promise"] : []);
+          if (!complete) s.read();
+        });
+      }
+    }
+  }
 }
-Promise.resolve().then(() => check(true));
-setImmediate(() => check(false));
+checkOrder(false);
+Promise.resolve().then(() => checkOrder(true));
+process.nextTick(() => checkOrder(false));
+setImmediate(() => checkOrder(false));
 "#;
     let eval = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))
         .args(["-e", source])

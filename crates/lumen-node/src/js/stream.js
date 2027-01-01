@@ -115,6 +115,8 @@ defineMethods(Readable, class extends Stream {
   push(chunk) {
     const state = this._readableState;
     if (chunk === null) {
+      if (this._writableState?.initialRead && __asyncContext.inMicrotaskCheckpoint())
+        this._writableState.initialRead = null;
       state.ended = true;
       // Notification alone does not consume EOF. An idle Duplex waits for
       // read() or resume(), including a read made by the listener itself.
@@ -270,21 +272,21 @@ function readableListenerAdded(stream, event) {
       if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
         stream.read(0);
     };
-    // ESM evaluation shares a microtask checkpoint with awaited continuations.
-    // Outside a checkpoint, Node ticks run before user promises.
-    // Lumen defers even synchronous writes, so follow only dispatches already
-    // queued in that case, stopping as soon as a writer holds its callback.
-    if (!__asyncContext.inMicrotaskCheckpoint()) {
-      const writable = stream._writableState;
-      const schedule = () => {
-        if (writable.active && !writable.active.dispatched) writable.initialRead = initialRead;
-        else initialRead();
-      };
-      // A dispatched write can still be released later in this callback.
-      // Only hook an undispatched entry immediately, before it can run.
-      if (writable.active && !writable.active.dispatched) schedule();
-      else queueMicrotask(schedule);
-    } else process.nextTick(initialRead);
+    // Take our place in the tick queue. Earlier ticks can still enqueue
+    // writes, while later ticks must not satisfy this one-shot read.
+    const writable = stream._writableState;
+    const checkpoint = __asyncContext.inMicrotaskCheckpoint();
+    if (!checkpoint) writable.initialRead = initialRead;
+    process.nextTick(() => {
+      if (!checkpoint && writable.initialRead !== initialRead) return;
+      // Lumen dispatches even synchronous writes through microtasks.
+      if (!state.ended && writable.ended && writable.active && !writable.active.dispatched && "_final" in stream) {
+        writable.initialRead = initialRead;
+      } else {
+        writable.initialRead = null;
+        initialRead();
+      }
+    });
     return;
   }
   if (!state.buffer.length) return maybeEmitEnd(stream, true);
@@ -440,6 +442,9 @@ defineMethods(Writable, class extends Stream {
       }
       return this;
     }
+    // Outside ESM/promise jobs Node runs the initial tick before promises.
+    // Lumen drains jobs first, so a promise cannot extend that read.
+    if (state.initialRead && __asyncContext.inMicrotaskCheckpoint()) state.initialRead = null;
     state.ended = true;
     if (cb) state.endCallbacks.push(cb);
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
@@ -672,11 +677,15 @@ function writableState(stream, opts) {
   // Only the completion callback must be distinct for each write. A late
   // callback for an earlier write must not complete the current one.
   state.dispatch = () => {
-    if (state.active && !finishCanceled(state)) dispatchWrite(stream, state.active);
-    if (state.initialRead && (!state.active || state.active.dispatched)) {
-      const read = state.initialRead;
+    const entry = state.active;
+    if (entry && !finishCanceled(state)) dispatchWrite(stream, entry);
+    if (!state.initialRead) return;
+    // A held write outlives the read. A queued finalizer can still push
+    // synchronous EOF, so run the read immediately behind that finalizer.
+    if (state.active?.dispatched) state.initialRead = null;
+    else if (entry?.kind === "finish" && "_final" in stream) {
+      queueMicrotask(state.initialRead);
       state.initialRead = null;
-      if (!state.active) queueMicrotask(read);
     }
   };
   state.drain = () => {
@@ -716,8 +725,11 @@ function dispatchWrite(stream, entry) {
     }
     return;
   }
+  let synchronous = true;
   const done = err => {
     if (!entry) return;
+    if (state.initialRead && !synchronous && __asyncContext.inMicrotaskCheckpoint())
+      state.initialRead = null;
     // A writer can retain its callback. Drop the chunk as soon as it completes.
     const current = entry;
     entry = null;
@@ -751,6 +763,7 @@ function dispatchWrite(stream, entry) {
     if (!entry) throw err;
     done(err);
   }
+  synchronous = false;
 }
 function completeWrite(stream, entry, error) {
   const state = stream._writableState;
@@ -904,9 +917,9 @@ function finished(stream, opts, cb) {
   const settle = (err, fromEvent = false) => {
     if (called) return;
     called = true;
-    // A destroy hook can fail after early success. Keep observing errors
-    // until the caller explicitly detaches this watcher.
-    cleanup(generic && !err);
+    // Destruction may still have an error queued when we settle early,
+    // including when a watcher attaches after destroy() returns.
+    cleanup(generic && (!err || !fromEvent));
     if (generic && fromEvent) cb(err);
     else queueMicrotask(() => cb(err || null));
   };
@@ -921,10 +934,9 @@ function finished(stream, opts, cb) {
   const onfinish = () => { writableDone = true; check(true); };
   const onerror = (err) => settle(err || prematureClose(), true);
   const recordedError = () => rState?.errored || wState?.errored;
-  const onclose = () => {
-    // A destroy hook may call cb() without forwarding its input error.
-    settle(recordedError() || (readableDone && writableDone ? undefined : prematureClose()), true);
-  };
+  // A destroy hook may call cb() without forwarding its input error.
+  const closeError = () => recordedError() || (readableDone && writableDone ? undefined : prematureClose());
+  const onclose = () => settle(closeError(), true);
 
   stream.on("end", onend);
   stream.on("finish", onfinish);
@@ -932,7 +944,12 @@ function finished(stream, opts, cb) {
   stream.on("error", onerror);
   // Already errored/destroyed before we attached — fire on the next tick.
   const error = recordedError();
-  if (error) {
+  if (generic && wState.destroyed) {
+    // A completed destroy may never emit close, or may have emitted it
+    // before registration. Apply the same result as an observed close.
+    if (wState.closed) settle(closeError());
+    else if (!wState.emitClose && !wantReadable) settle(error);
+  } else if (error) {
     settle(error);
   } else {
     check();

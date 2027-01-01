@@ -216,4 +216,39 @@ for (const mode of ["destroy", "final", "pipeline", "afterFinish", "bare"]) {
   ]);
 }
 
+// Late observers must not rely on a future close event. A queued error
+// still needs an observer when destruction has already recorded it.
+for (const Stream of [Writable, PassThrough]) {
+  for (const emitClose of [false, true]) {
+    for (const late of [false, true]) {
+      for (const mode of ["destroy", "error", "finished"]) {
+        const s = new Stream({ emitClose });
+        const reason = new Error("destroyed");
+        const events = [];
+        if (late) s.on("error", error => assert.equal(error, reason));
+        if (mode === "finished") {
+          if (Stream === PassThrough) s.resume();
+          s.end();
+          await turn();
+        } else {
+          s.destroy(mode === "error" ? reason : undefined);
+        }
+        if (late) await turn();
+        assert.equal(s.closed, true);
+        const cleanup = finished(s, error => events.push(error));
+        finishedPromise(s).then(() => events.push(undefined), error => events.push(error));
+        assert.deepEqual(events, []);
+        await turn();
+        assert.equal(events.length, 2);
+        for (const error of events) {
+          if (mode === "destroy") assert.equal(error.code, "ERR_STREAM_PREMATURE_CLOSE");
+          else if (mode === "error") assert.equal(error, reason);
+          else assert.equal(error == null, true);
+        }
+        cleanup();
+      }
+    }
+  }
+}
+
 globalThis.passed = true;
