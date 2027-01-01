@@ -119,6 +119,8 @@ defineMethods(Readable, class extends Stream {
     if (chunk === null) {
       expireInitialRead(this._writableState);
       state.ended = true;
+      // A canceled producer can report EOF for finished() without waking readers.
+      if (state.destroyed) return false;
       // Notification alone does not consume EOF. An idle Duplex waits for
       // read() or resume(), including a read made by the listener itself.
       if (!state.flowing && autoClosingDuplex(this)) {

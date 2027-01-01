@@ -185,6 +185,44 @@ for (const buffered of [false, true]) {
   }
 }
 
+// A canceled finalizer can still report EOF. Record it for late finished()
+// observers without waking readers during destruction or after close.
+for (const timing of ["queued", "destroying", "closed"]) {
+  const events = [];
+  let release, close;
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      release = () => { assert.equal(this.push(null), false); cb(); };
+      if (timing === "queued") release();
+    },
+    destroy(error, cb) { close = cb; },
+  });
+  for (const name of ["readable", "end", "finish", "close"])
+    s.on(name, () => events.push(name));
+  const watch = () => {
+    finished(s, error => events.push(error?.code ?? "callback"));
+    finishedPromise(s).then(() => events.push("promise"), error => events.push(error.code));
+  };
+  watch();
+  s.end();
+  if (timing !== "queued") await turn();
+  s.destroy();
+  if (timing === "destroying") release();
+  close();
+  await turn();
+  if (timing === "closed") release();
+  watch();
+  await turn();
+  const premature = "ERR_STREAM_PREMATURE_CLOSE";
+  const first = timing === "closed" ? [premature, premature] : ["callback", "promise"];
+  assert.deepEqual(events, [
+    ...(timing === "queued" ? ["finish"] : []), "close", ...first, "callback", "promise",
+  ]);
+  assert.equal(s.closed, true);
+  assert.equal(s.writableFinished, timing === "queued");
+}
+
 // A clean destroy preserves an already consumed EOF. Failure cancels it.
 for (const failure of [undefined, new Error("cancel")]) {
   const s = new PassThrough();
