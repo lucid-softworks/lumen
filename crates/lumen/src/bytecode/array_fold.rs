@@ -6,7 +6,7 @@ use crate::{interpreter::Scope, value::Gc};
 use std::{cell::RefCell, rc::Rc};
 
 mod parse;
-pub(crate) use parse::search_sum;
+pub(crate) use parse::search_operand;
 #[cfg(test)]
 mod tests;
 
@@ -57,7 +57,7 @@ pub(super) fn own(o: &Gc, key: &str) -> Option<Gc> {
     p.value().as_obj().cloned()
 }
 
-fn check_methods(i: &Interp, b: &crate::value::Object, methods: &[&str]) -> Option<()> {
+pub(crate) fn check_methods(i: &Interp, b: &crate::value::Object, methods: &[&str]) -> Option<()> {
     for &name in methods {
         let key = METHODS.iter().find(|m| m.0 == name)?.1;
         if b.props.contains(name)
