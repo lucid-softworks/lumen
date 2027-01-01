@@ -251,6 +251,84 @@ for (const Stream of [Writable, PassThrough]) {
   }
 }
 
+// The final callback outlives its queue entry. A late observer must
+// still see a destroy error even when no public close will follow.
+for (const Stream of [Writable, Duplex]) {
+  for (const emitClose of [true, false]) {
+    for (const failure of [undefined, new Error("cleanup")]) {
+      let finish, close;
+      const s = new Stream({
+        emitClose,
+        final(cb) { finish = cb; },
+        destroy(error, cb) { close = cb; },
+      });
+      const results = [];
+      s.end();
+      await turn();
+      assert.equal(typeof finish, "function");
+      s.destroy();
+      const opts = { readable: false };
+      finished(s, opts, error => results.push(error ?? "done"));
+      finishedPromise(s, opts).then(() => results.push("done"), error => results.push(error));
+      await turn();
+      assert.deepEqual(results, []);
+      close(failure);
+      finish();
+      await turn();
+      const expected = failure ?? "done";
+      assert.deepEqual(results, failure || emitClose ? [expected, expected] : []);
+      assert.equal(s.writableFinished, false);
+    }
+  }
+}
+
+// Throwing before the final callback retires it as a failure. A late
+// observer still gets the recorded error if cleanup omits the reason.
+for (const emitClose of [true, false]) {
+  const failure = new Error("final");
+  const s = new Writable({
+    emitClose,
+    final() { throw failure; },
+    destroy(error, cb) { setImmediate(cb); },
+  });
+  s.end();
+  await turn();
+  const results = [];
+  finished(s, error => results.push(error));
+  finishedPromise(s).then(() => results.push("done"), error => results.push(error));
+  await turn();
+  assert.equal(s.closed, true);
+  assert.deepEqual(results, [failure, failure]);
+}
+
+// Late readable-only observers can recognize drained EOF. Observing it
+// must not consume data or settle an earlier whole-stream observer.
+for (const emitClose of [true, false]) {
+  for (const mode of ["empty", "buffered", "drained"]) {
+    const s = new PassThrough({ emitClose });
+    const results = [];
+    let whole = false;
+    finished(s, () => { whole = true; });
+    if (mode === "empty") s.end();
+    else s.end("ab");
+    await turn();
+    if (mode === "drained") assert.equal(s.read(2).toString(), "ab");
+    const opts = { writable: false };
+    finished(s, opts, error => results.push(error ?? "done"));
+    finishedPromise(s, opts).then(() => results.push("done"), error => results.push(error));
+    assert.deepEqual(results, []);
+    await turn();
+    assert.deepEqual(results, mode === "buffered" ? [] : ["done", "done"]);
+    assert.equal(whole, false);
+    assert.equal(s.destroyed, false);
+    if (mode === "buffered") assert.equal(s.read().toString(), "ab");
+    else s.read(0);
+    await turn();
+    assert.equal(whole, true);
+    assert.deepEqual(results, ["done", "done"]);
+  }
+}
+
 // A late observer of one side need not wait for a pending destroy hook.
 // Keep the error listener alive if cleanup subsequently fails.
 for (const emitClose of [true, false]) {

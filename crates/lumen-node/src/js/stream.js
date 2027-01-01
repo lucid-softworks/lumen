@@ -491,6 +491,8 @@ defineMethods(Writable, class extends Stream {
     }
     expireInitialRead(state);
     state.ended = true;
+    // Remember actual drainage. Canceling the queue also zeros length.
+    state.endDrained = state.length === 0;
     if (cb) state.endCallbacks.push(cb);
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
     // Wait for all queued writes to drain, then run _final (e.g. close the child's stdin).
@@ -519,7 +521,11 @@ defineMethods(Writable, class extends Stream {
       // subscription made after end() belongs behind the finalizer's ticks.
       const pending = state.initialRead;
       if (pending?.afterEnd) state.initialRead = null;
+      // The finish entry has left the queue, but _final still owns a
+      // callback. Cancellation suppresses finish, not callback retirement.
+      state.finalPending = true;
       const finalCallback = (err) => {
+        state.finalPending = false;
         if (finishCanceled(state)) return;
         if (!err) done();
         else if (state.cancelFileWrites) { this.destroy(err); settle(err); }
@@ -530,8 +536,15 @@ defineMethods(Writable, class extends Stream {
           else this.emit("error", err);
         }
       };
-      if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
-      else this._final(finalCallback);
+      try {
+        if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
+        else this._final(finalCallback);
+      } catch (error) {
+        // Exceptions after callback delivery belong to user code, such
+        // as a finish listener, and must not complete the finalizer twice.
+        if (!state.finalPending) throw error;
+        finalCallback(error);
+      }
       if (pending?.afterEnd && !state.destroyed && !state.initialRead)
         scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
     } });
@@ -856,6 +869,7 @@ function dispatchWrite(stream, entry) {
 function completeWrite(stream, entry, error) {
   const state = stream._writableState;
   state.length -= entry.length;
+  if (state.ended && state.length === 0) state.endDrained = true;
   const cb = entry.cb;
   entry.cb = null;
   if (entry.admission !== undefined) entry.completed = true;
@@ -986,7 +1000,11 @@ function finished(stream, opts, cb) {
   const wState = stream._writableState;
   const wantReadable = opts.readable !== false && !!rState;
   const wantWritable = opts.writable !== false && !!wState;
-  let readableDone = !wantReadable || rState.endEmitted;
+  const generic = !!wState && ownsWritableClose(stream, wState);
+  const readableDrained = () => generic && rState?.ended && rState.length === 0;
+  // A late readable-only observer can see EOF without consuming it.
+  // Whole-stream observers still wait for delivery of end or close.
+  let readableDone = !wantReadable || rState.endEmitted || (!wantWritable && readableDrained());
   let writableDone = !wantWritable || wState.finished;
   let called = false;
 
@@ -997,7 +1015,6 @@ function finished(stream, opts, cb) {
     stream.removeListener("close", onclose);
     if (!keepError) stream.removeListener("error", onerror);
   };
-  const generic = !!wState && ownsWritableClose(stream, wState);
   // A writable-only Duplex still waits for cleanup. Watching just one side
   // of a two-sided stream instead completes at that side's event.
   const wholeStream = wantWritable && (!rState || rState.disabled || wantReadable);
@@ -1026,8 +1043,8 @@ function finished(stream, opts, cb) {
   const closeError = () => {
     // An idle Duplex can reach EOF without delivering end. Unread data
     // still makes closure premature, even if the writer has finished.
-    const drained = readableDone || (generic && rState?.ended && rState.length === 0);
-    return recordedError() || (drained && writableDone ? undefined : prematureClose());
+    const complete = (readableDone || readableDrained()) && (writableDone || (generic && wState.endDrained));
+    return recordedError() || (complete ? undefined : prematureClose());
   };
   const onclose = () => settle(closeError(), true);
 
@@ -1041,10 +1058,11 @@ function finished(stream, opts, cb) {
     // A completed destroy may never emit close, or may have emitted it
     // before registration. Apply the same result as an observed close.
     if (wState.closed) settle(closeError());
-    // A destroyed side is inactive even while the hook owns closure.
-    // A writable observer still has to account for an in-flight write.
-    else if (!waitForClose && (!wantWritable || (!wantReadable && !wState.active?.dispatched)))
-      settle(error);
+    else if (!waitForClose) {
+      // A late single-side observer can settle once that side is inactive.
+      const pending = wState.active?.dispatched || wState.finalPending;
+      if ((!wantWritable && rState) || (!wantReadable && !pending)) settle(error);
+    }
   } else if (error) {
     settle(error);
   } else {
