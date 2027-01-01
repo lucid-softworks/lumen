@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/lucid-softworks/lumen/compare/v0.2.1...v0.3.0) - 2027-01-01
+
+### Fixed
+
+- *(interpreter)* run a returned call before closing the for-of iterator ([#1694](https://github.com/lucid-softworks/lumen/pull/1694))
+- *(intl)* preserve opposite signs in number range identity ([#1674](https://github.com/lucid-softworks/lumen/pull/1674))
+- *(intl)* share number range affixes the way ICU does ([#1666](https://github.com/lucid-softworks/lumen/pull/1666))
+- *(node)* support MessagePort listener objects ([#1667](https://github.com/lucid-softworks/lumen/pull/1667))
+- *(node)* prevent MessagePort replay across listener phases ([#1693](https://github.com/lucid-softworks/lumen/pull/1693))
+- *(runtime)* separate package export URL suffixes from file paths ([#1681](https://github.com/lucid-softworks/lumen/pull/1681))
+
+### Maintenance
+
+- clear Rust warnings on ARM64 and x86-64 ([#1680](https://github.com/lucid-softworks/lumen/pull/1680))
+
+### Performance
+
+- *(bytecode)* run yield* on the bytecode VM ([#1695](https://github.com/lucid-softworks/lumen/pull/1695))
+- *(lumen)* round short toFixed results with exact integer arithmetic ([#1683](https://github.com/lucid-softworks/lumen/pull/1683))
+- *(lumen)* defer object creation for pure numeric array maps ([#1679](https://github.com/lucid-softworks/lumen/pull/1679))
+
 ## [0.2.1](https://github.com/lucid-softworks/lumen/compare/v0.2.0...v0.2.1) - 2027-01-01
 
 ### Fixed
