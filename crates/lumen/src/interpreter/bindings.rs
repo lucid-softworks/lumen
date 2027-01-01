@@ -29,7 +29,9 @@ const SMALL_VAR_MAP_CAPACITY: usize = 8;
 struct DeferredBindings {
     layout: Rc<BindingLayout>,
     slots: Vec<OnceCell<Binding>>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     functions: Rc<[Option<Rc<Function>>]>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     owner: std::rc::Weak<RefCell<Scope>>,
     prototypes: [Gc; 2],
 }
@@ -37,7 +39,7 @@ struct DeferredBindings {
 impl DeferredBindings {
     fn at(&self, slot: usize) -> &Binding {
         #[cfg(not(target_arch = "x86_64"))]
-        unreachable!("deferred layouts are only selected on x86-64");
+        unreachable!("deferred binding slot {slot} is only available on x86-64");
         #[cfg(target_arch = "x86_64")]
         self.slots[slot].get_or_init(|| {
             let value = Interp::local_function(

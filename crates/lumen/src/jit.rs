@@ -737,6 +737,7 @@ pub const H_COLLECTION_SET_ADD: usize = 29;
 pub const H_INLINE_CLOSURE: usize = 30;
 #[cfg(target_arch = "x86_64")]
 pub const H_GET_ELEM: usize = 31;
+#[cfg(lumen_x64)]
 pub const H_PROBE_OUTER: usize = 32;
 #[cfg(lumen_x64)]
 pub const H_ITER_STEP: usize = 33;
