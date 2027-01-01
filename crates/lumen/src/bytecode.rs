@@ -24,6 +24,8 @@ pub(crate) mod aot;
 pub(crate) mod array_destructure;
 #[cfg(lumen_jit)]
 pub(crate) mod array_fold;
+#[cfg(lumen_jit)]
+pub(crate) mod array_mutation;
 pub(crate) mod array_iterator_step;
 pub(crate) mod array_literal;
 pub(crate) mod array_search;
@@ -897,6 +899,8 @@ pub struct Chunk {
     #[cfg(lumen_jit)]
     pub(crate) aot_native: Option<aot::Native>,
     affine_loops: Box<[affine_loop::Plan]>,
+    #[cfg(lumen_jit)]
+    mutation_loops: std::cell::OnceCell<Box<[array_mutation::Plan]>>,
     text_plan: std::cell::OnceCell<Option<Box<text::Plan>>>,
     self_rec: std::cell::OnceCell<Option<Box<self_rec::Plan>>>,
     // (fields below; Debug is manual — `consts` holds engine Values)
@@ -2705,6 +2709,8 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chu
         #[cfg(lumen_jit)]
         aot_native: None,
         affine_loops: affine_loop::plans(&c.ops, &c.consts, &c.names),
+        #[cfg(lumen_jit)]
+        mutation_loops: Default::default(),
         text_plan: Default::default(),
         iterator_entry_feedback: iterator_entry::Feedback::for_ops(&c.ops),
         ops: c.ops,

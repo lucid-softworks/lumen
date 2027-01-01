@@ -1959,6 +1959,7 @@ pub fn compile(
             retry_labels[pc] = a.new_label();
             if !kernels::bigint_loop::emit(&mut a, &source, pc, jump)
                 && !kernels::search::emit(&mut a, &source, pc)
+                && !kernels::mutation_loop(&mut a, &source, pc, jump)
             {
                 kernels::range_fill::emit(&mut a, &source, pc, jump);
             }
