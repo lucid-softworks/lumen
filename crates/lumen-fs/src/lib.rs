@@ -23,7 +23,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, TaskRegistry, Value};
 
+mod error;
 mod worker;
+use error::bad_descriptor;
+pub use error::file_error;
 pub use worker::{dispatch, op_file_async};
 
 pub fn extension() -> Extension {
@@ -118,16 +121,6 @@ fn arg_string(ctx: &mut Ctx, args: &[Value], i: usize) -> Result<String, Value> 
         .to_string())
 }
 
-fn io_error(ctx: &mut Ctx, op: &str, path: &str, e: std::io::Error) -> Value {
-    let error = ctx.make_error("Error", format!("{op} '{path}': {e}"));
-    if e.kind() == std::io::ErrorKind::NotFound {
-        let _ = ctx.set_member(&error, "code", Value::str("ENOENT"));
-    } else if e.kind() == std::io::ErrorKind::AlreadyExists {
-        let _ = ctx.set_member(&error, "code", Value::str("EEXIST"));
-    }
-    error
-}
-
 // ---- sync path ops ----
 
 fn op_read_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -136,7 +129,7 @@ fn op_read_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Valu
         Ok(bytes) => Ok(Value::from_string(lumen_host::scalar_to_engine_string(
             String::from_utf8_lossy(&bytes).into_owned(),
         ))),
-        Err(e) => Err(io_error(ctx, "readFileSync", &path, e)),
+        Err(e) => Err(file_error(ctx, "open", Some(&path), None, &e)),
     }
 }
 
@@ -144,7 +137,8 @@ fn op_write_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Val
     let path = arg_string(ctx, args, 0)?;
     let data = ctx.coerce_string(args.get(1).unwrap_or(&Value::Undefined))?;
     let data = lumen_host::engine_to_scalar_string(&data);
-    std::fs::write(&path, data.as_bytes()).map_err(|e| io_error(ctx, "writeFileSync", &path, e))?;
+    std::fs::write(&path, data.as_bytes())
+        .map_err(|e| file_error(ctx, "open", Some(&path), None, &e))?;
     Ok(Value::Undefined)
 }
 
@@ -157,7 +151,7 @@ fn op_append_file_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Va
         .create(true)
         .open(&path)
         .and_then(|mut f| f.write_all(data.as_bytes()))
-        .map_err(|e| io_error(ctx, "appendFileSync", &path, e))?;
+        .map_err(|e| file_error(ctx, "open", Some(&path), None, &e))?;
     Ok(Value::Undefined)
 }
 
@@ -184,7 +178,7 @@ pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
 
 fn op_unlink_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    remove_file(path.as_ref()).map_err(|e| io_error(ctx, "unlinkSync", &path, e))?;
+    remove_file(path.as_ref()).map_err(|e| file_error(ctx, "unlink", Some(&path), None, &e))?;
     Ok(Value::Undefined)
 }
 
@@ -192,13 +186,14 @@ fn op_unlink_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 /// non-recursive failure mode is a trap nobody wants; revisit with an options argument.
 fn op_mkdir_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    std::fs::create_dir_all(&path).map_err(|e| io_error(ctx, "mkdirSync", &path, e))?;
+    std::fs::create_dir_all(&path).map_err(|e| file_error(ctx, "mkdir", Some(&path), None, &e))?;
     Ok(Value::Undefined)
 }
 
 fn op_readdir_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    let entries = std::fs::read_dir(&path).map_err(|e| io_error(ctx, "readdirSync", &path, e))?;
+    let entries =
+        std::fs::read_dir(&path).map_err(|e| file_error(ctx, "scandir", Some(&path), None, &e))?;
     let mut names: Vec<String> = entries
         .filter_map(|e| Some(e.ok()?.file_name().to_string_lossy().into_owned()))
         .collect();
@@ -218,11 +213,9 @@ struct FsHandle {
 }
 
 impl FsHandle {
-    fn check_write(&self, ctx: &mut Ctx) -> Result<(), Value> {
+    fn check_write(&self, ctx: &mut Ctx, syscall: &str) -> Result<(), Value> {
         if self.read_only {
-            let error = ctx.make_error("Error", "EBADF: descriptor is read-only");
-            ctx.member_set(&error, "code", Value::str("EBADF"))?;
-            return Err(error);
+            return Err(bad_descriptor(ctx, syscall));
         }
         Ok(())
     }
@@ -243,7 +236,7 @@ fn op_open_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Va
     let (options, read_only) = open_options(ctx, args)?;
     let file = options
         .open(&path)
-        .map_err(|e| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
+        .map_err(|e| file_error(ctx, "open", Some(&path.to_string_lossy()), None, &e))?;
     Ok(register_file(ctx, file, read_only))
 }
 
@@ -287,32 +280,32 @@ fn register_file(ctx: &mut Ctx, file: File, read_only: bool) -> Value {
 
 /// Duplicate an open file for child stdio without transferring the parent's handle.
 pub fn clone_for_stdio(ctx: &mut Ctx, fd: u32, output: bool) -> Result<File, Value> {
-    let handle = fd_handle(ctx, &[Value::Num(fd as f64)])?;
+    let handle = fd_handle(ctx, &[Value::Num(fd as f64)], "spawn")?;
     if output {
-        handle.check_write(ctx)?;
+        handle.check_write(ctx, "spawn")?;
     }
     let file = handle.file.borrow();
     file.try_clone()
         .map_err(|e| ctx.make_error("Error", e.to_string()))
 }
 
-fn fd_handle(ctx: &mut Ctx, args: &[Value]) -> Result<std::rc::Rc<FsHandle>, Value> {
+fn fd_handle(ctx: &mut Ctx, args: &[Value], syscall: &str) -> Result<std::rc::Rc<FsHandle>, Value> {
     let fd = ctx.coerce_number(args.first().unwrap_or(&Value::Undefined))?;
     let handle = (fd.is_finite() && fd >= 0.0)
         .then(|| ctx.resource_table().get::<FsHandle>(fd as u32))
         .flatten();
-    handle.ok_or_else(|| ctx.make_error("TypeError", format!("bad file descriptor {fd}")))
+    handle.ok_or_else(|| bad_descriptor(ctx, syscall))
 }
 
 /// Read everything from the handle's current position (sequential reads consume the file).
 fn op_read_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "read")?;
     let mut bytes = Vec::new();
     handle
         .file
         .borrow_mut()
         .read_to_end(&mut bytes)
-        .map_err(|e| io_error(ctx, "readSync", "fd", e))?;
+        .map_err(|e| file_error(ctx, "read", None, None, &e))?;
     Ok(Value::from_string(
         String::from_utf8_lossy(&bytes).into_owned(),
     ))
@@ -320,13 +313,13 @@ fn op_read_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
 
 fn op_write_fd_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let data = arg_string(ctx, args, 1)?;
-    let handle = fd_handle(ctx, args)?;
-    handle.check_write(ctx)?;
+    let handle = fd_handle(ctx, args, "write")?;
+    handle.check_write(ctx, "write")?;
     handle
         .file
         .borrow_mut()
         .write_all(data.as_bytes())
-        .map_err(|e| io_error(ctx, "writeSync", "fd", e))?;
+        .map_err(|e| file_error(ctx, "write", None, None, &e))?;
     Ok(Value::Undefined)
 }
 
@@ -341,7 +334,7 @@ fn close_fd_with(
     fd: f64,
     close: impl FnOnce(File) -> std::io::Result<()>,
 ) -> Result<Value, Value> {
-    close(take_file(ctx, fd)?).map_err(|e| close_error(ctx, e))?;
+    close(take_file(ctx, fd)?).map_err(|e| file_error(ctx, "close", None, None, &e))?;
     Ok(Value::Undefined)
 }
 
@@ -352,10 +345,7 @@ fn take_file(ctx: &mut Ctx, fd: f64) -> Result<File, Value> {
         None
     };
     let Some(handle) = handle else {
-        let error = ctx.make_error("Error", "EBADF: bad file descriptor, close");
-        ctx.member_set(&error, "code", Value::str("EBADF"))?;
-        ctx.member_set(&error, "syscall", Value::str("close"))?;
-        return Err(error);
+        return Err(bad_descriptor(ctx, "close"));
     };
     ctx.resource_table().close(fd as u32);
     let file = std::rc::Rc::try_unwrap(handle)
@@ -363,30 +353,6 @@ fn take_file(ctx: &mut Ctx, fd: f64) -> Result<File, Value> {
         .file
         .into_inner();
     Ok(file)
-}
-
-fn close_error(ctx: &mut Ctx, e: std::io::Error) -> Value {
-    // Preserve common close(2)/CloseHandle failures without a new OS crate.
-    let code = match e.raw_os_error() {
-        #[cfg(unix)]
-        Some(9) => "EBADF",
-        #[cfg(unix)]
-        Some(28) => "ENOSPC",
-        #[cfg(target_os = "linux")]
-        Some(122) => "EDQUOT",
-        #[cfg(target_os = "macos")]
-        Some(69) => "EDQUOT",
-        #[cfg(windows)]
-        Some(6) => "EBADF",
-        #[cfg(windows)]
-        Some(39 | 112) => "ENOSPC",
-        _ if e.kind() == std::io::ErrorKind::Interrupted => "EINTR",
-        _ => "EIO",
-    };
-    let error = io_error(ctx, "close", "fd", e);
-    let _ = ctx.member_set(&error, "code", Value::str(code));
-    let _ = ctx.member_set(&error, "syscall", Value::str("close"));
-    error
 }
 
 #[cfg(unix)]
@@ -450,16 +416,16 @@ fn read_bytes(ctx: &mut Ctx, args: &[Value]) -> Result<Vec<u8>, Value> {
         0
     };
     if matches!(args.first(), Some(Value::Num(fd)) if *fd == 0.0) {
-        return read_stdin(cap, position).map_err(|e| stdin_error(ctx, e));
+        return read_stdin(cap, position).map_err(|e| file_error(ctx, "read", None, None, &e));
     }
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "read")?;
     let mut file = handle.file.borrow_mut();
     let mut buf = vec![0u8; cap];
     let n = match position.filter(|p| p.is_finite() && *p >= 0.0) {
         Some(pos) => read_at_position(&mut file, &mut buf, pos as u64),
         None => file.read(&mut buf),
     }
-    .map_err(|e| io_error(ctx, "read", "fd", e))?;
+    .map_err(|e| file_error(ctx, "read", None, None, &e))?;
     buf.truncate(n);
     Ok(buf)
 }
@@ -492,20 +458,6 @@ fn read_stdin(cap: usize, position: Option<f64>) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn stdin_error(ctx: &mut Ctx, e: std::io::Error) -> Value {
-    let code = match e.kind() {
-        std::io::ErrorKind::NotSeekable => "ESPIPE",
-        std::io::ErrorKind::WouldBlock => "EAGAIN",
-        std::io::ErrorKind::Interrupted => "EINTR",
-        _ if e.raw_os_error() == Some(9) => "EBADF",
-        _ => "EIO",
-    };
-    let error = ctx.make_error("Error", format!("{code}: {e}, read"));
-    let _ = ctx.member_set(&error, "code", Value::str(code));
-    let _ = ctx.member_set(&error, "syscall", Value::str("read"));
-    error
-}
-
 fn read_at_position(file: &mut File, buf: &mut [u8], pos: u64) -> std::io::Result<usize> {
     #[cfg(unix)]
     {
@@ -535,15 +487,15 @@ fn op_pwrite_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
         None => Vec::new(),
     };
     let position = args.get(2).and_then(|v| v.as_num_opt());
-    let handle = fd_handle(ctx, args)?;
-    handle.check_write(ctx)?;
+    let handle = fd_handle(ctx, args, "write")?;
+    handle.check_write(ctx, "write")?;
     let mut file = handle.file.borrow_mut();
     if let Some(pos) = position.filter(|p| p.is_finite() && *p >= 0.0) {
         file.seek(SeekFrom::Start(pos as u64))
-            .map_err(|e| io_error(ctx, "write", "fd", e))?;
+            .map_err(|e| file_error(ctx, "write", None, None, &e))?;
     }
     file.write_all(&bytes)
-        .map_err(|e| io_error(ctx, "write", "fd", e))?;
+        .map_err(|e| file_error(ctx, "write", None, None, &e))?;
     Ok(Value::Num(bytes.len() as f64))
 }
 
@@ -637,12 +589,12 @@ fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
 
 /// `fstatSync(fd, bigint)`.
 fn op_fstat_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "fstat")?;
     let meta = handle
         .file
         .borrow()
         .metadata()
-        .map_err(|e| io_error(ctx, "fstat", "fd", e))?;
+        .map_err(|e| file_error(ctx, "fstat", None, None, &e))?;
     let bigint = matches!(args.get(1), Some(Value::Bool(true)));
     Ok(stat_value(ctx, &meta, bigint))
 }
@@ -650,8 +602,8 @@ fn op_fstat_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 /// `ftruncateSync(fd, len)`.
 fn op_ftruncate_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let len = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
-    let handle = fd_handle(ctx, args)?;
-    handle.check_write(ctx)?;
+    let handle = fd_handle(ctx, args, "ftruncate")?;
+    handle.check_write(ctx, "ftruncate")?;
     handle
         .file
         .borrow()
@@ -660,36 +612,36 @@ fn op_ftruncate_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Valu
         } else {
             0
         })
-        .map_err(|e| io_error(ctx, "ftruncate", "fd", e))?;
+        .map_err(|e| file_error(ctx, "ftruncate", None, None, &e))?;
     Ok(Value::Undefined)
 }
 
 /// `fsyncSync(fd)`.
 fn op_fsync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "fsync")?;
     handle
         .file
         .borrow()
         .sync_all()
-        .map_err(|e| io_error(ctx, "fsync", "fd", e))?;
+        .map_err(|e| file_error(ctx, "fsync", None, None, &e))?;
     Ok(Value::Undefined)
 }
 
 /// `fdatasyncSync(fd)`.
 fn op_fdatasync_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "fdatasync")?;
     handle
         .file
         .borrow()
         .sync_data()
-        .map_err(|e| io_error(ctx, "fdatasync", "fd", e))?;
+        .map_err(|e| file_error(ctx, "fdatasync", None, None, &e))?;
     Ok(Value::Undefined)
 }
 
 /// `fchmodSync(fd, mode)`.
 fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let mode = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))? as u32;
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "fchmod")?;
     #[cfg(unix)]
     let perms = {
         use std::os::unix::fs::PermissionsExt;
@@ -701,7 +653,7 @@ fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
             .file
             .borrow()
             .metadata()
-            .map_err(|e| io_error(ctx, "fchmod", "fd", e))?
+            .map_err(|e| file_error(ctx, "fchmod", None, None, &e))?
             .permissions();
         p.set_readonly(mode & 0o200 == 0);
         p
@@ -710,19 +662,19 @@ fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
         .file
         .borrow()
         .set_permissions(perms)
-        .map_err(|e| io_error(ctx, "fchmod", "fd", e))?;
+        .map_err(|e| file_error(ctx, "fchmod", None, None, &e))?;
     Ok(Value::Undefined)
 }
 
 fn op_fchown_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let uid = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))? as u32;
     let gid = ctx.coerce_number(args.get(2).unwrap_or(&Value::Undefined))? as u32;
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "fchown")?;
     #[cfg(unix)]
     {
         let result = std::os::unix::fs::fchown(&*handle.file.borrow(), Some(uid), Some(gid))
             .map(|()| Value::Undefined)
-            .map_err(|error| io_error(ctx, "fchown", "fd", error));
+            .map_err(|error| file_error(ctx, "fchown", None, None, &error));
         result
     }
     #[cfg(not(unix))]
@@ -737,7 +689,7 @@ fn op_fchown_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 fn op_futimes_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let atime = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let mtime = ctx.coerce_number(args.get(2).unwrap_or(&Value::Undefined))?;
-    let handle = fd_handle(ctx, args)?;
+    let handle = fd_handle(ctx, args, "futime")?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::io::AsRawFd;
@@ -746,12 +698,8 @@ fn op_futimes_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value,
         // SAFETY: `fd` is a live descriptor from the handle; `times` is a valid 2-element array.
         let rc = unsafe { futimes(fd, times.as_ptr()) };
         if rc != 0 {
-            return Err(io_error(
-                ctx,
-                "futime",
-                "fd",
-                std::io::Error::last_os_error(),
-            ));
+            let e = std::io::Error::last_os_error();
+            return Err(file_error(ctx, "futime", None, None, &e));
         }
         Ok(Value::Undefined)
     }

@@ -1625,15 +1625,12 @@ fn fs_handles_via_resource_table() {
             const r = fs.openSync(f, "r");
             console.log(JSON.stringify(fs.readSync(r)));
             fs.closeSync(r);
-            try {{ fs.readSync(r) }} catch (e) {{ console.log("stale:", e.constructor.name) }}
+            try {{ fs.readSync(r) }} catch (e) {{ console.log("stale:", e.code) }}
             "#,
             file = dir.path("h.txt"),
         ),
     );
-    assert_eq!(
-        out.lines(),
-        [r#""line one\nline two\n""#, "stale: TypeError"]
-    );
+    assert_eq!(out.lines(), [r#""line one\nline two\n""#, "stale: EBADF"]);
 }
 
 #[test]

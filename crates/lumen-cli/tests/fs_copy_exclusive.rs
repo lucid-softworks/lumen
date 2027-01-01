@@ -20,9 +20,12 @@ fn copy_file_excl_never_replaces_the_destination() {
         "copy-excl",
         r#"
         import fs from "node:fs";
+        import path from "node:path";
         const { COPYFILE_EXCL, COPYFILE_FICLONE } = fs.constants;
         fs.writeFileSync("src", "new");
         fs.mkdirSync("dir");
+        // Node shows full paths on Windows, and the paths as given elsewhere.
+        const shown = (file) => process.platform === "win32" ? path.resolve(file) : file;
         const variants = {
           sync: (...args) => fs.copyFileSync(...args),
           callback: (...args) => new Promise((resolve, reject) =>
@@ -34,7 +37,7 @@ fn copy_file_excl_never_replaces_the_destination() {
             const fails = async (src, dest, code) => {
               let err;
               try { await copyFile(src, dest, mode); } catch (e) { err = e; }
-              if (err?.code !== code || err.syscall !== "copyfile" || err.path !== src || err.dest !== dest)
+              if (err?.code !== code || err.syscall !== "copyfile" || err.path !== shown(src) || err.dest !== shown(dest))
                 throw Error(`${name} ${mode} ${src} ${dest}: ${err?.code} ${err?.syscall} ${err?.path} ${err?.dest}`);
             };
             fs.writeFileSync("old", "precious");

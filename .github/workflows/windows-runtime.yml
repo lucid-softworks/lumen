@@ -62,6 +62,7 @@ jobs:
           "OPENSSL_DIR=$root" >> $env:GITHUB_ENV
           "$root\bin" >> $env:GITHUB_PATH
       - run: cargo test --locked -p lumen-tls
+      - run: cargo test --locked -p lumen-runtime --test fs_error_fields
       - run: cargo test --locked -p lumen-web --lib server::tests
       - run: cargo test --locked -p lumen-runtime --test embedding --test tls_server --test http2_secure_client --test request_signal_disconnect --test system_error_numbers --test uv_errname
       - run: cargo test --locked -p lumen-runtime --lib node_url_file_path
