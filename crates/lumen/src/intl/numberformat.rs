@@ -53,69 +53,11 @@ fn range_endpoints(
     Ok((o, a, b))
 }
 
-fn approximate_sign(o: &Gc) -> &'static str {
-    match o_lang(o) {
-        "de" => "≈",
-        "fr" => "≃",
-        "ja" => "約",
-        _ => "~",
-    }
-}
-
 fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Value, Value> {
-    let (o, a, b) = range_endpoints(i, this, x, y)?;
-    let sa = assemble_number_exact(i, &o, a.value, a.exact);
-    let sb = assemble_number_exact(i, &o, b.value, b.exact);
+    let (o, parts) = range_parts(i, this, x, y)?;
     let nu = get_str(&o, "__nf_nu");
-    // Endpoints that FORMAT identically collapse to a single approximate value.
-    if sa == sb {
-        return Ok(Value::from_string(format!(
-            "{}{}",
-            approximate_sign(&o),
-            xlate_digits(&sa, &nu)
-        )));
-    }
-    let (start, sep, end) = range_join(&o, &sa, &sb);
-    Ok(Value::from_string(xlate_digits(
-        &format!("{start}{sep}{end}"),
-        &nu,
-    )))
-}
-
-/// Join the endpoints, collapsing currency affixes only when their displayed signs match.
-fn range_join(o: &Gc, sa: &str, sb: &str) -> (String, &'static str, String) {
-    let lang = get_str(o, "__nf_locale");
-    let lang = lang.split('-').next().unwrap_or("en").to_string();
-    let currency = get_str(o, "__nf_style") == "currency";
-    if matches!(lang.as_str(), "ja" | "ko") {
-        return (
-            sa.to_string(),
-            if lang == "ja" { "～" } else { "~" },
-            sb.to_string(),
-        );
-    }
-    let sign = |s: &str| s.chars().next().filter(|c| matches!(c, '+' | '-'));
-    let start_sign = sign(sa);
-    let share_currency = currency && start_sign == sign(sb);
-    let is_affix = |c: char| !c.is_ascii_digit() && c != '∞';
-    if lang == "pt" {
-        if !share_currency {
-            return (sa.to_string(), " - ", sb.to_string());
-        }
-        // Suffix-currency: the start drops its currency ("3 - 5 €").
-        let start = sa.trim_end_matches(is_affix);
-        let end = sb.trim_start_matches(['+', '-']);
-        return (start.to_string(), " - ", end.to_string());
-    }
-    if currency {
-        if share_currency && start_sign.is_some() {
-            // A signed start absorbs the shared prefix; the end shows the number alone.
-            let end = sb.trim_start_matches(is_affix).to_string();
-            return (sa.to_string(), "\u{2013}", end);
-        }
-        return (sa.to_string(), " \u{2013} ", sb.to_string());
-    }
-    (sa.to_string(), "\u{2013}", sb.to_string())
+    let text = parts.iter().map(|(t, v, _)| localize_part(t, v, &nu));
+    Ok(Value::from_string(text.collect()))
 }
 
 fn format_range_to_parts(
@@ -124,48 +66,151 @@ fn format_range_to_parts(
     x: &Value,
     y: &Value,
 ) -> Result<Value, Value> {
-    let (o, a, b) = range_endpoints(i, this, x, y)?;
-    let stype = suffix_type_of(&o);
-    let mut out: Vec<Value> = Vec::new();
+    let (o, parts) = range_parts(i, this, x, y)?;
     let nu = get_str(&o, "__nf_nu");
-    let push_parts = |i: &mut Interp, whole: &str, source: &str, out: &mut Vec<Value>| {
-        for (t, v) in decompose_parts(whole, &stype, &o) {
-            // Digits are translated per part, after decompose_parts has split on ASCII digits.
-            let v = if matches!(
-                t,
-                "integer" | "fraction" | "exponentSeparator" | "exponentInteger"
-            ) {
-                xlate_digits(&v, &nu)
-            } else {
-                v
-            };
-            let ob = i.new_object();
-            set_data(&ob, "type", Value::str(t));
-            set_data(&ob, "value", Value::from_string(v));
-            set_data(&ob, "source", Value::str(source));
-            out.push(Value::Obj(ob));
-        }
-    };
-    let sa = assemble_number_exact(i, &o, a.value, a.exact);
-    let sb = assemble_number_exact(i, &o, b.value, b.exact);
-    if sa == sb {
-        let approx = i.new_object();
-        set_data(&approx, "type", Value::str("approximatelySign"));
-        set_data(&approx, "value", Value::str(approximate_sign(&o)));
-        set_data(&approx, "source", Value::str("shared"));
-        out.push(Value::Obj(approx));
-        push_parts(i, &sa, "shared", &mut out);
-        return Ok(i.make_array(out));
+    let mut out = Vec::new();
+    for (t, v, source) in parts {
+        let ob = i.new_object();
+        set_data(&ob, "type", Value::str(t));
+        set_data(&ob, "value", Value::from_string(localize_part(t, &v, &nu)));
+        set_data(&ob, "source", Value::str(source));
+        out.push(Value::Obj(ob));
     }
-    let (start, sep, end) = range_join(&o, &sa, &sb);
-    push_parts(i, &start, "startRange", &mut out);
-    let lit = i.new_object();
-    set_data(&lit, "type", Value::str("literal"));
-    set_data(&lit, "value", Value::str(sep));
-    set_data(&lit, "source", Value::str("shared"));
-    out.push(Value::Obj(lit));
-    push_parts(i, &end, "endRange", &mut out);
     Ok(i.make_array(out))
+}
+
+type Part = (&'static str, String);
+
+/// The typed parts of a range with their sources, joined by the rules of ICU's
+/// NumberRangeFormatter (automatic collapse, approximately sign for equal endpoints).
+fn range_parts(
+    i: &mut Interp,
+    this: &Value,
+    x: &Value,
+    y: &Value,
+) -> Result<(Gc, Vec<(&'static str, String, &'static str)>), Value> {
+    let (o, a, b) = range_endpoints(i, this, x, y)?;
+    let a = assemble_with_affixes(i, &o, a.value, a.exact);
+    let b = assemble_with_affixes(i, &o, b.value, b.exact);
+    let locale = get_str(&o, "__nf_locale");
+    let lang = locale.split('-').next().unwrap_or("en");
+    let region = symbol_region(&locale);
+    let mut out = Vec::new();
+    let mut push = |parts: Vec<Part>, source: &'static str| {
+        out.extend(parts.into_iter().map(|(t, v)| (t, v, source)));
+    };
+
+    // Endpoints that FORMAT identically collapse to a single approximate value.
+    if a.text == b.text {
+        let mut parts = formatted_parts(&o, &a);
+        if let Some(at) = approximately_sign_index(&parts) {
+            let sign = match get_str(&o, "__nf_nu").as_str() {
+                "arab" | "arabext" => "~",
+                _ => crate::intl::data::approximately_sign(lang, region),
+            };
+            parts.insert(at, ("approximatelySign", sign.to_string()));
+        }
+        push(parts, "shared");
+        return Ok((o, out));
+    }
+
+    // A unit or currency name is always shared, in the plural form of the range. A short percent
+    // unit is a percent sign, which belongs to the number pattern except in compact notation.
+    let percent_sign = get_str(&o, "__nf_unit") == "percent"
+        && get_str(&o, "__nf_unitdisplay") != "long"
+        && get_str(&o, "__nf_notation") != "compact";
+    let named = a.text != a.number && !percent_sign;
+    let (name_before, mut name_after) = if named {
+        let category = super::pluralrules::range_category(&locale, a.category, b.category);
+        match name_of(&o, category) {
+            Some(name) => name_parts(&o, name),
+            // A unit without CLDR data.
+            None => {
+                let unit = b.text.strip_prefix(b.number.as_str()).unwrap_or("");
+                (Vec::new(), unit_affix_parts(unit, false))
+            }
+        }
+    } else {
+        Default::default()
+    };
+    let mut split = |endpoint: &Formatted| {
+        let parts = if named {
+            decompose_parts(&endpoint.number, number_affix_type(&o), &o)
+        } else {
+            formatted_parts(&o, endpoint)
+        };
+        let (prefix, number, mut suffix) = split_affixes(parts);
+        // The sign of a compact percent is typed as a unit, and shared like one.
+        if let Some(at) = suffix.iter().position(|p| p.0 == "unit" && !percent_sign) {
+            let spaced = at > 0 && suffix[at - 1].0 == "literal";
+            name_after = suffix.split_off(at - usize::from(spaced));
+        }
+        (prefix, number, suffix)
+    };
+    let (a_prefix, a_number, a_suffix) = split(&a);
+    let (b_prefix, b_number, b_suffix) = split(&b);
+
+    // Equal affixes are shared unless they are a single character ("$2 – $5", "-$5–2").
+    let affix_len = |parts: &[Part]| parts.iter().map(|p| p.1.chars().count()).sum::<usize>();
+    let start_affixes = affix_len(&a_prefix) + affix_len(&a_suffix);
+    let share = start_affixes > 1 && a_prefix == b_prefix && a_suffix == b_suffix;
+    // The separator is spaced when the start keeps something besides its digits.
+    let exponent = a_number.iter().any(|p| p.0 == "exponentInteger");
+    let mut separator = crate::intl::data::number_range_separator(lang, region).to_string();
+    if (exponent || (start_affixes > 0 && !share)) && !separator.starts_with(' ') {
+        separator = format!(" {separator} ");
+    }
+    let (start, end) = if share {
+        ("shared", "shared")
+    } else {
+        ("startRange", "endRange")
+    };
+
+    push(name_before, "shared");
+    push(a_prefix, start);
+    push(a_number, "startRange");
+    if !share {
+        push(a_suffix, start);
+    }
+    push(vec![("literal", separator)], "shared");
+    if !share {
+        push(b_prefix, end);
+    }
+    push(b_number, "endRange");
+    push(b_suffix, end);
+    push(name_after, "shared");
+    Ok((o, out))
+}
+
+/// Where the approximately sign goes: the place of the sign, so before a displayed sign and after a
+/// unit that precedes the number. An accounting negative has no such place.
+fn approximately_sign_index(parts: &[Part]) -> Option<usize> {
+    if let Some(at) = parts
+        .iter()
+        .position(|p| matches!(p.0, "minusSign" | "plusSign"))
+    {
+        return Some(at);
+    }
+    match parts {
+        [("literal", open), ..] if open == "(" => None,
+        [("unit", _), ("literal", _), _, ..] => Some(2),
+        _ => Some(0),
+    }
+}
+
+/// Split a formatted number into its prefix, the number itself and its suffix.
+fn split_affixes(mut parts: Vec<Part>) -> (Vec<Part>, Vec<Part>, Vec<Part>) {
+    let is_number = |p: &Part| {
+        matches!(
+            p.0,
+            "integer" | "group" | "decimal" | "fraction" | "infinity"
+        ) || p.0.starts_with("exponent")
+    };
+    let start = parts.iter().position(is_number).unwrap_or(parts.len());
+    let end = parts.iter().rposition(is_number).map_or(start, |at| at + 1);
+    let suffix = parts.split_off(end);
+    let number = parts.split_off(start);
+    (parts, number, suffix)
 }
 
 fn install_format_getter(it: &mut Interp, proto: &Gc) {
@@ -1118,17 +1163,22 @@ impl ExactDec {
 
 /// `exact` carries a BigInt or decimal-string input whose digits must not round through f64.
 fn assemble_number_exact(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> String {
-    assemble_with_affixes(i, o, x, exact).0
+    assemble_with_affixes(i, o, x, exact).text
 }
 
-// Keep the selected pattern with the rendered number. Re-selecting it from the raw input
-// in formatToParts can pick a different plural after compact scaling or rounding.
-fn assemble_with_affixes(
-    i: &mut Interp,
-    o: &Gc,
-    x: f64,
-    exact: Option<ExactDec>,
-) -> (String, Option<&'static str>, Option<&'static str>) {
+/// The rendered number with its selected name. Re-selecting it from the raw input in formatToParts
+/// can pick a different plural after compact scaling or rounding.
+struct Formatted {
+    text: String,
+    /// `text` without the unit or currency name.
+    number: String,
+    /// The CLDR unit pattern, or the currency name.
+    name: Option<&'static str>,
+    /// The plural category that selected `name`.
+    category: &'static str,
+}
+
+fn assemble_with_affixes(i: &mut Interp, o: &Gc, x: f64, exact: Option<ExactDec>) -> Formatted {
     let style = get_str(o, "__nf_style");
     // Scaling and rounding work on the decimal digits. `value` follows along for the sign and the
     // plural category: a BigInt past the f64 range is infinite there but still has finite digits.
@@ -1367,6 +1417,7 @@ fn assemble_with_affixes(
         };
     }
 
+    let mut number = None;
     // Style wrapping.
     match style.as_str() {
         "percent" => {
@@ -1423,7 +1474,12 @@ fn assemble_with_affixes(
                         ),
                     ) == "one";
                 if let Some(name) = currency_name(lang, &code, one) {
-                    return (format!("{sign}{num} {name}"), None, Some(name));
+                    return Formatted {
+                        text: format!("{sign}{num} {name}"),
+                        number: format!("{sign}{num}"),
+                        name: Some(name),
+                        category: if one { "one" } else { "other" },
+                    };
                 }
             }
             let sym = currency_symbol_loc(lang, region, &code, &disp);
@@ -1460,7 +1516,7 @@ fn assemble_with_affixes(
             let parentheses = match (lang, region) {
                 ("sw", _) | ("de", "AT") | ("en", "AT" | "CH") => false,
                 ("en", "PL" | "RO") => !scaled && code != "EUR",
-                ("en", "CZ" | "DK" | "HU" | "NO" | "SE" | "UA") => false,
+                ("en", "CZ" | "DK" | "HU" | "NO" | "SE" | "UA") | ("pt", "" | "BR") => false,
                 _ => !after,
             };
             if sign == minus_sign(lang)
@@ -1482,13 +1538,19 @@ fn assemble_with_affixes(
                     format!("{sign}{}", unit_wrap(&num, &unit, &disp, category != "one"))
                 }
             };
+            number = Some(signed);
         }
         _ => {
             num = format!("{sign}{num}");
         }
     }
     let _ = i;
-    (num, unit_pattern, None)
+    Formatted {
+        number: number.unwrap_or_else(|| num.clone()),
+        text: num,
+        name: unit_pattern,
+        category,
+    }
 }
 
 fn currency_name(lang: &str, code: &str, one: bool) -> Option<&'static str> {
@@ -1730,133 +1792,119 @@ pub(super) fn to_intl_number(i: &mut Interp, x: &Value) -> Result<IntlNumber, Va
     Ok(IntlNumber { value, exact })
 }
 
+/// The name for a plural category: a CLDR unit pattern, or a currency name.
+fn name_of(o: &Gc, category: &str) -> Option<&'static str> {
+    if get_str(o, "__nf_style") == "unit" {
+        return unit_pattern_of(o, category);
+    }
+    let locale = get_str(o, "__nf_locale");
+    let lang = locale.split('-').next().unwrap_or("en");
+    currency_name(lang, &get_str(o, "__nf_currency"), category == "one")
+}
+
+/// The parts a unit pattern or currency name puts before and after the number.
+fn name_parts(o: &Gc, name: &str) -> (Vec<Part>, Vec<Part>) {
+    if get_str(o, "__nf_style") == "unit" {
+        let (pre, post) = name.split_once("{0}").unwrap_or((name, ""));
+        return (unit_affix_parts(pre, true), unit_affix_parts(post, false));
+    }
+    let name = vec![("literal", " ".to_string()), ("currency", name.to_string())];
+    (Vec::new(), name)
+}
+
+/// The affix type of a number inside a unit pattern or before a currency name: a compact affix
+/// there ("1,2 k km") is still a compact part.
+fn number_affix_type(o: &Gc) -> &'static str {
+    if get_str(o, "__nf_notation") == "compact" {
+        "compact"
+    } else {
+        "literal"
+    }
+}
+
+/// Localize the digits of numeric parts to the numbering system.
+fn localize_part(part_type: &str, value: &str, nu: &str) -> String {
+    if matches!(
+        part_type,
+        "integer" | "fraction" | "exponentSeparator" | "exponentInteger"
+    ) {
+        xlate_digits(value, nu)
+    } else {
+        value.to_string()
+    }
+}
+
 fn format_to_parts(i: &mut Interp, this: &Value, x: &Value) -> Result<Value, Value> {
     let o = instance(i, this)?;
-    let IntlNumber { value: n, exact } = to_intl_number(i, x)?;
-    let finite = n.is_finite() || exact.is_some();
-    let (whole, unit_pattern, currency_name) = assemble_with_affixes(i, &o, n, exact);
+    let IntlNumber { value, exact } = to_intl_number(i, x)?;
+    let formatted = assemble_with_affixes(i, &o, value, exact);
     let nu = get_str(&o, "__nf_nu");
-    let style = get_str(&o, "__nf_style");
-    let locale = get_str(&o, "__nf_locale");
-    let lang = locale.split('-').next().unwrap_or("en");
-    let region = symbol_region(&locale);
-    let parts = if let Some(name) = currency_name {
-        let number = &whole[..whole.len() - name.len() - 1];
-        let mut parts = decompose_parts(number, "compact", &o);
-        parts.push(("literal", " ".to_string()));
-        parts.push(("currency", name.to_string()));
-        parts
-    } else if style == "currency"
-        && get_str(&o, "__nf_notation") == "compact"
-        && finite
-        && !whole.starts_with('(')
-    {
-        // Separate the currency before parsing the compact affixes, which can hold a sign.
-        let symbol = currency_symbol_loc(
-            lang,
-            region,
-            &get_str(&o, "__nf_currency"),
-            &get_str(&o, "__nf_currencydisplay"),
-        );
-        let mut p = Vec::new();
-        let mut rest = whole.as_str();
-        if let Some(unsigned) = rest.strip_prefix(['-', '−', '+']) {
-            let sign = &rest[..rest.len() - unsigned.len()];
-            p.push((
-                if sign == "+" { "plusSign" } else { "minusSign" },
-                sign.to_string(),
-            ));
-            rest = unsigned;
-        }
-        let currency = symbol.trim_end_matches(is_space);
-        let mut after = Vec::new();
-        if let Some(body) = rest.strip_suffix(currency) {
-            rest = body.trim_end_matches(is_space);
-            if body.len() > rest.len() {
-                after.push(("literal", body[rest.len()..].to_string()));
-            }
-            after.push(("currency", currency.to_string()));
-        } else if let Some(body) = rest.strip_prefix(currency) {
-            p.push(("currency", currency.to_string()));
-            rest = body.trim_start_matches(is_space);
-            if body.len() > rest.len() {
-                p.push(("literal", body[..body.len() - rest.len()].to_string()));
-            }
-        }
-        p.extend(decompose_parts(rest, "compact", &o));
-        p.extend(after);
-        p
-    } else if style == "unit" && (finite || lang == "sw") {
-        // Rebuild the unit affixes around the number using the CLDR pattern.
-        if let Some(pat) = unit_pattern {
-            if let Some((pre, post)) = pat.split_once("{0}") {
-                let num_only = whole
-                    .strip_prefix(pre)
-                    .and_then(|s| s.strip_suffix(post))
-                    .unwrap_or(&whole);
-                let mut p = unit_affix_parts(pre, true);
-                // A compact affix inside the unit pattern ("1,2 k km") is still a compact part.
-                let affix = if get_str(&o, "__nf_notation") == "compact" {
-                    "compact"
-                } else {
-                    "literal"
-                };
-                p.extend(decompose_parts(num_only, affix, &o));
-                p.extend(unit_affix_parts(post, false));
-                p
-            } else {
-                vec![("unit", whole.clone())]
-            }
-        } else {
-            decompose_parts(&whole, &suffix_type_of(&o), &o)
-        }
-    } else {
-        decompose_parts(&whole, &suffix_type_of(&o), &o)
-    };
-    let arr: Vec<Value> = parts
+    let arr: Vec<Value> = formatted_parts(&o, &formatted)
         .into_iter()
         .map(|(t, v)| {
             let ob = i.new_object();
             set_data(&ob, "type", Value::str(t));
-            // Localize the digits of numeric parts to the numbering system.
-            let v = if matches!(
-                t,
-                "integer" | "fraction" | "exponentSeparator" | "exponentInteger"
-            ) {
-                xlate_digits(&v, &nu)
-            } else {
-                v
-            };
-            set_data(&ob, "value", Value::from_string(v));
+            set_data(&ob, "value", Value::from_string(localize_part(t, &v, &nu)));
             Value::Obj(ob)
         })
         .collect();
     Ok(i.make_array(arr))
 }
 
-/// Break an assembled number string into typed parts (minusSign/plusSign, currency/percentSign/
-/// literal affixes, grouped integer, decimal, fraction, and the exponent group). `suffix_type`
-/// classifies the trailing affix ("compact" for compact notation, else percent/literal by content).
-/// The formatter locale's primary language subtag.
-fn o_lang(o: &Gc) -> &'static str {
-    let loc = get_str(o, "__nf_locale");
-    match loc.split('-').next().unwrap_or("en") {
-        "da" => "da",
-        "tr" => "tr",
-        "de" => "de",
-        "fr" => "fr",
-        "es" => "es",
-        "it" => "it",
-        "pt" => "pt",
-        "nl" => "nl",
-        "ja" => "ja",
-        "ko" => "ko",
-        "zh" => "zh",
-        "ru" => "ru",
-        "ar" => "ar",
-        "pl" => "pl",
-        _ => "en",
+fn formatted_parts(o: &Gc, formatted: &Formatted) -> Vec<Part> {
+    let whole = &formatted.text;
+    if let Some(name) = formatted.name {
+        if get_str(o, "__nf_style") == "unit" && !name.contains("{0}") {
+            return vec![("unit", whole.clone())];
+        }
+        let (mut parts, after) = name_parts(o, name);
+        parts.extend(decompose_parts(&formatted.number, number_affix_type(o), o));
+        parts.extend(after);
+        return parts;
     }
+    if get_str(o, "__nf_style") != "currency"
+        || get_str(o, "__nf_notation") != "compact"
+        || whole.contains('\u{221e}')
+        || whole.starts_with('(')
+    {
+        return decompose_parts(whole, &suffix_type_of(o), o);
+    }
+    // Separate the currency before parsing the compact affixes, which can hold a sign.
+    let locale = get_str(o, "__nf_locale");
+    let symbol = currency_symbol_loc(
+        locale.split('-').next().unwrap_or("en"),
+        symbol_region(&locale),
+        &get_str(o, "__nf_currency"),
+        &get_str(o, "__nf_currencydisplay"),
+    );
+    let mut p = Vec::new();
+    let mut rest = whole.as_str();
+    if let Some(unsigned) = rest.strip_prefix(['-', '−', '+']) {
+        let sign = &rest[..rest.len() - unsigned.len()];
+        p.push((
+            if sign == "+" { "plusSign" } else { "minusSign" },
+            sign.to_string(),
+        ));
+        rest = unsigned;
+    }
+    let currency = symbol.trim_end_matches(is_space);
+    let mut after = Vec::new();
+    if let Some(body) = rest.strip_suffix(currency) {
+        rest = body.trim_end_matches(is_space);
+        if body.len() > rest.len() {
+            after.push(("literal", body[rest.len()..].to_string()));
+        }
+        after.push(("currency", currency.to_string()));
+    } else if let Some(body) = rest.strip_prefix(currency) {
+        p.push(("currency", currency.to_string()));
+        rest = body.trim_start_matches(is_space);
+        if body.len() > rest.len() {
+            p.push(("literal", body[..body.len() - rest.len()].to_string()));
+        }
+    }
+    p.extend(decompose_parts(rest, "compact", o));
+    p.extend(after);
+    p
 }
 
 /// The CLDR unit-display pattern ("{0} km/h") for a formatter and value (plural category from the
@@ -2021,7 +2069,10 @@ fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\u{a0}' | '\u{202f}')
 }
 
-fn decompose_parts(s: &str, suffix_type: &str, o: &Gc) -> Vec<(&'static str, String)> {
+/// Break an assembled number string into typed parts (minusSign/plusSign, currency/percentSign/
+/// literal affixes, grouped integer, decimal, fraction, and the exponent group). `suffix_type`
+/// classifies the trailing affix ("compact" for compact notation, else percent/literal by content).
+fn decompose_parts(s: &str, suffix_type: &str, o: &Gc) -> Vec<Part> {
     let (dec, grp) = loc_seps(o);
     let nan_sym = loc_nan(o);
     let locale = get_str(o, "__nf_locale");
