@@ -30,6 +30,68 @@ fn check(tz: &str, script: &str, expected: &str) {
 }
 
 #[test]
+fn historic_offsets_keep_seconds_across_local_operations() {
+    check(
+        "Asia/Kathmandu",
+        r#"
+        const made = new Date(1919, 11, 31, 23, 59, 59);
+        const parsed = new Date("1919-12-31T23:59:59");
+        const set = new Date("1919-12-31T23:59:00");
+        set.setSeconds(59);
+        console.log(made.toISOString(), made.getMinutes(), made.getSeconds(),
+                    +made === +parsed, +made === +set, Date.parse(made.toString()) === +made);
+        "#,
+        "1919-12-31T18:18:43.000Z 59 59 true true true",
+    );
+}
+
+#[cfg(feature = "intl")]
+#[test]
+fn recurring_offsets_continue_after_the_last_transition() {
+    check(
+        "Europe/Berlin",
+        r#"
+        const summer = new Date("2038-07-01T12:00Z");
+        const fmt = new Intl.DateTimeFormat("en-US", {hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
+        console.log(summer.getTimezoneOffset(), new Date(2038, 6, 1, 12).toISOString(),
+                    fmt.format(summer), new Date(2039, 0, 1).getTimezoneOffset(),
+                    new Date(2100, 6, 1).getTimezoneOffset());
+        "#,
+        "-120 2038-07-01T10:00:00.000Z 14:00 -60 -120",
+    );
+}
+
+#[test]
+fn southern_half_hour_transitions_are_not_whole_hour_shifts() {
+    check(
+        "Australia/Lord_Howe",
+        r#"
+        const gap = new Date(2038, 9, 3, 2, 15);
+        const fold = new Date(2038, 3, 4, 1, 45);
+        console.log(gap.toISOString(), gap.getMinutes(), fold.toISOString(),
+                    new Date(2038, 6, 1).getTimezoneOffset());
+        "#,
+        "2038-10-02T15:45:00.000Z 45 2038-04-03T14:45:00.000Z -630",
+    );
+}
+
+#[cfg(feature = "temporal")]
+#[test]
+fn temporal_transitions_cross_the_end_of_the_table_in_both_directions() {
+    check(
+        "Europe/Berlin",
+        r#"
+        const d = Temporal.ZonedDateTime.from("2038-01-01T10:00[Europe/Berlin]");
+        const next = d.getTimeZoneTransition("next");
+        const prev = next.getTimeZoneTransition("previous");
+        console.log(next.toInstant().toString(), prev.toInstant().toString(),
+                    next.getTimeZoneTransition("next").toInstant().toString());
+        "#,
+        "2038-03-28T01:00:00Z 2037-10-25T01:00:00Z 2038-10-31T01:00:00Z",
+    );
+}
+
+#[test]
 fn utc_override_preserves_the_utc_string() {
     check(
         "UTC",

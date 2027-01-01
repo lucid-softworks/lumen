@@ -8,15 +8,16 @@ enum Clock {
     Utc,
 }
 
-// Date's numeric GMT offsets are in whole minutes. Use the same precision
-// in both directions so the printed date can be read back, including before
-// standard time when local mean time could include a few extra seconds.
-fn local_minutes(t: f64) -> i32 {
-    crate::tz::system().offset_at((t / 1_000.0).floor() as i64) / 60
+// Keep sub-minute offsets through both conversions. Historical local mean
+// time can include seconds even though the printed GMT offset cannot.
+fn local_seconds(t: f64) -> i32 {
+    crate::tz::system()
+        .rules
+        .offset_at((t / 1_000.0).floor() as i64)
 }
 
 fn local_time(t: f64) -> f64 {
-    t + f64::from(local_minutes(t)) * 60_000.0
+    t + f64::from(local_seconds(t)) * 1_000.0
 }
 
 fn utc_from_local(t: f64) -> f64 {
@@ -24,8 +25,10 @@ fn utc_from_local(t: f64) -> f64 {
     if !t.is_finite() || t.abs() > 8.64e15 + 86_400_000.0 {
         return f64::NAN;
     }
-    let offset = crate::tz::system().offset_at_wall_time((t / 1_000.0).floor() as i64);
-    t - f64::from(offset / 60) * 60_000.0
+    let offset = crate::tz::system()
+        .rules
+        .offset_at_wall_time((t / 1_000.0).floor() as i64);
+    t - f64::from(offset) * 1_000.0
 }
 
 fn now_ms() -> f64 {
@@ -92,14 +95,14 @@ fn time_str_part(t: f64) -> Option<String> {
     if !t.is_finite() {
         return None;
     }
-    let offset = local_minutes(t);
-    let (_, _, _, h, mi, s, _, _) = ms_to_parts(t + f64::from(offset) * 60_000.0);
+    let offset = local_seconds(t);
+    let (_, _, _, h, mi, s, _, _) = ms_to_parts(t + f64::from(offset) * 1_000.0);
     let name = match crate::tz::system().name {
         "UTC" => "Coordinated Universal Time",
         name => name,
     };
     let sign = if offset < 0 { '-' } else { '+' };
-    let minutes = offset.abs();
+    let minutes = offset.abs() / 60;
     Some(format!(
         "{h:02}:{mi:02}:{s:02} GMT{sign}{:02}{:02} ({name})",
         minutes / 60,
@@ -403,7 +406,18 @@ fn parse_rfc(s: &str) -> f64 {
         (Some(y), Some(mo), Some(d)) if d > 0 && is_time(hh, mm, ss, 0) => {
             let base = parts_to_ms(y, mo, d, hh, mm, ss, 0);
             time_clip(match offset {
-                Some(minutes) => base - (minutes as f64) * 60_000.0,
+                Some(minutes) => {
+                    // The GMT±HHMM suffix loses offset seconds. Recover them
+                    // only for our own exact toString() output. All other
+                    // explicit offsets, including ones with comments, win.
+                    if s.ends_with(')') {
+                        let local = utc_from_local(base);
+                        if local_seconds(local) % 60 != 0 && date_to_string(local) == s {
+                            return time_clip(local);
+                        }
+                    }
+                    base - (minutes as f64) * 60_000.0
+                }
                 None => utc_from_local(base),
             })
         }
@@ -855,7 +869,11 @@ pub(super) fn install_date(it: &mut Interp) {
     });
     it.def_method(&proto, "getTimezoneOffset", 0, |i, this, _| {
         let t = date_ms(i, &this)?;
-        Ok(Value::Num((t - local_time(t)) / 60_000.0))
+        Ok(Value::Num(if t.is_nan() {
+            f64::NAN
+        } else {
+            f64::from(-local_seconds(t) / 60)
+        }))
     });
     #[cfg(feature = "temporal")]
     it.def_method(&proto, "toTemporalInstant", 0, |i, this, _| {
