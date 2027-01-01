@@ -41,6 +41,7 @@ impl Op {
         })
     }
 
+    #[inline(always)]
     fn apply(self, a: f64, b: f64) -> f64 {
         match self {
             #[cfg(lumen_jit)]
