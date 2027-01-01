@@ -266,12 +266,23 @@ function readableListenerAdded(stream, event) {
   if (event !== "readable" || !autoClosingDuplex(stream)) return;
   if (!state.ended) {
     if (stream.listenerCount("readable") !== 1) return;
-    // Like Node's initial read(0), run after the current microtask queue
-    // (including deferred writes and ESM continuations), once per subscription.
-    process.nextTick(() => {
+    const initialRead = () => {
       if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
         stream.read(0);
-    });
+    };
+    // ESM evaluation shares a microtask checkpoint with awaited continuations.
+    // During synchronous CommonJS startup, Node ticks precede user promises.
+    // Lumen defers even synchronous writes, so follow only dispatches already
+    // queued in that case, stopping as soon as a writer holds its callback.
+    if (mainModule && !mainModule.loaded) {
+      const writable = stream._writableState;
+      const schedule = () => {
+        if (writable.active && !writable.active.dispatched) writable.initialRead = initialRead;
+        else initialRead();
+      };
+      if (writable.active) schedule();
+      else queueMicrotask(schedule);
+    } else process.nextTick(initialRead);
     return;
   }
   if (!state.buffer.length) return maybeEmitEnd(stream, true);
@@ -660,6 +671,11 @@ function writableState(stream, opts) {
   // callback for an earlier write must not complete the current one.
   state.dispatch = () => {
     if (state.active && !finishCanceled(state)) dispatchWrite(stream, state.active);
+    if (state.initialRead && (!state.active || state.active.dispatched)) {
+      const read = state.initialRead;
+      state.initialRead = null;
+      if (!state.active) queueMicrotask(read);
+    }
   };
   state.drain = () => {
     if (!state.destroyed) stream.emit("drain");
@@ -1036,9 +1052,11 @@ function runPipeline(args, cb, drainOutput) {
     else if (current._readableState && current._writableState && !current._readableState.disabled) {
       // A later finish listener can destroy the destination. Leave the
       // pipeline error listeners in control until that teardown runs.
+      // Enqueue our tick after listeners have scheduled theirs. A destroy
+      // in one of those ticks can record an error before emitting it.
       finished(current, { readable: false }, err => {
         if (err) finish(err);
-        else process.nextTick(() => finish(null));
+        else queueMicrotask(() => process.nextTick(() => finish(current._writableState.errored)));
       });
     } else finished(current, { readable: !current._writableState }, finish);
   }

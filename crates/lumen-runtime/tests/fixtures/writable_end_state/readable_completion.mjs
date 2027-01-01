@@ -210,7 +210,7 @@ for (const deferred of [false, true]) {
 // destination has already auto-closed by the promise continuation.
 for (const api of ["callback", "promise"]) {
   for (const flowing of [false, true]) {
-    for (const deferred of [false, true]) {
+    for (const timing of ["sync", "promise", "tick"]) {
       const failure = new Error("teardown");
       const results = [];
       const s = new PassThrough();
@@ -220,12 +220,13 @@ for (const api of ["callback", "promise"]) {
       if (api === "callback") pipeline(source, s, complete);
       else pipelinePromise(source, s).then(complete, complete);
       s.once("finish", () => {
-        if (deferred) Promise.resolve().then(() => s.destroy(failure));
+        if (timing === "promise") Promise.resolve().then(() => s.destroy(failure));
+        else if (timing === "tick") process.nextTick(() => s.destroy(failure));
         else s.destroy(failure);
       });
       await turn();
       assert.equal(results.length, 1);
-      assert.equal(results[0], flowing && deferred ? "ok" : failure);
+      assert.equal(results[0], flowing && timing !== "sync" ? "ok" : failure);
       assert.equal(s.closed, true);
     }
   }
