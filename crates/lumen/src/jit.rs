@@ -1683,7 +1683,10 @@ pub fn compile(
         return None; // op index must fit one movz
     }
     // Async bodies suspend; the VM's coroutine runs them.
-    if ops.iter().any(|o| matches!(o, Op::Await | Op::Yield)) {
+    if ops
+        .iter()
+        .any(|o| matches!(o, Op::Await | Op::Yield | Op::YieldDelegate))
+    {
         return None;
     }
     let cfg = crate::jit_ir::Cfg::build(chunk).ok()?;
@@ -2604,7 +2607,9 @@ pub fn compile(
                 // The generic executor sets ctx.error and returns null.
                 emit_exec(&mut a, pc as u32, l_unwind);
             }
-            Op::Await | Op::Yield => unreachable!("suspending chunks are rejected above"),
+            Op::Await | Op::Yield | Op::YieldDelegate => {
+                unreachable!("suspending chunks are rejected above")
+            }
             // ---- inline property cache: shape-validated read (`this.x`, proto constants) ----
             Op::GetProp(n, cache) if fast & 256 != 0 && get_method_inlinable(layout) => {
                 let arr_ok = !chunk

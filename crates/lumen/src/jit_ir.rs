@@ -1039,6 +1039,7 @@ fn ends_block(op: &Op) -> bool {
             | Op::IterAbortL(_)
             | Op::Await
             | Op::Yield
+            | Op::YieldDelegate
     )
 }
 
@@ -1055,7 +1056,13 @@ fn normal_successor_pcs(op: &Op, pc: usize, len: usize, out: &mut Vec<usize>) {
                 out.push(pc + 1);
             }
         }
-        Op::Return | Op::ReturnUndef | Op::Throw | Op::IterAbortL(_) | Op::Await | Op::Yield => {}
+        Op::Return
+        | Op::ReturnUndef
+        | Op::Throw
+        | Op::IterAbortL(_)
+        | Op::Await
+        | Op::Yield
+        | Op::YieldDelegate => {}
         _ if pc < len => out.push(pc + 1),
         _ => {}
     }
@@ -1119,7 +1126,8 @@ fn analyze_stack(
             | Op::Throw
             | Op::IterAbortL(_)
             | Op::Await
-            | Op::Yield => {}
+            | Op::Yield
+            | Op::YieldDelegate => {}
             Op::PushHandler(t) => {
                 let target = *t as usize;
                 validate_target(ops.len(), pc, target)?;
