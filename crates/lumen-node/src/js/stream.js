@@ -273,11 +273,12 @@ function expireInitialRead(writable) {
 }
 
 // A deferred write or finalizer may enqueue ticks that Node would have
-// queued before subscription. Transfer the read to that boundary once.
-// The new token invalidates the old tick and cannot follow another hold.
+// queued before subscription. A checkpoint can follow only the writes
+// already submitted ahead of it. A later write cannot extend this read.
 function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, queued = 0) {
   const writable = stream._writableState;
-  const pending = { read, allowMicrotasks, afterEnd, queued };
+  const beforeJobs = allowMicrotasks && !!writable.tickOrigin;
+  const pending = { read, allowMicrotasks, afterEnd, queued, beforeJobs };
   writable.initialRead = pending;
   const check = () => {
     // A write may have moved this same read behind its completion tick.
@@ -295,7 +296,7 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
   };
   // Node drains the entire tick queue before a microtask can subscribe
   // to work submitted outside a checkpoint. Lumen drains jobs first.
-  if (allowMicrotasks && writable.tickOrigin) {
+  if (pending.beforeJobs) {
     process.nextTick(() => {
       if (writable.initialRead !== pending) return;
       if (stream._readableState.ended || (writable.active && !writable.active.dispatched))
@@ -318,10 +319,13 @@ function readableListenerAdded(stream, event) {
     };
     const writable = stream._writableState;
     // Only entries already queued at subscription can precede the read.
-    const queued = writable.active && !writable.active.dispatched
-      ? 1 + writable.pending.length - writable.pendingIndex : 0;
-    scheduleInitialRead(stream, initialRead, __asyncContext.inMicrotaskCheckpoint(),
-      writable.ended && !writable.finished, queued);
+    const inJob = __asyncContext.inMicrotaskCheckpoint();
+    const undispatched = writable.active && !writable.active.dispatched;
+    const waiting = writable.pending.length - writable.pendingIndex;
+    // A dispatched write normally owns the next tick. Its queued successors
+    // precede a job only when the write started outside that checkpoint.
+    const queued = undispatched ? waiting + 1 : (inJob && writable.tickOrigin ? waiting : 0);
+    scheduleInitialRead(stream, initialRead, inJob, writable.ended && !writable.finished, queued);
     return;
   }
   if (!state.buffer.length) {
@@ -745,7 +749,11 @@ function writableState(stream, opts) {
     if (pending.queued && entry && entry.kind !== "finish") {
       pending.queued--;
       if (state.active === entry && entry.dispatched) {
-        scheduleInitialRead(stream, pending.read, pending.allowMicrotasks);
+        const earlier = pending.beforeJobs && !!entry.tickOrigin;
+        // A pre-job tick chain can run through the rest of this snapshot.
+        // Otherwise only the current write can precede the read.
+        if (earlier) scheduleInitialRead(stream, pending.read, true, pending.afterEnd, pending.queued);
+        else scheduleInitialRead(stream, pending.read, pending.allowMicrotasks);
         return;
       }
     }
@@ -1033,7 +1041,10 @@ function finished(stream, opts, cb) {
     // A completed destroy may never emit close, or may have emitted it
     // before registration. Apply the same result as an observed close.
     if (wState.closed) settle(closeError());
-    else if (!wState.emitClose && !wantReadable) settle(error);
+    // A destroyed side is inactive even while the hook owns closure.
+    // A writable observer still has to account for an in-flight write.
+    else if (!waitForClose && (!wantWritable || (!wantReadable && !wState.active?.dispatched)))
+      settle(error);
   } else if (error) {
     settle(error);
   } else {

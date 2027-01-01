@@ -170,6 +170,36 @@ for (const stage of ["write", "flush", "split"]) {
     }
   }
 }
+// A dispatched write can still have earlier submissions queued behind it.
+// Only the job after a CommonJS submission follows their entire tick chain.
+for (const count of [2, 4]) {
+  for (const delay of ["sync", "job", "held"]) {
+    for (const flush of [false, true]) {
+      let writes = 0;
+      const s = new Transform({
+        transform(x, enc, cb) {
+          if (++writes === count && delay === "held") setImmediate(cb);
+          else process.nextTick(cb);
+        },
+        flush(cb) { if (flush) process.nextTick(cb); else cb(); },
+      });
+      const events = [];
+      finished(s, error => events.push(error ?? "done"));
+      promises.finished(s).then(() => events.push("promise"));
+      for (let i = 1; i < count; i++) s.write("x");
+      s.end("y");
+      const listen = () => s.on("readable", () => {});
+      if (delay === "sync") listen();
+      else queueMicrotask(listen);
+      setImmediate(() => setImmediate(() => {
+        assert.equal(writes, count);
+        assert.equal(s.closed, delay === "job");
+        assert.deepEqual(events, s.closed ? ["done", "promise"] : []);
+        if (!s.closed) s.read();
+      }));
+    }
+  }
+}
 checkFinish();
 process.nextTick(checkFinish);
 Promise.resolve().then(checkFinish);

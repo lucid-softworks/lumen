@@ -251,6 +251,58 @@ for (const Stream of [Writable, PassThrough]) {
   }
 }
 
+// A late observer of one side need not wait for a pending destroy hook.
+// Keep the error listener alive if cleanup subsequently fails.
+for (const emitClose of [true, false]) {
+  for (const mode of ["empty", "flowing", "buffered"]) {
+    for (const failure of [undefined, new Error("cleanup")]) {
+      let release;
+      const s = new PassThrough({ emitClose, destroy(error, cb) { release = cb; } });
+      if (mode !== "buffered") s.resume();
+      if (mode === "empty") s.end();
+      else s.end("x");
+      await turn();
+      if (mode === "buffered") s.destroy();
+      assert.equal(s.destroyed, true);
+      assert.equal(s.closed, false);
+      const results = [];
+      for (const ignored of ["writable", "readable"]) {
+        const opts = { [ignored]: false };
+        finished(s, opts, error => results.push(error ?? ignored));
+        finishedPromise(s, opts).then(() => results.push(ignored), error => results.push(error));
+      }
+      assert.deepEqual(results, []);
+      await turn();
+      const expected = ["readable", "readable", "writable", "writable"];
+      assert.deepEqual(results.slice().sort(), expected);
+      release(failure);
+      await turn();
+      assert.equal(s.closed, true);
+      assert.deepEqual(results.slice().sort(), expected);
+    }
+  }
+}
+
+// An in-flight write still owns its callback during destruction.
+{
+  let release, complete;
+  const s = new Duplex({
+    read() {},
+    write(chunk, encoding, cb) { complete = cb; },
+    destroy(error, cb) { release = cb; },
+  });
+  s.write("x");
+  await turn();
+  s.destroy();
+  const results = [];
+  finished(s, { readable: false }, error => results.push(error?.code));
+  await turn();
+  assert.deepEqual(results, []);
+  release();
+  complete();
+  await turn();
+  assert.deepEqual(results, ["ERR_STREAM_PREMATURE_CLOSE"]);
+}
 // At close an empty EOF is complete even without a delivered end event.
 // Buffered data still needs a consumer. Check observers on both sides of close.
 for (const buffered of [false, true]) {
