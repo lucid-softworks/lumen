@@ -492,7 +492,13 @@ function scheduleBufferedReadable(stream, state, pushed = false, separateEOF = f
   if (state.readableScheduled && !separateEOF) return;
   // During delivery, only a read followed by new data warrants another
   // notification. Re-arming once() must not replay the remaining bytes.
-  if (state.readableDispatch && !(pushed && state.readableDispatch.read)) return;
+  // An EOF wake-up requested before the running handler reads is the
+  // exception: retain it until that dispatch returns instead of
+  // dropping the only chance to consume the EOF.
+  if (state.readableDispatch && !(pushed && state.readableDispatch.read)) {
+    if (separateEOF || (pushed && state.ended)) state.pendingEOFWake = true;
+    return;
+  }
   state.readableScheduled = true;
   queueMicrotask(() => {
     state.readableScheduled = false;
@@ -504,6 +510,10 @@ function scheduleBufferedReadable(stream, state, pushed = false, separateEOF = f
       stream.emit("readable");
     } finally {
       state.readableDispatch = null;
+      if (state.pendingEOFWake) {
+        state.pendingEOFWake = false;
+        scheduleBufferedReadable(stream, state, true, true);
+      }
     }
   });
 }

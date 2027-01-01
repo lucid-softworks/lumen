@@ -1421,4 +1421,76 @@ for (const buffered of [false, true]) {
   s.destroy();
 }
 
+// An EOF pushed reentrantly by end() inside the active readable
+// handler, before its exact read, is retained until that dispatch
+// returns and then wakes the handler again to consume it.
+for (const once of [false, true]) {
+  const s = new PassThrough({ flush(cb) { cb(); } });
+  const events = [];
+  let wakes = 0;
+  let delivered = null;
+  const handler = () => {
+    wakes++;
+    events.push("readable");
+    if (!s.writableEnded) s.end();
+    const chunk = s.read(1);
+    if (chunk !== null) { delivered = chunk; events.push("data:" + chunk.toString()); }
+  };
+  if (once) s.once("readable", handler);
+  else s.on("readable", handler);
+  for (const name of ["end", "finish", "close"]) s.on(name, () => events.push(name));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  s.write("x");
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x", String(once));
+  assert.ok(events.includes("finish"), String(once));
+  if (once) {
+    assert.equal(wakes, 1, String(once));
+    assert.equal(s.closed, false, String(once));
+    s.read(0);
+    await turn();
+    await turn();
+  } else {
+    assert.equal(wakes, 2, String(once));
+    assert.ok(events.includes("end"), String(once));
+    assert.ok(events.includes("close"), String(once));
+    assert.ok(events.includes("callback"), String(once));
+    assert.ok(events.includes("promise"), String(once));
+  }
+  assert.equal(s.closed, true, String(once));
+}
+{
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) { this.push(chunk); cb(); },
+    final(cb) { this.push(null); cb(); },
+  });
+  const events = [];
+  let delivered = null;
+  s.on("readable", () => {
+    events.push("readable");
+    if (!s.writableEnded) s.end();
+    const chunk = s.read(1);
+    if (chunk !== null) delivered = chunk;
+  });
+  for (const name of ["end", "finish", "close"]) s.on(name, () => events.push(name));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  s.write("x");
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x");
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
 globalThis.passed = true;
