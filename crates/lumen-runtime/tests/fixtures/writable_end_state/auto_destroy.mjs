@@ -545,4 +545,33 @@ for (const replacement of [undefined, new Error("replacement")]) {
   assert.equal(s.errored, failure);
 }
 
+// EOF can precede both asynchronous finalization and cancellation.
+// Watching only the writable side must still observe cleanup failure.
+for (const emitClose of [false, true]) {
+  const failure = new Error("cleanup");
+  let finish, close;
+  const s = new Duplex({
+    emitClose,
+    read() {},
+    write(x, enc, cb) { this.push(null); cb(); },
+    final(cb) { finish = cb; },
+    destroy(error, cb) { close = cb; },
+  });
+  const results = [];
+  const opts = { readable: false };
+  s.end("x");
+  s.destroy();
+  finished(s, opts, error => results.push(error));
+  finishedPromise(s, opts).then(() => results.push("success"), error => results.push(error));
+  await turn();
+  assert.equal(typeof finish, "function");
+  assert.deepEqual(results, []);
+  close(failure);
+  finish();
+  await turn();
+  assert.deepEqual(results, [failure, failure]);
+  assert.equal(s.writableFinished, false);
+}
+
+
 globalThis.passed = true;

@@ -396,7 +396,9 @@ function readableListenerAdded(stream, event) {
   if (!state.buffer.length) {
     if (state.endEmitted || state.readableListening) return;
     queueMicrotask(() => {
-      if (state.destroyed || state.endEmitted) return;
+      // resume() can queue end before this job runs. The readable
+      // notification is still owed until end is actually delivered.
+      if (state.destroyed || deliveredReadableEnds.has(state)) return;
       if (state.pendingEOF) {
         state.pendingEOF = false;
         stream.emit("readable");
@@ -544,7 +546,8 @@ defineMethods(Writable, class extends Stream {
 
   _queueBatch(entries) {
     if (entries.length > 1 && typeof this._writev === "function") {
-      queueWrite(this, { kind: "batch", batch: entries });
+      const length = entries.reduce((sum, item) => sum + item.length, 0);
+      queueWrite(this, { kind: "batch", batch: entries, length });
     } else for (const entry of entries) queueWrite(this, entry);
   }
 
@@ -622,7 +625,13 @@ defineMethods(Writable, class extends Stream {
       };
       if (!this._final) {
         if (state.readAfterEnd) finishDeferredRead(this, state);
-        return done();
+        if (!inline) return done();
+        state.finalPending = true;
+        queueMicrotask(() => {
+          state.finalPending = false;
+          done();
+        });
+        return;
       }
       // Only deferred dispatch needs to restore the finalizer's position.
       // An inline flush already enqueues its ticks in submission order.
@@ -934,21 +943,18 @@ function queueWrite(stream, entry) {
     state.pending.push(entry);
     return;
   }
-  // An idle Transform starts its flush hook inside end(). Its work must
-  // enter the queues before later subscriptions, even inside a tick.
-  if (entry.kind === "finish" && entry.tickOrigin &&
-      duplexKinds.get(state) === Transform && "_flush" in stream && stream._final === Transform.prototype._final) {
-    state.tickOrigin = entry.tickOrigin;
-    entry.finish(true);
-    return;
-  }
-  // A synchronous write can leave EOF ready for an immediate read.
-  // Queue finish before that read's end notification, without an extra
-  // dispatch job after the readable side has already ended.
-  if (entry.kind === "finish" && entry.tickOrigin && stream._readableState.ended &&
-      duplexKinds.get(state) === Duplex) {
-    queueMicrotask(entry.finish);
-    return;
+  // Enter an idle flush or EOF-ready finalizer in submission order.
+  // This makes its pending callback visible to a subsequent destroy.
+  // Native writers keep deferred dispatch for both writes and finish.
+  if (entry.kind === "finish" && entry.tickOrigin && inlineDuplexWrite(state)) {
+    const ready = duplexKinds.get(state) === Duplex
+      ? stream._readableState.ended
+      : "_flush" in stream && stream._final === Transform.prototype._final;
+    if (ready) {
+      state.tickOrigin = entry.tickOrigin;
+      entry.finish(true);
+      return;
+    }
   }
   startWrite(stream, state, entry);
 }
@@ -966,7 +972,7 @@ function startWrite(stream, state, entry, origin = entry.tickOrigin) {
     state.active = entry;
     state.tickOrigin = entry.tickOrigin;
     if (!origin || origin.beforeJobs !== entry.tickOrigin?.beforeJobs ||
-        entry.kind !== "write" || !inlineDuplexWrite(state)) {
+        entry.kind === "finish" || !inlineDuplexWrite(state)) {
       queueMicrotask(state.dispatch);
       return;
     }
@@ -1021,7 +1027,7 @@ function dispatchWrite(stream, entry, inline = false) {
       return;
     }
     if (current.kind === "batch") {
-      for (const item of current.batch) completeWrite(stream, item, err);
+      for (const item of current.batch) completeWrite(stream, item, err, inline && synchronous);
     } else completeWrite(stream, current, err, inline && synchronous);
     state.active = null;
     if (state.cancelDestroyedWrites) {

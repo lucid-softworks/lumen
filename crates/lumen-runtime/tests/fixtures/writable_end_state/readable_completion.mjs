@@ -608,11 +608,12 @@ for (const mode of ["sync", "afterCallback", "delayed", "replace", "before"]) {
 }
 
 // Empty EOF that had no reader still owes one asynchronous notification.
-{
+for (const resume of [false, true]) {
   const s = new Duplex({ read() {} });
   s.end();
   s.push(null);
   await turn();
+  if (resume) s.resume();
   let resolved = false;
   once(s, "readable").then(() => { resolved = true; });
   assert.equal(resolved, false);

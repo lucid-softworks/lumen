@@ -63,6 +63,37 @@ for (const mixed of [true, false]) {
   });
 }
 
+// Uncorking must submit the batch before the listener's microtask.
+// A synchronous completion still defers the individual write callbacks.
+for (const mode of ["sync", "mixed", "error"]) {
+  const results = [];
+  const failure = new Error("writev");
+  const s = new Duplex({
+    read() {},
+    writev(entries, cb) {
+      assert.deepEqual(entries.map(e => String(e.chunk)), ["a", "bb"]);
+      if (mode === "error") return cb(failure);
+      const complete = () => { this.push(null); cb(); };
+      if (mode === "mixed") queueMicrotask(() => process.nextTick(complete));
+      else complete();
+    },
+  });
+  const expected = mode === "error" ? failure : "ok";
+  finished(s, error => results.push(error ?? "ok"));
+  promises.finished(s).then(() => results.push("ok"), error => results.push(error));
+  s.cork();
+  s.write("a", error => results.push(error ?? "ok"));
+  s.write("bb", error => results.push(error ?? "ok"));
+  s.end();
+  assert.deepEqual(results, []);
+  queueMicrotask(() => s.on("readable", () => {}));
+  setImmediate(() => {
+    assert.deepEqual(results, [expected, expected, expected, expected]);
+    assert.equal(s.writableLength, 0);
+    assert.equal(s.closed, true);
+  });
+}
+
 // A plain Duplex can also enqueue its EOF tick from a write microtask.
 {
   const s = new Duplex({
