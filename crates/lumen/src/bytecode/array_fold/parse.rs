@@ -1,6 +1,7 @@
 //! Recognize a producer, optional selection or ordering, and a scalar
 //! consumer. Reject any unaccounted expression or shadowed binding.
-use super::{Fold, Plan, Scalar, Transform};
+pub(super) mod mutation;
+use super::{Fold, Operation, Pipeline, Plan, Scalar, Transform};
 use crate::ast::{ArrayElem, DeclKind, Expr, ForInit, Function, Pattern, Stmt};
 
 fn bare(mut e: &Expr) -> &Expr {
@@ -311,6 +312,13 @@ impl Plan {
         let [mut_body @ .., Stmt::Return(Some(result))] = f.body.as_slice() else {
             return None;
         };
+        if let [first, ..] = mut_body {
+            if let Some((array, init)) = decl(first) {
+                if let Some((source, [])) = method(init, "slice") {
+                    return mutation::build(mut_body, result, arg, array, ident(source)?, names);
+                }
+            }
+        }
         let mut body = mut_body;
         let mut methods = Vec::new();
         let mut sort_desc = None;
@@ -485,14 +493,16 @@ impl Plan {
         names.add(source)?;
         Some(Self {
             source: source.into(),
+            iterates: iterates || methods.contains(&"push"),
             methods,
-            transform,
-            filter,
-            sort_desc,
-            reverse,
-            iterates,
-            init,
-            fold,
+            operation: Operation::Pipeline(Pipeline {
+                transform,
+                filter,
+                sort_desc,
+                reverse,
+                init,
+                fold,
+            }),
         })
     }
 }

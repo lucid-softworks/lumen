@@ -90,3 +90,72 @@ fn dense_sum_preserves_order_and_restarts_before_observable_reads() {
         assert_eq!(eval(source, tier), "15,true,get,10x,9,convert,36,-36");
     }
 }
+
+#[test]
+fn private_slice_mutations_match_interpreter() {
+    for body in [
+        "a.unshift(n+j); z+=a.pop(); z+=a.splice(3,1,a.shift())[0]",
+        "z+=a.push(a.shift()); z+=a[0]+a.splice(2,1,z)[0]",
+        "z+=a.unshift(a.pop())+a.shift(); a.push(n+z)",
+    ] {
+        let source = format!(
+            r#"
+            const input=Array.from({{length:31}},(_,i)=>i*3);
+            function compute(n){{
+                const a=input.slice();
+                let z=n;
+                for(let j=2;j<11;j++){{{body}}}
+                return z+a[5]
+            }}
+            function drive(){{
+                let out=[];
+                for(let i=0;i<25;i++){{input[8]=i;out.push(compute(i))}}
+                return out.join()+":"+input.join()
+            }}
+            drive()
+        "#
+        );
+        assert_eq!(
+            eval(&source, Tier::Interp),
+            eval(&source, Tier::Jit),
+            "{body}"
+        );
+        assert!(HITS.get() > 0, "missed {body}");
+    }
+}
+
+#[test]
+fn private_slice_rechecks_methods_species_and_bounds() {
+    let source = r#"
+        const input=Array.from({length:19},(_,i)=>i);
+        function compute(x){
+            const a=input.slice();
+            let sum=0;
+            for(let k=0;k<4;k++){
+                a.unshift(x+k);
+                sum+=a.pop();
+                sum+=a.splice(2,1,a.shift())[0];
+            }
+            return sum+a[2]
+        }
+        const log=[];
+        function drive(x){log.push(compute(x))}
+        for(let i=0;i<25;i++)drive(i);
+        const original=Array.prototype.shift;
+        Array.prototype.shift=function(){log.push("shift");return original.call(this)+7};
+        drive(1);
+        Array.prototype.shift=original;
+        input.constructor={get [Symbol.species](){log.push("species");return Array}};
+        drive(2);
+        delete input.constructor;
+        input.length=5;
+        drive(3);
+        Object.defineProperty(input,1,{get(){log.push("read");return 4}});
+        drive(4);
+        input.slice=()=>[8,9,10,11,12,13,14,15];
+        drive(5);
+        log.join("|")
+    "#;
+    assert_eq!(eval(source, Tier::Interp), eval(source, Tier::Jit));
+    assert!(HITS.get() > 0);
+}

@@ -17,6 +17,10 @@ const METHODS: &[(&str, &str)] = &[
     ("sort", "%ArraySort%"),
     ("push", "%ArrayPush%"),
     ("pop", "%ArrayPop%"),
+    ("slice", "%ArraySlice%"),
+    ("shift", "%ArrayShift%"),
+    ("unshift", "%ArrayUnshift%"),
+    ("splice", "%ArraySplice%"),
 ];
 
 pub(crate) fn remember(i: &mut Interp, proto: &Gc) {
@@ -146,11 +150,20 @@ enum Fold {
 pub(crate) struct Plan {
     source: String,
     methods: Vec<&'static str>,
+    iterates: bool,
+    operation: Operation,
+}
+
+enum Operation {
+    Pipeline(Pipeline),
+    Mutation(parse::mutation::Loop),
+}
+
+struct Pipeline {
     transform: Transform,
     filter: Option<(u32, bool)>,
     sort_desc: Option<bool>,
     reverse: bool,
-    iterates: bool,
     init: Scalar,
     fold: Fold,
 }
@@ -180,7 +193,7 @@ impl Plan {
             return None;
         }
         let b = src.try_borrow().ok()?;
-        let data = if self.methods.contains(&"push") || self.iterates {
+        let data = if self.iterates {
             PairReader::new(i)?.integers(&b)?
         } else {
             super::array_destructure::dense_integers(&b, &i.array_proto)?
@@ -188,7 +201,7 @@ impl Plan {
         if data.len() > crate::interpreter::MAX_ARRAY_OP_LEN {
             return None;
         }
-        if self.methods.contains(&"map") {
+        if self.methods.contains(&"map") || self.methods.contains(&"slice") {
             default_species(i, src)?;
         }
         for &name in &self.methods {
@@ -199,6 +212,21 @@ impl Plan {
                 return None;
             }
         }
+        let (result, calls) = match &self.operation {
+            Operation::Pipeline(p) => p.run(data, a)?,
+            Operation::Mutation(m) => m.run(data, a)?,
+        };
+        if !i.try_batch_calls(calls) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::HITS.set(tests::HITS.get() + 1);
+        Some(result)
+    }
+}
+
+impl Pipeline {
+    fn run(&self, data: &[f64], a: i32) -> Option<(f64, u32)> {
         let result = match self.transform {
             Transform::Xor(rhs) => self.consume(data, a, |x| (x ^ rhs.get(a)) as i64),
             Transform::Linear {
@@ -228,12 +256,7 @@ impl Plan {
         let calls = n
             .checked_mul(if self.sort_desc.is_some() { 64 } else { 5 })?
             .checked_add(10)?;
-        if !i.try_batch_calls(calls) {
-            return None;
-        }
-        #[cfg(test)]
-        tests::HITS.set(tests::HITS.get() + 1);
-        Some(result)
+        Some((result, calls))
     }
 
     fn consume(&self, data: &[f64], arg: i32, map: impl Fn(i32) -> i64) -> Option<f64> {
