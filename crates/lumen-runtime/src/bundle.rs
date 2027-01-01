@@ -1,6 +1,6 @@
 //! Single-file application bundles. Resolve modules once by their canonical path.
 //! No application code runs during discovery or emission.
-use crate::{describe_error, esm, esm::js_string_literal as quote, Engine, Value};
+use crate::{esm, esm::js_string_literal as quote, Engine};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 struct Graph {
     ids: HashMap<PathBuf, usize>,
     paths: Vec<PathBuf>,
-    stripper: Option<(Engine, Value)>,
 }
 
 pub fn bundle(entries: &[String]) -> Result<String, String> {
@@ -129,30 +128,6 @@ impl Graph {
         self.add(&path).map(|id| id.to_string())
     }
 
-    fn strip(&mut self, source: String) -> Result<String, String> {
-        // Load just Lumen's existing eraser, lazily, without installing host APIs
-        // or launching a thread pool for a build.
-        if self.stripper.is_none() {
-            let mut engine = Engine::new();
-            let strip = engine
-                .eval_value(concat!(
-                    include_str!("../../lumen-node/src/js/typescript_strip.js"),
-                    "\n__lumenStripTypeScriptTypes;"
-                ))
-                .map_err(|e| e.message)?
-                .map_err(|e| describe_error(engine.ctx(), &e))?;
-            self.stripper = Some((engine, strip));
-        }
-        let (engine, strip) = self.stripper.as_mut().unwrap();
-        let value = engine
-            .call_function(strip, Value::Undefined, &[Value::from_string(source)])
-            .map_err(|e| describe_error(engine.ctx(), &e))?;
-        match value {
-            Value::Str(text) => Ok(text.to_string()),
-            _ => Err("TypeScript transform failed".into()),
-        }
-    }
-
     fn emit(&mut self, path: &Path, out: &mut String) -> Result<(), String> {
         let dir = path.parent().ok_or("missing directory")?;
         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -183,14 +158,10 @@ impl Graph {
                 Err(error) => Err(error),
             }
         };
-        let (factory, deps, lazy, requires) = if matches!(ext, "ts" | "tsx" | "mts" | "cts") {
-            match Engine::strip_simple_annotations(&source).and_then(|s| parse(&s).ok()) {
-                Some(parsed) => parsed,
-                None => parse(&self.strip(source)?)?,
-            }
-        } else {
-            parse(&source)?
-        };
+        if matches!(ext, "ts" | "tsx" | "mts" | "cts") {
+            source = lumen_typescript::strip_typescript(&source).map_err(|e| e.to_string())?;
+        }
+        let (factory, deps, lazy, requires) = parse(&source)?;
         write!(
             out,
             "[{},{},{factory},",

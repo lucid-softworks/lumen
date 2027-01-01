@@ -82,8 +82,7 @@ fn format_range(i: &mut Interp, this: &Value, x: &Value, y: &Value) -> Result<Va
     )))
 }
 
-/// The locale's range join: separator plus the ICU affix-collapsing rules (a prefix-sign start
-/// keeps only its own affixes; a suffix-currency locale drops the start's suffix).
+/// Join the endpoints, collapsing currency affixes only when their displayed signs match.
 fn range_join(o: &Gc, sa: &str, sb: &str) -> (String, &'static str, String) {
     let lang = get_str(o, "__nf_locale");
     let lang = lang.split('-').next().unwrap_or("en").to_string();
@@ -95,28 +94,23 @@ fn range_join(o: &Gc, sa: &str, sb: &str) -> (String, &'static str, String) {
             sb.to_string(),
         );
     }
+    let sign = |s: &str| s.chars().next().filter(|c| matches!(c, '+' | '-'));
+    let start_sign = sign(sa);
+    let share_currency = currency && start_sign == sign(sb);
+    let is_affix = |c: char| !c.is_ascii_digit() && c != '∞';
     if lang == "pt" {
-        // Suffix-currency: the start keeps only its digits ("3 - 5 €").
-        let start = if currency {
-            sa.trim_end_matches(|c: char| !c.is_ascii_digit())
-                .to_string()
-        } else {
-            sa.to_string()
-        };
-        // A shared sign is shown on the start only.
-        let end = if sa.starts_with('+') || sa.starts_with('-') {
-            sb.trim_start_matches(['+', '-']).to_string()
-        } else {
-            sb.to_string()
-        };
-        return (start, " - ", end);
+        if !share_currency {
+            return (sa.to_string(), " - ", sb.to_string());
+        }
+        // Suffix-currency: the start drops its currency ("3 - 5 €").
+        let start = sa.trim_end_matches(is_affix);
+        let end = sb.trim_start_matches(['+', '-']);
+        return (start.to_string(), " - ", end.to_string());
     }
     if currency {
-        if sa.starts_with('+') || sa.starts_with('-') {
-            // A signed start absorbs the shared prefix; the end shows bare digits.
-            let end = sb
-                .trim_start_matches(|c: char| !c.is_ascii_digit())
-                .to_string();
+        if share_currency && start_sign.is_some() {
+            // A signed start absorbs the shared prefix; the end shows the number alone.
+            let end = sb.trim_start_matches(is_affix).to_string();
             return (sa.to_string(), "\u{2013}", end);
         }
         return (sa.to_string(), " \u{2013} ", sb.to_string());

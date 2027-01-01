@@ -15,6 +15,7 @@ publish = false
 bytecode-default = []
 
 [dependencies]
+lumen-typescript = { path = "../lumen-typescript" }
 lumen-fs = { path = "../lumen-fs" }
 lumen-host = { path = "../lumen-host" }
 lumen-node = { path = "../lumen-node" }

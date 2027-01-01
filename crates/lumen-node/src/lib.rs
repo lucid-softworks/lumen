@@ -24,6 +24,7 @@ use std::path::Path;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
+use lumen_fs::dispatch;
 mod async_context;
 mod buffer;
 mod bunhash;
@@ -131,9 +132,12 @@ pub fn extension() -> Extension {
                     "makeEmit" (3) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
+                    "stripTypeScript" (1) => op_strip_typescript,
                     "readText" (1) => op_read_text,
                     "readJsonText" (1) => op_read_json_text,
                     "readBytes" (1) => op_read_bytes,
+                    "fileAsync" (3) => lumen_fs::op_file_async,
+                    "pathAsync" (3) => op_path_async,
                     "readBytesAsync" (3) => op_read_bytes_async,
                     "realpath" (1) => op_realpath,
                     "loadNativeAddon" (1) => napi::op_load_addon,
@@ -165,7 +169,12 @@ pub fn extension() -> Extension {
                     "pathBasenamePosix" (1) => path_posix::op_basename,
                     "pathRelativePosix" (2) => path_posix::op_relative,
                     "pathDirnamePosix" (1) => path_posix::op_dirname,
-                    "bufferDecodeBase64" (1) => buffer::op_decode_base64,
+                    "bufferFromString" (2) => buffer::op_from_string,
+                    "bufferToString" (2) => buffer::op_to_string,
+                    "bufferByteLength" (2) => buffer::op_byte_length,
+                    "bufferSearch" (6) => buffer::op_search,
+                    "bufferCompare" (6) => buffer::op_compare,
+                    "bufferValidate" (2) => buffer::op_validate,
                     "drainMicrotasks" (0) => op_drain_microtasks,
                     "transformJsx" (2) => op_transform_jsx,
                     "stat" (3) => op_stat,
@@ -426,6 +435,32 @@ fn op_is_dir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     Ok(Value::Bool(Path::new(&p).is_dir()))
 }
 
+fn op_strip_typescript(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let Some(Value::Str(source)) = args.first() else {
+        return Err(ctx.make_error("TypeError", r#"The "code" argument must be of type string"#));
+    };
+    lumen_typescript::strip_typescript_with_width(source.as_str(), |c| {
+        // The engine reserves part of plane 16 for individual surrogate units.
+        if c >= '\u{100000}' {
+            lumen_host::string_utf16_units(c.encode_utf8(&mut [0; 4])).len()
+        } else {
+            c.len_utf16()
+        }
+    })
+    .map(Value::from_string)
+    .map_err(|error| {
+        let exception = ctx.make_error("SyntaxError", error.message());
+        if matches!(error, lumen_typescript::StripError::Unsupported(_)) {
+            let _ = ctx.set_member(
+                &exception,
+                "code",
+                Value::str("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX"),
+            );
+        }
+        exception
+    })
+}
+
 /// Read a module/JSON source as text; a miss is an error the resolver turns into
 /// MODULE_NOT_FOUND context.
 fn op_read_text(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -526,14 +561,69 @@ fn decode_file_read(
     ])
 }
 
+fn op_path_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let [cb, Value::Str(op), args @ ..] = args else {
+        return Err(ctx.make_error("TypeError", "expected a path operation"));
+    };
+    let callback = Some(cb.clone());
+    match &**op {
+        "realpath" => realpath_io(ctx, args, callback),
+        "readlink" => readlink_io(ctx, args, callback),
+        "access" => access_io(ctx, args, callback),
+        "stat" => stat_io(ctx, args, callback),
+        "lstat" => lstat_io(ctx, args, callback),
+        "mkdir" => mkdir_io(ctx, args, callback),
+        "rename" => rename_io(ctx, args, callback),
+        "link" => link_io(ctx, args, callback),
+        "copyfile" => copy_file_io(ctx, args, callback),
+        "symlink" => symlink_io(ctx, args, callback),
+        "rm" => rm_io(ctx, args, callback),
+        "scandir" => readdir_types_io(ctx, args, callback),
+        "chmod" => chmod_io(ctx, args, callback),
+        "mkdtemp" => mkdtemp_io(ctx, args, callback),
+        "statfs" => statfs_io(ctx, args, callback),
+        "chown" => chown_io(ctx, args, callback),
+        "lchown" => lchown_io(ctx, args, callback),
+        "utimes" => utimes_io(ctx, args, callback),
+        "lutimes" => lutimes_io(ctx, args, callback),
+        "lchmod" => lchmod_io(ctx, args, callback),
+        "unlink" => {
+            let p = arg_path(ctx, args)?;
+            dispatch(
+                ctx,
+                callback,
+                move || std::fs::remove_file(&p).map_err(|e| (p, e)),
+                |ctx, result| {
+                    result
+                        .map(|()| Value::Undefined)
+                        .map_err(|(p, e)| fs_error(ctx, "unlink", &p, &e))
+                },
+            )
+        }
+        _ => Err(ctx.make_error("TypeError", "unknown path operation")),
+    }
+}
+
 /// Canonicalize (resolve symlinks) for the module cache key; falls back to the input when the
 /// path doesn't exist yet (matching how the JS resolver probes candidates).
-fn op_realpath(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_realpath(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    realpath_io(ctx, args, None)
+}
+
+fn realpath_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
-    match std::fs::canonicalize(&p) {
-        Ok(c) => Ok(Value::from_string(c.to_string_lossy().into_owned())),
-        Err(_) => Ok(Value::from_string(p)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = std::fs::canonicalize(&p);
+            (p, result)
+        },
+        |_, (p, result)| match result {
+            Ok(c) => Ok(Value::from_string(c.to_string_lossy().into_owned())),
+            Err(_) => Ok(Value::from_string(p)),
+        },
+    )
 }
 
 /// Build a Stats-shaped object from real filesystem metadata (the JS glue wraps it with the
@@ -701,97 +791,131 @@ fn fs_error_with_dest(
 }
 
 /// `stat(path)` — follow symlinks.
-fn op_stat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_stat(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    stat_io(ctx, args, None)
+}
+
+fn stat_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
-    match std::fs::metadata(&p) {
-        Ok(m) => Ok(stat_object(
-            ctx,
-            &m,
-            matches!(args.get(2), Some(Value::Bool(true))),
-        )),
-        // A failed optional lookup should not allocate an Error and capture a stack.
-        Err(e)
-            if matches!(args.get(1), Some(Value::Bool(true)))
-                && (e.kind() == std::io::ErrorKind::NotFound
-                    || (cfg!(unix) && e.raw_os_error() == Some(20))) =>
-        {
-            Ok(Value::Undefined)
-        }
-        Err(e) => Err(fs_error(ctx, "stat", &p, &e)),
-    }
+    let bigint = matches!(args.get(2), Some(Value::Bool(true)));
+    let optional = matches!(args.get(1), Some(Value::Bool(true)));
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = std::fs::metadata(&p);
+            (p, result)
+        },
+        move |ctx, (p, result)| {
+            match result {
+                Ok(m) => Ok(stat_object(ctx, &m, bigint)),
+                // A failed optional lookup should not allocate an Error and capture a stack.
+                Err(e)
+                    if optional
+                        && (e.kind() == std::io::ErrorKind::NotFound
+                            || (cfg!(unix) && e.raw_os_error() == Some(20))) =>
+                {
+                    Ok(Value::Undefined)
+                }
+                Err(e) => Err(fs_error(ctx, "stat", &p, &e)),
+            }
+        },
+    )
 }
 
 /// `lstat(path)` — do not follow symlinks.
-fn op_lstat(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_lstat(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    lstat_io(ctx, args, None)
+}
+
+fn lstat_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
-    match std::fs::symlink_metadata(&p) {
-        Ok(m) => Ok(stat_object(
-            ctx,
-            &m,
-            matches!(args.get(2), Some(Value::Bool(true))),
-        )),
-        Err(e)
-            if matches!(args.get(1), Some(Value::Bool(true)))
-                && e.kind() == std::io::ErrorKind::NotFound =>
-        {
-            Ok(Value::Undefined)
-        }
-        Err(e) => Err(fs_error(ctx, "lstat", &p, &e)),
-    }
+    let bigint = matches!(args.get(2), Some(Value::Bool(true)));
+    let optional = matches!(args.get(1), Some(Value::Bool(true)));
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = std::fs::symlink_metadata(&p);
+            (p, result)
+        },
+        move |ctx, (p, result)| match result {
+            Ok(m) => Ok(stat_object(ctx, &m, bigint)),
+            Err(e) if optional && e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Undefined),
+            Err(e) => Err(fs_error(ctx, "lstat", &p, &e)),
+        },
+    )
 }
 
 /// `rm(path, recursive, force, rmdir)` — remove a file or directory tree.
 /// With `rmdir`, only a directory can be removed.
-fn op_rm(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_rm(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    rm_io(ctx, args, None)
+}
+
+fn rm_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let force = matches!(args.get(2), Some(Value::Bool(true)));
     let rmdir = matches!(args.get(3), Some(Value::Bool(true)));
-    // A trailing separator makes even lstat follow the final symlink.
-    // Inspect and remove the same unadorned path so recursive deletion
-    // never traverses a link before failing to remove it as a directory.
-    let trimmed = p.trim_end_matches(std::path::is_separator);
-    let path = if trimmed.is_empty() || Path::new(&p).parent().is_none() {
-        p.as_str()
-    } else {
-        trimmed
-    };
-    let metadata = match std::fs::symlink_metadata(path) {
-        Err(e) if recursive && rmdir => return Err(fs_error(ctx, "lstat", &p, &e)),
-        result => result,
-    };
-    let result = metadata.and_then(|metadata| {
-        if metadata.is_dir() {
-            // Reject a final dot before remove_dir_all can empty the directory
-            // and only then fail to remove the dot entry.
-            #[cfg(unix)]
-            if path == "." || path.ends_with("/.") {
-                return Err(std::io::Error::from_raw_os_error(22));
-            }
-            if recursive {
-                std::fs::remove_dir_all(path)
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            // A trailing separator makes even lstat follow the final symlink.
+            // Inspect and remove the same unadorned path so recursive deletion
+            // never traverses a link before failing to remove it as a directory.
+            let trimmed = p.trim_end_matches(std::path::is_separator);
+            let path = if trimmed.is_empty() || Path::new(&p).parent().is_none() {
+                p.as_str()
             } else {
-                std::fs::remove_dir(path)
+                trimmed
+            };
+            let metadata = match std::fs::symlink_metadata(path) {
+                Err(e) if recursive && rmdir => return (p, "lstat", Err(e)),
+                result => result,
+            };
+            let result = metadata.and_then(|metadata| {
+                if metadata.is_dir() {
+                    // Reject a final dot before remove_dir_all can empty the directory
+                    // and only then fail to remove the dot entry.
+                    #[cfg(unix)]
+                    if path == "." || path.ends_with("/.") {
+                        return Err(std::io::Error::from_raw_os_error(22));
+                    }
+                    if recursive {
+                        std::fs::remove_dir_all(path)
+                    } else {
+                        std::fs::remove_dir(path)
+                    }
+                } else if rmdir {
+                    // The OS refuses files and symlinks here and supplies the errno.
+                    std::fs::remove_dir(path)
+                } else if path.len() != p.len() {
+                    Err(std::io::ErrorKind::NotADirectory.into())
+                } else {
+                    std::fs::remove_file(path)
+                }
+            });
+            (p, if rmdir { "rmdir" } else { "rm" }, result)
+        },
+        move |ctx, (p, op, result)| {
+            match result {
+                Ok(()) => Ok(Value::Undefined),
+                // `force` swallows a missing path, as Node's rmSync does.
+                Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Undefined),
+                Err(e) => Err(fs_error(ctx, op, &p, &e)),
             }
-        } else if rmdir {
-            // The OS refuses files and symlinks here and supplies the errno.
-            std::fs::remove_dir(path)
-        } else if path.len() != p.len() {
-            Err(std::io::ErrorKind::NotADirectory.into())
-        } else {
-            std::fs::remove_file(path)
-        }
-    });
-    match result {
-        Ok(()) => Ok(Value::Undefined),
-        // `force` swallows a missing path, as Node's rmSync does.
-        Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, if rmdir { "rmdir" } else { "rm" }, &p, &e)),
-    }
+        },
+    )
 }
 
 /// `mkdir(path, recursive, mode)` — returns the first created directory (Node's recursive contract).
-fn op_mkdir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_mkdir(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    mkdir_io(ctx, args, None)
+}
+
+fn mkdir_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
     let mut builder = std::fs::DirBuilder::new();
@@ -801,31 +925,50 @@ fn op_mkdir(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(bits as u32);
     }
-    let result = if recursive {
-        // A recursive create fails on a trailing `.`, which `components` drops.
-        builder.create(Path::new(&p).components().collect::<std::path::PathBuf>())
-    } else {
-        builder.create(&p)
-    };
-    match result {
-        Ok(()) => Ok(Value::from_string(p)),
-        Err(e) if recursive && e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(Value::Undefined)
-        }
-        Err(e) => Err(fs_error(ctx, "mkdir", &p, &e)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = if recursive {
+                // A recursive create fails on a trailing `.`, which `components` drops.
+                builder.create(Path::new(&p).components().collect::<std::path::PathBuf>())
+            } else {
+                builder.create(&p)
+            };
+            (p, result)
+        },
+        move |ctx, (p, result)| match result {
+            Ok(()) => Ok(Value::from_string(p)),
+            Err(e) if recursive && e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Ok(Value::Undefined)
+            }
+            Err(e) => Err(fs_error(ctx, "mkdir", &p, &e)),
+        },
+    )
 }
 
 /// `rename(from, to)`.
-fn op_rename(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_rename(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    rename_io(ctx, args, None)
+}
+
+fn rename_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let from = arg_path(ctx, args)?;
     let to = ctx
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
-    match std::fs::rename(&from, &to) {
-        Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error_with_dest(ctx, "rename", &from, Some(&to), &e)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = std::fs::rename(&from, &to);
+            (from, to, result)
+        },
+        |ctx, (from, to, result)| match result {
+            Ok(()) => Ok(Value::Undefined),
+            Err(e) => Err(fs_error_with_dest(ctx, "rename", &from, Some(&to), &e)),
+        },
+    )
 }
 
 // FICLONE is _IOW(0x94, 9, int) on Linux targets using the generic ioctl ABI.
@@ -1115,143 +1258,243 @@ fn copy_file(from: &Path, to: &Path, exclusive: bool) -> std::io::Result<()> {
 }
 
 /// `copyFile(from, to, mode)`.
-fn op_copy_file(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_copy_file(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    copy_file_io(ctx, args, None)
+}
+
+fn copy_file_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let from = lumen_fs::path_arg(ctx, args, 0)?;
     let to = lumen_fs::path_arg(ctx, args, 1)?;
     let mode = args.get(2).and_then(Value::as_num_opt).unwrap_or_default() as u32;
-    let result = if mode & 4 != 0 {
-        force_clone(&from, &to, mode & 1 != 0)
-    } else {
-        copy_file(&from, &to, mode & 1 != 0)
-    };
-    result.map(|()| Value::Undefined).map_err(|e| {
-        fs_error_with_dest(
-            ctx,
-            "copyfile",
-            &from.to_string_lossy(),
-            Some(&to.to_string_lossy()),
-            &e,
-        )
-    })
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = if mode & 4 != 0 {
+                force_clone(&from, &to, mode & 1 != 0)
+            } else {
+                copy_file(&from, &to, mode & 1 != 0)
+            };
+            (from, to, result)
+        },
+        |ctx, (from, to, result)| {
+            result.map(|()| Value::Undefined).map_err(|e| {
+                fs_error_with_dest(
+                    ctx,
+                    "copyfile",
+                    &from.to_string_lossy(),
+                    Some(&to.to_string_lossy()),
+                    &e,
+                )
+            })
+        },
+    )
 }
 
 /// `readdirTypes(path)` — directory entries as `[name, kind]` pairs for `withFileTypes`.
-fn op_readdir_types(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_readdir_types(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    readdir_types_io(ctx, args, None)
+}
+
+fn readdir_types_io(
+    ctx: &mut Ctx,
+    args: &[Value],
+    callback: Option<Value>,
+) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
-    let entries = std::fs::read_dir(&p).map_err(|e| fs_error(ctx, "scandir", &p, &e))?;
-    let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let kind = match entry.file_type() {
-            Ok(ft) if ft.is_dir() => "dir",
-            Ok(ft) if ft.is_symlink() => "symlink",
-            Ok(ft) if ft.is_file() => "file",
-            _ => "other",
-        };
-        items.push((name, kind));
-    }
-    // Only readdir requests the same Rust string order as lumen-fs.
-    // opendir and glob consume the filesystem's native order.
-    if matches!(args.get(1), Some(Value::Bool(true))) {
-        items.sort_by(|a, b| a.0.cmp(&b.0));
-    }
-    let pairs = items
-        .into_iter()
-        .map(|(name, kind)| ctx.make_array(vec![Value::from_string(name), Value::str(kind)]))
-        .collect();
-    Ok(ctx.make_array(pairs))
+    let sorted = matches!(args.get(1), Some(Value::Bool(true)));
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let entries = std::fs::read_dir(&p).map_err(|e| (p, e))?;
+            let mut items = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let kind = match entry.file_type() {
+                    Ok(ft) if ft.is_dir() => "dir",
+                    Ok(ft) if ft.is_symlink() => "symlink",
+                    Ok(ft) if ft.is_file() => "file",
+                    _ => "other",
+                };
+                items.push((name, kind));
+            }
+            // Only readdir requests the same Rust string order as lumen-fs.
+            // opendir and glob consume the filesystem's native order.
+            if sorted {
+                items.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            Ok(items)
+        },
+        |ctx, result: Result<_, (String, std::io::Error)>| {
+            let items = result.map_err(|(p, e)| fs_error(ctx, "scandir", &p, &e))?;
+            let pairs = items
+                .into_iter()
+                .map(|(name, kind)| {
+                    ctx.make_array(vec![Value::from_string(name), Value::str(kind)])
+                })
+                .collect();
+            Ok(ctx.make_array(pairs))
+        },
+    )
 }
 
 /// `readlink(path)`.
-fn op_readlink(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_readlink(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    readlink_io(ctx, args, None)
+}
+
+fn readlink_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
-    match std::fs::read_link(&p) {
-        Ok(target) => Ok(Value::from_string(target.to_string_lossy().into_owned())),
-        Err(e) => Err(fs_error(ctx, "readlink", &p, &e)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = std::fs::read_link(&p);
+            (p, result)
+        },
+        |ctx, (p, result)| match result {
+            Ok(target) => Ok(Value::from_string(target.to_string_lossy().into_owned())),
+            Err(e) => Err(fs_error(ctx, "readlink", &p, &e)),
+        },
+    )
 }
 
 /// `symlink(target, path)`.
-fn op_symlink(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_symlink(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    symlink_io(ctx, args, None)
+}
+
+fn symlink_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let target = arg_path(ctx, args)?;
     let link = ctx
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
-    // Unix has one symlink call; Windows distinguishes file vs directory links (and needs the
-    // privilege / developer mode to create them), so pick by what the target currently is — the
-    // same heuristic Node uses when its `type` argument is omitted.
-    #[cfg(unix)]
-    let r = std::os::unix::fs::symlink(&target, &link);
-    #[cfg(windows)]
-    let r = if std::fs::metadata(&target)
-        .map(|m| m.is_dir())
-        .unwrap_or(false)
-    {
-        std::os::windows::fs::symlink_dir(&target, &link)
-    } else {
-        std::os::windows::fs::symlink_file(&target, &link)
-    };
-    match r {
-        Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error_with_dest(ctx, "symlink", &target, Some(&link), &e)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            // Unix has one symlink call; Windows distinguishes file vs directory links (and needs the
+            // privilege / developer mode to create them), so pick by what the target currently is — the
+            // same heuristic Node uses when its `type` argument is omitted.
+            #[cfg(unix)]
+            let result = std::os::unix::fs::symlink(&target, &link);
+            #[cfg(windows)]
+            let result = if std::fs::metadata(&target)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
+                std::os::windows::fs::symlink_dir(&target, &link)
+            } else {
+                std::os::windows::fs::symlink_file(&target, &link)
+            };
+            (target, link, result)
+        },
+        |ctx, (target, link, result)| match result {
+            Ok(()) => Ok(Value::Undefined),
+            Err(e) => Err(fs_error_with_dest(ctx, "symlink", &target, Some(&link), &e)),
+        },
+    )
 }
 
 /// `access(path)` — existence/readability check; rejects with ENOENT if absent.
-fn op_access(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_access(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    access_io(ctx, args, None)
+}
+
+fn access_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
-    match std::fs::metadata(&p) {
-        Ok(_) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "access", &p, &e)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = std::fs::metadata(&p);
+            (p, result)
+        },
+        |ctx, (p, result)| match result {
+            Ok(_) => Ok(Value::Undefined),
+            Err(e) => Err(fs_error(ctx, "access", &p, &e)),
+        },
+    )
 }
 
 /// `chmod(path, mode)`.
-fn op_chmod(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_chmod(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    chmod_io(ctx, args, None)
+}
+
+fn chmod_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let mode = args.get(1).and_then(|v| v.as_num_opt()).unwrap_or(0.0) as u32;
-    // Unix applies the full POSIX mode. Windows has no POSIX permissions — the only bit it can
-    // honour (as Node does) is read-only: clear it when the owner-write bit is set, set it
-    // otherwise.
-    #[cfg(unix)]
-    let perms = {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::Permissions::from_mode(mode)
-    };
-    #[cfg(windows)]
-    let perms = match std::fs::metadata(&p) {
-        Ok(m) => {
-            let mut perms = m.permissions();
-            perms.set_readonly(mode & 0o200 == 0);
-            perms
-        }
-        Err(e) => return Err(fs_error(ctx, "chmod", &p, &e)),
-    };
-    match std::fs::set_permissions(&p, perms) {
-        Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error(ctx, "chmod", &p, &e)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            // Unix applies the full POSIX mode. Windows has no POSIX permissions — the only bit it can
+            // honour (as Node does) is read-only: clear it when the owner-write bit is set, set it
+            // otherwise.
+            #[cfg(unix)]
+            let perms = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::Permissions::from_mode(mode)
+            };
+            #[cfg(windows)]
+            let perms = match std::fs::metadata(&p) {
+                Ok(m) => {
+                    let mut perms = m.permissions();
+                    perms.set_readonly(mode & 0o200 == 0);
+                    perms
+                }
+                Err(e) => return (p, Err(e)),
+            };
+            let result = std::fs::set_permissions(&p, perms);
+            (p, result)
+        },
+        |ctx, (p, result)| match result {
+            Ok(()) => Ok(Value::Undefined),
+            Err(e) => Err(fs_error(ctx, "chmod", &p, &e)),
+        },
+    )
 }
 
 #[cfg(unix)]
-fn ownership_path(ctx: &mut Ctx, args: &[Value], op: &str, follow: bool) -> Result<Value, Value> {
+fn ownership_path(
+    ctx: &mut Ctx,
+    args: &[Value],
+    op: &'static str,
+    follow: bool,
+    callback: Option<Value>,
+) -> Result<Value, Value> {
     let path = arg_path(ctx, args)?;
     let uid = args.get(1).and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
     let gid = args.get(2).and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
-    let result = if follow {
-        std::os::unix::fs::chown(&path, Some(uid), Some(gid))
-    } else {
-        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))
-    };
-    result
-        .map(|()| Value::Undefined)
-        .map_err(|error| fs_error(ctx, op, &path, &error))
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = if follow {
+                std::os::unix::fs::chown(&path, Some(uid), Some(gid))
+            } else {
+                std::os::unix::fs::lchown(&path, Some(uid), Some(gid))
+            };
+            (path, result)
+        },
+        move |ctx, (path, result)| {
+            result
+                .map(|()| Value::Undefined)
+                .map_err(|error| fs_error(ctx, op, &path, &error))
+        },
+    )
 }
 
-fn op_chown(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_chown(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    chown_io(ctx, args, None)
+}
+
+fn chown_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     #[cfg(unix)]
     {
-        ownership_path(ctx, args, "chown", true)
+        ownership_path(ctx, args, "chown", true, callback)
     }
     #[cfg(not(unix))]
     {
@@ -1260,10 +1503,14 @@ fn op_chown(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value>
     }
 }
 
-fn op_lchown(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_lchown(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    lchown_io(ctx, args, None)
+}
+
+fn lchown_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     #[cfg(unix)]
     {
-        ownership_path(ctx, args, "lchown", false)
+        ownership_path(ctx, args, "lchown", false, callback)
     }
     #[cfg(not(unix))]
     {
@@ -1272,7 +1519,11 @@ fn op_lchown(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
     }
 }
 
-fn op_lchmod(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_lchmod(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    lchmod_io(ctx, args, None)
+}
+
+fn lchmod_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let path = arg_path(ctx, args)?;
     let mode = args.get(1).and_then(Value::as_num_opt).unwrap_or(0.0) as u32;
     #[cfg(target_os = "macos")]
@@ -1280,20 +1531,27 @@ fn op_lchmod(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
         use std::os::unix::ffi::OsStrExt;
         let c_path = std::ffi::CString::new(std::ffi::OsStr::new(&path).as_bytes())
             .map_err(|_| ctx.make_error("TypeError", "path must not contain NUL bytes"))?;
-        if unsafe { lchmod(c_path.as_ptr(), mode) } == 0 {
-            Ok(Value::Undefined)
-        } else {
-            Err(fs_error(
-                ctx,
-                "lchmod",
-                &path,
-                &std::io::Error::last_os_error(),
-            ))
-        }
+        dispatch(
+            ctx,
+            callback,
+            move || {
+                // SAFETY: c_path remains valid throughout lchmod.
+                if unsafe { lchmod(c_path.as_ptr(), mode) } == 0 {
+                    Ok(())
+                } else {
+                    Err((path, std::io::Error::last_os_error()))
+                }
+            },
+            |ctx, result| {
+                result
+                    .map(|()| Value::Undefined)
+                    .map_err(|(path, e)| fs_error(ctx, "lchmod", &path, &e))
+            },
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = mode;
+        let _ = (mode, callback);
         Err(ctx.make_error(
             "Error",
             format!("ENOSYS: lchmod is not supported on this platform, lchmod '{path}'"),
@@ -1307,42 +1565,67 @@ extern "C" {
 }
 
 /// Node appends six random characters. Atomic creation handles collisions.
-fn op_mkdtemp(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_mkdtemp(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    mkdtemp_io(ctx, args, None)
+}
+
+fn mkdtemp_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let prefix = arg_path(ctx, args)?;
-    let mut random = lumen_host::OsRandom::default();
-    #[cfg(not(unix))]
-    let builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    for _ in 0..1000 {
-        let mut bytes = [0u8; 6];
-        random
-            .fill(&mut bytes)
-            .map_err(|e| fs_error(ctx, "mkdtemp", &prefix, &e))?;
-        let mut candidate = prefix.clone();
-        candidate.extend(bytes.map(|b| ALPHABET[b as usize % ALPHABET.len()] as char));
-        match builder.create(&candidate) {
-            Ok(()) => return Ok(Value::from_string(candidate)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(fs_error(ctx, "mkdtemp", &candidate, &e)),
-        }
-    }
-    Err(ctx.make_error("Error", format!("mkdtemp '{prefix}': exhausted candidates")))
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let mut random = lumen_host::OsRandom::default();
+            #[cfg(not(unix))]
+            let builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            for _ in 0..1000 {
+                let mut bytes = [0u8; 6];
+                random.fill(&mut bytes).map_err(|e| (prefix.clone(), e))?;
+                let mut candidate = prefix.clone();
+                candidate.extend(bytes.map(|b| ALPHABET[b as usize % ALPHABET.len()] as char));
+                match builder.create(&candidate) {
+                    Ok(()) => return Ok(candidate),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err((candidate, e)),
+                }
+            }
+            Err((prefix, std::io::Error::other("exhausted candidates")))
+        },
+        |ctx, result| {
+            result
+                .map(Value::from_string)
+                .map_err(|(path, e)| fs_error(ctx, "mkdtemp", &path, &e))
+        },
+    )
 }
 
 /// `link(existingPath, newPath)` — create a hard link.
-fn op_link(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_link(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    link_io(ctx, args, None)
+}
+
+fn link_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let existing = arg_path(ctx, args)?;
     let new = ctx
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
-    match std::fs::hard_link(&existing, &new) {
-        Ok(()) => Ok(Value::Undefined),
-        Err(e) => Err(fs_error_with_dest(ctx, "link", &existing, Some(&new), &e)),
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || {
+            let result = std::fs::hard_link(&existing, &new);
+            (existing, new, result)
+        },
+        |ctx, (existing, new, result)| match result {
+            Ok(()) => Ok(Value::Undefined),
+            Err(e) => Err(fs_error_with_dest(ctx, "link", &existing, Some(&new), &e)),
+        },
+    )
 }
 
 /// `utimes(path, atimeSec, mtimeSec)` / `lutimes(...)` — set access/modification times.
@@ -1372,7 +1655,13 @@ extern "C" {
     fn lutimes(path: *const std::os::raw::c_char, times: *const Timeval) -> i32;
 }
 
-fn set_times(ctx: &mut Ctx, args: &[Value], follow: bool, op: &str) -> Result<Value, Value> {
+fn set_times(
+    ctx: &mut Ctx,
+    args: &[Value],
+    follow: bool,
+    op: &'static str,
+    callback: Option<Value>,
+) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let atime = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let mtime = ctx.coerce_number(args.get(2).unwrap_or(&Value::Undefined))?;
@@ -1383,18 +1672,29 @@ fn set_times(ctx: &mut Ctx, args: &[Value], follow: bool, op: &str) -> Result<Va
             Err(_) => return Err(ctx.make_error("Error", "path contains a NUL byte")),
         };
         let times = [timeval_from_secs(atime), timeval_from_secs(mtime)];
-        // SAFETY: `c_path` is a valid NUL-terminated string; `times` is a 2-element array.
-        let rc = unsafe {
-            if follow {
-                utimes(c_path.as_ptr(), times.as_ptr())
-            } else {
-                lutimes(c_path.as_ptr(), times.as_ptr())
-            }
-        };
-        if rc != 0 {
-            return Err(fs_error(ctx, op, &p, &std::io::Error::last_os_error()));
-        }
-        Ok(Value::Undefined)
+        dispatch(
+            ctx,
+            callback,
+            move || {
+                // SAFETY: `c_path` is a valid NUL-terminated string; `times` is a 2-element array.
+                let rc = unsafe {
+                    if follow {
+                        utimes(c_path.as_ptr(), times.as_ptr())
+                    } else {
+                        lutimes(c_path.as_ptr(), times.as_ptr())
+                    }
+                };
+                if rc != 0 {
+                    return Err((p, std::io::Error::last_os_error()));
+                }
+                Ok(())
+            },
+            move |ctx, result| {
+                result
+                    .map(|()| Value::Undefined)
+                    .map_err(|(p, e)| fs_error(ctx, op, &p, &e))
+            },
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -1408,12 +1708,20 @@ fn set_times(ctx: &mut Ctx, args: &[Value], follow: bool, op: &str) -> Result<Va
     }
 }
 
-fn op_utimes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    set_times(ctx, args, true, "utime")
+fn op_utimes(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    utimes_io(ctx, args, None)
 }
 
-fn op_lutimes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
-    set_times(ctx, args, false, "lutime")
+fn utimes_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
+    set_times(ctx, args, true, "utime", callback)
+}
+
+fn op_lutimes(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    lutimes_io(ctx, args, None)
+}
+
+fn lutimes_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
+    set_times(ctx, args, false, "lutime", callback)
 }
 
 /// `statfs(path)` — filesystem statistics via `statvfs(3)`. Returns the fields Node's
@@ -1458,7 +1766,11 @@ extern "C" {
     fn statvfs(path: *const std::os::raw::c_char, buf: *mut Statvfs) -> i32;
 }
 
-fn op_statfs(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
+fn op_statfs(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    statfs_io(ctx, args, None)
+}
+
+fn statfs_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -1466,31 +1778,36 @@ fn op_statfs(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value
             Ok(c) => c,
             Err(_) => return Err(ctx.make_error("Error", "path contains a NUL byte")),
         };
-        let mut buf: std::mem::MaybeUninit<Statvfs> = std::mem::MaybeUninit::zeroed();
-        // SAFETY: `c_path` is NUL-terminated; `buf` is a zeroed struct at least as large as the
-        // platform's `struct statvfs` (extra trailing padding), so the write stays in bounds.
-        let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(fs_error(
-                ctx,
-                "statfs",
-                &p,
-                &std::io::Error::last_os_error(),
-            ));
-        }
-        let s = unsafe { buf.assume_init() };
-        let o = Value::Obj(ctx.new_object());
-        let set = |k: &str, v: f64, ctx: &mut Ctx| {
-            let _ = ctx.set_member(&o, k, Value::Num(v));
-        };
-        set("type", 0.0, ctx);
-        set("bsize", s.f_bsize as f64, ctx);
-        set("blocks", s.f_blocks as f64, ctx);
-        set("bfree", s.f_bfree as f64, ctx);
-        set("bavail", s.f_bavail as f64, ctx);
-        set("files", s.f_files as f64, ctx);
-        set("ffree", s.f_ffree as f64, ctx);
-        Ok(o)
+        dispatch(
+            ctx,
+            callback,
+            move || {
+                let mut buf: std::mem::MaybeUninit<Statvfs> = std::mem::MaybeUninit::zeroed();
+                // SAFETY: `c_path` is NUL-terminated; `buf` is a zeroed struct at least as large as the
+                // platform's `struct statvfs` (extra trailing padding), so the write stays in bounds.
+                let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+                if rc != 0 {
+                    return Err((p, std::io::Error::last_os_error()));
+                }
+                // SAFETY: statvfs succeeded and the padding was zero initialized.
+                Ok(unsafe { buf.assume_init() })
+            },
+            |ctx, result| {
+                let s = result.map_err(|(p, e)| fs_error(ctx, "statfs", &p, &e))?;
+                let o = Value::Obj(ctx.new_object());
+                let set = |k: &str, v: f64, ctx: &mut Ctx| {
+                    let _ = ctx.set_member(&o, k, Value::Num(v));
+                };
+                set("type", 0.0, ctx);
+                set("bsize", s.f_bsize as f64, ctx);
+                set("blocks", s.f_blocks as f64, ctx);
+                set("bfree", s.f_bfree as f64, ctx);
+                set("bavail", s.f_bavail as f64, ctx);
+                set("files", s.f_files as f64, ctx);
+                set("ffree", s.f_ffree as f64, ctx);
+                Ok(o)
+            },
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

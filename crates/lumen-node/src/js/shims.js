@@ -512,12 +512,70 @@
     return protocol + host + pathname + search + hash;
   }
 
-  const resolve = (from, to) => new URL(to, new URL(from, "http://localhost")).href;
+  // Drops `.` and `..` from the segments of a path. A `..` above the start is kept only in a relative path.
+  function removeDotSegments(segments, absolute) {
+    const kept = [];
+    let above = 0;
+    for (const segment of segments) {
+      if (segment === ".") continue;
+      if (segment !== "..") kept.push(segment);
+      else if (kept.length > (absolute ? 1 : 0)) kept.pop();
+      else above++;
+    }
+    return absolute ? kept : [...Array(above).fill(".."), ...kept];
+  }
 
-  // Legacy resolveObject: resolve, then hand back a parse()-shaped object.
+  // Legacy resolveObject. Unlike `new URL(relative, source)`, the source can be a bare path.
   function resolveObject(source, relative) {
     if (!source) return relative;
-    return legacyParse(resolve(typeof source === "string" ? source : format(source), relative));
+    const parse = (url) => legacyParse(typeof url === "string" ? url : format(url), false, true);
+    const base = parse(source);
+    const target = parse(relative);
+    if (target.protocol && target.protocol !== base.protocol) {
+      // `http:host/path` leaves out the slashes.
+      if (target.host || target.protocol === "file:" || !target.pathname || !slashedProtocol.test(target.protocol)) return target;
+      return parse(target.protocol + "//" + target.href.slice(target.protocol.length).replace(/^\/+/, ""));
+    }
+    if (target.slashes && !target.protocol) {
+      target.protocol = base.protocol;
+      if (slashedProtocol.test(target.protocol) && target.hostname && !target.pathname) target.pathname = target.path = "/";
+      target.href = format(target);
+      return target;
+    }
+
+    base.hash = target.hash;
+    if (target.host !== null) {
+      for (const key of ["auth", "host", "port", "hostname"]) base[key] = target[key];
+      base.slashes ||= target.slashes;
+    }
+    const targetPath = target.pathname || "";
+    if (target.host !== null || targetPath || target.search) {
+      base.search = target.search;
+      base.query = target.query;
+    }
+    // A lone query keeps the path as it is, but a lone hash normalizes it.
+    const onlyHash = target.host === null && !targetPath && !target.search && target.hash && base.pathname;
+    if (target.host !== null || targetPath || onlyHash) {
+      const basePath = base.pathname || "";
+      let path = onlyHash ? basePath : targetPath;
+      if (!onlyHash && target.host === null && !targetPath.startsWith("/")) {
+        path = basePath.slice(0, basePath.lastIndexOf("/") + 1) + targetPath;
+        if (base.host && !path.startsWith("/")) path = "/" + path;
+      }
+      const segments = path.split("/");
+      const directory = segments.at(-1) === "" || (/^\.\.?$/.test(segments.at(-1)) && (base.host || segments.length > 1));
+      const kept = removeDotSegments(segments, path.startsWith("/"));
+      if (directory && !kept.join("/").endsWith("/")) kept.push("");
+      base.pathname = kept.join("/") || null;
+    }
+    base.path = base.pathname || base.search ? (base.pathname || "") + (base.search || "") : null;
+    base.href = format(base);
+    return base;
+  }
+
+  function resolve(from, to) {
+    const url = resolveObject(from, to);
+    return typeof url === "string" ? url : url.href;
   }
 
   // What http.request(new URL(...)) uses. Mirrors Node: bracket-free IPv6 hostname, numeric port

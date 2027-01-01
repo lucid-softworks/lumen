@@ -106,7 +106,7 @@ source = "git+https://github.com/lucid-softworks/url?rev=306938dd9ae4da7ad3ffed4
 
 [[package]]
 name = "lumen"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "corosensei",
  "mimalloc",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-cli"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen-host",
  "lumen-node",
@@ -126,38 +126,39 @@ dependencies = [
 
 [[package]]
 name = "lumen-difftest"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-fs"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen-host",
 ]
 
 [[package]]
 name = "lumen-host"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-node"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen",
  "lumen-fs",
  "lumen-host",
  "lumen-tls",
+ "lumen-typescript",
 ]
 
 [[package]]
 name = "lumen-repl"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen-host",
  "lumen-runtime",
@@ -165,41 +166,42 @@ dependencies = [
 
 [[package]]
 name = "lumen-runtime"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen",
  "lumen-fs",
  "lumen-host",
  "lumen-node",
  "lumen-timers",
+ "lumen-typescript",
  "lumen-web",
 ]
 
 [[package]]
 name = "lumen-sandbox"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen",
 ]
 
 [[package]]
 name = "lumen-timers"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen-host",
 ]
 
 [[package]]
 name = "lumen-tls"
-version = "0.1.26"
+version = "0.2.0"
 
 [[package]]
 name = "lumen-typescript"
-version = "0.1.26"
+version = "0.2.0"
 
 [[package]]
 name = "lumen-wasm"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "js-sys",
  "lumen",
@@ -208,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-web"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lucid-url",
  "lumen",
@@ -286,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "test262-runner"
-version = "0.1.26"
+version = "0.2.0"
 dependencies = [
  "lumen",
 ]
