@@ -15,7 +15,7 @@ fn recursive_mkdir_accepts_dot_segments() {
             fs.mkdirSync("d/./e/.", recursive);
             fs.mkdirSync("f/../g/.", recursive);
             fs.mkdirSync("a/b/c/.", recursive);
-            console.log(["a/b/c", "d/e", "f", "g"].map(p => fs.statSync(p).isDirectory()).join());
+            console.log(["a/b/c", "d/e", "f", "g"].map(p => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() ?? false).join());
             "#,
         ])
         .output()
@@ -24,6 +24,7 @@ fn recursive_mkdir_accepts_dot_segments() {
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        "true,true,true,true"
+        // Windows resolves `..` before it looks at the disk, so `f` is not needed there.
+        format!("true,true,{},true", cfg!(not(windows)))
     );
 }
