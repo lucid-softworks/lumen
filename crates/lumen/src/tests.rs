@@ -8574,16 +8574,16 @@ fn regexp_proto_getters() {
 }
 #[test]
 fn date_format_methods() {
-    assert_eq!(run("new Date(0).toDateString()"), "Thu Jan 01 1970");
+    assert_eq!(run("new Date(1970,0,1).toDateString()"), "Thu Jan 01 1970");
     assert_eq!(
         run("new Date(0).toUTCString()"),
         "Thu, 01 Jan 1970 00:00:00 GMT"
     );
     assert_eq!(
-        run("new Date(Date.UTC(2020,0,15,10,30,0)).toDateString()"),
+        run("new Date(2020,0,15,10,30,0).toDateString()"),
         "Wed Jan 15 2020"
     );
-    assert_eq!(run("new Date(0).toTimeString().slice(0,8)"), "00:00:00");
+    assert_eq!(run("new Date(1970,0,1).toTimeString().slice(0,8)"), "00:00:00");
     assert_eq!(run("typeof new Date(0).toLocaleString()"), "string");
     assert_eq!(run("new Date(NaN).toDateString()"), "Invalid Date");
     assert_eq!(
@@ -11709,8 +11709,8 @@ fn date_parse_rfc() {
 }
 #[test]
 fn date_get_set_year() {
-    assert_eq!(run("new Date(Date.UTC(1970,0,1)).getYear()"), "70");
-    assert_eq!(run("new Date(Date.UTC(2020,0,1)).getYear()"), "120");
+    assert_eq!(run("new Date(1970,0,1).getYear()"), "70");
+    assert_eq!(run("new Date(2020,0,1).getYear()"), "120");
     assert_eq!(
         run("var d=new Date(0); d.setYear(99); d.getFullYear()"),
         "1999"
@@ -18564,10 +18564,9 @@ fn date_called_as_function_returns_string() {
     assert_eq!(run("typeof Date()"), "string");
     // Date() ignores its arguments — even through a bound wrapper.
     assert_eq!(run("var b = Date.bind(null); typeof b(0,0,0)"), "string");
-    // Date.prototype.toString uses the human-readable (non-ISO) format.
     assert_eq!(
-        run("new Date(0).toString()"),
-        "Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)"
+        run("var d = new Date(0); d.toString() === d.toDateString() + ' ' + d.toTimeString()"),
+        "true"
     );
 }
 

@@ -69,8 +69,9 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
         same('01 Jan 2026 UTC +0200', ten - 12 * hour);
         same('01 Jan 2026 10:00:00 GMT;', ten);
         same('"Thu, 01 Jan 2026 10:00:00 GMT"', ten);
-        same('Thursday - January 1, 2026 0:30 AM', ten - 9.5 * hour);
-        same('Jan 1, 2026 0:30 PM', ten + 2.5 * hour);
+        const localTen = new Date(2026, 0, 1, 10).getTime();
+        same('Thursday - January 1, 2026 0:30 AM', new Date(2026, 0, 1, 0, 30).getTime());
+        same('Jan 1, 2026 0:30 PM', new Date(2026, 0, 1, 12, 30).getTime());
         // Refused, where the 5 was lost before and the 10 taken for the day.
         same('Jan-05 2026 10 GMT', NaN);
         for (const text of [
@@ -85,7 +86,7 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
             '01 Jan -1 00:00:00 GMT', '01 Jan -0000 00:00:00 GMT',
         ]) same(text, NaN);
         // A zone before the numbers says nothing, as any other word there.
-        same('PST 01 Jan 2026 10:00', ten);
+        same('PST 01 Jan 2026 10:00', localTen);
         same('GMT 01 Jan 2026 10:00:00 +0200', ten - 2 * hour);
         same('Thu, 01 Jan 2026 10:00:00 GMT', ten);
         same('Thu, 01 Jan 2026 10:00:00 +0200', ten - 2 * hour);
@@ -98,11 +99,11 @@ fn mail_dates_keep_their_zone_and_half_of_the_day() {
         same('Thu, 01 Jan 2026 10:00:00 -0800 (a (PDT) comment)', ten + 8 * hour);
         // As in V8, a backslash doesn't keep a comment open or closed.
         same('Thu, 01 Jan 2026 10:00:00 GMT (\\) PST)', NaN);
-        same('Thu, 01 Jan 2026 10:00:00 (\\() PST', ten);
+        same('Thu, 01 Jan 2026 10:00:00 (\\() PST', localTen);
         same('01 Jan -0001 00:00:00 GMT', Date.UTC(-1, 0, 1));
         same('Thu, 01 Jan 026 10:00:00 GMT', ten);
         same('Thu, 01 Jan 00026 10:00:00 GMT', ten);
-        same('Jan/ 1, 2026 10:00:00 \0 PST', ten);
+        same('Jan/ 1, 2026 10:00:00 \0 PST', localTen);
         same('01 Jan 100 00:00:00 GMT', Date.UTC(100, 0, 1));
         same('Jan 1, 2026 10:00:00 PM GMT', ten + 12 * hour);
         same('Jan 1, 2026 12:00:00 AM GMT', ten - 10 * hour);
