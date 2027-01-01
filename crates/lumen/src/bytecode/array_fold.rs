@@ -9,6 +9,7 @@ mod parse;
 pub(crate) use parse::search_operand;
 #[cfg(test)]
 mod tests;
+mod virtual_array;
 
 pub(super) const METHODS: &[(&str, &str)] = &[
     ("map", "%ArrayMap%"),
@@ -17,6 +18,7 @@ pub(super) const METHODS: &[(&str, &str)] = &[
     ("reduceRight", "%ArrayReduceRight%"),
     ("sort", "%ArraySort%"),
     ("push", "%ArrayPush%"),
+    ("slice", "%ArraySlice%"),
     ("pop", "%ArrayPop%"),
     ("shift", "%ArrayShift%"),
     ("unshift", "%ArrayUnshift%"),
@@ -169,11 +171,20 @@ enum Fold {
 pub(crate) struct Plan {
     source: String,
     methods: Vec<&'static str>,
+    iterates: bool,
+    operation: Operation,
+}
+
+enum Operation {
+    Pipeline(Pipeline),
+    Virtual(virtual_array::Reduction),
+}
+
+struct Pipeline {
     transform: Transform,
     filter: Option<(u32, bool)>,
     sort_desc: Option<bool>,
     reverse: bool,
-    iterates: bool,
     init: Scalar,
     fold: Fold,
 }
@@ -181,7 +192,8 @@ pub(crate) struct Plan {
 impl Plan {
     pub(crate) fn run(&self, i: &mut Interp, env: &RefCell<Scope>, arg: f64) -> Option<f64> {
         let a = arg as i32;
-        if (a as f64).to_bits() != arg.to_bits()
+        if (matches!(self.operation, Operation::Pipeline(_))
+            && (a as f64).to_bits() != arg.to_bits())
             || i.constructing
             || i.multi_realm()
             || i.depth + 4 >= crate::interpreter::MAX_EVAL_DEPTH
@@ -211,11 +223,30 @@ impl Plan {
         if data.len() > crate::interpreter::MAX_ARRAY_OP_LEN {
             return None;
         }
-        if self.methods.contains(&"map") {
+        if self.methods.contains(&"map") || self.methods.contains(&"slice") {
             default_species(i, src)?;
         }
         check_methods(i, &b, &self.methods)?;
-        let result = match self.transform {
+        let (result, cost) = match &self.operation {
+            Operation::Pipeline(p) => (p.run(data, a)?, if p.sort_desc.is_some() { 64 } else { 5 }),
+            Operation::Virtual(plan) => (plan.run(data, arg)?, 2),
+        };
+        // Include callback, iterator, species and comparison calls. A possible
+        // collection always returns to ordinary dispatch before any JS effects.
+        let n = u32::try_from(data.len()).ok()?;
+        let calls = n.checked_mul(cost)?.checked_add(10)?;
+        if !i.try_batch_calls(calls) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::HITS.set(tests::HITS.get() + 1);
+        Some(result)
+    }
+}
+
+impl Pipeline {
+    fn run(&self, data: &[f64], a: i32) -> Option<f64> {
+        match self.transform {
             Transform::Xor(rhs) => self.consume(data, a, |x| (x ^ rhs.get(a)) as i64),
             Transform::Linear {
                 scale,
@@ -237,19 +268,7 @@ impl Plan {
                     self.consume(data, a, map)
                 }
             }
-        }?;
-        // Include callback, iterator, species and comparison calls. A possible
-        // collection always returns to ordinary dispatch before any JS effects.
-        let n = u32::try_from(data.len()).ok()?;
-        let calls = n
-            .checked_mul(if self.sort_desc.is_some() { 64 } else { 5 })?
-            .checked_add(10)?;
-        if !i.try_batch_calls(calls) {
-            return None;
         }
-        #[cfg(test)]
-        tests::HITS.set(tests::HITS.get() + 1);
-        Some(result)
     }
 
     fn consume(&self, data: &[f64], arg: i32, map: impl Fn(i32) -> i64) -> Option<f64> {
