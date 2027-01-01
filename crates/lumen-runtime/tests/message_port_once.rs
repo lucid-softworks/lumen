@@ -99,3 +99,32 @@ fn message_port_reads_capture_once_per_operation() {
         )
         .unwrap();
 }
+
+#[test]
+fn aborting_a_duplicate_registration_leaves_the_message_queued() {
+    Runtime::new()
+        .eval_module(
+            r#"
+            import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                const controller = new AbortController();
+                let calls = 0;
+                function listener() { calls++; }
+                p.once("message", listener);
+                p.addEventListener("message", listener, { signal: controller.signal });
+                controller.abort();
+                if (p.hasRef()) throw Error("aborted listener retained");
+                q.postMessage("hello");
+                await new Promise(resolve => setTimeout(resolve, 30));
+                if (calls || receiveMessageOnPort(p)?.message !== "hello")
+                    throw Error("aborted listener consumed a message");
+            } finally {
+                p.close();
+                q.close();
+            }
+            "#,
+            "port_abort_duplicate.mjs",
+        )
+        .unwrap();
+}

@@ -371,10 +371,10 @@
   // during dispatch. Node adapters share identity with the original callback.
   const originalListener = new WeakMap();
   function portListener(port, type, fn) {
-    if (typeof fn !== "function") return fn;
+    if (fn == null) return undefined;
     return port._listeners.get(type)?.find(({ callback, capture }) =>
       !capture && (callback === fn || originalListener.get(callback) === fn)
-    )?.callback;
+    );
   }
   function addPortListener(port, type, fn, once) {
     if (typeof fn !== "function") throw new TypeError("listener must be a function");
@@ -424,7 +424,18 @@
     addEventListener(type, fn, options) {
       const first = !this._listeners.get("message")?.length;
       const capture = options === true || !!options?.capture;
-      if (!capture) fn = portListener(this, type, fn) ?? fn;
+      const existing = !capture && portListener(this, type, fn);
+      if (existing) {
+        // EventTarget skips duplicates before installing the abort hook.
+        // Cancel only this registration, even if the callback is later reused.
+        const signal = options?.signal;
+        if (signal && !signal.aborted) {
+          signal.addEventListener("abort", () => {
+            if (!existing.removed) this.removeEventListener(type, existing.callback);
+          }, { once: true });
+        }
+        return;
+      }
       super.addEventListener(type, fn, {
         capture,
         get signal() { return options?.signal; },
@@ -438,7 +449,7 @@
     removeEventListener(type, fn, options) {
       const hadMessages = this._listeners.get("message")?.length;
       const capture = options === true || !!options?.capture;
-      if (!capture) fn = portListener(this, type, fn) ?? fn;
+      if (!capture) fn = portListener(this, type, fn)?.callback ?? fn;
       super.removeEventListener(type, fn, capture);
       if (hadMessages && !this._listeners.get("message")?.length) {
         this._started = false;
