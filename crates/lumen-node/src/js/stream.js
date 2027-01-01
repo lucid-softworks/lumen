@@ -784,7 +784,14 @@ defineMethods(Writable, class extends Stream {
         finalCallback(error);
       } finally {
         inHook = false;
-        if (state.readAfterEnd) finishDeferredRead(this, state);
+        // A delivery read recorded before finalization began must not
+        // be dropped while a microtask-only flush is still pending.
+        // Transfer it to the drained marker, whose consumption and
+        // expiry already live at push(null) and finalCallback.
+        if (state.readAfterEnd && state.finalPending && !this._readableState?.ended) {
+          state.drainedWhileFinalPending = true;
+          state.readAfterEnd = false;
+        } else if (state.readAfterEnd) finishDeferredRead(this, state);
       }
       if (state.finishQueued) {
         // Without a pending write, end(callback) observes destruction
