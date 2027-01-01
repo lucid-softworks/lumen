@@ -277,7 +277,10 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
   const pending = { read, allowMicrotasks, afterEnd, queued };
   writable.initialRead = pending;
   process.nextTick(() => {
-    if (writable.initialRead !== pending) return;
+    // A write may have moved this same read behind its completion tick.
+    // Keep the original subscription boundary for a later end() call.
+    if (writable.initialRead?.read !== read) return;
+    if (writable.initialRead !== pending && writable.ended) return;
     pending.allowMicrotasks = false;
     if (!stream._readableState.ended && writable.ended && writable.active &&
         !writable.active.dispatched && (afterEnd || "_final" in stream)) {

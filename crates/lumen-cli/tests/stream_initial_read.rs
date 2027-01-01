@@ -63,18 +63,20 @@ for (const earlier of [true, false]) {
 }
 // Only writes already submitted can enqueue a completion ahead of the
 // initial read. A second asynchronous write falls beyond that boundary.
-for (const order of ["before", "between", "after", "twice"]) {
+for (const order of ["before", "between", "after", "twice", "earlyTick", "lateTick"]) {
   const s = new Transform({ transform(x, enc, cb) { process.nextTick(cb); } });
-  if (order === "between" || order === "twice") s.write("x");
+  if (order !== "before" && order !== "after") s.write("x");
   if (order === "after" || order === "twice") s.end("y");
+  if (order === "earlyTick") process.nextTick(() => s.end());
   s.on("readable", () => {});
   if (order === "before") s.end("x");
   if (order === "between") s.end();
+  if (order === "lateTick") process.nextTick(() => s.end());
   const events = [];
   finished(s, error => events.push(error ?? "done"));
   promises.finished(s).then(() => events.push("promise"));
   setImmediate(() => {
-    const complete = order === "after" || order === "between";
+    const complete = ["after", "between", "earlyTick"].includes(order);
     assert.equal(s.closed, complete);
     assert.deepEqual(events, complete ? ["done", "promise"] : []);
     if (!complete) s.read();
