@@ -908,3 +908,32 @@ fn virtual_fold<'a>(
         }),
     })
 }
+
+/// Lower one pure search expression. The caller must guard method identity
+/// and supply a dense numeric receiver before using the resulting operand.
+pub(crate) fn search_operand(e: &Expr) -> Option<(&str, &'static str, &Expr)> {
+    let (method, (receiver, arg)) = ["find", "findIndex", "some", "every", "includes", "indexOf"]
+        .into_iter()
+        .find_map(|name| unary(e, name).map(|call| (name, call)))?;
+    let receiver = ident(receiver)?;
+    let key = if matches!(method, "includes" | "indexOf") {
+        arg
+    } else {
+        let cb = arrow(arg, 1)?;
+        let x = param(cb, 0)?;
+        let (a, b) = binary(returned(cb)?, if method == "every" { "!==" } else { "===" })?;
+        let other = if named(a, x) {
+            b
+        } else if named(b, x) {
+            a
+        } else {
+            return None;
+        };
+        // Resolve only free identifiers or literals outside the callback.
+        if named(other, x) || !matches!(bare(other), Expr::Num(_) | Expr::Ident(_)) {
+            return None;
+        }
+        other
+    };
+    Some((receiver, method, bare(key)))
+}

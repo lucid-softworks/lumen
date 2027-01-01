@@ -6,6 +6,7 @@ use crate::{interpreter::Scope, value::Gc};
 use std::{cell::RefCell, rc::Rc};
 
 mod parse;
+pub(crate) use parse::search_operand;
 #[cfg(test)]
 mod tests;
 mod virtual_array;
@@ -19,6 +20,12 @@ const METHODS: &[(&str, &str)] = &[
     ("push", "%ArrayPush%"),
     ("slice", "%ArraySlice%"),
     ("pop", "%ArrayPop%"),
+    ("find", "%ArrayFind%"),
+    ("findIndex", "%ArrayFindIndex%"),
+    ("some", "%ArraySome%"),
+    ("every", "%ArrayEvery%"),
+    ("includes", "%ArrayIncludes%"),
+    ("indexOf", "%ArrayIndexOf%"),
 ];
 
 pub(crate) fn remember(i: &mut Interp, proto: &Gc) {
@@ -50,6 +57,18 @@ pub(super) fn own(o: &Gc, key: &str) -> Option<Gc> {
         return None;
     }
     p.value().as_obj().cloned()
+}
+
+pub(crate) fn check_methods(i: &Interp, b: &crate::value::Object, methods: &[&str]) -> Option<()> {
+    for &name in methods {
+        let key = METHODS.iter().find(|m| m.0 == name)?.1;
+        if b.props.contains(name)
+            || !Rc::ptr_eq(&own(&i.array_proto, name)?, i.extra_protos.get(key)?)
+        {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Dense arrays returned to JS (including Promise.all results) cannot use
@@ -204,14 +223,7 @@ impl Plan {
         if self.methods.contains(&"map") || self.methods.contains(&"slice") {
             default_species(i, src)?;
         }
-        for &name in &self.methods {
-            let key = METHODS.iter().find(|m| m.0 == name)?.1;
-            if b.props.contains(name)
-                || !Rc::ptr_eq(&own(&i.array_proto, name)?, i.extra_protos.get(key)?)
-            {
-                return None;
-            }
-        }
+        check_methods(i, &b, &self.methods)?;
         let (result, cost) = match &self.operation {
             Operation::Pipeline(p) => (p.run(data, a)?, if p.sort_desc.is_some() { 64 } else { 5 }),
             Operation::Virtual(plan) => (plan.run(data, arg)?, 2),
