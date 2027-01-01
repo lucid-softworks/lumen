@@ -15,7 +15,7 @@
 //!   Check subpath exports before probing literal files such as `hono/logger`.
 //!
 //! Deferred (documented, not silently wrong): named imports from a CommonJS *package* (Node
-//! uses source static-analysis we don't), subpath-*pattern* `exports` (`"./*"`), import maps.
+//! uses source static-analysis we don't), import maps.
 
 use crate::jsx;
 use std::cell::RefCell;
@@ -154,10 +154,18 @@ fn file_url_to_path(s: &str) -> Option<String> {
     let Some(rest) = s.strip_prefix("file://") else {
         return Some(s.to_string());
     };
-    let lower = rest.to_ascii_lowercase();
-    if lower.contains("%2f") || (cfg!(windows) && lower.contains("%5c")) {
-        return None;
+    let mut path = decode_url_path(rest, cfg!(windows))?;
+    // Windows file URLs have a leading slash before the drive letter.
+    if cfg!(windows) {
+        let b = path.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            path.remove(0);
+        }
     }
+    Some(path)
+}
+
+fn decode_url_path(rest: &str, reject_backslash: bool) -> Option<String> {
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -172,6 +180,9 @@ fn file_url_to_path(s: &str) -> Option<String> {
             let v = std::str::from_utf8(hex)
                 .ok()
                 .and_then(|h| u8::from_str_radix(h, 16).ok())?;
+            if v == b'/' || (reject_backslash && v == b'\\') {
+                return None;
+            }
             out.push(v);
             i += 3;
             continue;
@@ -180,16 +191,7 @@ fn file_url_to_path(s: &str) -> Option<String> {
         i += 1;
     }
     // Decoded bytes that are not UTF-8 are refused too, like decodeURIComponent does.
-    let mut path = String::from_utf8(out).ok()?;
-    // On Windows `file:///C:/x` leaves a leading `/` before the drive letter; drop it so the
-    // filesystem resolver sees `C:/x`.
-    if cfg!(windows) {
-        let b = path.as_bytes();
-        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-            path.remove(0);
-        }
-    }
-    Some(path)
+    String::from_utf8(out).ok()
 }
 
 /// An absolute specifier: a rooted path, or on Windows a drive path (`C:/x` or `C:\\x`), which
@@ -215,7 +217,17 @@ fn resolve(
     graph: Option<&mut GraphCache>,
 ) -> Option<(String, String)> {
     let resolve_package = |specifier: &str, from: &Path| {
-        resolve_package_from(specifier, from, |manifest, subpath| {
+        resolve_package_from(specifier, from, |manifest, subpath, reason| {
+            if reason == ExportTarget::InvalidSpecifier {
+                paths.error.set(Some((
+                    "ERR_INVALID_MODULE_SPECIFIER",
+                    format!(
+                        "Invalid module specifier '{specifier}' imported from {}",
+                        from.display()
+                    ),
+                )));
+                return;
+            }
             paths.error.set(Some((
                 "ERR_PACKAGE_PATH_NOT_EXPORTED",
                 if subpath.is_empty() {
@@ -536,7 +548,7 @@ fn resolve_file(base: &Path) -> Option<PathBuf> {
 }
 
 enum DirectoryError {
-    Blocked(PathBuf),
+    Blocked(PathBuf, ExportTarget),
     MissingExport,
 }
 
@@ -545,7 +557,9 @@ fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
     let pkg = dir.join("package.json");
     if let Ok(text) = std::fs::read_to_string(&pkg) {
         let (path, exported) = match exports_entry(&text) {
-            Some(ExportTarget::Blocked) => return Err(DirectoryError::Blocked(pkg)),
+            Some(reason @ (ExportTarget::Blocked | ExportTarget::InvalidSpecifier)) => {
+                return Err(DirectoryError::Blocked(pkg, reason))
+            }
             Some(ExportTarget::Path(path)) => (Some(path), true),
             None => (legacy_entry(&text), false),
         };
@@ -568,13 +582,13 @@ fn resolve_directory(dir: &Path) -> Result<Option<PathBuf>, DirectoryError> {
 /// The `node_modules` walk. Returns the resolved file and whether the package is ESM (so the
 /// caller loads real ESM vs. a CJS default-export wrapper).
 pub(super) fn resolve_node_modules(name: &str, start: &Path) -> Option<(PathBuf, bool)> {
-    resolve_package_from(name, start, |_, _| {})
+    resolve_package_from(name, start, |_, _, _| {})
 }
 
 fn resolve_package_from(
     name: &str,
     start: &Path,
-    blocked: impl FnOnce(&Path, &str),
+    blocked: impl FnOnce(&Path, &str, ExportTarget),
 ) -> Option<(PathBuf, bool)> {
     let subpath = package_subpath(name);
     let mut dir = Some(start);
@@ -589,8 +603,8 @@ fn resolve_package_from(
             let manifest = pkg_dir.join("package.json");
             if let Ok(pkg) = std::fs::read_to_string(&manifest) {
                 match exports_subpath(&pkg, subpath) {
-                    Some(ExportTarget::Blocked) => {
-                        blocked(&manifest, subpath);
+                    Some(reason @ (ExportTarget::Blocked | ExportTarget::InvalidSpecifier)) => {
+                        blocked(&manifest, subpath, reason);
                         return None;
                     }
                     Some(ExportTarget::Path(entry)) => {
@@ -609,8 +623,8 @@ fn resolve_package_from(
             let entry = match resolve_directory(&target) {
                 Ok(entry) => entry,
                 Err(DirectoryError::MissingExport) => return None,
-                Err(DirectoryError::Blocked(manifest)) => {
-                    blocked(&manifest, subpath.as_deref().unwrap_or(""));
+                Err(DirectoryError::Blocked(manifest, reason)) => {
+                    blocked(&manifest, subpath.as_deref().unwrap_or(""), reason);
                     return None;
                 }
             };
@@ -1214,7 +1228,7 @@ fn exports_entry(pkg_json: &str) -> Option<ExportTarget> {
         } else {
             exports
         };
-        export_target(target)
+        export_target(target, None)
     })
 }
 
@@ -1241,44 +1255,160 @@ fn package_subpath(name: &str) -> Option<String> {
 enum ExportTarget {
     Path(String),
     Blocked,
+    InvalidSpecifier,
 }
 
+/// Exact keys win. For patterns, prefer the longest prefix, then longest suffix.
 fn exports_subpath(pkg_json: &str, subpath: &str) -> Option<ExportTarget> {
     let exports = json_field(pkg_json, "exports").filter(|value| value.starts_with('{'))?;
-    json_field(exports, &format!("./{subpath}")).and_then(export_target)
+    let request = format!("./{subpath}");
+    if let Some(target) = json_field(exports, &request) {
+        return export_target(target, None);
+    }
+    if !exports.contains('*') {
+        return None;
+    }
+    let (_, capture, target) = json_members(exports)
+        .filter_map(|member| {
+            let (key, value) = parse_string_prefix(member)?;
+            let (prefix, suffix) = key.split_once('*')?;
+            if !prefix.starts_with("./") || suffix.contains('*') {
+                return None;
+            }
+            let capture = request.strip_prefix(prefix)?.strip_suffix(suffix)?;
+            if capture.is_empty() {
+                return None;
+            }
+            let target = value.trim_start().strip_prefix(':')?.trim_start();
+            Some(((prefix.len(), suffix.len()), capture, target))
+        })
+        .max_by_key(|entry| entry.0)?;
+    if !valid_export_segments(capture) {
+        return Some(ExportTarget::InvalidSpecifier);
+    }
+    export_target(target, Some(capture))
 }
 
-/// Walk active conditions in declaration order. An unmatched nested object
-/// resumes at its next sibling. Explicit null or exhaustion of the entire
-/// search blocks legacy resolution.
-fn export_target(target: &str) -> Option<ExportTarget> {
-    // Arrays are not yet interpreted here. Preserve their existing fallback
-    // instead of treating unvisited alternatives as exhausted conditions.
-    let mut saw_array = false;
-    let mut pending = vec![target];
-    while let Some(target) = pending.pop() {
-        if target.starts_with("null") {
+/// Validate package-relative targets before choosing an array alternative.
+/// File existence is checked only after a target has been selected.
+fn valid_export_path(target: &str) -> bool {
+    let Some(path) = target.strip_prefix("./") else {
+        return false;
+    };
+    valid_export_segments(path)
+}
+
+fn valid_export_segments(path: &str) -> bool {
+    !path.contains('\\')
+        && path.split('/').all(|part| {
+            // Encoded dot and node_modules segments invalidate an alternative.
+            // Defer malformed escapes and encoded separators until finalization.
+            let decoded = part
+                .contains('%')
+                .then(|| decode_url_path(part, true))
+                .flatten();
+            let segment = decoded.as_deref().unwrap_or(part);
+            !matches!(segment, "." | "..") && !segment.eq_ignore_ascii_case("node_modules")
+        })
+}
+
+/// Visit active conditions and array alternatives in declaration order.
+/// A blocked branch skips enclosing conditions up to the next array alternative.
+fn export_target(target: &str, capture: Option<&str>) -> Option<ExportTarget> {
+    let mut frames = Vec::new();
+    let mut next = Some(target);
+    let mut blocked = false;
+    loop {
+        if let Some(value) = next.take() {
+            if let Some(path) = parse_string(value) {
+                let path = match capture {
+                    Some(text) => path.replace('*', text),
+                    None => path,
+                };
+                if valid_export_path(&path) {
+                    // Selection is final. An encoded separator is a URL error, not
+                    // an invalid alternative that can fall through to another file.
+                    return Some(match decode_url_path(&path, true) {
+                        Some(decoded) => ExportTarget::Path(decoded),
+                        None => ExportTarget::InvalidSpecifier,
+                    });
+                }
+                blocked = true;
+            } else if value.starts_with('[') || value.starts_with('{') {
+                let array = value.starts_with('[');
+                let mut members = json_members(value).peekable();
+                if array && members.peek().is_none() {
+                    blocked = true;
+                } else {
+                    // Remember a blocked alternative while later entries are tried.
+                    frames.push((members, array, false));
+                    blocked = false;
+                }
+            } else {
+                blocked = true;
+            }
+        }
+        let Some((members, array, previous)) = frames.last_mut() else {
             return Some(ExportTarget::Blocked);
+        };
+        if *array {
+            *previous |= blocked;
+            next = members.next();
+        } else if !blocked {
+            next = members.find_map(|member| {
+                let (key, rest) = parse_string_prefix(member)?;
+                if !matches!(key.as_str(), "node" | "import" | "default") {
+                    return None;
+                }
+                Some(rest.trim_start().strip_prefix(':')?.trim_start())
+            });
         }
-        if let Some(path) = parse_string(target) {
-            return Some(ExportTarget::Path(path));
-        }
-        if target.starts_with('[') {
-            saw_array = true;
-        }
-        if target.starts_with('{') {
-            let start = pending.len();
-            pending.extend(
-                ["node", "import", "default"]
-                    .into_iter()
-                    .filter_map(|key| json_field(target, key)),
-            );
-            // json_field returns the suffix starting at each value, so the
-            // earliest condition has the longest suffix and is popped first.
-            pending[start..].sort_unstable_by_key(|value| value.len());
+        if next.is_some() {
+            blocked = false;
+        } else {
+            blocked |= *previous;
+            frames.pop();
         }
     }
-    (!saw_array).then_some(ExportTarget::Blocked)
+}
+
+/// Direct members of a JSON array or object. A field lookup can return the
+/// remainder of the manifest, so stop at the matching closing delimiter.
+fn json_members(json: &str) -> impl Iterator<Item = &str> {
+    let mut chars = json.char_indices();
+    let mut start = 1;
+    let mut depth = 0;
+    let mut done = !matches!(chars.next(), Some((_, '[' | '{')));
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        while let Some((i, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    while let Some((_, c)) = chars.next() {
+                        match c {
+                            '\\' => {
+                                chars.next()?;
+                            }
+                            '"' => break,
+                            _ => {}
+                        }
+                    }
+                }
+                '[' | '{' => depth += 1,
+                ']' | '}' if depth > 0 => depth -= 1,
+                ',' | ']' | '}' if depth == 0 => {
+                    done = ch != ',';
+                    let item = json[start..i].trim();
+                    start = i + 1;
+                    return (!item.is_empty()).then_some(item);
+                }
+                _ => {}
+            }
+        }
+        None
+    })
 }
 
 /// Lexically resolve `.`/`..` without touching the filesystem (the target may not exist yet).
@@ -1437,6 +1567,141 @@ mod tests {
             exports_entry(pkg),
             Some(ExportTarget::Path("./dist/index.js".into()))
         );
+    }
+
+    #[test]
+    fn esm_node_condition_respects_manifest_order() {
+        let pkg = r#"{"exports":{
+            ".":{"types":"./index.d.ts","node":"./server.js","default":"./browser.js"},
+            "./first":{"default":"./first.js","node":"./late.js"},
+            "./nested":{"node":{"require":"./wrong.cjs","import":"./nested.js"},"default":"./fallback.js"},
+            "./skip":{"node":{"require":"./wrong.cjs"},"import":"./import.js"}
+        }}"#;
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./server.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "first"),
+            Some(ExportTarget::Path("./first.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "nested"),
+            Some(ExportTarget::Path("./nested.js".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "skip"),
+            Some(ExportTarget::Path("./import.js".into()))
+        );
+    }
+
+    #[test]
+    fn esm_null_condition_blocks_siblings_but_not_array_alternatives() {
+        let pkg = r#"{"exports":{
+            "./blocked":{"node":null,"import":"./fallback.js"},
+            "./nested":{"node":{"default":null},"import":"./fallback.js"},
+            "./inactive":{"require":null,"import":"./fallback.js"},
+            "./skip":{"node":[{"require":"./unused.cjs"}],"import":"./fallback.js"},
+            "./array":[{"node":null,"import":"./wrong.js"},{"import":"./next.js"}],
+            "./exhausted":{"node":[null,{"require":"./unused.cjs"}],"default":"./wrong.js"},
+            "./empty":{"node":[],"default":"./wrong.js"}
+        }}"#;
+        for key in ["blocked", "nested", "exhausted", "empty"] {
+            assert_eq!(
+                exports_subpath(pkg, key),
+                Some(ExportTarget::Blocked),
+                "{key}"
+            );
+        }
+        for key in ["inactive", "skip"] {
+            assert_eq!(
+                exports_subpath(pkg, key),
+                Some(ExportTarget::Path("./fallback.js".into()))
+            );
+        }
+        assert_eq!(
+            exports_subpath(pkg, "array"),
+            Some(ExportTarget::Path("./next.js".into()))
+        );
+    }
+
+    #[test]
+    fn export_arrays_follow_the_first_matching_alternative() {
+        let pkg = r#"{"exports":{
+            ".":[{"import":"./entry.mjs","require":"./entry.cjs"},"./fallback.cjs"],
+            "./sub":[{"types":"./unused.d.ts"},[{"default":"./a,b].js"}],"./later.js"],
+            "./empty":[], "./next":"./next.js"
+        }}"#;
+        assert_eq!(
+            exports_entry(pkg),
+            Some(ExportTarget::Path("./entry.mjs".into()))
+        );
+        assert_eq!(
+            exports_subpath(pkg, "sub"),
+            Some(ExportTarget::Path("./a,b].js".into()))
+        );
+        assert_eq!(exports_subpath(pkg, "empty"), Some(ExportTarget::Blocked));
+        assert_eq!(
+            exports_entry(r#"{"exports":[null,"./fallback.js"]}"#),
+            Some(ExportTarget::Path("./fallback.js".into()))
+        );
+    }
+
+    #[test]
+    fn export_patterns_rank_specificity_and_substitute_each_star() {
+        let pkg = r#"{"exports":{
+            "./*":"./all/*.js",
+            "./plugins/*":{"import":{"types":"./types/*.d.ts","default":"./dist/*.mjs"}},
+            "./plugins/*.js":"./js/*/copy-*.js",
+            "./plugins/exact.js":"./special.js",
+            "./plugins/blocked/*":null
+        }}"#;
+        for (request, expected) in [
+            ("plugins/hwb", "./dist/hwb.mjs"),
+            ("plugins/nested/hwb", "./dist/nested/hwb.mjs"),
+            ("plugins/a.js", "./js/a/copy-a.js"),
+            ("plugins/exact.js", "./special.js"),
+            ("other", "./all/other.js"),
+        ] {
+            assert_eq!(
+                exports_subpath(pkg, request),
+                Some(ExportTarget::Path(expected.into()))
+            );
+        }
+        assert_eq!(
+            exports_subpath(pkg, "plugins/blocked/x"),
+            Some(ExportTarget::Blocked)
+        );
+        assert_eq!(
+            exports_subpath(pkg, "plugins/../escape"),
+            Some(ExportTarget::InvalidSpecifier)
+        );
+        assert_eq!(
+            exports_subpath(pkg, "plugins/node_modules/foo"),
+            Some(ExportTarget::InvalidSpecifier)
+        );
+    }
+
+    #[test]
+    fn array_fallback_distinguishes_invalid_missing_and_blocked_targets() {
+        let pkg = r#"{"exports":{
+            ".":["invalid.js","./fallback.js"],
+            "./missing":["./missing.js","./fallback.js"],
+            "./blocked":{"node":[null,{"require":"./skip.js"}],"default":"./wrong.js"},
+            "./next":[{"node":null,"default":"./wrong.js"},{"import":"./fallback.js"}],
+            "./invalid":["../x","./%2e%2e/x","./node_modules/x","./%6eode_modules/x","./fallback.js"],
+            "./inactive":{"node":[{"require":"./unused.cjs"}],"import":"./fallback.js"}
+        }}"#;
+        let fallback = Some(ExportTarget::Path("./fallback.js".into()));
+        assert_eq!(exports_entry(pkg), fallback);
+        for subpath in ["next", "invalid", "inactive"] {
+            assert_eq!(exports_subpath(pkg, subpath), fallback);
+        }
+        assert_eq!(
+            exports_subpath(pkg, "missing"),
+            Some(ExportTarget::Path("./missing.js".into()))
+        );
+        assert_eq!(exports_subpath(pkg, "blocked"), Some(ExportTarget::Blocked));
     }
 
     #[test]
