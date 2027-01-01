@@ -343,6 +343,18 @@ function swapBytes(buf, size) {
   return buf;
 }
 
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength")?.get;
+const sharedByteLength = Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength").get;
+function arrayBufferLength(value) {
+  if (typeof value !== "object" || value === null || !arrayBufferByteLength) return -1;
+  try {
+    if (value instanceof SharedArrayBuffer) return sharedByteLength.call(value);
+    return arrayBufferByteLength.call(value);
+  } catch {
+    return -1;
+  }
+}
+
 class Buffer extends Uint8Array {
   static from(value, encOrOffset, length) {
     if (typeof value === "string") {
@@ -350,8 +362,22 @@ class Buffer extends Uint8Array {
       // The native decoder returns a fresh, exact-sized backing store.
       return new Buffer(bytesFromString(value, typeof encOrOffset === "string" ? encOrOffset : "utf8").buffer);
     }
-    if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) {
-      return new Buffer(value, encOrOffset || 0, length);
+    // Offset coercion can resize the backing store after the brand check.
+    if (arrayBufferLength(value) >= 0) {
+      let offset = encOrOffset === undefined ? 0 : +encOrOffset;
+      if (Number.isNaN(offset)) offset = 0;
+      const available = arrayBufferLength(value) - offset;
+      if (available < 0) {
+        throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"offset" is outside of buffer bounds');
+      }
+      if (length !== undefined) {
+        length = +length;
+        if (!(length > 0)) length = 0;
+        else if (length > available) {
+          throw fillError(RangeError, "ERR_BUFFER_OUT_OF_BOUNDS", '"length" is outside of buffer bounds');
+        }
+      }
+      return new Buffer(value, offset, length);
     }
     if (ArrayBuffer.isView(value)) return new Buffer(new Uint8Array(value));
     if (typeof value === "object" && value !== null) {
@@ -767,6 +793,31 @@ function transcode(source, fromEnc, toEnc) {
     source instanceof ArrayBuffer
       ? new Uint8Array(source)
       : new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  if (normEncoding(fromEnc) === "ascii") {
+    const target = normEncoding(toEnc);
+    if (target === "latin1" || target === "ascii") {
+      const out = new Buffer(bytes.length);
+      for (let i = 0; i < bytes.length; i++) out[i] = bytes[i] > 0x7f ? 0x3f : bytes[i];
+      return out;
+    }
+    if (target === "utf8") {
+      const out = [];
+      for (let i = 0; i < bytes.length; i++) {
+        const b = bytes[i];
+        if (b > 0x7f) out.push(0xef, 0xbf, 0xbd);
+        else out.push(b);
+      }
+      return new Buffer(out);
+    }
+    if (target === "utf16le") {
+      const out = new Buffer(bytes.length * 2);
+      for (let i = 0; i < bytes.length; i++) {
+        out[i * 2] = bytes[i];
+        out[i * 2 + 1] = 0;
+      }
+      return out;
+    }
+  }
   let text = stringFromBytes(bytes, fromEnc);
   // A character the target cannot hold becomes one question mark, or nothing if it is invisible, like a BOM.
   const substitute = (char) => (/\p{Default_Ignorable_Code_Point}/u.test(char) ? "" : "?");
