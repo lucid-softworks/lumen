@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { Duplex, PassThrough, Readable, finished, pipeline } from "node:stream";
+import { pipeline as pipelinePromise } from "node:stream/promises";
+
+const turn = () => new Promise(resolve => setImmediate(resolve));
+function record(stream) {
+  const events = [];
+  for (const name of ["finish", "end", "close"]) stream.on(name, () => events.push(name));
+  finished(stream, error => events.push(error ?? "done"));
+  return events;
+}
+
+// Observing the EOF notification does not consume it.
+{
+  const s = new Duplex({ read() {} });
+  const events = record(s);
+  s.on("readable", () => events.push("readable"));
+  s.end();
+  await turn();
+  s.push(null);
+  await turn();
+  assert.deepEqual(events, ["finish", "readable"]);
+  assert.equal(s.destroyed, false);
+  assert.equal(s.closed, false);
+  assert.equal(s.read(), null);
+  await turn();
+  assert.deepEqual(events, ["finish", "readable", "end", "close", "done"]);
+  assert.equal(s.destroyed, true);
+  assert.equal(s.closed, true);
+}
+
+for (const method of ["on", "once"]) {
+  const s = new PassThrough();
+  const events = record(s);
+  s.end("abc");
+  await turn();
+  s[method]("readable", () => events.push("readable", s.read().toString()));
+  assert.deepEqual(events, ["finish"]);
+  await turn();
+  assert.deepEqual(events, ["finish", "readable", "abc", "end", "close", "done"]);
+  assert.equal(s.closed, true);
+}
+
+// Re-arming a one-shot listener does not announce the same bytes twice.
+{
+  const s = new PassThrough();
+  s.end("abc");
+  await turn();
+  let calls = 0;
+  s.once("readable", () => {
+    calls++;
+    s.once("readable", () => calls++);
+  });
+  await turn();
+  assert.equal(calls, 1);
+  assert.equal(s.closed, false);
+  assert.equal(s.read().toString(), "abc");
+  await turn();
+  assert.equal(s.closed, true);
+}
+
+// Pipeline owns the last write, while the caller owns any readable output.
+// A bounded turn also catches a missing callback or a pending promise.
+for (const api of ["callback", "promise"]) {
+  for (const input of [[], ["abc"]]) {
+    const s = new PassThrough();
+    const events = record(s);
+    const source = Readable.from(input);
+    const complete = error => events.push(error ?? "pipeline");
+    if (api === "callback") pipeline(source, s, complete);
+    else pipelinePromise(source, s).then(complete, complete);
+    await turn();
+    assert.deepEqual(events, ["finish", "pipeline"]);
+    assert.equal(s.destroyed, false);
+    assert.equal(s.read()?.toString(), input[0]);
+    await turn();
+    assert.deepEqual(events, ["finish", "pipeline", "end", "close", "done"]);
+  }
+}
+// With no readable side at all, the destination still owns its teardown.
+for (const api of ["callback", "promise"]) {
+  const failure = new Error("cleanup");
+  let release;
+  const s = new Duplex({
+    readable: false,
+    write(chunk, encoding, cb) { cb(); },
+    destroy(error, cb) { release = cb; },
+  });
+  const results = [];
+  const source = Readable.from(["abc"]);
+  const complete = error => results.push(error);
+  if (api === "callback") pipeline(source, s, complete);
+  else pipelinePromise(source, s).then(complete, complete);
+  await turn();
+  assert.deepEqual(results, []);
+  release(failure);
+  await turn();
+  assert.equal(results.length, 1);
+  assert.equal(results[0], failure);
+}
+
+globalThis.passed = true;

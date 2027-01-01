@@ -116,11 +116,11 @@ defineMethods(Readable, class extends Stream {
     const state = this._readableState;
     if (chunk === null) {
       state.ended = true;
-      // An idle Duplex still owns an unread EOF. Let a readable listener,
-      // read() or resume() consume it before auto-closing the stream.
+      // Notification alone does not consume EOF. An idle Duplex waits for
+      // read() or resume(), including a read made by the listener itself.
       if (!state.flowing && autoClosingDuplex(this)) {
-        if (!this.listenerCount("readable")) return false;
-        this.emit("readable");
+        if (this.listenerCount("readable")) this.emit("readable");
+        return false;
       }
       maybeEmitEnd(this);
       return false;
@@ -262,8 +262,21 @@ defineMethods(Readable, class extends Stream {
 
 function readableListenerAdded(stream, event) {
   if (event === "data" && stream._readableState.flowing !== false) stream.resume();
-  if (event === "readable" && stream._readableState.ended && autoClosingDuplex(stream))
-    maybeEmitEnd(stream, true);
+  const state = stream._readableState;
+  if (event !== "readable" || !state.ended || !autoClosingDuplex(stream)) return;
+  if (!state.buffer.length) return maybeEmitEnd(stream, true);
+  // No more pushes can wake a late subscriber. Notify it asynchronously
+  // unless another consumer drains or destroys the stream first.
+  if (state.readableScheduled) return;
+  state.readableScheduled = true;
+  queueMicrotask(() => {
+    // Re-registering once() inside the listener must not replay the same data.
+    try {
+      if (!state.destroyed && state.buffer.length) stream.emit("readable");
+    } finally {
+      state.readableScheduled = false;
+    }
+  });
 }
 
 function flow(stream) {
@@ -745,6 +758,7 @@ function Duplex(opts) {
   this._writableState = writableState(this, opts);
   if (opts.readable === false) {
     this.readable = false;
+    this._readableState.disabled = true;
     this._readableState.ended = this._readableState.endEmitted = true;
     deliveredReadableEnds.add(this._readableState);
   }
@@ -856,7 +870,9 @@ function finished(stream, opts, cb) {
   };
   // A destroy hook can still fail after finish. Observe the close event
   // when watching both sides of a generic auto-closing stream.
-  const generic = wantWritable && (!rState || wantReadable) && ownsWritableClose(stream, wState);
+  // A Duplex constructed with readable:false is writable-only. Its cleanup
+  // can still fail after finish, even for a writable-only pipeline observer.
+  const generic = wantWritable && (!rState || rState.disabled || wantReadable) && ownsWritableClose(stream, wState);
   const waitForClose = generic && wState.autoDestroy && wState.emitClose;
   const settle = (err, fromEvent = false) => {
     if (called) return;
@@ -1004,7 +1020,9 @@ function runPipeline(args, cb, drainOutput) {
   for (const n of nodes) if (isNodeStream(n)) n.on("error", (e) => finish(e));
   if (current) {
     if (observeCompatibilityCompletion) observeCompatibilityCompletion();
-    else finished(current, (err) => finish(err));
+    // A terminal Duplex can retain unread output for its caller. Generator
+    // outputs have no writable side, so keep watching their readable end.
+    else finished(current, { readable: !current._writableState }, finish);
   }
   return current || nodes[nodes.length - 1];
 }

@@ -38,6 +38,14 @@ fn writable_closes_after_successful_completion() {
     );
 }
 
+#[test]
+fn duplex_readable_completion_is_independent_of_pipeline_finish() {
+    run_all_tiers(
+        "readable_completion.mjs",
+        include_str!("fixtures/writable_end_state/readable_completion.mjs"),
+    );
+}
+
 fn run_all_tiers(name: &str, source: &str) {
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         let mut runtime = Runtime::new();
