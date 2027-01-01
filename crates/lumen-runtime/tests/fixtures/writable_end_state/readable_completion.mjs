@@ -5,11 +5,15 @@ import { finished as finishedPromise, pipeline as pipelinePromise } from "node:s
 const turn = () => new Promise(resolve => setImmediate(resolve));
 // A read observes EOF from synchronous finalization even when the runtime
 // defers dispatch. It cannot consume a later write, flush or buffered data.
-for (const mode of ["empty", "object", "filter", "duplex", "before", "buffer", "asyncFlush", "asyncWrite"]) {
+for (const mode of [
+  "empty", "object", "filter", "duplex", "afterCallback", "before", "buffer", "asyncFlush", "asyncWrite",
+]) {
   for (const size of mode === "buffer" ? [0] : [0, 1, undefined]) {
     let s;
     if (mode === "duplex") {
       s = new Duplex({ read() {}, final(cb) { this.push(null); cb(); } });
+    } else if (mode === "afterCallback") {
+      s = new Duplex({ read() {}, final(cb) { cb(); this.push(null); } });
     } else if (mode === "asyncFlush") {
       s = new Transform({ flush(cb) { setImmediate(cb); } });
     } else if (mode === "filter" || mode === "asyncWrite") {
@@ -60,11 +64,17 @@ for (const objectMode of [false, true]) {
   assert.equal(s.closed, true);
 }
 
-// EOF supplied by a finish listener is later than the explicit read.
-{
-  const s = new Duplex({ read() {}, final(cb) { cb(); } });
-  s.on("finish", () => s.push(null));
-  s.end();
+// EOF supplied outside the synchronous finalizer is later than the read.
+for (const mode of ["finish", "endCallback", "later"]) {
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      cb();
+      if (mode === "later") queueMicrotask(() => this.push(null));
+    },
+  });
+  if (mode === "finish") s.on("finish", () => s.push(null));
+  s.end(() => { if (mode === "endCallback") s.push(null); });
   s.read(0);
   await turn();
   assert.equal(s.closed, false);

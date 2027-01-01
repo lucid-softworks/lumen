@@ -524,8 +524,12 @@ defineMethods(Writable, class extends Stream {
         // in an end callback or finish listener, but not in a later promise.
         const pending = state.initialRead;
         if (pending) pending.allowMicrotasks = pending.afterEnd;
+        // end callbacks and finish listeners run inside the final
+        // callback here. Their EOF is later than a same-turn read.
+        const awaitingEOF = state.readAfterEnd && !this._readableState.ended;
         settle(null);
         this.emit("finish");
+        if (awaitingEOF && this._readableState.ended) state.readAfterEnd = false;
         if (pending) pending.allowMicrotasks = false;
         if (pending?.tickPassed && state.initialRead === pending) {
           state.initialRead = null;
@@ -562,7 +566,12 @@ defineMethods(Writable, class extends Stream {
         if (!state.finalPending) throw error;
         finalCallback(error);
       } finally {
-        if (state.readAfterEnd) state.readAfterEnd = false;
+        // The synchronous finalizer body can push EOF on either side
+        // of its callback. An asynchronous completion is too late.
+        if (state.readAfterEnd) {
+          state.readAfterEnd = false;
+          if (this._readableState.ended) maybeEmitEnd(this, true);
+        }
       }
       if (pending?.afterEnd && !state.destroyed && !state.initialRead)
         scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
