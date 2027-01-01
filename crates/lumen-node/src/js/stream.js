@@ -266,19 +266,16 @@ function readableListenerAdded(stream, event) {
   if (event !== "readable" || !autoClosingDuplex(stream)) return;
   if (!state.ended) {
     if (stream.listenerCount("readable") !== 1) return;
-    // Node schedules an initial read(0) when the first listener subscribes.
-    // Lumen defers _final, so let a finish queued in this turn run first.
-    const initialRead = () => {
+    // The initial read(0) follows same-turn writes, but must not wait for
+    // an asynchronous transform to produce a later EOF.
+    const writable = stream._writableState;
+    writable.initialRead = () => {
+      if (writable.active && !writable.active.dispatched) return;
+      writable.initialRead = null;
       if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
         stream.read(0);
     };
-    const finishing = stream._writableState.active;
-    queueMicrotask(() => {
-      const entry = stream._writableState.active;
-      if (entry?.kind === "finish") entry.initialRead = initialRead;
-      else if (finishing?.kind === "finish") queueMicrotask(initialRead);
-      else initialRead();
-    });
+    if (!writable.active || writable.active.dispatched) queueMicrotask(writable.initialRead);
     return;
   }
   if (!state.buffer.length) return maybeEmitEnd(stream, true);
@@ -667,6 +664,10 @@ function writableState(stream, opts) {
   // callback for an earlier write must not complete the current one.
   state.dispatch = () => {
     if (state.active && !finishCanceled(state)) dispatchWrite(stream, state.active);
+    // Synchronous writes queue the next dispatch before returning. Run the
+    // pending read after the last dispatch, including its deferred _final.
+    if (state.initialRead && (!state.active || state.active.dispatched))
+      queueMicrotask(state.initialRead);
   };
   state.drain = () => {
     if (!state.destroyed) stream.emit("drain");
@@ -702,7 +703,6 @@ function dispatchWrite(stream, entry) {
     } else {
       state.active = null;
       queueMicrotask(entry.finish);
-      if (entry.initialRead) queueMicrotask(entry.initialRead);
     }
     return;
   }
@@ -886,18 +886,17 @@ function finished(stream, opts, cb) {
     stream.removeListener("close", onclose);
     if (!keepError) stream.removeListener("error", onerror);
   };
-  // A destroy hook can still fail after finish. Observe the close event
-  // when watching both sides of a generic auto-closing stream.
-  // A Duplex constructed with readable:false is writable-only. Its cleanup
-  // can still fail after finish, even for a writable-only pipeline observer.
-  const generic = wantWritable && (!rState || rState.disabled || wantReadable) && ownsWritableClose(stream, wState);
-  const waitForClose = generic && wState.autoDestroy && wState.emitClose;
+  const generic = !!wState && ownsWritableClose(stream, wState);
+  // A writable-only Duplex still waits for cleanup. Watching just one side
+  // of a two-sided stream instead completes at that side's event.
+  const wholeStream = wantWritable && (!rState || rState.disabled || wantReadable);
+  const waitForClose = generic && wholeStream && wState.autoDestroy && wState.emitClose;
   const settle = (err, fromEvent = false) => {
     if (called) return;
     called = true;
-    // Without a close event, finish settles the callback before _destroy
-    // runs. Keep its error observer until the caller explicitly cleans up.
-    cleanup(generic && !wState.emitClose && !err);
+    // A destroy hook can fail after early success. Keep observing errors
+    // until the caller explicitly detaches this watcher.
+    cleanup(generic && !err && (!wholeStream || !wState.emitClose));
     if (generic && fromEvent) cb(err);
     else queueMicrotask(() => cb(err || null));
   };

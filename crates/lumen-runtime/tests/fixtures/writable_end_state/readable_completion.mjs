@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { Duplex, PassThrough, Readable, finished, pipeline } from "node:stream";
+import { Duplex, PassThrough, Readable, Transform, finished, pipeline } from "node:stream";
 import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -30,6 +30,67 @@ for (const method of ["on", "once"]) {
     assert.deepEqual(events, ["readable", "finish", "end", "close", "done", "promise"]);
     assert.equal(s.closed, true);
   }
+}
+
+// A filtered write can reach EOF without ever producing a readable chunk.
+// Same-turn completions precede the initial read. A held write does not.
+for (const mode of ["sync", "multiple", "microtask", "held"]) {
+  let release;
+  const s = new Transform({
+    transform(chunk, encoding, cb) {
+      if (mode === "held") release = cb;
+      else if (mode === "microtask") queueMicrotask(cb);
+      else cb();
+    },
+  });
+  const events = record(s);
+  s.on("readable", () => events.push("readable"));
+  finishedPromise(s).then(() => events.push("promise"));
+  if (mode === "multiple") s.write("first");
+  s.end("last");
+  await turn();
+  if (mode === "held") {
+    assert.deepEqual(events, []);
+    release();
+    await turn();
+    assert.deepEqual(events, ["readable", "finish"]);
+    assert.equal(s.read(), null);
+    await turn();
+  }
+  assert.deepEqual(events, ["readable", "finish", "end", "close", "done", "promise"]);
+  assert.equal(s.closed, true);
+}
+
+// A single-sided observer settles before the other side finishes. It must
+// still observe a later cleanup failure until explicitly detached.
+for (const ignored of ["readable", "writable"]) {
+  await checkWatcher(ignored, PassThrough);
+  await checkWatcher(ignored, Duplex);
+}
+async function checkWatcher(ignored, Stream) {
+  const failure = new Error("cleanup failed");
+  const events = [];
+  function destroy(error, cb) { events.push("destroy"); cb(failure); }
+  const s = Stream === Duplex ? new Duplex({ read() {}, destroy }) : new PassThrough({ destroy });
+  s.resume();
+  s.on("close", () => events.push("close"));
+  const cleanup = finished(s, { [ignored]: false }, error => events.push(error ?? "done"));
+  if (Stream === PassThrough) s.end();
+  else {
+    if (ignored === "readable") s.end();
+    else s.push(null);
+    await turn();
+    assert.deepEqual(events, ["done"]);
+    assert.equal(s.destroyed, false);
+    if (ignored === "readable") s.push(null);
+    else s.end();
+  }
+  await turn();
+  assert.deepEqual(events, ["done", "destroy", "close"]);
+  assert.equal(s.errored, failure);
+  assert.equal(s.listenerCount("error"), 1);
+  cleanup();
+  assert.equal(s.listenerCount("error"), 0);
 }
 
 // Observing the EOF notification does not consume it.
