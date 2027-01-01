@@ -189,13 +189,18 @@ fn range_parts(
         ("startRange", "endRange")
     };
 
+    // A compact pattern can be a word with no digits (Italian "mille").
+    // If the entire word is shared, no endpoints remain to separate.
+    let needs_separator = !share || !a_number.is_empty() || !b_number.is_empty();
     push(name_before, "shared");
     push(a_prefix, start);
     push(a_number, "startRange");
     if !share {
         push(a_suffix, start);
     }
-    push(vec![("literal", separator)], "shared");
+    if needs_separator {
+        push(vec![("literal", separator)], "shared");
+    }
     if !share {
         push(b_prefix, end);
     }

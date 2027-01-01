@@ -213,6 +213,21 @@ fn range_identity_preserves_hidden_signs() {
         check(-0, "0e0", "0–0", range);
         check("-1e-400", 0, "~0", shared);
         check(-0, "0x0", "~0", shared);
+
+        const compact = new Intl.NumberFormat("it", {
+            signDisplay: "never", notation: "compact", compactDisplay: "long",
+        });
+        for (const [a, b, text, types, sources] of [
+            [-1000, 1000, "mille", "compact", "shared"],
+            [1001, -1001, "mille", "compact", "shared"],
+            [1000, 1000, "~mille", "approximatelySign,compact", shared],
+            [-2000, 2000, "2-2 mila", "integer,literal,integer,literal,compact", range + ",shared,shared"],
+        ]) {
+            const parts = compact.formatRangeToParts(a, b);
+            if (compact.formatRange(a, b) !== text || parts.map(p => p.value).join("") !== text ||
+                parts.map(p => p.type).join() !== types || parts.map(p => p.source).join() !== sources)
+                throw new Error(JSON.stringify(parts));
+        }
         "passed"
     "#;
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
