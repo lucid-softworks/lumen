@@ -310,6 +310,10 @@ defineMethods(Writable, class extends Stream {
     if (!state.objectMode && typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
       throw Object.assign(new TypeError(`The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received ${describeReceived(chunk)}`), { code: "ERR_INVALID_ARG_TYPE" });
     }
+    if (state.syncWriteError && !state.active && !state.destroyed) {
+      if (cb) queueMicrotask(() => cb(state.syncWriteError));
+      return false;
+    }
     if (state.cancelFileWrites && state.destroyed) {
       if (cb) queueMicrotask(() => cb(destroyedWriteError(state)));
       return false;
@@ -339,6 +343,7 @@ defineMethods(Writable, class extends Stream {
     const admission = http2WriteAdmissions.get(state);
     if (admission) entry.admission = admission.next++;
     if (state.corked) state.corkBuffer.push(entry); else queueWrite(this, entry);
+    if (state.syncWriteError) return false;
     // A hook can complete synchronously even with highWaterMark: 0.
     if (entry.dispatched && state.length === 0) return true;
     if (state.length >= state.highWaterMark) state.needDrain = true;
@@ -360,6 +365,10 @@ defineMethods(Writable, class extends Stream {
     if (typeof chunk === "function") { cb = chunk; chunk = null; }
     else if (typeof encoding === "function") { cb = encoding; encoding = null; }
     const state = this._writableState;
+    if (state.syncWriteError && !state.active && !state.destroyed) {
+      if (cb) queueMicrotask(() => cb(state.syncWriteError));
+      return this;
+    }
     if (state.cancelFileWrites && state.destroyed) {
       if (cb) queueMicrotask(() => cb(destroyedWriteError(state)));
       return this;
@@ -599,7 +608,7 @@ function writableState(stream, opts) {
     if (state.active && !finishCanceled(state)) dispatchWrite(stream, state.active);
   };
   state.drain = () => {
-    if (!state.destroyed) stream.emit("drain");
+    if (!state.destroyed && !state.syncWriteError) stream.emit("drain");
   };
   return state;
 }
@@ -668,8 +677,15 @@ function dispatchWrite(stream, entry, direct = false) {
     // A writer can retain its callback. Drop the chunk as soon as it completes.
     const current = entry;
     entry = null;
-    // A synchronous failure must not emit 'error' from inside write().
-    if (inline && (err || state.cancelDestroyedWrites)) queueMicrotask(() => settle(current, err));
+    // Account for a synchronous failure before returning from write(), but
+    // retain the active entry until its callback and buffered failures settle.
+    if (inline && err && !state.cancelDestroyedWrites) {
+      state.syncWriteError = state.errored = err;
+      if (stream._readableState) stream._readableState.errored = err;
+      for (const item of current.batch || [current]) state.length -= item.length;
+      state.needDrain = false;
+      queueMicrotask(() => settleSynchronousWriteError(stream, state, err));
+    } else if (inline && state.cancelDestroyedWrites) queueMicrotask(() => settle(current, err));
     else settle(current, err);
   };
   const settle = (current, err) => {
@@ -710,6 +726,26 @@ function dispatchWrite(stream, entry, direct = false) {
     done(err);
   } finally {
     inline = false;
+  }
+}
+function settleSynchronousWriteError(stream, state, error) {
+  // No subsequent hook may run after this failure. The active entry's bytes
+  // have already been accounted for; clear the queue and settle callbacks
+  // before the error event (and auto-destroy close).
+  for (const entry of takePendingWrites(state)) {
+    if (entry.kind === "finish") continue;
+    for (const item of entry.batch || [entry]) {
+      const cb = item.cb;
+      item.cb = null;
+      if (cb) cb(error);
+    }
+  }
+  if (state.autoDestroy) {
+    settleEndCallbacks(state, error);
+    if (!state.destroyed) stream.destroy(error);
+  } else {
+    if (!state.destroyed) stream.emit("error", error);
+    settleEndCallbacks(state, error);
   }
 }
 function completeWrite(stream, entry, error) {

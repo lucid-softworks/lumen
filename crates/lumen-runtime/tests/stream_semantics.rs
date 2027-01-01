@@ -265,6 +265,119 @@ fn writable_bound_destroy_preserves_idle_hook_timing() {
 }
 
 #[test]
+fn writable_accounts_for_synchronous_callback_errors() {
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { Writable } = require("node:stream");
+        globalThis.cases = [];
+        for (const autoDestroy of [true, false]) {
+            for (const highWaterMark of [0, 1, 10]) {
+                const events = [], failure = Error("write-failed");
+                const w = new Writable({
+                    autoDestroy, highWaterMark,
+                    write(chunk, encoding, done) {
+                        events.push("hook");
+                        done(failure);
+                    }
+                });
+                cases.push({events, autoDestroy, w});
+                w.on("error", err => { assert.equal(err, failure); events.push("error"); });
+                w.on("drain", () => events.push("drain"));
+                w.on("close", () => events.push("close"));
+                const accepted = w.write("x", err => {
+                    assert.equal(err, failure);
+                    events.push("callback");
+                });
+                events.push(`after:${accepted}:${w.writableLength}`);
+                assert.equal(w.errored, failure);
+                assert.equal(w.writable, false);
+                assert.equal(w.destroyed, false);
+                assert.deepEqual(events, ["hook", "after:false:0"]);
+            }
+        }
+    "#;
+    let verify = r#"
+        for (const {events, autoDestroy, w} of cases) {
+            const expected = ["hook", "after:false:0", "callback", "error"];
+            if (autoDestroy) expected.push("close");
+            assert.deepEqual(events, expected);
+            assert.equal(w.writableLength, 0);
+            assert.equal(w.destroyed, autoDestroy);
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn writable_synchronous_failure_settles_buffered_callbacks_without_more_hooks() {
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { Writable } = require("node:stream");
+        globalThis.cases = [];
+        for (const autoDestroy of [true, false]) {
+            for (const batched of [true, false]) {
+                const events = [], failure = Error("write-failed");
+                const w = new Writable({
+                    autoDestroy, highWaterMark: 1,
+                    write(chunk, encoding, done) {
+                        events.push("hook:" + chunk);
+                        done(failure);
+                    },
+                    writev(entries, done) {
+                        events.push("batch:" + entries.map(x => x.chunk).join(","));
+                        done(failure);
+                    }
+                });
+                cases.push({events, autoDestroy, batched, w});
+                w.on("error", err => { assert.equal(err, failure); events.push("error"); });
+                w.on("drain", () => events.push("drain"));
+                w.on("close", () => events.push("close"));
+                w.on("finish", () => events.push("finish"));
+                const callback = name => err => {
+                    assert.equal(err, failure);
+                    events.push(name);
+                };
+                if (batched) w.cork();
+                assert.equal(w.write("a", callback("a")), false);
+                if (!batched) assert.equal(w.writableLength, 0);
+                assert.equal(w.write("b", callback("b")), false);
+                if (batched) w.uncork();
+                assert.equal(w.writableLength, batched ? 0 : 1);
+                w.end(callback("end"));
+                assert.equal(w.errored, failure);
+                assert.deepEqual(events, [batched ? "batch:a,b" : "hook:a"]);
+            }
+        }
+    "#;
+    let verify = r#"
+        for (const {events, autoDestroy, batched, w} of cases) {
+            const expected = [batched ? "batch:a,b" : "hook:a", "a", "b"];
+            expected.push(...(autoDestroy ? ["end", "error", "close"] : ["error", "end"]));
+            assert.deepEqual(events, expected);
+            assert.equal(w.writableLength, 0);
+            assert.equal(w.writableFinished, false);
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn writable_serializes_reentrant_writes_and_waits_for_final() {
     let mut runtime = Runtime::new();
     let source = r#"
@@ -342,15 +455,18 @@ fn writable_reports_errors_and_drains_corked_batches_in_order() {
     let source = r#"
         const { Writable } = require("node:stream");
         globalThis.events = [];
+        const failed = new Writable({
+            write(chunk, encoding, done) { done(Error(chunk)); }
+        });
+        failed.on("error", err => events.push("error " + err.message));
+        failed.write("first", err => events.push("callback " + err.message));
         const w = new Writable({
-            write(chunk, encoding, done) { done(Error(chunk)); },
+            write(chunk, encoding, done) { done(); },
             writev(entries, done) {
                 events.push(entries.map(item => item.chunk).join("+"));
                 setImmediate(done);
             }
         });
-        w.on("error", err => events.push("error " + err.message));
-        w.write("first", err => events.push("callback " + err.message));
         w.cork();
         w.write("a", () => events.push("a"));
         w.write("b", () => events.push("b"));
@@ -362,7 +478,7 @@ fn writable_reports_errors_and_drains_corked_batches_in_order() {
     }
     match runtime.eval("events.join(',')").unwrap() {
         Completion::Value(result) => {
-            assert_eq!(result, "error first,callback first,a+b,a,b,end,finish")
+            assert_eq!(result, "a+b,callback first,error first,a,b,end,finish")
         }
         Completion::Throw { name, message } => panic!("{name}: {message}"),
     }
