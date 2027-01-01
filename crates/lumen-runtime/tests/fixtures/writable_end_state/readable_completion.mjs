@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Duplex, PassThrough, Readable, finished, pipeline } from "node:stream";
-import { pipeline as pipelinePromise } from "node:stream/promises";
+import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
 function record(stream) {
@@ -8,6 +8,28 @@ function record(stream) {
   for (const name of ["finish", "end", "close"]) stream.on(name, () => events.push(name));
   finished(stream, error => events.push(error ?? "done"));
   return events;
+}
+
+// Subscribing schedules one initial read. It can see an empty EOF reached
+// in the same turn, but cannot consume one that arrives a turn later.
+for (const method of ["on", "once"]) {
+  for (const delayed of [false, true]) {
+    const s = new PassThrough();
+    const events = record(s);
+    s[method]("readable", () => events.push("readable"));
+    finishedPromise(s).then(() => events.push("promise"));
+    if (delayed) await turn();
+    s.end();
+    await turn();
+    if (delayed) {
+      assert.deepEqual(events, ["readable", "finish"]);
+      assert.equal(s.destroyed, false);
+      assert.equal(s.read(), null);
+      await turn();
+    }
+    assert.deepEqual(events, ["readable", "finish", "end", "close", "done", "promise"]);
+    assert.equal(s.closed, true);
+  }
 }
 
 // Observing the EOF notification does not consume it.

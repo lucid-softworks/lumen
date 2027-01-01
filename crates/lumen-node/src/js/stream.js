@@ -263,7 +263,24 @@ defineMethods(Readable, class extends Stream {
 function readableListenerAdded(stream, event) {
   if (event === "data" && stream._readableState.flowing !== false) stream.resume();
   const state = stream._readableState;
-  if (event !== "readable" || !state.ended || !autoClosingDuplex(stream)) return;
+  if (event !== "readable" || !autoClosingDuplex(stream)) return;
+  if (!state.ended) {
+    if (stream.listenerCount("readable") !== 1) return;
+    // Node schedules an initial read(0) when the first listener subscribes.
+    // Lumen defers _final, so let a finish queued in this turn run first.
+    const initialRead = () => {
+      if (!state.destroyed && state.ended && !state.endEmitted && !state.buffer.length)
+        stream.read(0);
+    };
+    const finishing = stream._writableState.active;
+    queueMicrotask(() => {
+      const entry = stream._writableState.active;
+      if (entry?.kind === "finish") entry.initialRead = initialRead;
+      else if (finishing?.kind === "finish") queueMicrotask(initialRead);
+      else initialRead();
+    });
+    return;
+  }
   if (!state.buffer.length) return maybeEmitEnd(stream, true);
   // No more pushes can wake a late subscriber. Notify it asynchronously
   // unless another consumer drains or destroys the stream first.
@@ -685,6 +702,7 @@ function dispatchWrite(stream, entry) {
     } else {
       state.active = null;
       queueMicrotask(entry.finish);
+      if (entry.initialRead) queueMicrotask(entry.initialRead);
     }
     return;
   }
