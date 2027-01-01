@@ -264,11 +264,67 @@ fn legacy_pipe_accepts_destinations_without_prepend_listener() {
         assert.strictEqual(src.listenerCount("data"), 0);
         assert.strictEqual(events.listenerCount("error"), 0);
 
+        // Without prependListener, Node iterates the manually created pair
+        // live. Removing the pipe handler leaves the original for next time.
         events.prependListener = undefined;
-        events.once("error", () => log.push(src.listenerCount("data")));
+        events.once("error", e => log.push(e.message));
         src.pipe(events);
-        events.emit("error", new Error("handled"));
-        assert.deepStrictEqual(log, ["hello", "ended", 0]);
+        events.emit("error", new Error("first"));
+        assert.deepStrictEqual(log, ["hello", "ended"]);
+        assert.strictEqual(events.listenerCount("error"), 1);
+        assert.strictEqual(src.listenerCount("data"), 0);
+        assert.strictEqual(events.listenerCount("drain"), 0);
+        events.emit("error", new Error("second"));
+        assert.deepStrictEqual(log, ["hello", "ended", "second"]);
+        assert.strictEqual(events.listenerCount("error"), 0);
+        "#,
+    );
+}
+
+#[test]
+fn legacy_pipe_respects_private_error_listeners() {
+    run_in_all_tiers(
+        r#"
+        const assert = require("node:assert/strict");
+        const { Stream } = require("node:stream");
+        const src = new Stream();
+        const events = new Stream();
+        const dest = {
+            on(type, fn) { events.on(type, fn); },
+            removeListener(type, fn) { events.removeListener(type, fn); },
+            emit(type, ...args) {
+                for (const fn of events.listeners(type)) fn.apply(this, args);
+            },
+            writable: true,
+            write() { return true; },
+            end() {},
+        };
+        const error = new Error("oops");
+        let calls = 0;
+        src.pipe(dest);
+        dest.on("error", e => {
+            assert.strictEqual(e, error);
+            calls++;
+        });
+        dest.emit("error", error);
+        assert.strictEqual(calls, 1);
+        assert.strictEqual(src.listenerCount("data"), 0);
+        assert.strictEqual(events.listenerCount("drain"), 0);
+        assert.strictEqual(events.listenerCount("error"), 1);
+
+        // An explicit zero delegates the unhandled error to the emitter.
+        events.removeAllListeners("error");
+        dest.listenerCount = type => events.listenerCount(type);
+        const emit = dest.emit;
+        const errors = [];
+        dest.emit = function(type, ...args) {
+            if (type === "error") errors.push(args[0]);
+            return emit.call(this, type, ...args);
+        };
+        src.pipe(dest);
+        dest.emit("error", error);
+        assert.deepStrictEqual(errors, [error, error]);
+        assert.strictEqual(events.listenerCount("error"), 0);
         "#,
     );
 }

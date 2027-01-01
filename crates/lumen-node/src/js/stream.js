@@ -62,10 +62,9 @@ defineMethods(Stream, class extends EventEmitter {
     }
     function onerror(er) {
       cleanup();
-      const count = typeof this.listenerCount === "function"
-        ? this.listenerCount("error")
-        : EventEmitter.prototype.listenerCount.call(this, "error");
-      if (count === 0) throw er;
+      // A legacy emitter may keep its listeners private. Only re-emit
+      // when the endpoint confirms that cleanup removed the last one.
+      if (this.listenerCount?.("error") === 0) this.emit("error", er);
     }
 
     function prependErrorHandler(stream) {
@@ -77,8 +76,13 @@ defineMethods(Stream, class extends EventEmitter {
       // once handlers when the emitter exposes its listener table.
       const errors = stream._events?.error;
       if (Array.isArray(errors)) errors.unshift(onerror);
-      else if (typeof errors === "function") stream._events.error = [onerror, errors];
-      else stream.on("error", onerror);
+      else if (typeof errors === "function") {
+        // Node walks this hand-built pair live. Removing onerror during
+        // cleanup shifts the original listener to the already visited slot.
+        const pair = [onerror, errors];
+        legacyPipeErrorPairs.add(pair);
+        stream._events.error = pair;
+      } else stream.on("error", onerror);
     }
     prependErrorHandler(source);
     prependErrorHandler(dest);

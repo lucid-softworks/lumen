@@ -129,7 +129,7 @@ pub fn extension() -> Extension {
                         ctx.op_state().put(PortRef(matches!(args.first(), Some(Value::Bool(true)))));
                         Ok(Value::Undefined)
                     },
-                    "makeEmit" (3) => events::make_emit,
+                    "makeEmit" (4) => events::make_emit,
                     "isFile" (1) => op_is_file,
                     "isDir" (1) => op_is_dir,
                     "stripTypeScript" (1) => op_strip_typescript,

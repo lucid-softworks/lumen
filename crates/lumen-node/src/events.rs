@@ -7,16 +7,18 @@ struct EventHooks {
     lookup: Value,
     unhandled: Value,
     capture: Value,
+    error_listeners: Value,
 }
 
 pub(super) fn make_emit(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
-    let [lookup, unhandled, capture] = args else {
+    let [lookup, unhandled, capture, error_listeners] = args else {
         return Err(ctx.make_error("TypeError", "Expected event hooks"));
     };
     ctx.op_state().put(EventHooks {
         lookup: lookup.clone(),
         unhandled: unhandled.clone(),
         capture: capture.clone(),
+        error_listeners: error_listeners.clone(),
     });
     Ok(Value::Obj(ctx.make_native("emit", 1, emit)))
 }
@@ -47,10 +49,18 @@ fn emit(ctx: &mut Ctx, target: Value, args: &[Value]) -> Result<Value, Value> {
     if handler.is_callable() {
         invoke_listener(ctx, &target, handler, payload)?;
     } else {
-        // Take the same slice as the JS implementation before delivering
-        // anything. Listener removal and nested emits see the live table.
-        let slice = ctx.member_get(&handler, "slice")?;
-        let listeners = ctx.invoke(slice, handler, &[])?;
+        // Only legacy pipe error pairs need live iteration. Other events
+        // take a snapshot before any listener can change the table.
+        let snapshot = if matches!(event, Value::Str(s) if &**s == "error") {
+            ctx.op_state()
+                .get::<EventHooks>()
+                .unwrap()
+                .error_listeners
+                .clone()
+        } else {
+            ctx.member_get(&handler, "slice")?
+        };
+        let listeners = ctx.invoke(snapshot, handler, &[])?;
         let mut index = 0usize;
         loop {
             let length = ctx.member_get(&listeners, "length")?;
