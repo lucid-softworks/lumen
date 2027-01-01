@@ -929,7 +929,12 @@ impl Interp {
         match dispose {
             None => {
                 self.bind_pattern(left, v, iter_env, mode)?;
-                self.exec_stmt(body, iter_env)
+                // `return f()` closes the iterator after the call, so it is not a tail call.
+                // Deferring it would run `f` late and hand its value to the iterator's `return`.
+                let saved_tco = std::mem::replace(&mut self.tco_ok, false);
+                let result = self.exec_stmt(body, iter_env);
+                self.tco_ok = saved_tco;
+                result
             }
             Some(is_async) => {
                 self.using_stack.push(Vec::new());
