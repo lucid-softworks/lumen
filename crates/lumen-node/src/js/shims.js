@@ -558,8 +558,10 @@
     if (target.host !== null || targetPath || onlyHash) {
       // For non-slashed schemes the host participates in dot-segment
       // resolution as the first path component (mailto:a@b + d → mailto:a@d).
+      // An empty authority with a rooted path (foo:/x) keeps its root.
       const hostInPath = base.protocol && !slashedProtocol.test(base.protocol)
-        && base.host !== null && target.host === null && !onlyHash;
+        && base.host !== null && (base.host || !base.pathname)
+        && target.host === null && !onlyHash;
       const basePath = (hostInPath ? "/" + base.host : "") + (base.pathname || "");
       let path = onlyHash ? basePath : targetPath;
       if (!onlyHash && target.host === null && !targetPath.startsWith("/")) {
@@ -567,7 +569,7 @@
         if (base.host && !path.startsWith("/")) path = "/" + path;
       }
       const segments = path.split("/");
-      const directory = segments.at(-1) === "" || (/^\.\.?$/.test(segments.at(-1)) && (base.host || segments.length > 1));
+      const directory = path.endsWith("/") || (/^\.\.?$/.test(segments.at(-1)) && (base.host || segments.length > 1));
       const kept = removeDotSegments(segments, path.startsWith("/"));
       if (directory && !kept.join("/").endsWith("/")) kept.push("");
       if (hostInPath) {
@@ -581,7 +583,8 @@
         }
         base.host = base.hostname = host;
         base.port = null;
-        if (!host && kept.length === 1) kept.push("");
+        // A trailing slash is explicit in "./", but "." leaves no pathname.
+        if (!host && kept.length === 1 && path.endsWith("/")) kept.push("");
       }
       base.pathname = kept.join("/") || null;
     }

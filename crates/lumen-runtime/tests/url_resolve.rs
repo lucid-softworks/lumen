@@ -48,6 +48,22 @@ fn url_resolve_keeps_relative_sources_relative() {
                 [auth, "d", "d", null, null]);
         }
 
+        for (const [from, to, expected, host, pathname] of [
+            ["foo:", "d", "foo:d", "d", null],
+            ["foo:/x", "../b", "foo:/b", "", "/b"],
+            ["foo:/a/b", "../../../c", "foo:/c", "", "/c"],
+            ["mailto:a@b", ".", "mailto:", "", null],
+            ["mailto:a@b", "..", "mailto:", "", null],
+            ["mailto:a@b", "./", "mailto:/", "", "/"],
+            ["foo:h", "foo:x", "foo:x", "x", null],
+            ["foo:h", "foo:x/", "foo:x/", "x", "/"],
+        ]) {
+            const resolved = url.resolveObject(from, to);
+            assert.strictEqual(url.resolve(from, to), expected);
+            assert.deepStrictEqual([resolved.href, resolved.host, resolved.pathname],
+                [expected, host, pathname]);
+        }
+
         const normalized = url.resolveObject("http://h/a/../b", "#x");
         assert.deepStrictEqual([normalized.pathname, normalized.path, normalized.href], ["/b", "/b", "http://h/b#x"]);
     "##;
