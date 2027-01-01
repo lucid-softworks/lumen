@@ -676,11 +676,34 @@ impl Props {
 
 #[cfg(lumen_jit)]
 impl Props {
-    pub(crate) fn arrow_factory(&self) -> Option<&crate::bytecode::closure_loop::Factory> {
-        self.elems.column.as_ref()?.factory.as_ref()
+    pub(crate) fn record_factory(&self) -> Option<&crate::bytecode::map_literal::Records> {
+        match self.elems.column.as_ref()?.factory.as_ref()? {
+            super::storage::Factory::Records(r) => Some(r),
+            _ => None,
+        }
     }
 
-    pub(crate) fn arrows_pending(&self) -> bool {
+    /// Once any row has been exposed, its fields may have changed.
+    pub(crate) fn record_column<'a, 'k>(
+        &'a self,
+        len: usize,
+        path: impl Iterator<Item = &'k str>,
+    ) -> Option<&'a [f64]> {
+        let column = self.elems.column.as_ref()?;
+        if column.properties.get().is_some() {
+            return None;
+        }
+        self.record_factory()?.column(&column.data, len, path)
+    }
+
+    pub(crate) fn arrow_factory(&self) -> Option<&crate::bytecode::closure_loop::Factory> {
+        match self.elems.column.as_ref()?.factory.as_ref()? {
+            super::storage::Factory::Arrows(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn objects_pending(&self) -> bool {
         self.elems
             .column
             .as_ref()
@@ -700,7 +723,8 @@ impl Props {
             return false;
         }
         if let Some(c) = &self.elems.column {
-            return c.factory.is_some() && c.data.len() == len;
+            return matches!(c.factory, Some(super::storage::Factory::Arrows(_)))
+                && c.data.len() == len;
         }
         self.elems.packed_ref().is_some_and(|p| {
             p.len() == len
@@ -721,6 +745,7 @@ impl Props {
     ) -> &mut [f64] {
         use super::storage::Column;
         use std::sync::Arc;
+        let factory = super::storage::Factory::Arrows(factory);
         self.mirror_invalidate();
         let dense = self.elems.buffers_mut();
         if let Some(c) = dense.column.as_mut() {

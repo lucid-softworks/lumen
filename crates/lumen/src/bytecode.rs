@@ -950,6 +950,7 @@ pub struct Chunk {
     /// operand indexes this; `u32::MAX` = duplicate keys, take the insert path). Built on first
     /// execution, cloned per instance — key hashing and shape transitions paid once per SITE.
     obj_maps: Vec<std::cell::OnceCell<crate::value::Props>>,
+    map_plan: std::cell::OnceCell<Rc<map_literal::Plan>>,
     /// One [`NameIc`] slot per free-name op (`LoadName`/`LoadNameForCall`), persisting across
     /// calls like `caches`.
     name_caches: Vec<std::cell::Cell<NameIc>>,
@@ -2735,6 +2736,7 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chu
         cap_inits: c.cap_inits,
         activation_layout,
         env_this: c.env_this,
+        map_plan: Default::default(),
         obj_maps: (0..c.obj_maps)
             .map(|_| std::cell::OnceCell::new())
             .collect(),

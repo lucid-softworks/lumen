@@ -76,9 +76,16 @@ impl Drop for InlinePacked {
 // values in iteration order. Each array owns a distinct view and detaches
 // independently on its first write. No JS references are held by the data.
 #[derive(Clone)]
+#[cfg(lumen_jit)]
+pub(super) enum Factory {
+    Arrows(crate::bytecode::closure_loop::Factory),
+    Records(crate::bytecode::map_literal::Records),
+}
+
+#[derive(Clone)]
 pub(super) struct Column {
     #[cfg(lumen_jit)]
-    pub(super) factory: Option<crate::bytecode::closure_loop::Factory>,
+    pub(super) factory: Option<Factory>,
     pub(super) data: std::sync::Arc<Vec<f64>>,
     pub(super) offset: usize,
     pub(super) width: usize,
@@ -90,7 +97,10 @@ impl Column {
         self.properties.get_or_init(|| {
             #[cfg(lumen_jit)]
             if let Some(factory) = &self.factory {
-                return self.data.iter().map(|&n| factory.make(n)).collect();
+                return match factory {
+                    Factory::Arrows(f) => self.data.iter().map(|&n| f.make(n)).collect(),
+                    Factory::Records(r) => r.materialize(&self.data),
+                };
             }
             self.data[self.offset..]
                 .iter()
@@ -170,7 +180,7 @@ impl Clone for DenseStorage {
     fn clone(&self) -> Self {
         // Generic clones can contain heap edges or writable JIT buffers.
         // Only compiler-proven primitive literals may share their slots.
-        // A shallow copy must share the identities of retained functions.
+        // A shallow copy must share the identities of retained objects.
         #[cfg(lumen_jit)]
         if let Some(column) = &self.column {
             if column.factory.is_some() {

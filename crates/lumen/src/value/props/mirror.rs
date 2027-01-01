@@ -75,6 +75,12 @@ impl Props {
         self.elems.mirror_push(value);
     }
 
+    /// Every mirrored entry in this view is an own numeric data property.
+    pub(crate) fn dense_numbers(&self) -> Option<&[f64]> {
+        let mask = MIRROR_OK | MIRROR_NO_HOLES;
+        (self.mirror_flags & mask == mask).then_some(&self.elems.mirror)
+    }
+
     /// One-load dense element read: `Some(f)` is the element's Num value; `None` means the
     /// mirror can't answer (off, out of range, or a hole) — fall back to the classic path,
     /// which is always correct.
