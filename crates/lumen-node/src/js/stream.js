@@ -371,12 +371,15 @@ function maybeEndAfterRead(stream, size, count) {
 
 function maybeEmitEnd(stream, consumed = false) {
   const state = stream._readableState;
-  if (state.ended && !state.endEmitted && state.buffer.length === 0 &&
+  if (!state.destroyed && state.ended && !state.endEmitted && state.buffer.length === 0 &&
       (state.flowing !== false || (consumed && autoClosingDuplex(stream)))) {
     state.endEmitted = true;
     state.flowing = false;
     stream.readable = false;
     queueMicrotask(() => {
+      // A clean destroy can follow an already-consumed EOF. An error
+      // cancels the queued notification even if read(0) came first.
+      if (state.destroyed && state.errored) return;
       deliveredReadableEnds.add(state);
       stream.emit("end");
       if (stream._writableState) maybeAutoDestroy(stream);
@@ -483,8 +486,6 @@ defineMethods(Writable, class extends Stream {
       return this;
     }
     expireInitialRead(state);
-    if (this instanceof Transform && autoClosingDuplex(this) && !__asyncContext.inMicrotaskCheckpoint())
-      state.tickOrigin = {};
     state.ended = true;
     if (cb) state.endCallbacks.push(cb);
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
@@ -766,10 +767,18 @@ function writableState(stream, opts) {
 // writers so write() reports backpressure before any completion callback.
 function queueWrite(stream, entry) {
   const state = stream._writableState;
+  // Capture submission order before deferred dispatch. A later end()
+  // may be in a different checkpoint from the write it waits for.
+  if (stream instanceof Transform && autoClosingDuplex(stream) && !__asyncContext.inMicrotaskCheckpoint())
+    entry.tickOrigin = {};
   if (state.active) {
     state.pending.push(entry);
     return;
   }
+  startWrite(state, entry);
+}
+function startWrite(state, entry) {
+  state.tickOrigin = entry.tickOrigin;
   state.active = entry;
   queueMicrotask(state.dispatch);
 }
@@ -820,7 +829,7 @@ function dispatchWrite(stream, entry) {
         state.pending = pending.slice(state.pendingIndex);
         state.pendingIndex = 0;
       }
-      queueWrite(stream, next);
+      startWrite(state, next);
     }
   };
   try {

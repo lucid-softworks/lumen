@@ -179,9 +179,9 @@ pub fn object(c: &mut Interp, keys: &[&str], values: Vec<Value>) -> Value {
 }
 pub fn enter(c: &mut Interp, esm: bool, code: fn(&mut Interp) -> Js) -> Js {
     let saved = std::mem::replace(&mut c.strict, esm);
-    let previous_module = std::mem::replace(&mut c.native_module, esm);
+    let previous_module = std::mem::replace(&mut c.module_body, esm);
     let result = code(c);
-    c.native_module = previous_module;
+    c.module_body = previous_module;
     c.strict = saved;
     result
 }

@@ -18,14 +18,51 @@ for (const buffered of [false, true]) {
       if (timing === "before") listen();
       if (timing === "close") s.once("close", listen);
       s.destroy(failure);
-      if (timing === "after") listen();
+      if (timing === "after") { listen(); s.read(0); }
       await turn();
-      if (timing === "later") listen();
+      if (timing === "later") { listen(); s.read(0); }
       await turn();
       assert.deepEqual(events, failure ? ["finish", "error", "close"] : ["finish", "close"]);
     }
   }
 }
+
+// A clean destroy preserves an already consumed EOF. Failure cancels it.
+for (const failure of [undefined, new Error("cancel")]) {
+  const s = new PassThrough();
+  const events = [];
+  for (const name of ["finish", "end", "error", "close"])
+    s.on(name, () => events.push(name));
+  s.end();
+  await turn();
+  s.read(0);
+  s.destroy(failure);
+  await turn();
+  assert.deepEqual(events, failure ? ["finish", "error", "close"] : ["finish", "end", "close"]);
+}
+
+// A suspended module does not make a timer callback a promise job.
+// Before and after await the module itself still runs in a checkpoint.
+function checkCheckpoint(inModule) {
+  const s = new Transform({ flush(cb) { process.nextTick(() => process.nextTick(cb)); } });
+  const events = [];
+  finished(s, error => events.push(error ?? "done"));
+  finishedPromise(s).then(() => events.push("promise"));
+  s.end();
+  queueMicrotask(() => s.on("readable", () => {}));
+  setImmediate(() => {
+    assert.equal(s.closed, !inModule);
+    assert.deepEqual(events, inModule ? [] : ["done", "promise"]);
+    if (inModule) s.read();
+  });
+}
+checkCheckpoint(true);
+await new Promise(resolve => setTimeout(() => {
+  checkCheckpoint(false);
+  resolve();
+}, 1));
+checkCheckpoint(true);
+await turn();
 
 function record(stream) {
   const events = [];

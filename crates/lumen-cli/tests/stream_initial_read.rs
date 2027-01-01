@@ -130,7 +130,7 @@ function checkFinish() {
 }
 // Outside a checkpoint, Node drains ticks from end() before a microtask
 // can subscribe. Ticks first submitted by a promise have no such priority.
-for (const stage of ["write", "flush"]) {
+for (const stage of ["write", "flush", "split"]) {
   for (const depth of [1, 2, 3]) {
     for (const timing of ["sync", "job", "twoJobs", "unrelated"]) {
       const complete = cb => {
@@ -151,9 +151,13 @@ for (const stage of ["write", "flush"]) {
       const events = [];
       finished(s, error => events.push(error ?? "done"));
       promises.finished(s).then(() => events.push("promise"));
-      if (stage === "write") s.end("x");
+      if (stage === "split") s.write("x");
+      else if (stage === "write") s.end("x");
       else s.end();
-      const listen = () => s.on("readable", () => {});
+      const listen = () => {
+        s.on("readable", () => {});
+        if (stage === "split") s.end();
+      };
       if (timing === "sync") listen();
       else if (timing === "twoJobs") Promise.resolve().then(() => queueMicrotask(listen));
       else queueMicrotask(listen);

@@ -676,6 +676,8 @@ impl Interp {
         entry: Option<crate::snapshot::aot::Body>,
         module: Option<&str>,
     ) -> Completion {
+        let previous_module = self.module_body;
+        self.module_body |= module.is_some();
         let has_using = body.iter().any(stmt_declares_using);
         if has_using {
             self.using_stack.push(Vec::new());
@@ -732,6 +734,7 @@ impl Interp {
             let frame = self.using_stack.pop().unwrap_or_default();
             result = self.dispose_frame(frame, result);
         }
+        self.module_body = previous_module;
         result?;
         Ok(last)
     }

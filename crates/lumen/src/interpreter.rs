@@ -1239,8 +1239,8 @@ pub struct Interp {
     pub(crate) short_circuit: bool,
     /// The `import.meta` object for the module currently executing (None in script code).
     pub(crate) import_meta: Option<Value>,
-    /// Direct-native modules bind import.meta in their own scopes.
-    pub(crate) native_module: bool,
+    /// Active module execution, independent of import.meta retained across suspension.
+    pub(crate) module_body: bool,
     /// Default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub(crate) import_base: String,
     /// Loaded module namespace objects, keyed by canonical specifier (for `import()` + caching).
@@ -2088,7 +2088,7 @@ impl Interp {
             wk_syms: Vec::new(),
             short_circuit: false,
             import_meta: None,
-            native_module: false,
+            module_body: false,
             import_base: String::new(),
             modules: crate::modules::RealmModuleMap::new(module_realm.clone()),
             module_recs: crate::modules::RealmModuleMap::new(module_realm.clone()),
@@ -2943,7 +2943,7 @@ impl Interp {
 
     /// Whether the current synchronous evaluation is running a module body.
     pub fn evaluating_module(&self) -> bool {
-        self.native_module || self.import_meta.is_some()
+        self.module_body
     }
 
     /// The current microtask job's identity, or zero outside a job. Nested job execution gets a
