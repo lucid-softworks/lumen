@@ -1014,6 +1014,9 @@ pub struct Chunk {
     regexp_literals: Vec<std::cell::OnceCell<Rc<crate::regex::Regex>>>,
     /// One [`CallSite`] per `Call`/`CallWithThis` site (the JIT→JIT fast call's callee cache).
     call_caches: Vec<CallSite>,
+    /// Separate from the identity of Function.prototype.call itself.
+    #[cfg(lumen_x64)]
+    pub(crate) forwarded_calls: std::cell::OnceCell<Box<CallSite>>,
     /// Lazy, bounded runtime pins; never used to authorize baked optimizer pointers.
     call_refresh_pins: std::cell::RefCell<crate::fasthash::FastMap<u32, Option<CallPin>>>,
     /// One monomorphic identity cache per `New` site.
@@ -2785,6 +2788,8 @@ fn finish_chunk(c: Compiler, instance_capacity_hint: u8, func: &Function) -> Chu
         numeric_trace: Default::default(),
         regexp_literals: (0..op_count).map(|_| std::cell::OnceCell::new()).collect(),
         call_caches: c.call_caches,
+        #[cfg(lumen_x64)]
+        forwarded_calls: Default::default(),
         call_refresh_pins: Default::default(),
         construct_caches: c.construct_caches,
         call_pins: std::cell::RefCell::new(c.call_pins),
@@ -8351,6 +8356,16 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
     sp: *mut Value,
 ) -> crate::jit::SpFlag {
     (*(*ctx).chunk).record_jit_inline_location(&*ctx, (packed & 0xffff) as usize);
+    #[cfg(lumen_x64)]
+    if (packed >> 16) as u8 == INTRINSIC_FUNCTION_CALL {
+        if let Some(result) = crate::jit::x64::forward_call(ctx, sp, (packed >> 24) as usize) {
+            if result.flag != 0 {
+                let error = (*ctx).error.take().unwrap();
+                jit_error(&mut *ctx, packed & 0xffff, error);
+            }
+            return result;
+        }
+    }
     let ctx = &mut *ctx;
     let i = &mut *ctx.interp;
     let intrinsic = (packed >> 16) as u8;
@@ -8505,13 +8520,18 @@ pub(crate) unsafe extern "C" fn jit_intrinsic(
                         .map_err(Abrupt::Throw)
                 }
                 INTRINSIC_FUNCTION_CALL => {
-                    // `target.call(thisArg, arg)`: transfer thisArg + the single forwarded argument
-                    // directly into a compiled target frame. A failed applicability probe has no
-                    // side effects, so proxies, native targets, and unusual closures invoke the
-                    // exact Function.prototype.call builtin.
+                    // Cache only guarded user functions. Proxies and native targets
+                    // continue through the builtin with the original operands.
                     debug_assert!(call_argc >= 1);
                     let forwarded = call_argc - 1;
-                    match i.call_jit_fast(&*base, base.add(2), base.add(3), forwarded, None) {
+                    #[cfg(lumen_x64)]
+                    let site = {
+                        let owner = &*ctx.chunk;
+                        owner.forwarded_site(&*base).map(|s| (s, &owner.call_pins))
+                    };
+                    #[cfg(not(lumen_x64))]
+                    let site = None;
+                    match i.call_jit_fast(&*base, base.add(2), base.add(3), forwarded, site) {
                         Some(r) => {
                             this_moved = true;
                             call_args_moved = forwarded;

@@ -42,6 +42,26 @@ impl super::Chunk {
         });
     }
 
+    // One lazy four-way site per chunk. Stop admitting new targets at
+    // capacity so dynamic .call sites cannot grow an overflow table.
+    #[cfg(lumen_x64)]
+    pub(super) fn forwarded_site(&self, callee: &crate::value::Value) -> Option<&CallSite> {
+        let crate::value::Value::Obj(o) = callee else {
+            return None;
+        };
+        let key = Rc::as_ptr(o) as usize;
+        let site = self
+            .forwarded_calls
+            .get_or_init(|| Box::new(CallSite::empty()));
+        site.entries
+            .iter()
+            .any(|e| {
+                let callee = e.get().callee;
+                callee == 0 || callee == key
+            })
+            .then_some(site)
+    }
+
     pub(crate) fn call_site(&self, index: u32) -> &CallSite {
         &self.call_caches[index as usize]
     }

@@ -13,6 +13,87 @@ use std::{
     ptr,
 };
 
+/// The intrinsic probe proved Function.prototype.call. The forwarded
+/// function is a separate identity, pinned by call_jit_fast on a miss.
+/// A decline must leave all operands owned by the original caller.
+pub(crate) unsafe fn forward_call(
+    raw: *mut JitCtx,
+    sp: *mut Value,
+    argc: usize,
+) -> Option<crate::jit::SpFlag> {
+    let site = (*(*raw).chunk).forwarded_calls.get()?;
+    debug_assert!((1..=8).contains(&argc));
+    let base = sp.sub(argc + 2);
+    let Value::Obj(target) = &*base else {
+        return None;
+    };
+    let key = std::rc::Rc::as_ptr(target) as usize;
+    let i = &mut *(*raw).interp;
+    let global = std::rc::Rc::as_ptr(&i.global_env) as usize;
+    let epoch = crate::bytecode::CALL_IC_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let ic = site.entries.iter().find_map(|e| {
+        let p = e.as_ptr();
+        ((*p).callee == key && (*p).global_env == global && (*p).epoch == epoch).then(|| *p)
+    })?;
+    if ic.native != 0 || ic.direct & 9 != 9 {
+        return None;
+    }
+    // Leave both native and JS polling to the checked path when observable.
+    let tick = i.gc_tick.wrapping_add(1);
+    if i.depth >= MAX_EVAL_DEPTH
+        || tick & GC_CALL_POLL_MASK == 0
+        || i.pending_tail.is_some()
+        || i.worker_stack_floor != 0
+        || i.execution_control.is_some()
+    {
+        return None;
+    }
+    #[cfg(feature = "embed")]
+    if i.sample_hook.is_some() {
+        return None;
+    }
+    if ic.direct & 4 == 0 && !(*ic.chunk_raw).inline_attempted.get() {
+        let chunk = &*ic.chunk_raw;
+        if chunk.should_inline((*raw).inline_recompile_at) {
+            i.try_inline_recompile(
+                ic.func,
+                chunk,
+                ic.env,
+                &*base.add(2),
+                std::slice::from_raw_parts(base.add(3), argc - 1),
+            );
+        }
+        // Recompilation may have invalidated this entry.
+        return None;
+    }
+
+    let caller = i.fn_frames.last().map_or(ptr::null(), |f| f.inline);
+    i.depth += 1;
+    i.gc_tick = tick;
+    // [target, call, this, ...args] -> [call, this, target, ...args].
+    // invoke owns the method triple only on a nonzero return.
+    ptr::swap(base, base.add(2));
+    ptr::swap(base, base.add(1));
+    let result = invoke::<true>(raw, &ic, sp, argc - 1, caller);
+    (*(*raw).interp).depth -= 1;
+    if result == 0 {
+        ptr::swap(base, base.add(1));
+        ptr::swap(base, base.add(2));
+        (*(*raw).interp).gc_tick = tick.wrapping_sub(1);
+        return None;
+    }
+    ptr::drop_in_place(base);
+    if result & 1 != 0 {
+        Some(crate::jit::SpFlag { sp: base, flag: 1 })
+    } else {
+        base.write(base.add(1).read());
+        Some(crate::jit::SpFlag {
+            sp: base.add(1),
+            flag: 0,
+        })
+    }
+}
+
 struct Saved {
     base: *mut Value,
     slots: *mut Value,
@@ -344,4 +425,45 @@ pub(super) fn emit<const METHOD: bool>(
     a.bytes(&[0x49, 0x89, 0xc5, 0x49, 0x83, 0xe5, 0xfe, 0xa8, 1]);
     a.jcc(0x85, unwind);
     a.jmp(done);
+}
+
+#[test]
+fn forwarded_calls_restore_receivers_and_unwind_once() {
+    use crate::{bytecode::Tier, Completion, Engine};
+    let mut engine = Engine::new();
+    engine.set_tier(Tier::Jit);
+    engine.set_tier_threshold(8);
+    let result = engine
+        .eval(
+            r#"
+        function forward(f,x,y) { return f.call(x,y); }
+        function strict(y) { "use strict"; return this===y; }
+        function sloppy(y) { return this.valueOf()===y; }
+        function fail() { throw this; }
+        function recover(r,f) {
+            try { return f.call(r); }
+            catch(e) { if(e!==r) throw e; return e; }
+            finally { r.n++; }
+        }
+        function nested(x) { return x ? nested.call(this,x-1) : this; }
+        function extra(x,y) {return this.n+arguments.length+arguments[2]+x+y;}
+        function many(r) { return extra.call(r,1,2,3,4,5,6,7); }
+        var r={n:0}, traps=0;
+        var proxy=new Proxy(strict,{apply(t,x,args){ traps++; return x===args[0]; }});
+        for(var i=0;i<5000;i++) {
+            var a=[null,undefined,i,"x",r,true][i%6];
+            if (!forward(strict,a,a) || !forward(sloppy,i,i)) throw "receiver";
+            if (!forward(proxy,a,a) || forward(Math.abs,null,-i)!==i) throw "fallback";
+            if (forward(nested,r,i%6)!==r || many(r)!==i+13) throw "arguments";
+            if (recover(r,i%2?fail:nested)!==r) throw "unwind";
+        }
+        strict.call=function(){return 23};
+        var own=forward(strict,r,r);
+        delete strict.call;
+        [r.n,traps,own,forward(strict,r,r)].join("/")
+        "#,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(result,Completion::Value(ref v) if v=="5000/5000/23/true"));
 }

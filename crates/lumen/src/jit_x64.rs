@@ -12,6 +12,7 @@ mod call_sites;
 mod closure_read;
 #[path = "jit/x64/direct.rs"]
 mod direct;
+pub(crate) use direct::forward_call;
 #[path = "jit/x64/elements.rs"]
 mod elements;
 #[path = "jit/x64/fast_paths.rs"]
