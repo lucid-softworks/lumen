@@ -16,6 +16,8 @@
 {
   const EventEmitter = __builtins.get("events");
   const pathMod = __builtins.get("path");
+  const registerMessageEmptyHook = globalThis.__lumenRegisterMessageEmptyHook;
+  delete globalThis.__lumenRegisterMessageEmptyHook;
 
   const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
   const environmentData = new Map();
@@ -367,6 +369,13 @@
   // Node ports share the web queue, but message listeners control both
   // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
   const referencedPorts = new Set();
+  function unrefPort(port) {
+    if (referencedPorts.delete(port) && !referencedPorts.size) __node.setPortRef(false);
+  }
+  function stopAndUnrefPort(port) {
+    port._started = false;
+    unrefPort(port);
+  }
   // Use the EventTarget list as the source of truth, including removals
   // during dispatch. Node adapters share identity with the original callback.
   const originalListener = new WeakMap();
@@ -376,13 +385,36 @@
       registeredCapture === capture && (callback === fn || originalListener.get(callback) === fn)
     );
   }
+  function validatePortListener(fn) {
+    if (fn != null && typeof fn !== "function" && typeof fn !== "object") {
+      throw Object.assign(new TypeError("listener must be an EventListener"), {
+        code: "ERR_INVALID_ARG_TYPE",
+      });
+    }
+    // Node validates listener objects before mutating the list. A getter
+    // may throw, while a missing or non-callable handleEvent is allowed.
+    if (fn != null && typeof fn === "object") void fn.handleEvent;
+  }
   function addPortListener(port, type, fn, once) {
-    if (typeof fn !== "function") throw new TypeError("listener must be a function");
+    validatePortListener(fn);
+    if (fn == null) {
+      process.emitWarning(
+        "addEventListener called with " + fn + " which has no effect.",
+        "AddEventListenerArgumentTypeWarning",
+      );
+      return port;
+    }
     if (portListener(port, type, fn)) return port;
     const wrapped = event => {
       if (once) port.removeEventListener(type, wrapped);
-      if (type === "close") fn.call(port);
-      else fn.call(port, type === "message" ? event.data : event);
+      const data = type === "message" ? event.data : event;
+      if (typeof fn === "function") {
+        fn.call(port, data);
+      } else {
+        // EventListener objects resolve handleEvent at dispatch time and
+        // receive the same raw message value as a function listener.
+        if (typeof fn.handleEvent === "function") fn.handleEvent(data);
+      }
     };
     originalListener.set(wrapped, fn);
     port.addEventListener(type, wrapped);
@@ -405,7 +437,7 @@
       return this;
     }
     unref() {
-      if (referencedPorts.delete(this) && !referencedPorts.size) __node.setPortRef(false);
+      unrefPort(this);
       return this;
     }
     hasRef() { return referencedPorts.has(this); }
@@ -417,39 +449,41 @@
       if (event.type === "close" && this._closed) this.unref();
       return super.dispatchEvent(event);
     }
+    _dispatch(data) {
+      super._dispatch(data, /* snapshotListeners */ true);
+    }
     start() {
       // Clearing onmessage also invokes start() in the web IDL setter.
       if (this._listeners.get("message")?.length) super.start();
     }
     addEventListener(type, fn, options) {
-      const first = !this._listeners.get("message")?.length;
-      const capture = options === true || !!options?.capture;
-      if (portListener(this, type, fn, capture)) {
-        // EventTarget skips duplicates before installing the abort hook.
-        // Resolve the current adapter by callback and capture at abort time.
-        const signal = options?.signal;
-        if (signal && !signal.aborted) {
-          signal.addEventListener("abort", () => {
-            this.removeEventListener(type, fn, capture);
-          }, { once: true });
-        }
-        return;
+      // Node flattens the options in this order before inspecting handleEvent.
+      // Forward only the normalized values so user getters are not read again.
+      const opts = typeof options === "boolean" ? undefined : options;
+      const once = !!opts?.once;
+      const capture = options === true || !!opts?.capture;
+      void opts?.passive;
+      const signal = opts?.signal;
+      if (signal) {
+        if (signal.aborted) return;
+        // Even duplicate registrations install an abort hook in Node.
+        // Resolve the current adapter by original callback at abort time.
+        signal.addEventListener("abort", () => {
+          this.removeEventListener(type, fn, capture);
+        }, { once: true });
       }
-      super.addEventListener(type, fn, {
-        capture,
-        get signal() { return options?.signal; },
-        get once() { return options?.once; },
-      });
+      validatePortListener(fn);
+      const first = !this._listeners.get("message")?.length;
+      if (portListener(this, type, fn, capture)) return;
+      super.addEventListener(type, fn, { capture, once });
       if (first && this._listeners.get("message")?.length) {
         this.ref();
         this.start();
       }
     }
-    _onMessageListenersEmpty() {
-      this._started = false;
-      this.unref();
-    }
     removeEventListener(type, fn, options) {
+      validatePortListener(fn);
+      if (fn == null) return;
       const capture = options === true || !!options?.capture;
       if (!capture) fn = portListener(this, type, fn)?.callback ?? fn;
       super.removeEventListener(type, fn, capture);
@@ -461,6 +495,7 @@
       return addPortListener(this, type, fn, true);
     }
     off(type, fn) {
+      if (fn == null) return this;
       this.removeEventListener(type, fn);
       return this;
     }
@@ -474,6 +509,8 @@
       super();
       Object.setPrototypeOf(this.port1, MessagePort.prototype);
       Object.setPrototypeOf(this.port2, MessagePort.prototype);
+      registerMessageEmptyHook?.(this.port1, () => stopAndUnrefPort(this.port1));
+      registerMessageEmptyHook?.(this.port2, () => stopAndUnrefPort(this.port2));
     }
   }
 

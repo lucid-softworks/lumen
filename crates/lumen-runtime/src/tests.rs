@@ -3682,6 +3682,151 @@ fn esm_export_arrays_skip_invalid_targets_but_stop_at_missing_files() {
 }
 
 #[test]
+fn esm_package_export_invalid_suffix_segments() {
+    use std::fs;
+    let dir = TempDir::new("esm-export-invalid-suffix");
+    let pkg = dir.0.join("node_modules/bad");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r#"{"type":"module","exports":{
+            ".":["./wrong.js?x=/../abc","./ok.js"],
+            "./hash":["./wrong.js#part/node_modules/file","./ok.js"],
+            "./single":"./wrong.js?x=/../abc"
+        }}"#,
+    )
+    .unwrap();
+    fs::write(pkg.join("wrong.js"), "export default 'wrong';").unwrap();
+    fs::write(pkg.join("ok.js"), "export default 'ok';").unwrap();
+    fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+            import root from 'bad';
+            import hash from 'bad/hash';
+            console.log(root, hash);
+            try { console.log((await import('bad/single')).default); }
+            catch (error) { console.log('rejected', error.code); }
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    // Preserve the resolver's pre-existing blocked-target error code.
+    assert_eq!(
+        out.lines(),
+        ["ok ok", "rejected ERR_PACKAGE_PATH_NOT_EXPORTED"]
+    );
+}
+
+#[test]
+fn esm_package_export_empty_url_components_share_identity() {
+    use std::fs;
+    let dir = TempDir::new("esm-export-empty-url");
+    let pkg = dir.0.join("node_modules/direct");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r##"{"type":"module","exports":{
+            ".":"./entry.js","./question":"./entry.js?",
+            "./hash":"./entry.js#","./both":"./entry.js?#",
+            "./query":"./entry.js?x=1","./query-empty-hash":"./entry.js?x=1#",
+            "./fragment":"./entry.js#x","./empty-query-fragment":"./entry.js?#x"
+        }}"##,
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("entry.js"),
+        "globalThis.loads = (globalThis.loads || 0) + 1; export default import.meta.url;",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("app.mjs"),
+        r#"
+            import * as plain from 'direct';
+            import * as query from 'direct/query';
+            import * as fragment from 'direct/fragment';
+            for (const name of ['question', 'hash', 'both']) {
+                const module = await import('direct/' + name);
+                console.log(name, module === plain, module.default.endsWith('/entry.js'));
+            }
+            const emptyHash = await import('direct/query-empty-hash');
+            const emptyQuery = await import('direct/empty-query-fragment');
+            console.log(query === emptyHash, fragment === emptyQuery);
+            console.log(query.default.endsWith('/entry.js?x=1'), fragment.default.endsWith('/entry.js#x'));
+            console.log(plain !== query, query !== fragment, globalThis.loads);
+        "#,
+    )
+    .unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    assert_eq!(
+        out.lines(),
+        [
+            "question true true",
+            "hash true true",
+            "both true true",
+            "true true",
+            "true true",
+            "true true 3"
+        ]
+    );
+}
+
+#[test]
+fn esm_package_export_url_components() {
+    use std::fs;
+    let dir = TempDir::new("esm-export-url");
+    let pkg = dir.0.join("node_modules/direct");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("package.json"),
+        r##"{"type":"module","exports":{
+        ".":"./entry.js?mode=1","./same":"./entry.js?mode=1",
+        "./other":"./entry.js?mode=2","./x/*":"./*.js#v1",
+        "./hash":"./entry%23literal.js","./question":"./entry%3Fliteral.js",
+        "./data":"./data.json?x=%2F"
+    }}"##,
+    )
+    .unwrap();
+    fs::write(pkg.join("entry.js"), "export default 'entry';").unwrap();
+    fs::write(pkg.join("entry#literal.js"), "export default 'hash';").unwrap();
+    fs::write(pkg.join("data.json"), "42").unwrap();
+    #[cfg(unix)]
+    for name in [
+        "entry.js?mode=1",
+        "entry.js?mode=2",
+        "entry.js#v1",
+        "data.json?x=%2F",
+    ] {
+        fs::write(pkg.join(name), "export default 'wrong';").unwrap();
+    }
+    #[cfg(unix)]
+    fs::write(pkg.join("entry?literal.js"), "export default 'question';").unwrap();
+    let mut source = String::from(
+        r#"
+        import * as a from 'direct';
+        import * as b from 'direct/same';
+        import * as c from 'direct/other';
+        import * as d from 'direct/x/entry';
+        import hash from 'direct/hash';
+        import data from 'direct/data' with { type: 'json' };
+        console.log(a.default, d.default, a === b, a !== c, a !== d, hash, data);
+    "#,
+    );
+    if cfg!(unix) {
+        source.push_str("import q from 'direct/question'; console.log(q);");
+    }
+    fs::write(dir.0.join("app.mjs"), source).unwrap();
+    let (mut rt, out, _) = test_runtime();
+    rt.run_module(&dir.path("app.mjs")).unwrap();
+    let mut expected = vec!["entry entry true true true hash 42"];
+    if cfg!(unix) {
+        expected.push("question");
+    }
+    assert_eq!(out.lines(), expected);
+}
+
+#[test]
 fn esm_imports_nested_default_from_package_exports() {
     let dir = TempDir::new("esm-nested-exports");
     let pkg = dir.0.join("node_modules/fixture");

@@ -10,7 +10,8 @@
   process[Symbol.for("lumen.loopMetrics")] = proc.loopMetrics;
 
   // Wrap the populated snapshot so startup never writes inherited values back.
-  process.env = new Proxy(proc.envSnapshot(), {
+  const env = proc.envSnapshot();
+  const envHandler = {
     set(target, key, value) {
       if (typeof key === "symbol") return Reflect.set(target, key, value);
       const text = String(value);
@@ -23,7 +24,50 @@
       if (typeof key === "string") proc.updateEnv(key);
       return true;
     },
-  });
+  };
+  process.env = new Proxy(env, proc.envIgnoresCase() ? ignoreNameCase(env, envHandler) : envHandler);
+
+  // Windows finds a variable by any spelling of its name and keeps the first one.
+  function ignoreNameCase(env, { set, deleteProperty }) {
+    // The system maps one character to one character, so \u00df is not SS, and \u0131 is not I.
+    const foldCharacter = (char) => {
+      const upper = char.toUpperCase();
+      return upper.length === 1 && (upper > "\x7f" || char <= "\x7f") ? upper : char;
+    };
+    const fold = (name) =>
+      /[^\0-\x7f]/.test(name) ? name.split("").map(foldCharacter).join("") : name.toUpperCase();
+    let spellings;
+    const resolve = (key) => {
+      if (typeof key === "symbol" || Object.hasOwn(env, key)) return key;
+      // A parent can pass two spellings. Windows reads the first, so let it win.
+      spellings ??= new Map(Object.keys(env).reverse().map((name) => [fold(name), name]));
+      return spellings.get(fold(key)) ?? key;
+    };
+    const remember = (name) => {
+      if (typeof name === "string") spellings?.set(fold(name), name);
+      return true;
+    };
+    return {
+      get: (target, key) => Reflect.get(target, resolve(key)),
+      has: (target, key) => Reflect.has(target, resolve(key)),
+      getOwnPropertyDescriptor: (target, key) =>
+        Reflect.getOwnPropertyDescriptor(target, resolve(key)),
+      defineProperty(target, key, descriptor) {
+        const name = resolve(key);
+        return Reflect.defineProperty(target, name, descriptor) && remember(name);
+      },
+      set(target, key, value) {
+        const name = resolve(key);
+        return set(target, name, value) && remember(name);
+      },
+      deleteProperty(target, key) {
+        const name = resolve(key);
+        if (!deleteProperty(target, name)) return false;
+        if (typeof name === "string") spellings?.delete(fold(name));
+        return true;
+      },
+    };
+  }
 
   const makeStream = (writeFn, fd) => ({
     get bytesWritten() { return proc.bytesWritten(fd === 2); },

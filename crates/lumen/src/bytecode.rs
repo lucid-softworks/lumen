@@ -82,6 +82,7 @@ mod write_strictness;
 use std::rc::Rc;
 
 use crate::ast::*;
+use crate::eval::DelegateStep;
 use crate::fasthash::{FastMap, FastSet};
 use crate::interpreter::{Abrupt, Env, Interp};
 use crate::value::Value;
@@ -710,6 +711,15 @@ pub enum Op {
     /// *function's* strictness — the oracle's `self.strict` is not maintained across direct
     /// JIT→JIT call sequences, so it travels in the op.
     DeleteProp(u32, bool),
+    /// `obj.#name` (pops obj, pushes the value). The name resolves through the class scopes of the
+    /// running closure, so these ops are never spliced into another function.
+    GetPrivate(u32),
+    /// The callee of `obj.#name(…)`: leaves obj below the method.
+    GetPrivateMethod(u32),
+    /// `obj.#name = v` (pops v then obj, pushes v).
+    SetPrivate(u32),
+    /// `obj.#name++` and friends (pops obj).
+    UpdatePrivate(u32, UpdKind),
     /// `delete obj[k]` (pops k then obj, pushes the bool result; ToPropertyKey on the key
     /// before the nullish-base check, matching the oracle's order).
     DeleteElem(bool),
@@ -848,6 +858,9 @@ pub enum Op {
     /// `yield expr` (sync generators only): suspend, handing the popped operand to the driver as
     /// the iterator value; on resume the sent value is pushed back (or a throw is injected).
     Yield,
+    /// `yield* expr` (sync generators only): hand the popped iterable to [`VmCoro`], which drives
+    /// the inner iterator; its completion value is pushed back (or its error thrown).
+    YieldDelegate,
     /// Enter a `try` region: register a handler that, on a throw anywhere in the region, unwinds the
     /// stack and jumps to the operand (the catch pc, with the exception pushed).
     PushHandler(u32),
@@ -2676,6 +2689,7 @@ fn compile_parts(
             | Op::ReturnUndef
             | Op::Await
             | Op::Yield
+            | Op::YieldDelegate
             | Op::PushHandler(..) => break,
             _ => {}
         }
@@ -4815,6 +4829,17 @@ impl Compiler {
                 prop,
                 optional: false,
                 ..
+            } if !matches!(**obj, Expr::Super) && prop.starts_with('#') => {
+                self.expr(obj)?;
+                let i = self.name_idx(prop);
+                self.emit(Op::GetPrivate(i));
+                Ok(())
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 // Receiver-direct forms: `this.x` and `slotlocal.x` skip the operand-stack
                 // round trip (push + refcount bump + drop) entirely.
@@ -4969,8 +4994,7 @@ impl Compiler {
                 Ok(())
             }
             Expr::Yield { delegate, arg } => {
-                // `yield*` needs the delegation protocol (return/throw forwarding); not yet.
-                if *delegate || !GENERATOR_COMPILE.with(|g| g.get()) {
+                if !GENERATOR_COMPILE.with(|g| g.get()) {
                     return Err(Bail);
                 }
                 // `return()` at this yield completes the body without unwinding, so an enclosing
@@ -4985,7 +5009,11 @@ impl Compiler {
                         self.emit(Op::Undef);
                     }
                 }
-                self.emit(Op::Yield);
+                self.emit(if *delegate {
+                    Op::YieldDelegate
+                } else {
+                    Op::Yield
+                });
                 Ok(())
             }
             Expr::Update { op, prefix, arg } => {
@@ -5033,11 +5061,15 @@ impl Compiler {
                         prop,
                         optional: false,
                         ..
-                    } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
+                    } if !matches!(**obj, Expr::Super) => {
                         self.expr(obj)?;
                         let i = self.name_idx(prop);
-                        let c = self.new_cache(i);
-                        self.emit(Op::GetMethod(i, c));
+                        if prop.starts_with('#') {
+                            self.emit(Op::GetPrivateMethod(i));
+                        } else {
+                            let c = self.new_cache(i);
+                            self.emit(Op::GetMethod(i, c));
+                        }
                         if self.call_args(args)? {
                             self.emit(Op::CallSpreadThis(args.len() as u16));
                         } else {
@@ -5173,6 +5205,17 @@ impl Compiler {
                 prop,
                 optional: false,
                 ..
+            } if !matches!(**obj, Expr::Super) && prop.starts_with('#') => {
+                self.expr(obj)?;
+                let i = self.name_idx(prop);
+                self.emit(Op::UpdatePrivate(i, kind));
+                Ok(())
+            }
+            Expr::Member {
+                obj,
+                prop,
+                optional: false,
+                ..
             } if !matches!(**obj, Expr::Super) && !prop.starts_with('#') => {
                 self.expr(obj)?;
                 let i = self.name_idx(prop);
@@ -5286,6 +5329,25 @@ impl Compiler {
                     Ok(())
                 }
             },
+            Expr::Member {
+                obj,
+                prop,
+                optional: false,
+                ..
+            } if !matches!(**obj, Expr::Super) && prop.starts_with('#') => {
+                self.expr(obj)?;
+                let i = self.name_idx(prop);
+                if op == "=" {
+                    self.expr(value)?;
+                } else {
+                    self.emit(Op::Dup);
+                    self.emit(Op::GetPrivate(i));
+                    self.expr(value)?;
+                    self.emit_compound(op)?;
+                }
+                self.emit(Op::SetPrivate(i));
+                Ok(())
+            }
             Expr::Member {
                 obj,
                 prop,
@@ -5479,6 +5541,8 @@ pub enum VmStep {
     Done(Value),
     Await(Value),
     Yield(Value),
+    /// `yield*` over this iterable.
+    Delegate(Value),
 }
 
 /// Execute a compiled function body. `env` is the root for free-name resolution — the *definition*
@@ -5548,7 +5612,7 @@ pub fn run(
     }
     match r? {
         VmStep::Done(v) => Ok(v),
-        VmStep::Await(_) | VmStep::Yield(_) => {
+        VmStep::Await(_) | VmStep::Yield(_) | VmStep::Delegate(_) => {
             unreachable!("a synchronous bytecode function cannot suspend")
         }
     }
@@ -5899,6 +5963,31 @@ fn run_vm(
                         i.iterator_close_normal(&it)?;
                     }
                 }
+            }
+            Op::GetPrivate(n) => {
+                let obj = pop!();
+                let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+                stack.push(v);
+            }
+            Op::GetPrivateMethod(n) => {
+                let obj = pop!();
+                let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+                stack.push(obj);
+                stack.push(v);
+            }
+            Op::SetPrivate(n) => {
+                let v = pop!();
+                let obj = pop!();
+                i.set_private(&obj, &chunk.names[n as usize], v.clone(), env)?;
+                stack.push(v);
+            }
+            Op::UpdatePrivate(n, kind) => {
+                let obj = pop!();
+                let name = &chunk.names[n as usize];
+                let old = i.get_private(&obj, name, env)?;
+                step_and_store(i, stack, kind, old, |i, v| {
+                    i.set_private(&obj, name, v, env)
+                })?;
             }
             Op::DeleteProp(n, strict) => {
                 let base = pop!();
@@ -6447,6 +6536,7 @@ fn run_vm(
             Op::ReturnUndef => return Ok(VmStep::Done(Value::Undefined)),
             Op::Await => return Ok(VmStep::Await(pop!())),
             Op::Yield => return Ok(VmStep::Yield(pop!())),
+            Op::YieldDelegate => return Ok(VmStep::Delegate(pop!())),
             Op::PushHandler(catch_pc) => handlers.push(Handler {
                 catch_pc: catch_pc as usize,
                 stack_depth: stack.len(),
@@ -6472,6 +6562,8 @@ pub struct VmCoro {
     /// The `try` handler stack, saved across suspensions so a rejected `await` inside a `try` still
     /// lands in its `catch`.
     handlers: Vec<Handler>,
+    /// The inner iterator and its `next` while the body is suspended in a `yield*`.
+    delegate: Option<(Value, Value)>,
     pub done: bool,
     pub started: bool,
     /// The body's strictness, installed on every resume and restored on suspension, completion or
@@ -6511,6 +6603,7 @@ impl VmCoro {
             stack: Vec::with_capacity(16),
             pc: 0,
             handlers: Vec::new(),
+            delegate: None,
             done: false,
             started: false,
             strict,
@@ -6538,25 +6631,13 @@ impl VmCoro {
         if self.done {
             return Suspend::Done(Value::Undefined);
         }
-        let pending_throw = match signal {
-            Resume::Next(v) => {
-                if self.started {
-                    self.stack.push(v); // the settled value of the await we parked at
-                }
-                None
-            }
-            // A rejected await: re-enter the VM throwing `e` at the suspension point.
-            Resume::Throw(e) if self.started => Some(e),
-            Resume::Throw(e) => {
-                self.done = true;
-                return Suspend::Throw(e);
-            }
-            Resume::Return(v) => {
-                self.done = true;
-                return Suspend::Done(v);
-            }
-        };
-        self.started = true;
+        if !self.started && !matches!(signal, Resume::Next(_)) {
+            self.done = true;
+            return match signal {
+                Resume::Throw(e) => Suspend::Throw(e),
+                Resume::Return(v) | Resume::Next(v) => Suspend::Done(v),
+            };
+        }
         let saved_strict = std::mem::replace(&mut i.strict, self.strict);
         let mut cf_node = crate::interpreter::CompiledFrame {
             frame_index: i.fn_frames.len().saturating_sub(1),
@@ -6574,36 +6655,79 @@ impl VmCoro {
         } else {
             crate::interpreter::CompiledFrameGuard::inactive()
         };
-        let step = drive_vm(
-            i,
-            &self.chunk,
-            &self.env,
-            &mut self.slots,
-            &mut self.stack,
-            &mut self.pc,
-            &self.this_val,
-            &mut self.handlers,
-            draining,
-            pending_throw,
-        );
+        let suspend = self.advance(i, signal, draining);
         drop(_cf_guard);
         i.strict = saved_strict;
-        match step {
-            Ok(VmStep::Await(a)) => Suspend::Await(a),
-            Ok(VmStep::Yield(v)) => Suspend::Yield(v),
-            Ok(VmStep::Done(v)) => {
-                self.done = true;
-                Suspend::Done(v)
+        self.done = matches!(suspend, Suspend::Done(_) | Suspend::Throw(_));
+        suspend
+    }
+
+    /// Run the body, and any iterator it delegates to, up to the next suspension or completion.
+    fn advance(
+        &mut self,
+        i: &mut Interp,
+        mut signal: crate::coroutine::Resume,
+        draining: bool,
+    ) -> crate::coroutine::Suspend {
+        use crate::coroutine::{Resume, Suspend};
+        loop {
+            if let Some((iterator, next)) = self.delegate.take() {
+                signal = match i.delegate_step(&iterator, &next, signal) {
+                    Ok(DelegateStep::Yield(result)) => {
+                        self.delegate = Some((iterator, next));
+                        i.yield_raw_result = true;
+                        return Suspend::Yield(result);
+                    }
+                    Ok(DelegateStep::Value(v)) => Resume::Next(v),
+                    Ok(DelegateStep::Return(v)) => Resume::Return(v),
+                    Err(Abrupt::Throw(e)) => Resume::Throw(e),
+                    Err(_) => return Suspend::Done(Value::Undefined),
+                };
             }
-            Err(Abrupt::Throw(e)) => {
-                self.done = true;
-                Suspend::Throw(e)
-            }
-            // Return/Break/Continue can't escape a function body; treat defensively as completion.
-            Err(_) => {
-                self.done = true;
-                Suspend::Done(Value::Undefined)
-            }
+            let pending_throw = match signal {
+                Resume::Next(v) => {
+                    if self.started {
+                        self.stack.push(v); // the value of the expression we parked at
+                    }
+                    None
+                }
+                // A rejected await: re-enter the VM throwing `e` at the suspension point.
+                Resume::Throw(e) => Some(e),
+                // Bodies with a `finally` or an open for-of around a yield are not compiled.
+                Resume::Return(v) => return Suspend::Done(v),
+            };
+            self.started = true;
+            let step = drive_vm(
+                i,
+                &self.chunk,
+                &self.env,
+                &mut self.slots,
+                &mut self.stack,
+                &mut self.pc,
+                &self.this_val,
+                &mut self.handlers,
+                draining,
+                pending_throw,
+            );
+            return match step {
+                Ok(VmStep::Await(a)) => Suspend::Await(a),
+                Ok(VmStep::Yield(v)) => Suspend::Yield(v),
+                Ok(VmStep::Delegate(iterable)) => {
+                    signal = match i.get_iterator(&iterable) {
+                        Ok(opened) => {
+                            self.delegate = Some(opened);
+                            Resume::Next(Value::Undefined)
+                        }
+                        Err(Abrupt::Throw(e)) => Resume::Throw(e),
+                        Err(_) => return Suspend::Done(Value::Undefined),
+                    };
+                    continue;
+                }
+                Ok(VmStep::Done(v)) => Suspend::Done(v),
+                Err(Abrupt::Throw(e)) => Suspend::Throw(e),
+                // Return/Break/Continue can't escape a function body; treat as completion.
+                Err(_) => Suspend::Done(Value::Undefined),
+            };
         }
     }
 }
@@ -7711,6 +7835,10 @@ impl Chunk {
             Op::DestructureArr(n) => (1, *n as usize),
             Op::AssignPair(..) => (2, 0),
             Op::DeleteProp(..) => (1, 1),
+            Op::GetPrivate(_) => (1, 1),
+            Op::GetPrivateMethod(_) => (1, 2),
+            Op::SetPrivate(_) => (2, 1),
+            Op::UpdatePrivate(_, k) => (1, upd(k)),
             Op::DeleteElem(_) => (2, 1),
             Op::CallSpread(argc) => (*argc as usize + 1, 1),
             Op::CallSpreadThis(argc) => (*argc as usize + 2, 1),
@@ -7773,7 +7901,7 @@ impl Chunk {
             Op::Throw | Op::Return => (1, 0),
             Op::ReturnUndef => (0, 0),
             Op::Await => (1, 1),
-            Op::Yield => (1, 1),
+            Op::Yield | Op::YieldDelegate => (1, 1),
             Op::PushHandler(_) | Op::PopHandler => (0, 0),
         })
     }
@@ -10440,6 +10568,31 @@ unsafe fn jit_exec_inner(
                 }
             }
         }
+        Op::GetPrivate(n) => {
+            let obj = pop!();
+            let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+            push!(v);
+        }
+        Op::GetPrivateMethod(n) => {
+            let obj = pop!();
+            let v = i.get_private(&obj, &chunk.names[n as usize], env)?;
+            push!(obj);
+            push!(v);
+        }
+        Op::SetPrivate(n) => {
+            let v = pop!();
+            let obj = pop!();
+            i.set_private(&obj, &chunk.names[n as usize], v.clone(), env)?;
+            push!(v);
+        }
+        Op::UpdatePrivate(n, kind) => {
+            let obj = pop!();
+            let name = &chunk.names[n as usize];
+            let old = i.get_private(&obj, name, env)?;
+            if let Some(v) = step_value(i, kind, old, |i, v| i.set_private(&obj, name, v, env))? {
+                push!(v);
+            }
+        }
         Op::DeleteProp(n, strict) => {
             let base = pop!();
             let prop = &chunk.names[n as usize];
@@ -10966,6 +11119,7 @@ unsafe fn jit_exec_inner(
         | Op::ReturnUndef
         | Op::Await
         | Op::Yield
+        | Op::YieldDelegate
         | Op::PushHandler(_)
         | Op::PopHandler => unreachable!("control-flow op reached jit_exec"),
     }

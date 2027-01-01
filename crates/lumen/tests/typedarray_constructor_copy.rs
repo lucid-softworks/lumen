@@ -146,3 +146,25 @@ fn array_input_observes_iterator_lookup_and_collects_before_conversion() {
         }
     }
 }
+
+#[test]
+fn large_dense_number_array_to_typed_array() {
+    let mut engine = Engine::new();
+    let result = engine
+        .eval(
+            r#"
+        const vertices = [];
+        for (let i = 0; i < 300000; ++i) vertices.push(-0, 0.5, i, 1);
+        const data = new Float32Array(vertices);
+        vertices[1] = 42;
+        [data.length, data.byteLength, Object.is(data[0], -0), data[1],
+         data[1199998], data[1199999]].join()
+    "#,
+            false,
+        )
+        .unwrap();
+    match result {
+        Completion::Value(v) => assert_eq!(v, "1200000,4800000,true,0.5,299999,1"),
+        Completion::Throw { name, message } => panic!("{name}: {message}"),
+    }
+}

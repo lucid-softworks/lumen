@@ -1602,6 +1602,9 @@ impl Interp {
                 _ => None,
             };
             let mut spare: Option<Env> = None;
+            // `return f()` closes the iterator after the call, so it is not a tail call. Deferring
+            // it would run `f` late and hand its value to the iterator's `return`.
+            let saved_tco = std::mem::replace(&mut self.tco_ok, false);
             let result = self.run_loop(labels, env, |me, env| {
                 step_failed = true;
                 // Only a deferred intrinsic iterator starts with a numeric
@@ -1674,6 +1677,7 @@ impl Interp {
                 }
                 Ok(LoopStep::Continue(bv))
             });
+            self.tco_ok = saved_tco;
             if !(exhausted || step_failed && result.is_err()) {
                 let iter_close = array_iterator_step::for_close(self, &slots, 0);
                 match &result {
@@ -1749,52 +1753,67 @@ impl Interp {
         let (iterator, next) = self.get_iterator(value)?;
         let mut received = Resume::Next(Value::Undefined);
         loop {
-            let (result, returning) = match received {
-                Resume::Next(v) => (self.call(next.clone(), iterator.clone(), &[v])?, false),
-                Resume::Throw(e) => {
-                    // GetMethod(iterator, "throw"): a non-callable non-nullish value throws; an
-                    // absent method is a protocol violation — close the inner iterator (close
-                    // errors propagate) and then throw TypeError.
-                    let throw = self.get_member(&iterator, "throw")?;
-                    if matches!(throw, Value::Undefined | Value::Null) {
-                        self.iterator_close_normal(&iterator)?;
-                        return Err(
-                            self.throw("TypeError", "the delegated iterator has no 'throw' method")
-                        );
-                    }
-                    if !throw.is_callable() {
-                        return Err(self.throw("TypeError", "iterator 'throw' is not callable"));
-                    }
-                    (self.call(throw, iterator.clone(), &[e])?, false)
+            match self.delegate_step(&iterator, &next, received)? {
+                DelegateStep::Value(v) => return Ok(v),
+                DelegateStep::Return(v) => return Err(Abrupt::Return(v)),
+                DelegateStep::Yield(result) => {
+                    self.yield_raw_result = true;
+                    received = crate::coroutine::coroutine_yield(self, result);
                 }
-                Resume::Return(v) => {
-                    let ret = self.get_member(&iterator, "return")?;
-                    if matches!(ret, Value::Undefined | Value::Null) {
-                        return Err(Abrupt::Return(v));
-                    }
-                    if !ret.is_callable() {
-                        return Err(self.throw("TypeError", "iterator 'return' is not callable"));
-                    }
-                    (self.call(ret, iterator.clone(), &[v])?, true)
-                }
-            };
-            if !matches!(result, Value::Obj(_)) {
-                return Err(self.throw("TypeError", "iterator result is not an object"));
             }
-            let done = self.get_member(&result, "done")?;
-            if self.to_boolean(&done) {
-                let v = self.get_member(&result, "value")?;
-                return if returning {
-                    Err(Abrupt::Return(v))
-                } else {
-                    Ok(v)
-                };
-            }
-            // GeneratorYield forwards the inner result object as-is — its `value` is not read
-            // here, and the driver must not re-wrap it.
-            self.yield_raw_result = true;
-            received = crate::coroutine::coroutine_yield(self, result);
         }
+    }
+
+    /// Forward one resumption of a `yield*` to its inner iterator.
+    pub(crate) fn delegate_step(
+        &mut self,
+        iterator: &Value,
+        next: &Value,
+        received: crate::coroutine::Resume,
+    ) -> Result<DelegateStep, Abrupt> {
+        use crate::coroutine::Resume;
+        let (result, returning) = match received {
+            Resume::Next(v) => (self.call(next.clone(), iterator.clone(), &[v])?, false),
+            Resume::Throw(e) => {
+                // GetMethod(iterator, "throw"): a non-callable non-nullish value throws; an
+                // absent method is a protocol violation — close the inner iterator (close
+                // errors propagate) and then throw TypeError.
+                let throw = self.get_member(iterator, "throw")?;
+                if matches!(throw, Value::Undefined | Value::Null) {
+                    self.iterator_close_normal(iterator)?;
+                    return Err(
+                        self.throw("TypeError", "the delegated iterator has no 'throw' method")
+                    );
+                }
+                if !throw.is_callable() {
+                    return Err(self.throw("TypeError", "iterator 'throw' is not callable"));
+                }
+                (self.call(throw, iterator.clone(), &[e])?, false)
+            }
+            Resume::Return(v) => {
+                let ret = self.get_member(iterator, "return")?;
+                if matches!(ret, Value::Undefined | Value::Null) {
+                    return Ok(DelegateStep::Return(v));
+                }
+                if !ret.is_callable() {
+                    return Err(self.throw("TypeError", "iterator 'return' is not callable"));
+                }
+                (self.call(ret, iterator.clone(), &[v])?, true)
+            }
+        };
+        if !matches!(result, Value::Obj(_)) {
+            return Err(self.throw("TypeError", "iterator result is not an object"));
+        }
+        let done = self.get_member(&result, "done")?;
+        if !self.to_boolean(&done) {
+            return Ok(DelegateStep::Yield(result));
+        }
+        let v = self.get_member(&result, "value")?;
+        Ok(if returning {
+            DelegateStep::Return(v)
+        } else {
+            DelegateStep::Value(v)
+        })
     }
 
     /// AsyncIteratorClose for the inlined `for await` loop: fetch `return`, call it with no
@@ -2434,18 +2453,18 @@ impl Interp {
     /// Resolve a source-level private name (`#x`) to this class evaluation's runtime key through
     /// the scope chain (each class evaluation binds its private names in its class scope — the
     /// spec's PrivateEnvironment). An unresolved name keeps its literal spelling.
-    pub(crate) fn resolve_private(&self, name: &str, env: &Env) -> String {
+    pub(crate) fn resolve_private(&self, name: &str, env: &Env) -> crate::lstr::LStr {
         let mut cur = Some(env.clone());
         while let Some(s) = cur {
             let b = s.borrow();
             if let Some(binding) = b.vars.get(name) {
                 if let Value::Str(k) = &binding.value {
-                    return k.to_string();
+                    return k.clone();
                 }
             }
             cur = b.parent.clone();
         }
-        name.to_string()
+        name.into()
     }
 
     /// Validate a dynamic import's already-evaluated options value, snapshotting each value
@@ -2575,6 +2594,22 @@ impl Interp {
         } else if g.extensible {
             g.props.insert(name, Property::data(val, true, true, true));
         }
+    }
+
+    pub(crate) fn get_private(&mut self, base: &Value, name: &str, env: &Env) -> Completion {
+        let key = self.resolve_private(name, env);
+        self.get_private_member(base, &key)
+    }
+
+    pub(crate) fn set_private(
+        &mut self,
+        base: &Value,
+        name: &str,
+        value: Value,
+        env: &Env,
+    ) -> Result<(), Abrupt> {
+        let key = self.resolve_private(name, env);
+        self.set_private_member(base, &key, value)
     }
 
     /// PrivateGet: read a private field/method after a brand check. An object that was not
@@ -4948,7 +4983,7 @@ impl Interp {
             // evaluates to a "#..." string is an ordinary property name.
             let is_private = matches!(&m.key, PropKey::Ident(n) if n.starts_with('#'));
             let key = if is_private {
-                self.resolve_private(&key, &class_env)
+                self.resolve_private(&key, &class_env).to_string()
             } else {
                 key
             };
@@ -7648,6 +7683,16 @@ pub enum Hint {
     String,
 }
 
+/// Where one resumption of a `yield*` left its inner iterator.
+pub(crate) enum DelegateStep {
+    /// Still running. The result object passes to the outer driver unread.
+    Yield(Value),
+    /// Finished: the value of the `yield*` expression.
+    Value(Value),
+    /// Finished by `return()`: the outer body returns this value.
+    Return(Value),
+}
+
 enum LoopStep {
     /// Keep looping; the value is this iteration's body completion value (for the loop's own
     /// completion value, per UpdateEmpty in ForBodyEvaluation).
@@ -8356,7 +8401,7 @@ impl Interp {
                 }
                 let base = self.eval(obj, env)?;
                 let key = if prop.starts_with('#') {
-                    self.resolve_private(prop, env)
+                    self.resolve_private(prop, env).to_string()
                 } else {
                     prop.to_string()
                 };

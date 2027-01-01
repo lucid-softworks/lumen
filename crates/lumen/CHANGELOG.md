@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/lucid-softworks/lumen/compare/v0.2.1...v0.3.0) - 2027-01-01
+
+### Fixed
+
+- *(lumen)* construct typed arrays from large dense numeric arrays ([#1697](https://github.com/lucid-softworks/lumen/pull/1697))
+- *(lumen)* build the engine for WebAssembly again ([#1688](https://github.com/lucid-softworks/lumen/pull/1688))
+- *(interpreter)* run a returned call before closing the for-of iterator ([#1694](https://github.com/lucid-softworks/lumen/pull/1694))
+- *(intl)* preserve opposite signs in number range identity ([#1674](https://github.com/lucid-softworks/lumen/pull/1674))
+- *(intl)* share number range affixes the way ICU does ([#1666](https://github.com/lucid-softworks/lumen/pull/1666))
+- *(process)* report memory and CPU use on Windows ([#1689](https://github.com/lucid-softworks/lumen/pull/1689))
+- *(process)* ignore the case of environment names on Windows ([#1686](https://github.com/lucid-softworks/lumen/pull/1686))
+- *(os)* report the real system information on Windows ([#1685](https://github.com/lucid-softworks/lumen/pull/1685))
+- *(node)* support MessagePort listener objects ([#1667](https://github.com/lucid-softworks/lumen/pull/1667))
+- *(util)* use the host's system error numbers ([#1687](https://github.com/lucid-softworks/lumen/pull/1687))
+- *(node)* prevent MessagePort replay across listener phases ([#1693](https://github.com/lucid-softworks/lumen/pull/1693))
+- *(runtime)* separate package export URL suffixes from file paths ([#1681](https://github.com/lucid-softworks/lumen/pull/1681))
+
+### Maintenance
+
+- clear Rust warnings on ARM64 and x86-64 ([#1680](https://github.com/lucid-softworks/lumen/pull/1680))
+
+### Performance
+
+- *(lumen)* compile private class members ([#1698](https://github.com/lucid-softworks/lumen/pull/1698))
+- *(bytecode)* run yield* on the bytecode VM ([#1695](https://github.com/lucid-softworks/lumen/pull/1695))
+- *(lumen)* round short toFixed results with exact integer arithmetic ([#1683](https://github.com/lucid-softworks/lumen/pull/1683))
+- *(lumen)* defer object creation for pure numeric array maps ([#1679](https://github.com/lucid-softworks/lumen/pull/1679))
+
 ## [0.2.1](https://github.com/lucid-softworks/lumen/compare/v0.2.0...v0.2.1) - 2027-01-01
 
 ### Fixed

@@ -305,3 +305,79 @@ fn event_target_once_listener_unrefs_and_preserves_queued_message() {
             .unwrap();
     }
 }
+
+#[test]
+fn event_target_once_removal_does_not_read_target_properties() {
+    use lumen_host::Tier;
+
+    let source = r#"
+        import { MessageChannel, receiveMessageOnPort } from "node:worker_threads";
+
+        // Boot handoff must be deleted before user code runs.
+        if ("__lumenRegisterMessageEmptyHook" in globalThis) {
+            throw Error("boot hook handoff leaked onto globalThis");
+        }
+
+        // Plain EventTarget with a non-callable _onMessageListenersEmpty property.
+        {
+            const t = new EventTarget();
+            t._onMessageListenersEmpty = true;
+            let n = 0;
+            t.addEventListener("message", () => n++, { once: true });
+            t.dispatchEvent(new Event("message"));
+            if (n !== 1) throw Error(`non-callable prop broke dispatch: n=${n}`);
+        }
+
+        // Plain EventTarget with a throwing getter for _onMessageListenersEmpty.
+        {
+            const t = new EventTarget();
+            let reads = 0;
+            Object.defineProperty(t, "_onMessageListenersEmpty", {
+                get() {
+                    reads++;
+                    throw new Error("getter touched");
+                },
+            });
+            let n = 0;
+            const fn = () => n++;
+            t.addEventListener("message", fn, { once: true });
+            t.dispatchEvent(new Event("message"));
+            if (n !== 1 || reads !== 0) {
+                throw Error(`once removal touched getter: n=${n} reads=${reads}`);
+            }
+            const stay = () => {};
+            t.addEventListener("message", stay);
+            t.removeEventListener("message", stay);
+            if (reads !== 0) throw Error(`removeEventListener touched getter: reads=${reads}`);
+        }
+
+        // MessagePort still stops and unrefs even if public hook/unref properties are shadowed.
+        {
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                const log = [];
+                p._onMessageListenersEmpty = () => {};
+                p.unref = () => {};
+                p.addEventListener("message", ev => log.push(ev.data), { once: true });
+                q.postMessage("first");
+                q.postMessage("next");
+                await new Promise(r => setTimeout(r, 50));
+                if (
+                    JSON.stringify(log) !== '["first"]'
+                    || p.hasRef() !== false
+                    || receiveMessageOnPort(p)?.message !== "next"
+                ) {
+                    throw Error(`shadowed port props broke cleanup: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
+                }
+            } finally {
+                p.close();
+                q.close();
+            }
+        }
+        "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        Runtime::with_tier(Some(tier))
+            .eval_module(source, "port_private_hook.mjs")
+            .unwrap();
+    }
+}
