@@ -128,6 +128,44 @@ function checkFinish() {
     }
   }
 }
+// Outside a checkpoint, Node drains ticks from end() before a microtask
+// can subscribe. Ticks first submitted by a promise have no such priority.
+for (const stage of ["write", "flush"]) {
+  for (const depth of [1, 2, 3]) {
+    for (const timing of ["sync", "job", "twoJobs", "unrelated"]) {
+      const complete = cb => {
+        function next(n) {
+          if (n) process.nextTick(() => next(n - 1));
+          else cb();
+        }
+        if (timing === "unrelated") {
+          // A no-op tick must not bring a promise's nested ticks forward.
+          process.nextTick(() => {});
+          queueMicrotask(() => next(depth + 1));
+        } else next(depth);
+      };
+      const s = new Transform({
+        transform(x, enc, cb) { complete(cb); },
+        flush(cb) { if (stage === "flush") complete(cb); else cb(); },
+      });
+      const events = [];
+      finished(s, error => events.push(error ?? "done"));
+      promises.finished(s).then(() => events.push("promise"));
+      if (stage === "write") s.end("x");
+      else s.end();
+      const listen = () => s.on("readable", () => {});
+      if (timing === "sync") listen();
+      else if (timing === "twoJobs") Promise.resolve().then(() => queueMicrotask(listen));
+      else queueMicrotask(listen);
+      setImmediate(() => {
+        const closed = timing === "sync" ? depth === 1 : timing !== "unrelated";
+        assert.equal(s.closed, closed, [stage, depth, timing].join("/"));
+        assert.deepEqual(events, closed ? ["done", "promise"] : []);
+        if (!closed) s.read();
+      });
+    }
+  }
+}
 checkFinish();
 process.nextTick(checkFinish);
 Promise.resolve().then(checkFinish);

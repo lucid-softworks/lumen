@@ -3,6 +3,30 @@ import { Duplex, PassThrough, Readable, Transform, Writable, finished, pipeline 
 import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
 
 const turn = () => new Promise(resolve => setImmediate(resolve));
+// A late subscriber cannot turn cancellation into a successful EOF.
+for (const buffered of [false, true]) {
+  for (const timing of ["before", "after", "close", "later"]) {
+    for (const failure of [undefined, new Error("cancel")]) {
+      const s = new PassThrough();
+      const events = [];
+      for (const name of ["finish", "end", "close", "error"])
+        s.on(name, () => events.push(name));
+      const listen = () => s.on("readable", () => events.push("readable"));
+      if (buffered) s.end("abc");
+      else s.end();
+      await turn();
+      if (timing === "before") listen();
+      if (timing === "close") s.once("close", listen);
+      s.destroy(failure);
+      if (timing === "after") listen();
+      await turn();
+      if (timing === "later") listen();
+      await turn();
+      assert.deepEqual(events, failure ? ["finish", "error", "close"] : ["finish", "close"]);
+    }
+  }
+}
+
 function record(stream) {
   const events = [];
   for (const name of ["finish", "end", "close"]) stream.on(name, () => events.push(name));

@@ -265,7 +265,10 @@ defineMethods(Readable, class extends Stream {
 // jobs first, so a promise cannot extend a read registered outside them.
 function expireInitialRead(writable) {
   const pending = writable?.initialRead;
-  if (pending && !pending.allowMicrotasks && (pending.tickPassed || __asyncContext.inMicrotaskCheckpoint()))
+  // Past the read tick, only descendants of the earlier submission qualify.
+  if (pending?.onlyOrigin && __asyncContext.tickOrigin() !== writable.tickOrigin)
+    writable.initialRead = null;
+  else if (pending && !pending.allowMicrotasks && (pending.tickPassed || __asyncContext.inMicrotaskCheckpoint()))
     writable.initialRead = null;
 }
 
@@ -276,7 +279,7 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
   const writable = stream._writableState;
   const pending = { read, allowMicrotasks, afterEnd, queued };
   writable.initialRead = pending;
-  process.nextTick(() => {
+  const check = () => {
     // A write may have moved this same read behind its completion tick.
     // Keep the original subscription boundary for a later end() call.
     if (writable.initialRead?.read !== read) return;
@@ -289,13 +292,24 @@ function scheduleInitialRead(stream, read, allowMicrotasks, afterEnd = false, qu
     }
     writable.initialRead = null;
     read();
-  });
+  };
+  // Node drains the entire tick queue before a microtask can subscribe
+  // to work submitted outside a checkpoint. Lumen drains jobs first.
+  if (allowMicrotasks && writable.tickOrigin) {
+    process.nextTick(() => {
+      if (writable.initialRead !== pending) return;
+      if (stream._readableState.ended || (writable.active && !writable.active.dispatched))
+        return check();
+      pending.onlyOrigin = true;
+      queueMicrotask(check);
+    });
+  } else process.nextTick(check);
 }
 
 function readableListenerAdded(stream, event) {
   if (event === "data" && stream._readableState.flowing !== false) stream.resume();
   const state = stream._readableState;
-  if (event !== "readable" || !autoClosingDuplex(stream)) return;
+  if (event !== "readable" || state.destroyed || !autoClosingDuplex(stream)) return;
   if (!state.ended) {
     if (stream.listenerCount("readable") !== 1) return;
     const initialRead = () => {
@@ -310,7 +324,12 @@ function readableListenerAdded(stream, event) {
       writable.ended && !writable.finished, queued);
     return;
   }
-  if (!state.buffer.length) return maybeEmitEnd(stream, true);
+  if (!state.buffer.length) {
+    queueMicrotask(() => {
+      if (!state.destroyed) maybeEmitEnd(stream, true);
+    });
+    return;
+  }
   // No more pushes can wake a late subscriber. Notify it asynchronously
   // unless another consumer drains or destroys the stream first.
   if (state.readableScheduled) return;
@@ -464,6 +483,8 @@ defineMethods(Writable, class extends Stream {
       return this;
     }
     expireInitialRead(state);
+    if (this instanceof Transform && autoClosingDuplex(this) && !__asyncContext.inMicrotaskCheckpoint())
+      state.tickOrigin = {};
     state.ended = true;
     if (cb) state.endCallbacks.push(cb);
     if (state.corked) { state.corked = 0; const entries = state.corkBuffer.splice(0); this._queueBatch(entries); }
@@ -493,7 +514,7 @@ defineMethods(Writable, class extends Stream {
       // subscription made after end() belongs behind the finalizer's ticks.
       const pending = state.initialRead;
       if (pending?.afterEnd) state.initialRead = null;
-      this._final((err) => {
+      const finalCallback = (err) => {
         if (finishCanceled(state)) return;
         if (!err) done();
         else if (state.cancelFileWrites) { this.destroy(err); settle(err); }
@@ -503,7 +524,9 @@ defineMethods(Writable, class extends Stream {
           if (state.autoDestroy && usesGenericDestroy(this)) this.destroy(err);
           else this.emit("error", err);
         }
-      });
+      };
+      if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => this._final(finalCallback));
+      else this._final(finalCallback);
       if (pending?.afterEnd && !state.destroyed && !state.initialRead)
         scheduleInitialRead(this, pending.read, pending.allowMicrotasks);
     } });
@@ -712,7 +735,10 @@ function writableState(stream, opts) {
   // callback for an earlier write must not complete the current one.
   state.dispatch = () => {
     const entry = state.active;
-    if (entry && !finishCanceled(state)) dispatchWrite(stream, entry);
+    if (entry && !finishCanceled(state)) {
+      if (state.tickOrigin) __asyncContext.withTickOrigin(state.tickOrigin, () => dispatchWrite(stream, entry));
+      else dispatchWrite(stream, entry);
+    }
     const pending = state.initialRead;
     if (!pending) return;
     if (pending.queued && entry && entry.kind !== "finish") {

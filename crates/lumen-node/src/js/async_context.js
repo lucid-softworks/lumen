@@ -593,14 +593,27 @@ const __asyncContext = (() => {
     });
   }
 
+  // A deferred stream dispatch can submit a chain of ticks that Node
+  // would drain before promise jobs. Only nextTick inherits this marker.
+  let tickOrigin;
+  function withTickOrigin(origin, callback) {
+    const previous = tickOrigin;
+    tickOrigin = origin;
+    try { return callback(); }
+    finally { tickOrigin = previous; }
+  }
   const rawNextTick = process.nextTick;
   process.nextTick = function (callback, ...args) {
     checkFunction(callback, "callback");
     const resource = new AsyncResource("TickObject", { requireManualDestroy: true });
+    const origin = tickOrigin;
     rawNextTick(() => {
+      const previous = tickOrigin;
+      tickOrigin = origin;
       try {
         invokeCallback(resource, callback, undefined, args);
       } finally {
+        tickOrigin = previous;
         resource.emitDestroy();
       }
     });
@@ -698,6 +711,8 @@ const __asyncContext = (() => {
   __builtins.set("async_hooks", exports);
   return {
     AsyncResource,
+    withTickOrigin,
+    tickOrigin: () => tickOrigin,
     inMicrotaskCheckpoint: ops.inMicrotaskCheckpoint,
     managedResource: (type, resource, initialize) => new AsyncResource(type, {
       requireManualDestroy: true,
