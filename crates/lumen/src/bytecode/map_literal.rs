@@ -6,6 +6,7 @@ use crate::{
     interpreter::{Completion, Env, Interp, MAX_EVAL_DEPTH},
     value::{gc_context, Callable, Gc, Props, Value},
 };
+use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 enum Field {
@@ -13,16 +14,17 @@ enum Field {
     Child(usize),
 }
 
-struct Record<'a> {
-    template: &'a Props,
+struct Record {
+    template: Props,
     fields: std::ops::Range<usize>,
 }
 
-struct Plan<'a> {
+pub(super) struct Plan {
+    captures: Vec<(usize, u32)>,
     // Slot zero is the input. Other slots are constants or arithmetic outputs.
     numbers: Vec<f64>,
     arithmetic: Vec<(Op, usize, usize, usize)>,
-    records: Vec<Record<'a>>,
+    records: Vec<Record>,
     fields: Vec<Field>,
 }
 
@@ -46,7 +48,8 @@ pub(super) fn lexical_number(env: &Env, name: &str) -> Option<f64> {
     }
 }
 
-fn prepare<'a>(chunk: &'a Chunk, env: &Env) -> Option<Plan<'a>> {
+fn prepare(chunk: &Chunk) -> Option<Plan> {
+    let mut captures = Vec::new();
     let [ops @ .., Op::Return, Op::ReturnUndef] = chunk.ops.as_slice() else {
         return None;
     };
@@ -66,7 +69,8 @@ fn prepare<'a>(chunk: &'a Chunk, env: &Env) -> Option<Plan<'a>> {
                 Field::Number(numbers.len() - 1)
             }
             Op::LoadName(n, _) => {
-                numbers.push(lexical_number(env, &chunk.names[n as usize])?);
+                captures.push((numbers.len(), n));
+                numbers.push(0.);
                 Field::Number(numbers.len() - 1)
             }
             Op::Add | Op::Sub | Op::Mul => {
@@ -87,7 +91,7 @@ fn prepare<'a>(chunk: &'a Chunk, env: &Env) -> Option<Plan<'a>> {
                 let start = fields.len();
                 fields.extend(stack.drain(stack.len().checked_sub(count as usize)?..));
                 records.push(Record {
-                    template,
+                    template: template.clone(),
                     fields: start..fields.len(),
                 });
                 Field::Child(records.len() - 1)
@@ -97,6 +101,7 @@ fn prepare<'a>(chunk: &'a Chunk, env: &Env) -> Option<Plan<'a>> {
         stack.push(field);
     }
     (stack.len() == 1).then_some(Plan {
+        captures,
         numbers,
         arithmetic,
         records,
@@ -111,8 +116,7 @@ fn prepare<'a>(chunk: &'a Chunk, env: &Env) -> Option<Plan<'a>> {
 pub(crate) struct Records {
     pub(crate) proto: Gc,
     len: usize,
-    templates: Vec<(Props, std::ops::Range<usize>)>,
-    fields: Vec<Field>,
+    plan: Rc<Plan>,
 }
 
 #[cfg(lumen_jit)]
@@ -126,13 +130,13 @@ impl Records {
         if self.len != len {
             return None;
         }
-        let mut field = Field::Child(self.templates.len() - 1);
+        let mut field = Field::Child(self.plan.records.len() - 1);
         for key in path {
             let Field::Child(index) = field else {
                 return None;
             };
-            let (template, fields) = &self.templates[index];
-            field = *self.fields[fields.clone()].get(template.slot_of(key)?)?;
+            let Record { template, fields } = &self.plan.records[index];
+            field = *self.plan.fields[fields.clone()].get(template.slot_of(key)?)?;
         }
         let Field::Number(index) = field else {
             return None;
@@ -142,16 +146,24 @@ impl Records {
 
     pub(crate) fn materialize(&self, data: &[f64]) -> Vec<crate::value::Property> {
         let heap = gc_context();
-        let mut objects: Vec<Option<Gc>> = vec![None; self.templates.len()];
+        let mut objects: Vec<Option<Gc>> = vec![None; self.plan.records.len()];
         (0..self.len)
             .map(|row| {
-                for (index, (template, range)) in self.templates.iter().enumerate() {
-                    let props = template.instantiate_plain(self.fields[range.clone()].iter().map(
-                        |field| match *field {
-                            Field::Number(k) => Value::Num(data[k * self.len + row]),
-                            Field::Child(k) => Value::Obj(objects[k].take().unwrap()),
-                        },
-                    ));
+                for (
+                    index,
+                    Record {
+                        template,
+                        fields: range,
+                    },
+                ) in self.plan.records.iter().enumerate()
+                {
+                    let props =
+                        template.instantiate_plain(self.plan.fields[range.clone()].iter().map(
+                            |field| match *field {
+                                Field::Number(k) => Value::Num(data[k * self.len + row]),
+                                Field::Child(k) => Value::Obj(objects[k].take().unwrap()),
+                            },
+                        ));
                     objects[index] = Some(heap.plain_object(&self.proto, props));
                 }
                 crate::value::Property::plain(Value::Obj(
@@ -162,15 +174,29 @@ impl Records {
     }
 }
 
-#[cfg(lumen_jit)]
-impl Plan<'_> {
+impl Plan {
+    // A compiled chunk owns immutable instructions and placeholder shapes.
+    // Never retain a callback environment or values from another invocation.
+    fn bind<'a>(chunk: &'a Chunk, env: &Env) -> Option<(&'a Rc<Self>, Vec<f64>)> {
+        if chunk.map_plan.get().is_none() {
+            chunk.map_plan.set(Rc::new(prepare(chunk)?)).ok()?;
+        }
+        let plan = chunk.map_plan.get()?;
+        let mut numbers = plan.numbers.clone();
+        for &(slot, name) in &plan.captures {
+            numbers[slot] = lexical_number(env, &chunk.names[name as usize])?;
+        }
+        Some((plan, numbers))
+    }
+
+    #[cfg(lumen_jit)]
     /// Evaluate one bytecode operation across the entire input before
     /// advancing. No reassociation or assumption about a future consumer.
-    fn columns(self, proto: &Gc, mut data: Vec<f64>) -> Props {
+    fn columns(self: &Rc<Self>, proto: &Gc, numbers: &[f64], mut data: Vec<f64>) -> Props {
         let len = data.len();
         data.reserve((self.numbers.len() - 1) * len);
-        let mut ops = self.arithmetic.into_iter().peekable();
-        for (k, &constant) in self.numbers.iter().enumerate().skip(1) {
+        let mut ops = self.arithmetic.iter().copied().peekable();
+        for (k, &constant) in numbers.iter().enumerate().skip(1) {
             if !ops.peek().is_some_and(|op| op.3 == k) {
                 data.resize(data.len() + len, constant);
                 continue;
@@ -193,12 +219,7 @@ impl Plan<'_> {
         let records = Records {
             proto: proto.clone(),
             len,
-            templates: self
-                .records
-                .into_iter()
-                .map(|r| (r.template.clone(), r.fields))
-                .collect(),
-            fields: self.fields,
+            plan: self.clone(),
         };
         Props::record_array(len, records, data)
     }
@@ -213,6 +234,51 @@ pub(crate) fn run(
     len: usize,
     result: &Value,
 ) -> Option<Completion> {
+    let user = match &cb.as_obj()?.borrow().call {
+        Callable::User(user) => user.clone(),
+        _ => return None,
+    };
+    evaluate(i, &user.func, &user.env, src, len, Some(result))
+}
+
+/// Elide the temporary function object only after resolving the actual
+/// method. A custom species or callback with observable effects still needs
+/// regular argument evaluation, call dispatch and the full species protocol.
+#[cfg(lumen_jit)]
+pub(crate) fn inline_arrow(
+    i: &mut Interp,
+    method: &Value,
+    receiver: &Value,
+    callback: &crate::ast::Function,
+    env: &Env,
+) -> Option<Completion> {
+    if !callback.is_arrow
+        || !Rc::ptr_eq(method.as_obj()?, i.extra_protos.get("%ArrayMap%")?)
+        || !i.unary_arrow_signature(callback)
+        || i.depth + 2 >= MAX_EVAL_DEPTH
+        || i.execution_control.is_some()
+    {
+        return None;
+    }
+    let src = receiver.as_obj()?;
+    let len = super::array_destructure::array_length(src)?;
+    if !i.ordinary_get_ptr(Rc::as_ptr(src) as usize)
+        || !Rc::ptr_eq(src.try_borrow().ok()?.proto.as_ref()?, &i.array_proto)
+    {
+        return None;
+    }
+    super::array_fold::default_species(i, src)?;
+    evaluate(i, callback, env, src, len, None)
+}
+
+fn evaluate(
+    i: &mut Interp,
+    callback: &crate::ast::Function,
+    env: &Env,
+    src: &Gc,
+    len: usize,
+    result: Option<&Value>,
+) -> Option<Completion> {
     if i.tier == Tier::Interp
         || !(32..=4096).contains(&len)
         || i.multi_realm()
@@ -223,20 +289,15 @@ pub(crate) fn run(
     {
         return None;
     }
-    let user = match &cb.as_obj()?.borrow().call {
-        Callable::User(user) => user.clone(),
-        _ => return None,
-    };
-    let chunk = user
-        .func
+    let chunk = callback
         .code2
         .get()
-        .or_else(|| user.func.code.get())?
+        .or_else(|| callback.code.get())?
         .as_ref()?;
-    let mut plan = prepare(chunk, &user.env)?;
+    let (plan, mut numbers) = Plan::bind(chunk, env)?;
     // Snapshot only own numeric data, never getters, holes or lazy columns.
     // Drop the array borrow before the first GC poll.
-    let mut input = Vec::with_capacity(len);
+    let mut input = Vec::with_capacity(len * numbers.len());
     {
         let b = src.try_borrow().ok()?;
         if !b.props.eager_storage() {
@@ -255,7 +316,6 @@ pub(crate) fn run(
             return None;
         }
     }
-    let out = result.as_obj()?;
     #[cfg(test)]
     HITS.with(|n| n.set(n.get() + 1));
     // Keep the polling path when the batch could cross a collection
@@ -263,14 +323,25 @@ pub(crate) fn run(
     #[cfg(lumen_jit)]
     if i.execution_control.is_none()
         && crate::value::live_objects() + (len * plan.records.len()) as i64 <= i.gc_next
-        && i.try_batch_calls(len as u32)
+        // Inline dispatch also elides the builtin and species getter.
+        && i.try_batch_calls(len as u32 + if result.is_none() { 2 } else { 0 })
     {
         if let Err(e) = i.check_interrupt() {
             return Some(Err(e));
         }
-        out.borrow_mut().props = plan.columns(&i.object_proto, input);
+        let props = plan.columns(&i.object_proto, &numbers, input);
+        let Some(result) = result else {
+            return Some(Ok(Value::Obj(crate::value::Object::new_with_parts(
+                Some(i.array_proto.clone()),
+                props,
+                crate::value::Exotic::Array,
+            ))));
+        };
+        result.as_obj().unwrap().borrow_mut().props = props;
         return Some(Ok(result.clone()));
     }
+    let result = result?;
+    let out = result.as_obj()?;
     // The fresh species result cannot escape during this pure plan. Keep
     // completed rows as external Rc roots across polls, then publish the
     // packed array once, without borrowing its sidecar for each append.
@@ -283,7 +354,7 @@ pub(crate) fn run(
         if let Err(e) = i.gc_check_amortized() {
             return Some(Err(e));
         }
-        let nums = &mut plan.numbers;
+        let nums = &mut numbers;
         nums[0] = n;
         for &(op, a, b, dest) in &plan.arithmetic {
             nums[dest] = match op {
@@ -510,5 +581,42 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(result, Completion::Value(s) if s == "18189"));
+    }
+
+    #[cfg(lumen_jit)]
+    #[test]
+    fn callback_plan_rechecks_species_method_and_environment() {
+        let mut engine = Engine::new();
+        engine.set_tier(Tier::Bytecode);
+        engine.set_tier_threshold(0);
+        let result = engine
+            .eval(
+                r#"
+            const data = Array.from({length: 39}, (_, k) => k);
+            let calls = 0;
+            const history = [];
+            for (let factor = 1; factor <= 6; factor++) {
+                if (factor === 3) {
+                    data.constructor = {get [Symbol.species]() {
+                        calls++;
+                        return class extends Array { constructor(n) {
+                            super(n);
+                            this.custom = true;
+                        }};
+                    }};
+                }
+                if (factor === 4) delete data.constructor;
+                if (factor === 5) data.map = function(cb) { return [cb(20)]; };
+                if (factor === 6) delete data.map;
+                history.push(data.map(x => ({area: x * factor})));
+            }
+            if (calls !== 1 || !history[2].custom || history[3].custom ||
+                history[4].length !== 1 || history[4][0].area !== 100) throw 'overrides';
+            history.map(a => a[a.length - 1].area).join(',')
+        "#,
+                false,
+            )
+            .unwrap();
+        assert!(matches!(result, Completion::Value(s) if s == "38,76,114,152,100,228"));
     }
 }
