@@ -5576,6 +5576,14 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                 }
             }
         };
+        #[cfg(lumen_jit)]
+        if direct_search_array(i, &o) {
+            if let Some(hit) =
+                crate::bytecode::array_search::numeric_index(&o, &target, from, len, false)
+            {
+                return Ok(Value::Num(hit.map_or(-1.0, |k| k as f64)));
+            }
+        }
         let ov = Value::Obj(o.clone());
         for k in from..len {
             if !ab(i.js_has_property(&ov, &k.to_string()))? {
@@ -5616,6 +5624,18 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         };
         let ov = Value::Obj(o.clone());
         let direct = direct_search_array(i, &o);
+        #[cfg(lumen_jit)]
+        if direct {
+            if let Some(hit) = crate::bytecode::array_search::numeric_index(
+                &o,
+                &target,
+                k as usize,
+                len as usize,
+                true,
+            ) {
+                return Ok(Value::Bool(hit.is_some()));
+            }
+        }
         while k < len {
             let v = match direct.then(|| own_search_element(&o, k as usize)).flatten() {
                 Some(v) => v,
