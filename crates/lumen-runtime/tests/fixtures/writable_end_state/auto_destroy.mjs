@@ -245,6 +245,85 @@ for (const destroyError of [true, false]) {
   assert.equal(finishedResult, null);
 }
 
+// An end() submitted inside the still-running write callback, followed
+// by destroy(error), settles that end callback with the destroy error
+// even though _final already ran: the executing callback window counts
+// as deferred for the finish snapshot.
+for (const asyncWrite of [true, false]) {
+  for (const mode of ["failure", "destroyed", "none"]) {
+    const failure = new Error("failure");
+    const events = [];
+    const s = new Writable({
+      write(_chunk, _encoding, cb) {
+        events.push("hook");
+        if (asyncWrite) setImmediate(cb); else cb();
+      },
+      final(cb) { events.push("final"); cb(); },
+    });
+    s.on("finish", () => events.push("finish"));
+    s.on("error", () => events.push("error"));
+    s.on("close", () => events.push("close"));
+    let endResult = "pending";
+    s.write("x", () => {
+      events.push("write-cb");
+      s.end(error => { endResult = error ?? null; events.push("end-cb"); });
+      if (mode === "failure") s.destroy(failure);
+      else if (mode === "destroyed") s.destroy();
+    });
+    await turn();
+    await turn();
+    await turn();
+    if (mode === "failure") {
+      assert.equal(endResult, failure, String(asyncWrite));
+      assert.ok(events.includes("finish"));
+    } else if (mode === "destroyed") {
+      assert.equal(endResult?.code, "ERR_STREAM_DESTROYED", String(asyncWrite));
+    } else {
+      assert.equal(endResult, null, String(asyncWrite));
+      assert.ok(events.includes("finish"));
+    }
+  }
+}
+
+// finished() observers registered inside the write callback of a
+// destroyed emitClose:false stream settle after cleanup completes,
+// even though a canceled finish entry was still queued at registration.
+for (const mode of ["clean", "failure"]) {
+  for (const registerFirst of mode === "failure" ? [false] : [false, true]) {
+    const failure = new Error("failure");
+    const results = [];
+    const s = new Writable({
+      emitClose: false,
+      write(_chunk, _encoding, cb) { setImmediate(cb); },
+      destroy(error, cb) { setImmediate(() => cb(error)); },
+    });
+    s.on("error", () => {});
+    const register = () => {
+      finished(s, { writable: true, readable: false }, error => results.push(error ?? null));
+      finishedPromise(s, { writable: true, readable: false }).then(
+        () => results.push(null), error => results.push(error));
+    };
+    s.write("x", () => {
+      if (registerFirst) register();
+      s.destroy(mode === "failure" ? failure : undefined);
+      if (!registerFirst) register();
+    });
+    s.end();
+    await turn();
+    await turn();
+    await turn();
+    await turn();
+    assert.equal(s.closed, true);
+    assert.equal(results.length, 2, mode + ":" + registerFirst);
+    if (mode === "failure") {
+      assert.equal(results[0], failure);
+      assert.equal(results[1], failure);
+    } else {
+      assert.deepEqual(results, [null, null], mode + ":" + registerFirst);
+    }
+  }
+}
+
 // An async finalizer completing from a macrotask joins the tick queue
 // behind ticks already queued, so their destroy(error) is not preempted
 // by clean auto-destruction.

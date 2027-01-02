@@ -879,7 +879,7 @@ defineMethods(Writable, class extends Stream {
           // Commit finish now, but let the hook return before automatic
           // destruction can preempt a subsequent destroy(error).
           state.finishQueued = true;
-          entry.deferPendingAtFinish = state.deferPending > 0;
+          entry.deferPendingAtFinish = state.deferPending > 0 || state.deferExecuting > 0;
           // A plain writer can reserve its finish position at callback
           // time. It has no remaining readable output to coordinate.
           if (inlineWritable) {
@@ -1029,6 +1029,7 @@ function destroyWritable(stream, error) {
     const notify = () => {
       if (err) stream.emit("error", err);
       if (state.emitClose) stream.emit("close");
+      state.finishedRechecks?.forEach(recheck => recheck());
     };
     // A committed finish precedes the destroy hook's error and close.
     if (state.finishQueued) state.afterFinish = notify;
@@ -1086,7 +1087,7 @@ function takePendingWrites(state) {
 function settlePendingWrites(state, notify) {
   let canceled = 0;
   for (const entry of takePendingWrites(state)) {
-    if (entry.kind === "finish") continue; // End callbacks can outlive the finish entry.
+    if (entry.kind === "finish") { state.finishCanceledQueued = true; continue; } // End callbacks can outlive the finish entry.
     for (const write of entry.kind === "batch" ? entry.batch : [entry]) {
       canceled++;
       const cb = write.cb;
@@ -1388,7 +1389,7 @@ function dispatchWrite(stream, entry, inline = false) {
     const nextPeek = state.pendingIndex < state.pending.length
       ? state.pending[state.pendingIndex] : state.corkBuffer[0];
     const holdForFinish = inline && synchronous && deferSync && !state.cancelDestroyedWrites &&
-      state.deferPending === 0 && !state.advanceDepth && nextPeek?.kind === "finish";
+      state.deferPending === 0 && !state.deferExecuting && !state.advanceDepth && nextPeek?.kind === "finish";
     let deferredCbs = null;
     const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {
@@ -1412,18 +1413,26 @@ function dispatchWrite(stream, entry, inline = false) {
       const nextEntry = state.pendingIndex < state.pending.length
         ? state.pending[state.pendingIndex] : state.corkBuffer[0];
       if (deferredCbs && nextEntry?.kind === "finish" && !state.cancelDestroyedWrites) {
-        for (const cb of deferredCbs) if (cb) cb(err);
+        state.deferExecuting = (state.deferExecuting || 0) + 1;
+        try { for (const cb of deferredCbs) if (cb) cb(err); }
+        finally { state.deferExecuting--; }
         deferredCbs = null;
       }
       advance();
     }
-    if (deferredCbs) for (const cb of deferredCbs) if (cb) cb(err);
+    if (deferredCbs) {
+      state.deferExecuting = (state.deferExecuting || 0) + 1;
+      try { for (const cb of deferredCbs) if (cb) cb(err); }
+      finally { state.deferExecuting--; }
+    }
   };
   const runFinishHeld = () => {
     if (!finishHeldCbs) return;
     const cbs = finishHeldCbs;
     finishHeldCbs = null;
-    for (const cb of cbs) if (cb) cb(finishHeldErr);
+    state.deferExecuting = (state.deferExecuting || 0) + 1;
+    try { for (const cb of cbs) if (cb) cb(finishHeldErr); }
+    finally { state.deferExecuting--; }
   };
   // The held callbacks and the finish advance run after write() returns,
   // so a caller closing over the assignment of write()'s result is safe.
@@ -1587,11 +1596,13 @@ function completeWrite(stream, entry, error, deferCallback = false, direct = fal
       queueMicrotask(() => {
         state.deferPending--;
         if (state.afterWrite === canceledEnds) state.afterWrite = null;
+        state.deferExecuting = (state.deferExecuting || 0) + 1;
         try { cb(error); }
         finally {
           // The cancellation was accepted before cleanup settled. A later
           // destroy error must not discard it or change the reason.
           for (const end of canceledEnds) end(destroyedOperationError("end"));
+          state.deferExecuting--;
         }
       });
     }
@@ -1749,7 +1760,9 @@ function finished(stream, opts, cb) {
   let writableDone = !wantWritable || wState.finished;
   let called = false;
 
+  let recheckClosed = null;
   const cleanup = (keepError = false) => {
+    if (recheckClosed) wState?.finishedRechecks?.delete(recheckClosed);
     if (!stream.removeListener) return;
     stream.removeListener("end", onend);
     stream.removeListener("finish", onfinish);
@@ -1792,6 +1805,21 @@ function finished(stream, opts, cb) {
     return recordedError() || (complete ? undefined : prematureClose());
   };
   const onclose = () => settle(closeError(), true);
+  // With no close/error event to observe (emitClose:false cleanups), a
+  // canceled queued finish can otherwise leave this observer pending
+  // after closed=true; recheck it when cleanup completes.
+  if (generic) {
+    recheckClosed = () => {
+      if (!wState.closed || !wState.finishCanceledQueued || wState.finalPending ||
+          wState.finishScheduled || wState.deferPending) return;
+      if (wState.active?.dispatched && !wState.active.completed) return;
+      if (wState.corkBuffer.length) return;
+      for (let i = wState.pendingIndex; i < wState.pending.length; i++)
+        if (wState.pending[i].kind !== "finish") return;
+      settle(closeError());
+    };
+    (wState.finishedRechecks ??= new Set()).add(recheckClosed);
+  }
 
   stream.on("end", onend);
   stream.on("finish", onfinish);
@@ -1808,8 +1836,13 @@ function finished(stream, opts, cb) {
       // A completed active entry (its callback is running) is not
       // outstanding, but writes still queued behind it are.
       const active = wState.active;
+      let pendingCount = wState.pending.length - wState.pendingIndex;
+      if (finishCanceled(wState)) {
+        for (let i = wState.pendingIndex; i < wState.pending.length; i++)
+          if (wState.pending[i].kind === "finish") pendingCount--;
+      }
       const pending = (active?.dispatched && !active.completed) ||
-        wState.pending.length - wState.pendingIndex > 0 || wState.corkBuffer.length ||
+        pendingCount > 0 || wState.corkBuffer.length ||
         wState.finishScheduled || wState.finalPending || wState.cancelPending || wState.deferPending;
       if ((!wantWritable && rState) || (!wantReadable && !pending)) settle(error);
     }
