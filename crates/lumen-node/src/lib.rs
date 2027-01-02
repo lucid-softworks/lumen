@@ -919,9 +919,11 @@ fn create_all(
     path: &Path,
 ) -> std::io::Result<Option<std::path::PathBuf>> {
     use std::io::ErrorKind;
+    // `components` drops a trailing separator or `.`, which cannot be created.
+    let wanted: std::path::PathBuf = path.components().collect();
     // Go up to the first parent that exists or can be created.
     let mut missing = Vec::new();
-    let mut current = path;
+    let mut current = wanted.as_path();
     let mut first = None;
     loop {
         let error = match builder.create(current) {
@@ -938,12 +940,19 @@ fn create_all(
             Some(parent) if error.kind() == ErrorKind::NotFound => {
                 missing.push(current);
                 current = parent;
+                continue;
             }
-            _ if current.is_dir() => break,
+            _ => {}
+        }
+        // Look at the path as it was given, as Node does: on Unix, `file/` and `file/.` are not the
+        // file, so the reason is another one than for `file`.
+        let found = std::fs::metadata(if missing.is_empty() { path } else { current });
+        let exists = error.kind() == ErrorKind::AlreadyExists;
+        match found {
+            Ok(found) if found.is_dir() => break,
             // A file is in the way. Windows does not say so when it is above the path.
-            _ if error.kind() == ErrorKind::AlreadyExists && !missing.is_empty() => {
-                return Err(ErrorKind::NotADirectory.into());
-            }
+            Ok(_) if exists && !missing.is_empty() => return Err(ErrorKind::NotADirectory.into()),
+            Err(reason) if exists => return Err(reason),
             _ => return Err(error),
         }
     }
@@ -979,15 +988,14 @@ fn mkdir_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Va
         move || {
             let result = if recursive {
                 // Windows resolves `..` and `/` before a call, so `parent` has to see the result.
+                // It also ignores a separator at the end, so `file/` is the file there.
                 #[cfg(windows)]
-                let path = std::path::absolute(&p).map_err(|_| std::io::ErrorKind::NotFound.into());
+                let path = std::path::absolute(&p)
+                    .map(|path| path.components().collect::<std::path::PathBuf>())
+                    .map_err(|_| std::io::ErrorKind::NotFound.into());
                 #[cfg(not(windows))]
                 let path = Ok(Path::new(&p));
-                // `components` drops a trailing separator or `.`, which cannot be created.
-                path.and_then(|path| {
-                    let path: std::path::PathBuf = path.components().collect();
-                    create_all(&builder, &path)
-                })
+                path.and_then(|path| create_all(&builder, path.as_ref()))
             } else {
                 builder.create(&p).map(|()| None)
             };

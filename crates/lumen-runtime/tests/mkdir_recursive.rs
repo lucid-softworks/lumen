@@ -31,8 +31,18 @@ fn recursive_mkdir_reports_what_it_created() {
 
         // A file in the way is an error, and it stays.
         check("file", code(() => fs.mkdirSync(at("file"), recursive)), `EEXIST mkdir ${at("file")}`);
+        // A suffix asks for a directory. Windows drops it before it looks at the disk.
+        for (const suffix of ["/", "/.", "//", "/./"]) {
+            const found = code(() => fs.mkdirSync(at("file") + suffix, recursive)).split(" ")[0];
+            check(`file${suffix}`, found, process.platform === "win32" ? "EEXIST" : "ENOTDIR");
+            check(`directory${suffix}`, fs.mkdirSync(at("plain") + suffix, recursive), undefined);
+        }
         for (const below of [at("file", "x"), at("file", "x", "y")]) {
             check("below a file", code(() => fs.mkdirSync(below, recursive)), `ENOTDIR mkdir ${below}`);
+        }
+        fs.symlinkSync(at("nowhere"), at("dangling"), "junction");
+        for (const path of [at("dangling"), at("dangling", "x")]) {
+            check("link to nothing", code(() => fs.mkdirSync(path, recursive)), `ENOENT mkdir ${path}`);
         }
         check("empty", code(() => fs.mkdirSync("", recursive)), "ENOENT mkdir ");
         check("content", fs.readFileSync(at("file"), "utf8"), "text");
