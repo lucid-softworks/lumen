@@ -97,13 +97,10 @@ pub(super) fn try_dense_into(
     Some(())
 }
 
-/// Collect an intrinsic values iterator to exhaustion. GetMethod already
-/// ran and may have changed the array or the iterator prototype. Check
-/// both now, without reading @@iterator again. No IteratorClose is needed
-/// because dense_range only accepts own data properties and consumes all
-/// of them before the caller starts coercing values.
-pub(crate) fn try_collect(i: &Interp, input: &Value, method: &Value) -> Option<Vec<Value>> {
-    let array = input.as_obj()?;
+/// GetMethod may have changed the array or its iterator prototype.
+/// Check both now, without reading @@iterator again. The caller must
+/// verify every element is an own data property before skipping iteration.
+pub(crate) fn intrinsic_values_len(i: &Interp, array: &Gc, method: &Value) -> Option<usize> {
     if !Rc::ptr_eq(method.as_obj()?, original_values(i)?)
         || i.depth + 1 >= crate::interpreter::MAX_EVAL_DEPTH
         || !i.ordinary_get_ptr(Rc::as_ptr(array) as usize)
@@ -112,9 +109,15 @@ pub(crate) fn try_collect(i: &Interp, input: &Value, method: &Value) -> Option<V
     }
     let len = array_length(array)?;
     let proto = i.extra_protos.get("%ArrayIteratorPrototype%")?;
-    if len > crate::interpreter::MAX_ARRAY_OP_LEN
-        || !identity(plain_lookup(proto, "next")??, original_next(i)?)
-    {
+    identity(plain_lookup(proto, "next")??, original_next(i)?).then_some(len)
+}
+
+/// Collect an intrinsic values iterator to exhaustion. No IteratorClose
+/// is needed because dense_range only accepts own data properties.
+pub(crate) fn try_collect(i: &Interp, input: &Value, method: &Value) -> Option<Vec<Value>> {
+    let array = input.as_obj()?;
+    let len = intrinsic_values_len(i, array, method)?;
+    if len > crate::interpreter::MAX_ARRAY_OP_LEN {
         return None;
     }
     array.borrow().props.dense_range(0, len)

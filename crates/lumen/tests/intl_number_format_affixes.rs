@@ -183,3 +183,60 @@ fn range_preserves_distinct_endpoint_signs() {
         }
     }
 }
+
+#[test]
+fn range_identity_preserves_hidden_signs() {
+    let source = r#"
+        const range = "startRange,shared,endRange";
+        const shared = "shared,shared";
+        function check(a, b, expected, sources, signDisplay = "never") {
+            const f = new Intl.NumberFormat("en-US", { signDisplay, maximumFractionDigits: 0 });
+            const text = f.formatRange(a, b);
+            const parts = f.formatRangeToParts(a, b);
+            const actual = parts.map(p => p.source).join();
+            if (text !== expected || parts.map(p => p.value).join("") !== expected || actual !== sources)
+                throw new Error(text + " " + actual + " expected " + expected + " " + sources);
+        }
+        check(-5, 5, "5–5", range);
+        check(5, 5, "~5", shared);
+        check(5, -5, "5–5", range);
+        check(-5n, "5", "5–5", range);
+        check(-5.1, 5.2, "5–5", range);
+        check(-5.1, -5.2, "~5", shared);
+        check(-0.1, 0.1, "0–0", range);
+        check(-0.1, 0.1, "0–0", range, "exceptZero");
+        check(-0, 0, "~0", shared);
+        check("-0", "0", "~0", shared);
+        check("-0", 0, "0–0", range);
+        check("-0e0", "0", "~0", shared);
+        check("\uFEFF-0e0", "0", "~0", shared);
+        check(-0, "0e0", "0–0", range);
+        check("-1e-400", 0, "~0", shared);
+        check(-0, "0x0", "~0", shared);
+
+        const compact = new Intl.NumberFormat("it", {
+            signDisplay: "never", notation: "compact", compactDisplay: "long",
+        });
+        for (const [a, b, text, types, sources] of [
+            [-1000, 1000, "mille", "compact", "shared"],
+            [1001, -1001, "mille", "compact", "shared"],
+            [1000, 1000, "~mille", "approximatelySign,compact", shared],
+            [-2000, 2000, "2-2 mila", "integer,literal,integer,literal,compact", range + ",shared,shared"],
+        ]) {
+            const parts = compact.formatRangeToParts(a, b);
+            if (compact.formatRange(a, b) !== text || parts.map(p => p.value).join("") !== text ||
+                parts.map(p => p.type).join() !== types || parts.map(p => p.source).join() !== sources)
+                throw new Error(JSON.stringify(parts));
+        }
+        "passed"
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut engine = Engine::new();
+        engine.set_tier(tier);
+        engine.set_tier_threshold(0);
+        match engine.eval(source, false).unwrap() {
+            Completion::Value(value) => assert_eq!(value, "passed", "{tier:?}"),
+            Completion::Throw { name, message } => panic!("{tier:?}: {name}: {message}"),
+        }
+    }
+}

@@ -356,8 +356,8 @@
     const encode = typeof custom === "function" ? custom : querystring.escape;
     const pairs = [];
     for (const k of Object.keys(obj)) {
-      const ek = encode(k);
       const v = obj[k];
+      const ek = encode(k);
       if (Array.isArray(v)) {
         // A custom encoder can change the array while we read it.
         const length = v.length;

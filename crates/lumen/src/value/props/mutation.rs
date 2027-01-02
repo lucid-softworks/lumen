@@ -158,7 +158,10 @@ impl Props {
         // Updates retain the entry's existing key. Delay owning a borrowed name until a new
         // entry actually needs it (iterator state and array metadata are updated frequently).
         let name = key.as_ref();
-        if let (Some(n), Some(packed)) = (canonical_index(name), self.elems.packed_ref()) {
+        // Named properties must not force deferred array elements.
+        if let Some((n, packed)) =
+            canonical_index(name).and_then(|n| Some((n, self.elems.packed_ref()?)))
+        {
             let n = n as usize;
             if n < packed.len() {
                 self.note_structural();
@@ -258,7 +261,10 @@ impl Props {
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> bool {
-        if let (Some(n), Some(packed)) = (canonical_index(key), self.elems.packed_ref()) {
+        // Named properties must not force deferred array elements.
+        if let Some((n, packed)) =
+            canonical_index(key).and_then(|n| Some((n, self.elems.packed_ref()?)))
+        {
             if packed.get(n as usize).is_some_and(|p| !p.is_hole()) {
                 self.note_structural();
                 self.elems.packed_mut().unwrap()[n as usize] = Property::plain(Value::Empty);

@@ -113,7 +113,6 @@ impl Chunk {
     }
     /// Bitmask of local slots (`0..128`) holding arguments for this sloppy ordinary function or
     /// any inlined sloppy ordinary callee. `LastUses` must not clear these slots to `Undefined`.
-    #[cfg(lumen_jit)]
     pub(crate) fn sloppy_arg_slots_mask(&self) -> u128 {
         let mut mask = 0u128;
         if self.has_activation_properties {

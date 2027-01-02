@@ -1,6 +1,35 @@
 //! Split out of builtins/mod.rs (behavior-preserving move).
 
 use super::*;
+use Clock::{Local, Utc};
+
+enum Clock {
+    Local,
+    Utc,
+}
+
+// Keep sub-minute offsets through both conversions. Historical local mean
+// time can include seconds even though the printed GMT offset cannot.
+fn local_seconds(t: f64) -> i32 {
+    crate::tz::system()
+        .rules
+        .offset_at((t / 1_000.0).floor() as i64)
+}
+
+fn local_time(t: f64) -> f64 {
+    t + f64::from(local_seconds(t)) * 1_000.0
+}
+
+fn utc_from_local(t: f64) -> f64 {
+    // Allow for a time just outside TimeClip that the offset brings back in.
+    if !t.is_finite() || t.abs() > 8.64e15 + 86_400_000.0 {
+        return f64::NAN;
+    }
+    let offset = crate::tz::system()
+        .rules
+        .offset_at_wall_time((t / 1_000.0).floor() as i64);
+    t - f64::from(offset) * 1_000.0
+}
 
 fn now_ms() -> f64 {
     if let Some(ms) = crate::host_now_ms() {
@@ -53,7 +82,7 @@ fn date_str_part(t: f64) -> Option<String> {
     if !t.is_finite() {
         return None;
     }
-    let (y, mo, d, _, _, _, _, wd) = ms_to_parts(t);
+    let (y, mo, d, _, _, _, _, wd) = ms_to_parts(local_time(t));
     Some(format!(
         "{} {} {:02} {}",
         WDAYS[wd as usize],
@@ -66,9 +95,18 @@ fn time_str_part(t: f64) -> Option<String> {
     if !t.is_finite() {
         return None;
     }
-    let (_, _, _, h, mi, s, _, _) = ms_to_parts(t);
+    let offset = local_seconds(t);
+    let (_, _, _, h, mi, s, _, _) = ms_to_parts(t + f64::from(offset) * 1_000.0);
+    let name = match crate::tz::system().name {
+        "UTC" => "Coordinated Universal Time",
+        name => name,
+    };
+    let sign = if offset < 0 { '-' } else { '+' };
+    let minutes = offset.abs() / 60;
     Some(format!(
-        "{h:02}:{mi:02}:{s:02} GMT+0000 (Coordinated Universal Time)"
+        "{h:02}:{mi:02}:{s:02} GMT{sign}{:02}{:02} ({name})",
+        minutes / 60,
+        minutes % 60
     ))
 }
 fn utc_string(t: f64) -> Option<String> {
@@ -172,12 +210,15 @@ fn store_date_value(this: &Value, ms: f64) -> Value {
     Value::Num(ms)
 }
 
-fn date_get(i: &mut Interp, this: &Value, sel: u8) -> Result<Value, Value> {
+fn date_get(i: &mut Interp, this: &Value, sel: u8, clock: Clock) -> Result<Value, Value> {
     let t = date_ms(i, this)?;
     if t.is_nan() {
         return Ok(Value::Num(f64::NAN));
     }
-    let (y, mo, d, h, mi, s, ml, wd) = ms_to_parts(t);
+    let (y, mo, d, h, mi, s, ml, wd) = ms_to_parts(match clock {
+        Local => local_time(t),
+        Utc => t,
+    });
     let v = match sel {
         0 => y,
         1 => mo,
@@ -201,6 +242,7 @@ fn date_set_multi(
     start_sel: u8,
     args: &[Value],
     n_max: usize,
+    clock: Clock,
 ) -> Result<Value, Value> {
     const ORDER: [u8; 7] = [0, 1, 2, 4, 5, 6, 7];
     let start_idx = ORDER.iter().position(|&f| f == start_sel).unwrap();
@@ -219,7 +261,11 @@ fn date_set_multi(
         return Ok(Value::Num(f64::NAN));
     }
     let mut any_nan = t.is_nan() && !nan_to_zero;
-    let base = if t.is_nan() { 0.0 } else { t };
+    let base = match clock {
+        _ if t.is_nan() => 0.0,
+        Local => local_time(t),
+        Utc => t,
+    };
     let (py, pmo, pd, ph, pmi, ps, pml, _) = ms_to_parts(base);
     // Fields default to their current value, held as f64 so an out-of-range assignment overflows
     // to a non-finite MakeDay/MakeTime intermediate (NaN) rather than wrapping an i64.
@@ -246,7 +292,11 @@ fn date_set_multi(
     let ms = if any_nan {
         f64::NAN
     } else {
-        time_clip(make_date(day, time))
+        let result = make_date(day, time);
+        time_clip(match clock {
+            Local => utc_from_local(result),
+            Utc => result,
+        })
     };
     Ok(store_date_value(this, ms))
 }
@@ -354,7 +404,22 @@ fn parse_rfc(s: &str) -> f64 {
     }
     match (year, month, day) {
         (Some(y), Some(mo), Some(d)) if d > 0 && is_time(hh, mm, ss, 0) => {
-            time_clip(parts_to_ms(y, mo, d, hh, mm, ss, 0) - (offset.unwrap_or(0) as f64) * 60000.0)
+            let base = parts_to_ms(y, mo, d, hh, mm, ss, 0);
+            time_clip(match offset {
+                Some(minutes) => {
+                    // The GMT±HHMM suffix loses offset seconds. Recover them
+                    // only for our own exact toString() output. All other
+                    // explicit offsets, including ones with comments, win.
+                    if s.ends_with(')') {
+                        let local = utc_from_local(base);
+                        if local_seconds(local) % 60 != 0 && date_to_string(local) == s {
+                            return time_clip(local);
+                        }
+                    }
+                    base - (minutes as f64) * 60_000.0
+                }
+                None => utc_from_local(base),
+            })
         }
         _ => f64::NAN,
     }
@@ -447,7 +512,15 @@ fn parse_slash_date(s: &str) -> Option<f64> {
     if tokens.next().is_some() || !is_time(h, m, sec, 0) {
         return None;
     }
-    Some(time_clip(parts_to_ms(year, month - 1, day, h, m, sec, 0)))
+    Some(time_clip(utc_from_local(parts_to_ms(
+        year,
+        month - 1,
+        day,
+        h,
+        m,
+        sec,
+        0,
+    ))))
 }
 
 fn parse(s: &str) -> f64 {
@@ -678,7 +751,8 @@ fn parse_iso(s: &str) -> f64 {
     let base = parts_to_ms(y, mo - 1, d, h, mi, sec, ml);
     let adjusted = match offset_min {
         Some(mins) => base - (mins as f64) * 60_000.0,
-        None => base,
+        None if time_part.is_some() => utc_from_local(base),
+        None => base, // An ISO date without a time denotes midnight UTC.
     };
     time_clip(adjusted)
 }
@@ -730,7 +804,10 @@ fn date_ctor(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> 
             let mi = read(i, 4, 0.0)?;
             let sec = read(i, 5, 0.0)?;
             let ml = read(i, 6, 0.0)?;
-            time_clip(make_date(make_day(y, mo, d), make_time(h, mi, sec, ml)))
+            time_clip(utc_from_local(make_date(
+                make_day(y, mo, d),
+                make_time(h, mi, sec, ml),
+            )))
         }
     };
     let obj = new_from_ctor(i, "Date")?;
@@ -792,7 +869,11 @@ pub(super) fn install_date(it: &mut Interp) {
     });
     it.def_method(&proto, "getTimezoneOffset", 0, |i, this, _| {
         let t = date_ms(i, &this)?;
-        Ok(Value::Num(if t.is_nan() { f64::NAN } else { 0.0 }))
+        Ok(Value::Num(if t.is_nan() {
+            f64::NAN
+        } else {
+            f64::from(-local_seconds(t) / 60)
+        }))
     });
     #[cfg(feature = "temporal")]
     it.def_method(&proto, "toTemporalInstant", 0, |i, this, _| {
@@ -800,7 +881,6 @@ pub(super) fn install_date(it: &mut Interp) {
         let ms = date_ms(i, &this)?;
         crate::temporal::instant_from_epoch_ms(i, ms)
     });
-    // Local and UTC accessors are identical (offset 0).
     for (name, sel) in [
         ("getFullYear", 0u8),
         ("getMonth", 1),
@@ -814,41 +894,41 @@ pub(super) fn install_date(it: &mut Interp) {
         let utc = format!("getUTC{}", &name[3..]);
         match sel {
             0 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 0));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 0));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 0, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 0, Utc));
             }
             1 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 1));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 1));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 1, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 1, Utc));
             }
             2 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 2));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 2));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 2, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 2, Utc));
             }
             3 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 3));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 3));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 3, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 3, Utc));
             }
             4 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 4));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 4));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 4, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 4, Utc));
             }
             5 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 5));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 5));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 5, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 5, Utc));
             }
             6 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 6));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 6));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 6, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 6, Utc));
             }
             _ => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 7));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 7));
+                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 7, Local));
+                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 7, Utc));
             }
         }
     }
     it.def_method(&proto, "setFullYear", 3, |i, this, a| {
-        date_set_multi(i, &this, 0, a, 3)
+        date_set_multi(i, &this, 0, a, 3, Local)
     });
     // Annex B legacy getYear/setYear (years offset from 1900).
     it.def_method(&proto, "getYear", 0, |i, this, _| {
@@ -860,7 +940,7 @@ pub(super) fn install_date(it: &mut Interp) {
     it.def_method(&proto, "setYear", 1, |i, this, a| {
         // Annex B takes its month, day and time of day from before ToNumber(year).
         let t = date_ms(i, &this)?;
-        let base = if t.is_nan() { 0.0 } else { t };
+        let base = if t.is_nan() { 0.0 } else { local_time(t) };
         let year = ab(i.to_number(&arg(a, 0)))?.trunc();
         let full_year = if (0.0..=99.0).contains(&year) {
             1900.0 + year
@@ -869,48 +949,50 @@ pub(super) fn install_date(it: &mut Interp) {
         };
         let (_, month, day, ..) = ms_to_parts(base);
         let date = make_day(full_year, month as f64, day as f64);
-        let ms = time_clip(make_date(date, base.rem_euclid(86_400_000.0)));
+        let ms = time_clip(utc_from_local(make_date(
+            date,
+            base.rem_euclid(86_400_000.0),
+        )));
         Ok(store_date_value(&this, ms))
     });
     it.def_method(&proto, "setMonth", 2, |i, this, a| {
-        date_set_multi(i, &this, 1, a, 2)
+        date_set_multi(i, &this, 1, a, 2, Local)
     });
     it.def_method(&proto, "setDate", 1, |i, this, a| {
-        date_set_multi(i, &this, 2, a, 1)
+        date_set_multi(i, &this, 2, a, 1, Local)
     });
     it.def_method(&proto, "setHours", 4, |i, this, a| {
-        date_set_multi(i, &this, 4, a, 4)
+        date_set_multi(i, &this, 4, a, 4, Local)
     });
     it.def_method(&proto, "setMinutes", 3, |i, this, a| {
-        date_set_multi(i, &this, 5, a, 3)
+        date_set_multi(i, &this, 5, a, 3, Local)
     });
     it.def_method(&proto, "setSeconds", 2, |i, this, a| {
-        date_set_multi(i, &this, 6, a, 2)
+        date_set_multi(i, &this, 6, a, 2, Local)
     });
     it.def_method(&proto, "setMilliseconds", 1, |i, this, a| {
-        date_set_multi(i, &this, 7, a, 1)
+        date_set_multi(i, &this, 7, a, 1, Local)
     });
-    // UTC setters mirror the local ones (offset 0).
     it.def_method(&proto, "setUTCFullYear", 3, |i, this, a| {
-        date_set_multi(i, &this, 0, a, 3)
+        date_set_multi(i, &this, 0, a, 3, Utc)
     });
     it.def_method(&proto, "setUTCMonth", 2, |i, this, a| {
-        date_set_multi(i, &this, 1, a, 2)
+        date_set_multi(i, &this, 1, a, 2, Utc)
     });
     it.def_method(&proto, "setUTCDate", 1, |i, this, a| {
-        date_set_multi(i, &this, 2, a, 1)
+        date_set_multi(i, &this, 2, a, 1, Utc)
     });
     it.def_method(&proto, "setUTCHours", 4, |i, this, a| {
-        date_set_multi(i, &this, 4, a, 4)
+        date_set_multi(i, &this, 4, a, 4, Utc)
     });
     it.def_method(&proto, "setUTCMinutes", 3, |i, this, a| {
-        date_set_multi(i, &this, 5, a, 3)
+        date_set_multi(i, &this, 5, a, 3, Utc)
     });
     it.def_method(&proto, "setUTCSeconds", 2, |i, this, a| {
-        date_set_multi(i, &this, 6, a, 2)
+        date_set_multi(i, &this, 6, a, 2, Utc)
     });
     it.def_method(&proto, "setUTCMilliseconds", 1, |i, this, a| {
-        date_set_multi(i, &this, 7, a, 1)
+        date_set_multi(i, &this, 7, a, 1, Utc)
     });
     it.def_method(&proto, "toISOString", 0, |i, this, _| {
         let t = date_ms(i, &this)?;

@@ -665,6 +665,10 @@ defineMethods(Writable, class extends Stream {
       if (cb) queueMicrotask(() => cb(destroyedOperationError("write")));
       return false;
     }
+    if (state.syncWriteError && !state.active && !state.destroyed) {
+      if (cb) queueMicrotask(() => cb(state.syncWriteError));
+      return false;
+    }
     if (state.writeFailed && !state.active) {
       if (cb) queueMicrotask(() => cb(state.errored));
       return false;
@@ -686,7 +690,9 @@ defineMethods(Writable, class extends Stream {
     const admission = http2WriteAdmissions.get(state);
     if (admission) entry.admission = admission.next++;
     if (state.corked) state.corkBuffer.push(entry); else queueWrite(this, entry);
-    if (state.destroyed || state.writeFailed) return false;
+    if (state.destroyed || state.writeFailed || state.syncWriteError) return false;
+    // A hook can complete synchronously even with highWaterMark: 0.
+    if (entry.dispatched && state.length === 0) return true;
     if ((state.length || !entry.dispatched) && state.length >= state.highWaterMark) state.needDrain = true;
     return !state.needDrain;
   }
@@ -731,6 +737,10 @@ defineMethods(Writable, class extends Stream {
         state.afterWrite.push(cb);
       else if (cb) queueMicrotask(() => cb(destroyedOperationError("end")));
       if (chunk == null && !state.writeFailed) state.ended = true;
+      return this;
+    }
+    if (state.syncWriteError && !state.active && !state.destroyed) {
+      if (cb) queueMicrotask(() => cb(state.syncWriteError));
       return this;
     }
     if (state.writeFailed) {
@@ -1172,7 +1182,7 @@ function writableState(stream, opts) {
     }
   };
   state.drain = () => {
-    if (!state.destroyed) stream.emit("drain");
+    if (!state.destroyed && !state.syncWriteError) stream.emit("drain");
   };
   return state;
 }
@@ -1254,13 +1264,19 @@ function startWrite(stream, state, entry, origin = entry.tickOrigin) {
     }
     state.active = entry;
     state.tickOrigin = entry.tickOrigin;
-    if (!origin || origin.beforeJobs !== entry.tickOrigin?.beforeJobs ||
-        entry.kind === "finish" || !inlineDuplexWrite(state)) {
+    // Transports and file writers keep deferred dispatch. Duplex writes
+    // defer unless inline in the current checkpoint. Idle plain writers
+    // enter their hook before write() returns.
+    if (entry.kind === "finish" || state.cancelFileWrites || state.deferWriteDispatch ||
+        (duplexKinds.has(state) && (!origin || origin.beforeJobs !== entry.tickOrigin?.beforeJobs ||
+            !inlineDuplexWrite(state)))) {
       queueMicrotask(state.dispatch);
       return;
     }
     if (state.initialRead?.queued) state.initialRead.queued--;
-    entry = runDuplexHook(stream, entry.tickOrigin, () => dispatchWrite(stream, entry, true));
+    entry = duplexKinds.has(state)
+      ? runDuplexHook(stream, entry.tickOrigin, () => dispatchWrite(stream, entry, true))
+      : dispatchWrite(stream, entry, true);
   }
 }
 
@@ -1325,18 +1341,42 @@ function dispatchWrite(stream, entry, inline = false) {
     const current = entry;
     entry = null;
     if (err && !state.destroyed && ownsWritableClose(state)) {
-      failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite, inline && synchronous);
+      if (inline && synchronous && !state.cancelDestroyedWrites) {
+        // Account for a synchronous failure before returning from write(),
+        // but retain the active entry until its callback and buffered
+        // failures settle.
+        state.writeFailed = true;
+        state.syncWriteError = state.errored = err;
+        if (stream._readableState) stream._readableState.errored = err;
+        if (!state.endWaitedForWrite) state.ended = false;
+        current.completed = true;
+        for (const item of current.batch || [current]) state.length -= item.length;
+        state.needDrain = false;
+        queueMicrotask(() => settleSynchronousWriteError(stream, state, err));
+      } else {
+        failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite, inline && synchronous);
+      }
       return;
     }
+    // An asynchronously completed direct write notifies its caller after
+    // the successor hook has started, but still synchronously.
+    const deferToAdvance = inline && !synchronous;
+    let deferredCbs = null;
+    const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {
       // The batch is complete before any item callback runs.
       current.completed = true;
-      for (const item of current.batch) completeWrite(stream, item, err, inline && synchronous);
-    } else completeWrite(stream, current, err, inline && synchronous);
+      if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false); return cb; });
+      else for (const item of current.batch) completeWrite(stream, item, err, inline);
+    } else {
+      if (deferToAdvance) deferredCbs = [takeCb(current)];
+      completeWrite(stream, current, err, deferToAdvance ? false : inline);
+    }
     // A synchronous hook can still push output, enqueue work or destroy
     // the stream after cb(). Keep its queue position until it returns.
     if (inline && synchronous) completed = true;
     else advance();
+    if (deferredCbs) for (const cb of deferredCbs) if (cb) cb(err);
   };
   const advance = (defer = false) => {
     const pressureDeferred = state.active?.pressureDeferred;
@@ -1389,6 +1429,42 @@ function finishDeferredRead(stream, state) {
 
 // A generic write failure terminates the whole queue, including a
 // pending finish. File streams and transports own their teardown.
+function settleSynchronousWriteError(stream, state, error) {
+  // Keep the active entry as a dispatch barrier while notifying callbacks.
+  // Reentrant writes are admitted to the failed queue (including their
+  // lengths) and must settle before the error event, without running hooks.
+  const notify = (entry, accounted) => {
+    if (entry.kind === "finish") return;
+    for (const item of entry.batch || [entry]) {
+      if (!accounted) state.length -= item.length;
+      const cb = item.cb;
+      item.cb = null;
+      if (cb) cb(error);
+    }
+  };
+  notify(state.active, true); // The active bytes were subtracted at completion.
+  while (state.pendingIndex < state.pending.length || state.corkBuffer.length) {
+    if (state.pendingIndex === state.pending.length) {
+      state.pending = state.corkBuffer;
+      state.pendingIndex = 0;
+      state.corkBuffer = [];
+    }
+    const index = state.pendingIndex++;
+    const entry = state.pending[index];
+    state.pending[index] = undefined;
+    notify(entry, false);
+  }
+  takePendingWrites(state);
+  const ends = state.endCallbacks.splice(0);
+  if (state.autoDestroy) {
+    if (!state.destroyed) stream.destroy(error);
+    for (const cb of ends) cb(error);
+  } else {
+    if (!state.destroyed) stream.emit("error", error);
+    for (const cb of ends) cb(error);
+  }
+}
+
 function failWriteQueue(stream, error, synchronous, defer = false) {
   const state = stream._writableState;
   state.writeFailed = true;
@@ -1493,9 +1569,11 @@ defineMethods(Duplex, class extends Readable {
     const {encoding, highWaterMark} = this._readableState;
     this._readableState = new Readable({encoding, highWaterMark})._readableState;
     if (this.listenerCount("data")) this._readableState.flowing = true;
-    const kind = duplexKinds.get(this._writableState);
-    this._writableState = writableState(this, {highWaterMark: this._writableState.highWaterMark});
-    duplexKinds.set(this._writableState, kind);
+    const previous = this._writableState;
+    const kind = duplexKinds.get(previous);
+    this._writableState = writableState(this, {highWaterMark: previous.highWaterMark});
+    this._writableState.deferWriteDispatch = previous.deferWriteDispatch;
+    if (kind) duplexKinds.set(this._writableState, kind);
     this.readable = this.writable = true;
   }
 });

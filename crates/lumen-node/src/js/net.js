@@ -185,6 +185,7 @@ function Socket(options) {
   if (options.fd !== undefined) fdNotSupported("new Socket({ fd })");
   Duplex.call(this, {});
   transportWritableStates.add(this._writableState);
+  this._writableState.deferWriteDispatch = true;
   this._id = null;
   this.connecting = false;
   this.pending = true;

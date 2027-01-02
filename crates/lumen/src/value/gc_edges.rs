@@ -41,12 +41,17 @@ pub(crate) fn visit(object: &Gc, mut edge: impl FnMut(&Gc)) {
         debug_assert!(matches!(object.call, Callable::None | Callable::User(_)));
         return;
     }
-    // Never instantiate lazy closures while walking the GC snapshot.
+    // Never instantiate lazy objects while walking the GC snapshot.
     // The scope edge is accounted for by Interp::visit_scope_edges.
     #[cfg(lumen_jit)]
-    if let Some(factory) = object.props.arrow_factory() {
-        edge(&factory.proto);
-        if object.props.arrows_pending() {
+    {
+        if let Some(factory) = object.props.arrow_factory() {
+            edge(&factory.proto);
+        }
+        if let Some(records) = object.props.record_factory() {
+            edge(&records.proto);
+        }
+        if object.props.objects_pending() {
             for (_, property) in object.props.iter() {
                 property.visit_edges(&mut edge);
             }

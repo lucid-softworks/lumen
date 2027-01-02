@@ -19,6 +19,9 @@ struct WasmStore {
     modules: HashMap<u32, Rc<Module>>,
     store: Store,
     next_host: usize,
+    next_ref: usize,
+    refs_since_gc: usize,
+    active: usize,
 }
 
 // Native addresses are meaningful only in the realm that allocated them. Keep JS
@@ -72,13 +75,59 @@ fn enter_js(ctx: &mut Ctx, store: &mut Store) {
 
 // ---- value conversion -------------------------------------------------------------------------
 
-fn val_to_js(v: Val) -> Value {
+// References can outlive the table slot they were read from. Allocate stable
+// handles and retain the JS values in a traced, realm-private object. Rebuild
+// that root only between calls, when no interpreter frame can hold a handle.
+fn collect_refs(ctx: &mut Ctx) {
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
+    if ws.active != 0 || ws.refs_since_gc < 256 {
+        return;
+    }
+    ws.refs_since_gc = 0;
+    let old = realm_registry(ctx, TABLE_VALUES);
+    let new = ctx.new_object_with_proto(&Value::Null);
+    let globals = ws.store.globals.iter().filter_map(|g| match g.val {
+        Val::External(id) => Some(id),
+        _ => None,
+    });
+    for id in ws
+        .store
+        .tables
+        .iter()
+        .flat_map(|t| t.external_roots())
+        .chain(globals)
+    {
+        if let Ok(value) = ctx.member_get_index(&old, id) {
+            let _ = ctx.member_set(&new, &id.to_string(), value);
+        }
+    }
+    ctx.set_realm_value_for_host(&ctx.global_this(), TABLE_VALUES, new);
+}
+
+fn root_ref(ctx: &mut Ctx, value: &Value) -> usize {
+    let state = realm_store(ctx);
+    let mut ws = state.borrow_mut();
+    let id = ws.next_ref;
+    ws.next_ref += 1;
+    ws.refs_since_gc += 1;
+    let values = realm_registry(ctx, TABLE_VALUES);
+    let _ = ctx.member_set(&values, &id.to_string(), value.clone());
+    id
+}
+
+fn val_to_js(ctx: &mut Ctx, v: Val) -> Value {
     match v {
         Val::I32(x) => Value::Num(x as f64),
         Val::I64(x) => Value::bigint_from_i64(x),
         Val::F32(x) => Value::Num(x as f64),
         Val::F64(x) => Value::Num(x),
         Val::Ref(_) => Value::Null,
+        Val::External(id) => {
+            let values = realm_registry(ctx, TABLE_VALUES);
+            ctx.member_get_index(&values, id)
+                .unwrap_or(Value::Undefined)
+        }
     }
 }
 
@@ -91,6 +140,7 @@ fn js_to_val(ctx: &mut Ctx, v: &Value, ty: ValType) -> Val {
         ),
         ValType::F32 => Val::F32(ctx.coerce_number(v).unwrap_or(0.0) as f32),
         ValType::F64 => Val::F64(ctx.coerce_number(v).unwrap_or(0.0)),
+        ValType::ExternRef if !matches!(v, Value::Null) => Val::External(root_ref(ctx, v)),
         ValType::FuncRef | ValType::ExternRef => Val::Ref(None),
     }
 }
@@ -127,7 +177,7 @@ impl CtxHost<'_> {
             .ctx
             .member_get_index(&self.host_funcs, id)
             .map_err(|_| "wasm: bad import id")?;
-        let js_args: Vec<Value> = args.iter().map(|v| val_to_js(*v)).collect();
+        let js_args: Vec<Value> = args.iter().map(|v| val_to_js(self.ctx, *v)).collect();
         let ret = match self.ctx.invoke(callback, Value::Undefined, &js_args) {
             Ok(v) => v,
             Err(e) => {
@@ -403,7 +453,11 @@ pub(crate) fn op_instantiate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Va
             let ws = state.borrow();
             ws.store.instances[inst_idx].func_addrs[start as usize]
         };
-        run_func(ctx, start_addr, Vec::new())?;
+        let state = realm_store(ctx);
+        state.borrow_mut().active += 1;
+        let result = run_func(ctx, start_addr, Vec::new());
+        state.borrow_mut().active -= 1;
+        result?;
     }
 
     // Export metadata: name, kind, and store address.
@@ -446,6 +500,15 @@ pub(crate) fn op_instantiate(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Va
 
 /// `(funcAddr, argsArray) -> resultsArray`.
 pub(crate) fn op_call(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    collect_refs(ctx);
+    let state = realm_store(ctx);
+    state.borrow_mut().active += 1;
+    let result = call_export(ctx, a);
+    state.borrow_mut().active -= 1;
+    result
+}
+
+fn call_export(ctx: &mut Ctx, a: &[Value]) -> Result<Value, Value> {
     let func_addr = num(a, 0) as usize;
     let args_arr = a.get(1).cloned().unwrap_or(Value::Undefined);
 
@@ -466,7 +529,7 @@ pub(crate) fn op_call(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Va
     }
 
     let results = run_func(ctx, func_addr, args)?;
-    let js: Vec<Value> = results.into_iter().map(val_to_js).collect();
+    let js: Vec<Value> = results.into_iter().map(|v| val_to_js(ctx, v)).collect();
     Ok(ctx.make_array(js))
 }
 
@@ -559,10 +622,7 @@ fn table_get(ctx: &mut Ctx, this: Value, a: &[Value]) -> Result<Value, Value> {
         .ok_or_else(|| ctx.make_error("RangeError", "table index out of bounds"))?;
     let f = match slot {
         TableSlot::Null => return Ok(Value::Null),
-        TableSlot::External { start, fill } => {
-            let values = realm_registry(ctx, TABLE_VALUES);
-            return ctx.member_get(&values, &format!("{addr}:{fill}:{start}"));
-        }
+        TableSlot::External(id) => return Ok(val_to_js(ctx, Val::External(id))),
         TableSlot::Function(f) => f,
     };
     let wrap = ctx
@@ -576,9 +636,11 @@ fn table_set(ctx: &mut Ctx, this: Value, a: &[Value]) -> Result<Value, Value> {
     let i = unsigned(ctx, a.first().unwrap_or(&Value::Undefined))?;
     let value = a.get(1).unwrap_or(&Value::Undefined);
     let slot = if external {
-        TableSlot::External {
-            start: i,
-            fill: false,
+        collect_refs(ctx);
+        if matches!(value, Value::Null) {
+            TableSlot::Null
+        } else {
+            TableSlot::External(root_ref(ctx, value))
         }
     } else {
         function_slot(ctx, value)?
@@ -586,10 +648,6 @@ fn table_set(ctx: &mut Ctx, this: Value, a: &[Value]) -> Result<Value, Value> {
     realm_store(ctx).borrow_mut().store.tables[addr]
         .set(i, slot)
         .map_err(|msg| ctx.make_error("RangeError", msg))?;
-    if external {
-        let values = realm_registry(ctx, TABLE_VALUES);
-        ctx.member_set(&values, &format!("{addr}:false:{i}"), value.clone())?;
-    }
     Ok(Value::Undefined)
 }
 
@@ -614,9 +672,11 @@ fn grow(
 ) -> Result<Value, Value> {
     let state = realm_store(ctx);
     let fill = if external {
-        TableSlot::External {
-            start: state.borrow().store.tables[addr].len,
-            fill: true,
+        collect_refs(ctx);
+        if matches!(value, Value::Null) {
+            TableSlot::Null
+        } else {
+            TableSlot::External(root_ref(ctx, value))
         }
     } else {
         function_slot(ctx, value)?
@@ -624,10 +684,6 @@ fn grow(
     let old = state.borrow_mut().store.tables[addr]
         .grow(delta, fill)
         .ok_or_else(|| ctx.make_error("RangeError", "table maximum exceeded"))?;
-    if external && delta != 0 && !matches!(value, Value::Undefined) {
-        let values = realm_registry(ctx, TABLE_VALUES);
-        ctx.member_set(&values, &format!("{addr}:true:{old}"), value.clone())?;
-    }
     Ok(Value::Num(old as f64))
 }
 
@@ -649,7 +705,7 @@ pub(crate) fn op_global_get(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Val
         .get(addr)
         .map(|g| g.val)
         .ok_or_else(|| ctx.make_error("Error", "wasm: bad global address"))?;
-    Ok(val_to_js(v))
+    Ok(val_to_js(ctx, v))
 }
 
 pub(crate) fn op_global_set(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {

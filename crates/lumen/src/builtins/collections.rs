@@ -65,6 +65,26 @@ fn weakset_ctor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> 
     collection_ctor(i, a, CollectionKind::WeakSet)
 }
 
+// Probe only after Get(set, "add"). A miss must leave the source untouched:
+// the ordinary iterator loop below owns all observable reads and IteratorClose.
+fn dense_set_values(i: &mut Interp, src: &Value, add: &Value) -> Option<Vec<Value>> {
+    use crate::bytecode::array_destructure::{plain_lookup, try_collect};
+
+    if i.execution_control.is_some()
+        || i.interrupt.is_some()
+        || !Rc::ptr_eq(add.as_obj()?, i.extra_protos.get("%SetAdd%")?)
+    {
+        return None;
+    }
+    let key = super::well_known_key(i, "iterator")?;
+    let method = plain_lookup(src.as_obj()?, &key)??;
+    let values = try_collect(i, src, &method)?;
+    // One values() call, a next/add pair per element and the final done step.
+    // try_collect bounds the length by MAX_ARRAY_OP_LEN.
+    i.try_batch_calls(2 * values.len() as u32 + 2)
+        .then_some(values)
+}
+
 fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Result<Value, Value> {
     if !i.constructing {
         return Err(i.make_error("TypeError", "Constructor requires 'new'"));
@@ -81,6 +101,15 @@ fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Resu
             let add_fn = ab(i.get_member(&mv, if is_set { "add" } else { "set" }))?;
             if !add_fn.is_callable() {
                 return Err(i.make_error("TypeError", "adder is not callable"));
+            }
+            if kind == CollectionKind::Set {
+                if let Some(values) = dense_set_values(i, src, &add_fn) {
+                    let data = i.map_data.get_mut(&ptr).expect("new Set");
+                    for key in values {
+                        insert::insert_set_key(data, key);
+                    }
+                    return Ok(mv);
+                }
             }
             // Step the source lazily: an error while processing an entry closes the iterator.
             let (iter, next) = ab(i.get_iterator(src))?;

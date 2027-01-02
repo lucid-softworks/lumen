@@ -8615,7 +8615,10 @@ impl Interp {
         let Callable::User(user) = &b.call else {
             return false;
         };
-        let f = &user.func;
+        self.unary_arrow_signature(&user.func)
+    }
+
+    pub(crate) fn unary_arrow_signature(&self, f: &crate::ast::Function) -> bool {
         f.is_arrow
             && !f.is_async
             && f.params.len() == 1

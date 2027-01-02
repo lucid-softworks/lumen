@@ -93,6 +93,7 @@ class ClientHttp2Stream extends Duplex {
   constructor(session, id, headers, options = {}) {
     super({});
     transportWritableStates.add(this._writableState);
+    this._writableState.deferWriteDispatch = true;
     this.session = session;
     this.id = id;
     this.sentHeaders = headers;
@@ -500,6 +501,7 @@ class ServerHttp2Stream extends Duplex {
   constructor(session, id, headers) {
     super({});
     transportWritableStates.add(this._writableState);
+    this._writableState.deferWriteDispatch = true;
     this.session = session;
     this.id = id;
     this.headers = headers;
@@ -869,6 +871,7 @@ class Http2ServerResponse extends Writable {
   constructor(stream) {
     super({});
     transportWritableStates.add(this._writableState);
+    this._writableState.deferWriteDispatch = true;
     this.stream = stream;
     this.statusCode = 200;
     this._headers = Object.create(null);

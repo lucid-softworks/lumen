@@ -1473,6 +1473,38 @@ ta_methods! {
     "toReversed" => tad_toreversed, "toSorted" => tad_tosorted, "with" => tad_with,
 }
 
+/// Numeric own data properties need neither iterator callbacks nor user
+/// coercions. Encode directly into the destination bytes, avoiding an
+/// intermediate Vec<Value> and its generic iterator collection limit.
+fn dense_number_bytes(i: &Interp, input: &Value, method: &Value, kind: TaKind) -> Option<Vec<u8>> {
+    if kind.is_bigint() {
+        return None;
+    }
+    let array = input.as_obj()?;
+    let len = crate::bytecode::array_destructure::intrinsic_values_len(i, array, method)?;
+    let es = kind.elsize();
+    if len > MAX_BUFFER_BYTES / es {
+        return None;
+    }
+    let array = array.borrow();
+    if !array.props.eager_storage() {
+        return None;
+    }
+    // A sparse array can have a huge length. Grow only as we encounter
+    // actual elements. A miss discards the bytes without running JS.
+    let mut bytes = Vec::with_capacity(len.min(1024) * es);
+    let complete = array.props.all_indexed_data(len, |_, prop| {
+        let Value::Num(n) = prop.value() else {
+            return false;
+        };
+        let mut scratch = [0; 8];
+        let width = kind.write_into(n, &mut scratch);
+        bytes.extend_from_slice(&scratch[..width]);
+        true
+    });
+    complete.then_some(bytes)
+}
+
 fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, Value> {
     // With an Object first argument (buffer / typed array / iterable) — or none —
     // AllocateTypedArray runs before the argument coercions: newTarget's `prototype` getter
@@ -1612,36 +1644,42 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
             {
                 return Err(i.make_error("TypeError", "@@iterator is not callable"));
             }
-            let items = if iter_method.is_callable() {
-                ab(i.iterate_with(other, iter_method))?
+            if let Some(bytes) = dense_number_bytes(i, other, &iter_method, kind) {
+                let len = bytes.len() / es;
+                let (bv, bp) = make_array_buffer_with_bytes(i, bytes);
+                (bv, bp, 0, len, false)
             } else {
-                let lenv = ab(i.get_member(other, "length"))?;
-                let n = ab(i.to_number(&lenv))?.max(0.0) as usize;
-                if n > MAX_ARRAY_OP_LEN {
+                let items = if iter_method.is_callable() {
+                    ab(i.iterate_with(other, iter_method))?
+                } else {
+                    let lenv = ab(i.get_member(other, "length"))?;
+                    let n = ab(i.to_number(&lenv))?.max(0.0) as usize;
+                    if n > MAX_ARRAY_OP_LEN {
+                        return Err(i.make_error("RangeError", "Invalid typed array length"));
+                    }
+                    let mut v = Vec::with_capacity(n.min(1024));
+                    for k in 0..n {
+                        v.push(ab(i.get_member(other, &k.to_string()))?);
+                    }
+                    v
+                };
+                let len = items.len();
+                if len > MAX_BUFFER_BYTES / es {
                     return Err(i.make_error("RangeError", "Invalid typed array length"));
                 }
-                let mut v = Vec::with_capacity(n.min(1024));
-                for k in 0..n {
-                    v.push(ab(i.get_member(other, &k.to_string()))?);
+                let (bv, bp) = make_array_buffer(i, len * es);
+                let info = TaInfo {
+                    buffer: bp,
+                    offset: 0,
+                    len,
+                    kind,
+                    track: false,
+                };
+                for (idx, item) in items.iter().enumerate() {
+                    ab(i.ta_store(&info, idx, item))?;
                 }
-                v
-            };
-            let len = items.len();
-            if len > MAX_BUFFER_BYTES / es {
-                return Err(i.make_error("RangeError", "Invalid typed array length"));
+                (bv, bp, 0, len, false)
             }
-            let (bv, bp) = make_array_buffer(i, len * es);
-            let info = TaInfo {
-                buffer: bp,
-                offset: 0,
-                len,
-                kind,
-                track: false,
-            };
-            for (idx, item) in items.iter().enumerate() {
-                ab(i.ta_store(&info, idx, item))?;
-            }
-            (bv, bp, 0, len, false)
         }
     };
     // The instance prototype comes from new.target.prototype when it's an object (subclassing /
