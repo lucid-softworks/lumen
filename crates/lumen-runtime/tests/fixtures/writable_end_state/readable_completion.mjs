@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHook } from "node:async_hooks";
+import { AsyncResource, createHook } from "node:async_hooks";
 import { once } from "node:events";
 import { Duplex, PassThrough, Readable, Transform, Writable, finished, pipeline } from "node:stream";
 import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
@@ -1963,6 +1963,54 @@ for (const sameTurn of [true, false]) {
     assert.ok(events.includes("promise"), String(sameTurn));
     assert.equal(s.closed, true, String(sameTurn));
   }
+}
+
+// A drain sealed inside a synchronous user resource scope still
+// matches the EOF pushed after the scope exits: delivery identity
+// is the host invocation, not the entered scope's resource id.
+for (const mode of ["scope-push", "cb-outside-scope", "separate-eof"]) {
+  const resource = new AsyncResource("probe");
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      setImmediate(() => {
+        resource.runInAsyncScope(() => {
+          this.push("x");
+          if (mode === "cb-outside-scope") return;
+          if (mode === "separate-eof") setImmediate(() => this.push(null));
+          else this.push(null);
+          cb();
+        });
+        if (mode === "cb-outside-scope") { this.push(null); cb(); }
+      });
+    },
+  });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x", mode);
+  if (mode === "separate-eof") {
+    assert.deepEqual(events, ["finish"], mode);
+    assert.equal(s.closed, false, mode);
+    s.read(0);
+    await turn();
+    await turn();
+  }
+  assert.ok(events.includes("end"), mode);
+  assert.ok(events.includes("close"), mode);
+  assert.ok(events.includes("callback"), mode);
+  assert.ok(events.includes("promise"), mode);
+  assert.equal(s.closed, true, mode);
 }
 
 // A delivery read recorded before finalization reaches EOF through

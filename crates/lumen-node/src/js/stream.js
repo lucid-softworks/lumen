@@ -158,7 +158,7 @@ defineMethods(Readable, class extends Stream {
         const drainedCheckpoint = writable.drainedCheckpointId || 0;
         if (drainedCheckpoint) writable.drainedCheckpointId = 0;
         const eofConsumed = (writable.finalPending && writable.readAfterEnd) ||
-            (drained && ((drainedDelivery !== 0 && drainedDelivery === __asyncContext.executionAsyncId()) ||
+            (drained && ((drainedDelivery !== 0 && drainedDelivery === __asyncContext.invocationAsyncId()) ||
               (drainedCheckpoint !== 0 && drainedCheckpoint === __asyncContext.microtaskCheckpoint() &&
                 __asyncContext.inMicrotaskCheckpoint()) ||
               (drainedDelivery === 0 && drainedCheckpoint === 0 && __asyncContext.inMicrotaskCheckpoint())));
@@ -176,7 +176,7 @@ defineMethods(Readable, class extends Stream {
     // that drain with this delivery's execution so an EOF pushed by
     // the same asynchronous callback can still consume it, without
     // extending the marker across a later asynchronous boundary.
-    const deliveryId = __asyncContext.executionAsyncId();
+    const deliveryId = __asyncContext.invocationAsyncId();
     if (this._writableState) {
       this._writableState.drainedWhileFinalPending = false;
       this._writableState.drainedDeliveryId = 0;
@@ -635,7 +635,7 @@ function maybeEndAfterRead(stream, size, count) {
     writable.drainedWhileFinalPending = true;
     // Seal with this invocation so only an EOF produced here can
     // consume the drain; later boundaries expire it by async id.
-    writable.drainedDeliveryId = __asyncContext.executionAsyncId();
+    writable.drainedDeliveryId = __asyncContext.invocationAsyncId();
     writable.drainedCheckpointId = __asyncContext.inMicrotaskCheckpoint() ? __asyncContext.microtaskCheckpoint() : 0;
   }
   maybeEmitEnd(stream, true);
@@ -915,7 +915,7 @@ defineMethods(Writable, class extends Stream {
         // The flush callback is where a microtask-only drain expires:
         // outside a job checkpoint it must not reach a later EOF.
         if (!__asyncContext.inMicrotaskCheckpoint() &&
-            (!state.drainedDeliveryId || state.drainedDeliveryId !== __asyncContext.executionAsyncId()) &&
+            (!state.drainedDeliveryId || state.drainedDeliveryId !== __asyncContext.invocationAsyncId()) &&
             (!state.drainedCheckpointId || state.drainedCheckpointId !== __asyncContext.microtaskCheckpoint())) {
           state.drainedWhileFinalPending = false;
           state.drainedDeliveryId = 0;
