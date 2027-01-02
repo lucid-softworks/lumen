@@ -836,19 +836,20 @@
     if (Object.is(actual, expected)) return true;
     if (typeof expected !== "object" || expected === null) return Object.is(actual, expected);
     if (typeof actual !== "object" || actual === null) return false;
-    seen = seen || new Map();
-    if (seen.get(expected) === actual) return true;
-    // Track only active pairs. The search above can try a rejected pair again.
-    const outer = seen.get(expected);
-    seen.set(expected, actual);
+    // Track only active pairs, like deepEq. The search above can try a rejected
+    // pair again, and a cycle must return to the same pair on both sides.
+    seen ??= { left: new Map(), right: new Map() };
+    if (seen.left.has(actual) || seen.right.has(expected)) return seen.left.get(actual) === expected;
+    seen.left.set(actual, expected);
+    seen.right.set(expected, actual);
     const matched = partialObjectMatch(actual, expected, seen);
-    if (outer === undefined) seen.delete(expected);
-    else seen.set(expected, outer);
+    seen.left.delete(actual);
+    seen.right.delete(expected);
     return matched;
   }
 
   function partialObjectMatch(actual, expected, seen) {
-    if (Array.isArray(actual) !== Array.isArray(expected)) return false;
+    if (tagOf(actual) !== tagOf(expected) || Array.isArray(actual) !== Array.isArray(expected)) return false;
     for (const type of [Map, Set, Date, RegExp, Promise, WeakMap, WeakSet]) {
       if (actual instanceof type !== expected instanceof type) return false;
     }
@@ -860,15 +861,11 @@
       if (actual.source !== source || actual.flags !== flags || actual.lastIndex !== lastIndex) return false;
     }
     const expectedBytes = rawBytes(expected);
-    if (expectedBytes) {
-      if (tagOf(actual) !== tagOf(expected)) return false;
-      if (!partialArrayMatch(rawBytes(actual), expectedBytes, seen)) return false;
-    }
-    if ((BOXED_TAGS.has(tagOf(actual)) || BOXED_TAGS.has(tagOf(expected))) && !sameHiddenValue(actual, expected)) return false;
+    if (expectedBytes && !partialArrayMatch(rawBytes(actual), expectedBytes, seen)) return false;
+    if (BOXED_TAGS.has(tagOf(expected)) && !sameHiddenValue(actual, expected)) return false;
     if (expected instanceof Map && !partialCollectionMatch(actual, expected, true, seen)) return false;
     if (expected instanceof Set && !partialCollectionMatch(actual, expected, false, seen)) return false;
     const isTypedArray = ArrayBuffer.isView(expected) && !(expected instanceof DataView);
-    if (isTypedArray && tagOf(actual) !== tagOf(expected)) return false;
     const hasItems = isTypedArray || Array.isArray(expected);
     if (hasItems && !partialArrayMatch(actual, expected, seen)) return false;
     const actualIsError = actual instanceof Error;
