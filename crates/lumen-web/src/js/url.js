@@ -44,8 +44,10 @@ function searchParamsIterator(params, kind) {
 class URLSearchParams {
   constructor(init = "") {
     uncloneableObjects.add(this);
-    this._list = [];
-    this._onchange = null;
+    Object.defineProperties(this, {
+      _list: { value: [], writable: true, configurable: true },
+      _onchange: { value: null, writable: true, configurable: true },
+    });
     if (typeof init === "string") {
       this._list = formDecode(urlUSVString(init));
     } else if (init instanceof URLSearchParams) {
@@ -147,6 +149,33 @@ class URLSearchParams {
   [Symbol.iterator]() {
     return this.entries();
   }
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options, inspect) {
+    // A proxy wrapping the params is not the registered instance. Leave it to the
+    // ordinary formatter, which can inspect the target without triggering traps.
+    if (!uncloneableObjects.has(this)) return this;
+    if (depth < 0) return "[Object]";
+    // Avoid getters. If the backing data has been replaced, fall back to ordinary inspection.
+    const data = (obj, key) => Object.getOwnPropertyDescriptor(obj, key)?.value;
+    const list = data(this, "_list");
+    if (!Array.isArray(list)) return this;
+    const proto = Object.getPrototypeOf(this);
+    const ctor = proto && data(proto, "constructor");
+    const name = typeof ctor === "function" && data(ctor, "name");
+    const label = typeof name === "string" ? name : "URLSearchParams";
+    if (!list.length) return `${label} {}`;
+    // A Map would lose repeated keys. Node measures only the pairs against breakLength.
+    const pairs = [];
+    for (let i = 0; i < list.length; i++) {
+      const pair = data(list, i);
+      if (!Array.isArray(pair)) return this;
+      const key = data(pair, 0), value = data(pair, 1);
+      if (typeof key !== "string" || typeof value !== "string") return this;
+      pairs.push(`${inspect(key, options)} => ${inspect(value, options)}`);
+    }
+    const line = pairs.join(", ");
+    if (line.length > options.breakLength) return `${label} {\n  ${pairs.join(",\n  ")} }`;
+    return `${label} { ${line} }`;
+  }
   get size() {
     return this._list.length;
   }
@@ -200,8 +229,10 @@ class URL {
   }
   constructor(input, base) {
     uncloneableObjects.add(this);
-    this._c = __url.parse(input, base);
-    this._searchParams = null;
+    Object.defineProperties(this, {
+      _c: { value: __url.parse(input, base), writable: true, configurable: true },
+      _searchParams: { value: null, writable: true, configurable: true },
+    });
   }
   _recompose(patch) {
     const c = { ...this._c, ...patch };
@@ -361,6 +392,40 @@ class URL {
       this._searchParams = sp;
     }
     return this._searchParams;
+  }
+  [Symbol.for("nodejs.util.inspect.custom")](depth, options, inspect) {
+    if (!uncloneableObjects.has(this)) return this;
+    const data = (obj, key) => Object.getOwnPropertyDescriptor(obj, key)?.value;
+    const proto = Object.getPrototypeOf(this);
+    const ctor = proto && data(proto, "constructor");
+    const name = typeof ctor === "function" && data(ctor, "name");
+    const label = typeof name === "string" ? name : "URL";
+    if (depth < 0) return label === "URL" ? "URL {}" : label + " [URL] {}";
+    // Print the URL's public components rather than its backing record. Read the
+    // parsed data directly: inspection needn't call overridden URL accessors
+    // or initialize the live searchParams cache.
+    const components = data(this, "_c");
+    if (!components || typeof components !== "object") return this;
+    const c = {};
+    for (const key of ["href", "origin", "scheme", "username", "password", "host", "port", "path", "query", "fragment"]) {
+      const value = data(components, key);
+      if (typeof value !== "string") return this;
+      c[key] = value;
+    }
+    return label + " " + inspect({
+      href: c.href,
+      origin: c.origin,
+      protocol: c.scheme + ":",
+      username: c.username,
+      password: c.password,
+      host: c.port === "" ? c.host : c.host + ":" + c.port,
+      hostname: c.host,
+      port: c.port,
+      pathname: c.path,
+      search: c.query.length > 1 ? c.query : "",
+      searchParams: new URLSearchParams(c.query),
+      hash: c.fragment.length > 1 ? c.fragment : "",
+    }, { ...options, depth });
   }
   toString() {
     return this.href;

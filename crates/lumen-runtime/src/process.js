@@ -117,8 +117,9 @@
   // Seconds (fractional) since process start, from the same monotonic clock hrtime uses.
   process.uptime = () => { const t = raw(true); return t[0] + t[1] / 1e9; };
 
-  process.version = "v20.11.0";
-  process.versions = { node: "20.11.0", lumen: "0.1.1", v8: "0.0.0" };
+  // The Node.js version whose behavior Lumen follows. Packages choose their code by it.
+  process.version = "v26.15.1";
+  process.versions = { node: "26.15.1", lumen: proc.version(), v8: "0.0.0" };
 
   // Real OS-identity / control surface over the native ops. These need the (about-to-be-deleted)
   // `__proc` namespace, so they are wired here rather than in the lumen-node JS glue.

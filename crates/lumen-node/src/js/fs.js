@@ -70,25 +70,29 @@ function makeStats(raw, bigint = false) {
   return stat;
 }
 
-// A Dirent (readdir withFileTypes).
+// Node stores the numeric UV_DIRENT_* type under a symbol, not a string key.
+const kDirentType = Symbol("type");
+const direntTypes = {
+  other: 0, file: 1, dir: 2, symlink: 3, fifo: 4, socket: 5, char: 6, block: 7,
+};
+
 class Dirent {
-  constructor(name, kind, parentPath) {
+  constructor(name, type, parentPath) {
     this.name = name;
     this.parentPath = parentPath;
-    this.path = parentPath;
-    this._kind = kind;
+    this[kDirentType] = type;
   }
-  isFile() { return this._kind === "file"; }
-  isDirectory() { return this._kind === "dir"; }
-  isSymbolicLink() { return this._kind === "symlink"; }
-  isBlockDevice() { return false; }
-  isCharacterDevice() { return false; }
-  isFIFO() { return false; }
-  isSocket() { return false; }
+  isFile() { return this[kDirentType] === direntTypes.file; }
+  isDirectory() { return this[kDirentType] === direntTypes.dir; }
+  isSymbolicLink() { return this[kDirentType] === direntTypes.symlink; }
+  isBlockDevice() { return this[kDirentType] === direntTypes.block; }
+  isCharacterDevice() { return this[kDirentType] === direntTypes.char; }
+  isFIFO() { return this[kDirentType] === direntTypes.fifo; }
+  isSocket() { return this[kDirentType] === direntTypes.socket; }
 }
 
 function makeDirent(name, kind, parentPath) {
-  return new Dirent(name, kind, parentPath);
+  return new Dirent(name, direntTypes[kind], parentPath);
 }
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
@@ -153,6 +157,16 @@ function parseCopyMode(mode) {
   // copyFile truncates fractions, so -0.5 and 7.5 are valid.
   if (!(mode > -1 && mode < 8)) throw outOfRange("mode", ">= 0 && <= 7", mode);
   return mode | 0;
+}
+
+// Default only an omitted length to zero: coercing bad input can erase a file.
+function truncateLength(len = 0) {
+  if (typeof len !== "number") {
+    throw Object.assign(new TypeError('The "len" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isInteger(len)) throw outOfRange("len", "an integer", len);
+  if (!Number.isSafeInteger(len)) throw outOfRange("len", ">= -9007199254740991 && <= 9007199254740991", len);
+  return Math.max(0, len);
 }
 
 function outOfRange(name, requirement, received) {
@@ -547,7 +561,7 @@ const nodeFs = {
     return makeStats(__fs_native.fstatSync(fd, bigint), bigint);
   },
   ftruncateSync(fd, len) {
-    __fs_native.ftruncateSync(fd, Number(len) || 0);
+    __fs_native.ftruncateSync(fd, truncateLength(len));
   },
   truncateSync(path, len) {
     if (typeof path === "number") return nodeFs.ftruncateSync(path, len);
@@ -751,7 +765,7 @@ nodeFs.readFile = function (...args) {
 };
 for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
                     "link", "stat", "lstat", "statfs", "symlink", "access", "chown",
-                    "lchown", "utimes", "lutimes", "truncate", "opendir"]) {
+                    "lchown", "utimes", "lutimes", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
 }
 // A bad encoding throws here and does not reach the callback.
@@ -801,7 +815,17 @@ nodeFs.lchmod = (path, mode, cb) => {
 nodeFs.fchown = callbackify((fd, uid, gid) => fileOp("fchown", fd, Number(uid), Number(gid)));
 nodeFs.futimes = callbackify((fd, a, m) => fileOp("futimes", fd, toUnixSeconds(a), toUnixSeconds(m)));
 nodeFs.fstat = callbackify((fd, options) => asyncStat("fstat", fd, options));
-nodeFs.ftruncate = callbackify((fd, len) => fileOp("ftruncate", fd, Number(len) || 0));
+// Callback forms must reject invalid lengths synchronously, before any I/O.
+function truncateCallback(operation) {
+  return function (target, len, cb) {
+    if (typeof len === "function") { cb = len; len = undefined; }
+    const size = truncateLength(len);
+    assertCallback(cb);
+    deliverFs(operation(target, size), cb);
+  };
+}
+nodeFs.truncate = truncateCallback((path, len) => fsPromises.truncate(path, len));
+nodeFs.ftruncate = truncateCallback((fd, len) => fileOp("ftruncate", fd, len));
 nodeFs.fsync = callbackify(fd => fileOp("fsync", fd));
 nodeFs.fdatasync = callbackify(fd => fileOp("fdatasync", fd));
 nodeFs.close = (fd, cb = (error) => { if (error) throw error; }) => {
@@ -1628,7 +1652,7 @@ class FileHandle {
   async chmod(mode) { return fileOp("fchmod", this.fd, parseRequiredMode(mode)); }
   async chown(uid, gid) { return fileOp("fchown", this.fd, Number(uid), Number(gid)); }
   stat(options) { return asyncStat("fstat", this.fd, options); }
-  async truncate(len) { return fileOp("ftruncate", this.fd, Number(len) || 0); }
+  async truncate(len) { return fileOp("ftruncate", this.fd, truncateLength(len)); }
   async utimes(a, m) { return fileOp("futimes", this.fd, toUnixSeconds(a), toUnixSeconds(m)); }
   sync() { return fileOp("fsync", this.fd); }
   datasync() { return fileOp("fdatasync", this.fd); }
@@ -1721,7 +1745,7 @@ const fsPromises = {
   async utimes(path, a, m) { return pathOp("utimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
   async lutimes(path, a, m) { return pathOp("lutimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
   async truncate(path, len) {
-    return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, Number(len) || 0));
+    return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, truncateLength(len)));
   },
   async mkdtemp(prefix, options) {
     const encode = pathEncoder(options);

@@ -15,7 +15,7 @@ instances can hold different stores, and concurrent requests keep their own snap
 `enterWith`, `exit`, `disable`, static `bind` and `snapshot`, and the `name` and `defaultValue`
 constructor options are supported. `withScope(store)` returns a disposable `RunScope` that enters
 the store immediately and restores the previous binding when disposed, including through `using`.
-Like Node.js 24.22.1, `disable` removes the store from the active
+Like Node.js 26.15.1, `disable` removes the store from the active
 frame; snapshots captured from other frames can still hold their stores.
 
 `AsyncResource` captures the current stores and assigns execution and trigger IDs. Its
@@ -96,7 +96,7 @@ alive normally, so its destruction is delayed.
 
 ## Compatibility limits
 
-The behavioral reference is Node.js 24.22.1. Differential tests compare normalized traces and
+The behavioral reference is Node.js 26.15.1. Differential tests compare normalized traces and
 relationships rather than absolute IDs. Lumen has a different event loop and native I/O substrate,
 so it does not reproduce Node's complete libuv resource graph or provider-specific resource
 objects. An I/O operation can expose additional internal promises, and resource types and event

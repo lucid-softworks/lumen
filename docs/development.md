@@ -142,6 +142,20 @@ On top of that:
   editing is line-buffered (raw-mode/history would need `termios`); use `rlwrap` for arrows
   and history.
 
+### Node.js reference version
+
+Node.js 26 is the reference for `node:` modules, `process`, `Buffer` and other Node.js behavior.
+When releases differ, follow the latest Node.js 26 release. Differences from Node.js 24 and earlier
+are not regressions.
+
+- Take the expected values of a test from Node.js 26 and name the exact version in a comment, for
+  example `Expected values come from Node.js 26.15.1`.
+- Some older tests name Node.js 22 or 24. Check them against Node.js 26 when you change that
+  behavior.
+- Some tests run the `node` on your `PATH` and compare its output with Lumen's. Use Node.js 26 for
+  them, as CI does.
+- If Lumen differs from Node.js 26 on purpose, say so next to the code or the test.
+
 ### Workspace crates
 
 ```

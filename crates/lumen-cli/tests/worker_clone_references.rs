@@ -1,6 +1,6 @@
 use std::process::Command;
 
-// Expected output is that of Node 22.
+// Expected output is that of Node.js 26.15.1.
 #[test]
 fn a_worker_message_keeps_repeated_references() {
     let output = Command::new(env!("CARGO_BIN_EXE_lumen-cli"))

@@ -132,6 +132,11 @@ fn printing_a_proxy_shows_its_target_without_running_traps() {
         assert.strictEqual(logged("%s", new Proxy({ a: 1 }, traps)), "Proxy({ a: 1 })");
         assert.strictEqual(util.inspect({ p: new Proxy({ a: 1 }, traps) }, { depth: 0 }), "{ p: Proxy([Object]) }");
 
+        // Unlike Node.js 26.15.1, Lumen avoids throwing for a proxied URLSearchParams.
+        const params = new Proxy(new URLSearchParams("a=1"), traps);
+        assert.doesNotThrow(() => logged(params));
+        assert.doesNotThrow(() => logged("%s", params));
+
         // These are plain objects in Node, so they have no label.
         const { default: vm } = await import("node:vm");
         const { WASI } = await import("node:wasi");
@@ -195,5 +200,63 @@ fn headers_hide_storage_and_preserve_field_spelling() {
         h.delete("x");
         h.delete("x-test");
         assert.strictEqual(logged(h), "Headers {}");
+    "#);
+}
+
+#[test]
+fn url_search_params_show_the_current_pairs_in_order() {
+    // Expected values come from Node.js 26.15.1.
+    run(r#"
+        assert.strictEqual(logged(new URLSearchParams()), "URLSearchParams {}");
+        const url = new URL("https://example.com/?a=1");
+        const params = url.searchParams;
+        assert.strictEqual(logged(params), "URLSearchParams { 'a' => '1' }");
+        url.search = "?a=first+value&a=%27&x=%0A";
+        assert.strictEqual(util.inspect(params), "URLSearchParams { 'a' => 'first value', 'a' => \"'\", 'x' => '\\n' }");
+        assert.strictEqual(util.inspect({ params }, { depth: 0 }), "{ params: [Object] }");
+        class Query extends URLSearchParams {}
+        const query = new Query("a=1&b=2");
+        assert.strictEqual(logged("%s", params), "a=first+value&a=%27&x=%0A");
+        assert.strictEqual(logged("%s", query), "a=1&b=2");
+        assert.strictEqual(util.inspect(query, { breakLength: 22 }), "Query { 'a' => '1', 'b' => '2' }");
+        assert.strictEqual(util.inspect(query, { breakLength: 21 }), "Query {\n  'a' => '1',\n  'b' => '2' }");
+    "#);
+}
+
+#[test]
+fn inspecting_params_does_not_call_accessors() {
+    // Node.js 26.15.1 does not read user-defined _list properties.
+    run(r#"
+        const params = new URLSearchParams("a=1");
+        Object.defineProperty(params, "_list", { get() { throw Error("read _list"); } });
+        assert.doesNotThrow(() => logged(params));
+        assert.doesNotThrow(() => logged("%s", params));
+    "#);
+}
+
+#[test]
+fn url_inspection_preserves_visible_components() {
+    // Expected values come from Node.js 26.15.1, except for the accessor case below.
+    run(r#"
+        const url = new URL("http://example.org/?a=1");
+        const first = "URL { href: 'http://example.org/?a=1', origin: 'http://example.org', protocol: 'http:', username: '', password: '', host: 'example.org', hostname: 'example.org', port: '', pathname: '/', search: '?a=1', searchParams: URLSearchParams { 'a' => '1' }, hash: '' }";
+        assert.strictEqual(util.inspect(url, { breakLength: 1000 }), first);
+        assert.strictEqual(logged("%s", url), url.href);
+        assert.strictEqual(util.inspect({ url }, { depth: 0 }), "{ url: URL {} }");
+        assert.strictEqual(Object.keys(url).length, 0);
+        const params = url.searchParams;
+        params.set("a", "2");
+        const after = first.replaceAll("a=1", "a=2").replace("'a' => '1'", "'a' => '2'");
+        assert.strictEqual(util.inspect(url, { breakLength: 1000 }), after);
+        // Unlike Node.js 26.15.1, Lumen intentionally avoids calling an overridden href getter.
+        url.extra = "user";
+        Object.defineProperty(url, "href", { get() { throw Error("read href"); } });
+        Object.defineProperty(url, "extra", { get() { throw Error("read extra"); }, enumerable: true });
+        assert.strictEqual(util.inspect(url, { breakLength: 1000 }), after);
+        assert.doesNotThrow(() => logged("%s", url));
+        class Child extends URL {}
+        assert.strictEqual(util.inspect(new Child("http://example.org/?a=1"), { breakLength: 1000 }), first.replace("URL", "Child"));
+        url[util.inspect.custom] = () => "custom";
+        assert.strictEqual(logged(url), "custom");
     "#);
 }

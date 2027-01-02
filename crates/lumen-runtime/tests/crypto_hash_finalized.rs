@@ -37,7 +37,7 @@ fn streaming_digests_and_kdfs_match_node() {
     let source = r#"
         const assert = require("node:assert");
         const c = require("node:crypto");
-        // Node v24.22.3. Both the key and the message cross block boundaries.
+        // Node.js 26.15.1. Both the key and the message cross block boundaries.
         const expected = {
           md5: "6c2b612718c78382ba889356245d3058",
           sha1: "78c804d0a9d790efb7cd2ce165e0349a4f8e841b",

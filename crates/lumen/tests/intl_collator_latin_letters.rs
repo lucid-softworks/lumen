@@ -2,7 +2,7 @@
 
 use lumen::{bytecode::Tier, Completion, Engine};
 
-// Expected values come from Node 24 (ICU), not from Lumen's output.
+// Expected values come from Node.js 26.15.1 (ICU), not from Lumen's output.
 #[test]
 fn collator_orders_non_decomposing_latin_letters_like_node() {
     let script = r#"
