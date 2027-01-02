@@ -752,9 +752,10 @@ const __asyncContext = (() => {
     // Stream delivery seals compare this so a drain made inside a
     // short-lived resource scope still matches its EOF outside it.
     invocationAsyncId: () => {
+      const job = ops.currentJob();
       for (let entry = current, i = stack.length; ; entry = stack[--i]) {
-        if (entry.host) return entry.invocation;
-        if (i === 0) return entry.invocation;
+        if (entry.host && (job === 0 || entry.job === job)) return entry.invocation;
+        if (i === 0) return job === 0 ? entry.invocation : -job;
       }
     },
     managedResource: (type, resource, initialize) => new AsyncResource(type, {

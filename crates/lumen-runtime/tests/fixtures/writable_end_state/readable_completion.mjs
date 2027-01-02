@@ -2080,6 +2080,51 @@ for (const mode of ["scope-push", "cb-outside-scope", "separate-eof"]) {
   clearInterval(handle);
 }
 
+// Without async hooks, promise reactions install no frame, so each
+// reaction's delivery identity is its own job: a drain sealed in a
+// reaction queued by one macrotask does not accept EOF pushed from
+// a reaction queued by another. A later destroy still reports.
+for (const separate of [true, false]) {
+  const failure = new Error("failure");
+  const events = [];
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      if (separate) {
+        setImmediate(() => Promise.resolve().then(() => { this.push("x"); cb(); }));
+        setImmediate(() => Promise.resolve().then(() => {
+          this.push(null);
+          setImmediate(() => this.destroy(failure));
+        }));
+      } else {
+        setImmediate(() => Promise.resolve().then(() => { this.push("x"); this.push(null); cb(); }));
+      }
+    },
+  });
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { s.read(); });
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  if (separate) {
+    assert.ok(!events.includes("end"), String(separate));
+    assert.equal(s.errored, failure, String(separate));
+    assert.equal(finishedResult, failure, String(separate));
+  } else {
+    assert.ok(events.includes("end"), String(separate));
+    assert.equal(s.closed, true, String(separate));
+    assert.equal(finishedResult, null, String(separate));
+  }
+}
+
 // A delivery read recorded before finalization reaches EOF through
 // a microtask-only flush, but not through a tick/immediate flush.
 for (const defer of [

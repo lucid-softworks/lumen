@@ -313,6 +313,53 @@ fn writable_inline_destroy_returns_false_and_settles_callback_once() {
 }
 
 #[test]
+fn zero_watermark_drains_for_checkpoint_deferred_sync_write() {
+    // CJS entry: the first write captures a pre-job tick origin and
+    // the promise-queued second write a post-job one, so its dispatch
+    // is deferred; completing it synchronously must still drain.
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { Duplex } = require("node:stream");
+        globalThis.drainCases = [];
+        for (const highWaterMark of [0, 16]) {
+            const events = [];
+            let releaseFirst;
+            const s = new Duplex({
+                readable: false,
+                highWaterMark,
+                read() {},
+                write(chunk, _encoding, cb) {
+                    events.push("hook");
+                    if (chunk.toString().startsWith("1")) releaseFirst = cb;
+                    else cb();
+                },
+            });
+            s.on("drain", () => events.push("drain"));
+            const first = s.write("1".repeat(16));
+            Promise.resolve().then(() => { s.write("2".repeat(16)); });
+            setImmediate(() => releaseFirst());
+            drainCases.push({events, s, first});
+        }
+    "#;
+    let verify = r#"
+        for (const {events, s} of drainCases) {
+            assert.ok(events.includes("drain"));
+            assert.equal(s.writableLength, 0);
+            assert.equal(s._writableState.needDrain, false);
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn transport_synchronous_write_failure_propagates_through_deferred_callback() {
     let source = r#"
         const assert = require("node:assert/strict");

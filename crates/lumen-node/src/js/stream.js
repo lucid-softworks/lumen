@@ -1467,7 +1467,7 @@ function dispatchWrite(stream, entry, inline = false) {
     // An asynchronously completed direct write notifies its caller after
     // the successor hook has started, but still synchronously.
     const deferToAdvance = inline && !synchronous;
-    const direct = inline || !synchronous;
+    const direct = inline || !synchronous || frameDeferredDispatch;
     // A synchronously completed write notifies its caller after the hook
     // returns, however it was dispatched. Transport cancel modes keep
     // their synchronous settlement branches.
