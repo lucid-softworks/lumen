@@ -440,16 +440,23 @@ class Buffer extends Uint8Array {
     }
     throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received ' + describeReceived(str));
   }
-  static concat(list, totalLength) {
-    if (totalLength === undefined) {
-      totalLength = 0;
-      for (const b of list) totalLength += b.length;
+  static concat(list, length) {
+    if (!Array.isArray(list)) throw instanceTypeError(list, "list", "Array");
+    // Node doesn't look at the length of an empty list.
+    if (list.length === 0) return new Buffer(0);
+    if (length !== undefined) checkIndex(length, "length", Number.MAX_SAFE_INTEGER);
+    // Check every item, including those that a short length leaves out.
+    let total = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (!isUint8Array(list[i])) throw instanceTypeError(list[i], `list[${i}]`);
+      total += list[i].length;
     }
-    const out = new Buffer(totalLength);
+    if (length === undefined) length = total;
+    const out = new Buffer(length);
     let offset = 0;
     for (const b of list) {
-      if (offset >= totalLength) break;
-      out.set(b.subarray(0, Math.min(b.length, totalLength - offset)), offset);
+      if (offset >= length) break;
+      out.set(b.subarray(0, Math.min(b.length, length - offset)), offset);
       offset += b.length;
     }
     return out;
