@@ -39,6 +39,14 @@ fn writable_closes_after_successful_completion() {
 }
 
 #[test]
+fn corked_reentrant_writes_keep_submission_order() {
+    run_all_tiers(
+        "corked_reentrant_writes.mjs",
+        include_str!("fixtures/writable_end_state/corked_reentrant_writes.mjs"),
+    );
+}
+
+#[test]
 fn duplex_readable_completion_is_independent_of_pipeline_finish() {
     run_all_tiers(
         "readable_completion.mjs",

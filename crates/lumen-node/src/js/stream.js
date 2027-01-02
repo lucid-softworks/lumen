@@ -664,7 +664,18 @@ defineMethods(Writable, class extends Stream {
     if (entries.length > 1 && typeof this._writev === "function") {
       const length = entries.reduce((sum, item) => sum + item.length, 0);
       queueWrite(this, { kind: "batch", batch: entries, length });
-    } else for (const entry of entries) queueWrite(this, entry);
+      return;
+    }
+    // Admit the whole cork buffer before dispatching its first hook,
+    // so a write reentered from that hook queues behind the entries
+    // that were submitted before it instead of overtaking them.
+    const state = this._writableState;
+    const running = !!state.active;
+    for (const entry of entries) queueWrite(this, entry, true);
+    if (!running && entries.length) {
+      const first = takePendingEntry(state);
+      if (first) startWrite(this, state, first);
+    }
   }
 
   end(chunk, encoding, cb) {
@@ -1109,15 +1120,30 @@ function writableState(stream, opts) {
   };
   return state;
 }
+function takePendingEntry(state) {
+  const pending = state.pending;
+  if (!pending.length) return null;
+  const next = pending[state.pendingIndex];
+  pending[state.pendingIndex++] = undefined;
+  // Compact in batches so long queues cost linear time overall.
+  if (state.pendingIndex === pending.length) {
+    pending.length = state.pendingIndex = 0;
+  } else if (state.pendingIndex >= 64 && state.pendingIndex * 2 >= pending.length) {
+    state.pending = pending.slice(state.pendingIndex);
+    state.pendingIndex = 0;
+  }
+  return next;
+}
+
 // Only one write may run at a time. Ordinary writers defer dispatch.
 // Inline transforms defer their callbacks until write() reports pressure.
-function queueWrite(stream, entry) {
+function queueWrite(stream, entry, admitOnly = false) {
   const state = stream._writableState;
   // Capture submission order before deferred dispatch. A later end()
   // may be in a different checkpoint from the write it waits for.
   if (duplexKinds.has(state) && !stream._readableState.disabled && autoClosingDuplex(stream))
     entry.tickOrigin = __asyncContext.captureTickOrigin();
-  if (state.active) {
+  if (state.active || admitOnly) {
     state.pending.push(entry);
     return;
   }
@@ -1261,17 +1287,8 @@ function dispatchWrite(stream, entry, inline = false) {
       cancelPendingWrites(state);
       return;
     }
-    const pending = state.pending;
-    if (pending.length) {
-      const next = pending[state.pendingIndex];
-      pending[state.pendingIndex++] = undefined;
-      // Compact in batches so long queues cost linear time overall.
-      if (state.pendingIndex === pending.length) {
-        pending.length = state.pendingIndex = 0;
-      } else if (state.pendingIndex >= 64 && state.pendingIndex * 2 >= pending.length) {
-        state.pending = pending.slice(state.pendingIndex);
-        state.pendingIndex = 0;
-      }
+    const next = takePendingEntry(state);
+    if (next) {
       if (defer) startWrite(stream, state, next, null);
       else if (inline && next.kind === "finish") {
         state.tickOrigin = next.tickOrigin;
