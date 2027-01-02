@@ -5637,7 +5637,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
             }
         }
         while k < len {
-            let v = match direct.then(|| own_search_element(&o, k as usize)).flatten() {
+            let v = match direct.then(|| i.fast_get_elem(&o, k as f64)).flatten() {
                 Some(v) => v,
                 None => ab(i.get_member(&ov, &k.to_string()))?,
             };
@@ -6465,7 +6465,7 @@ fn array_find(
     }
     for step in 0..len {
         let k = if from_last { len - 1 - step } else { step };
-        let v = match direct.then(|| own_search_element(&o, k)).flatten() {
+        let v = match direct.then(|| i.fast_get_elem(&o, k as f64)).flatten() {
             Some(v) => v,
             None => ab(i.get_member(&ov, &k.to_string()))?,
         };
