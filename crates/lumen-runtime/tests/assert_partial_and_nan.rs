@@ -64,6 +64,32 @@ fn assert_partial_and_nan() {
                 [bytes([1, 2, 3], { extra: 2 }), bytes([1, 3], { extra: 1 })],
                 [bytes([1]), bytes([1], { "01": 1 })],
             ]);
+            // Regular expressions compare source, flags and lastIndex, then their other properties.
+            const regexp = (source, flags, extra) => Object.assign(new RegExp(source, flags), extra);
+            const buffer = (items) => new Uint8Array(items).buffer;
+            expectAll("partialDeepStrictEqual", true, [
+                [regexp("a", "", { extra: 1 }), /a/],
+                [regexp("a", "", { meta: { x: 1, y: 2 } }), regexp("a", "", { meta: { x: 1 } })],
+                [regexp("a", "g", { lastIndex: 1 }), regexp("a", "g", { lastIndex: 1 })],
+                [buffer([1, 2, 3]), buffer([1, 3])],
+                [new DataView(buffer([1, 2])), new DataView(buffer([2]))],
+                [new AggregateError([1, 2]), new AggregateError([2])],
+            ]);
+            expectAll("partialDeepStrictEqual", false, [
+                [/a/g, /a/],
+                [regexp("a", "g", { lastIndex: 1 }), /a/g],
+                [regexp("a", "", { meta: { x: 2 } }), regexp("a", "", { meta: { x: 1 } })],
+                [/a/, regexp("a", "", { extra: 1 })],
+                [buffer([1]), buffer([2])],
+                [new DataView(buffer([1])), new DataView(buffer([2]))],
+                [new AggregateError([1]), new AggregateError([2])],
+                [Object(1), {}],
+                [Promise.resolve(1), Promise.resolve(1)],
+                [Promise.resolve(1), {}],
+                // Only own enumerable properties count.
+                [Object.create({ a: 1 }), { a: 1 }],
+                [Object.defineProperty({}, "a", { value: 1 }), { a: 1 }],
+            ]);
             const cycle = { n: 1 }, expectedCycle = {};
             cycle.self = cycle;
             expectedCycle.self = expectedCycle;
