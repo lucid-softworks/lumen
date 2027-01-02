@@ -260,6 +260,43 @@ await new Promise(resolve => setTimeout(() => {
 checkCheckpoint(true);
 await turn();
 
+// A synchronously completed write whose dispatch was deferred by a
+// checkpoint mismatch still notifies its caller after the hook returns:
+// a destroy in that callback cannot discard the chunk pushed after cb().
+// (In a CommonJS entry this is the first write submitted outside a
+// checkpoint and the second from a promise continuation; the timer
+// submission below produces the same mismatch in this ESM fixture.)
+{
+  const events = [];
+  const failure = new Error("failure");
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "a") {
+        this.push("a");
+        cb();
+      } else {
+        cb();
+        events.push("hook-after-cb:b");
+        this.push("b");
+      }
+    },
+  });
+  s.on("data", chunk => events.push("data:" + chunk));
+  s.on("error", () => {});
+  await new Promise(resolve => setTimeout(() => {
+    s.write("a");
+    Promise.resolve().then(() => {
+      s.write("b", () => { events.push("write-cb:b"); s.destroy(failure); });
+      resolve();
+    });
+  }, 1));
+  await turn();
+  await turn();
+  assert.deepEqual(events.filter(e => e.startsWith("data:")).sort(), ["data:a", "data:b"]);
+  assert.ok(events.indexOf("hook-after-cb:b") < events.indexOf("write-cb:b"));
+}
+
 function record(stream) {
   const events = [];
   for (const name of ["finish", "end", "close"]) stream.on(name, () => events.push(name));

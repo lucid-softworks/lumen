@@ -1374,16 +1374,20 @@ function dispatchWrite(stream, entry, inline = false) {
     // the successor hook has started, but still synchronously.
     const deferToAdvance = inline && !synchronous;
     const direct = inline || !synchronous;
+    // A synchronously completed write notifies its caller after the hook
+    // returns, however it was dispatched. Transport cancel modes keep
+    // their synchronous settlement branches.
+    const deferSync = synchronous && !state.cancelFileWrites;
     let deferredCbs = null;
     const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {
       // The batch is complete before any item callback runs.
       current.completed = true;
       if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; });
-      else for (const item of current.batch) completeWrite(stream, item, err, inline, direct);
+      else for (const item of current.batch) completeWrite(stream, item, err, deferSync, direct);
     } else {
       if (deferToAdvance) deferredCbs = [takeCb(current)];
-      completeWrite(stream, current, err, deferToAdvance ? false : inline, direct);
+      completeWrite(stream, current, err, deferToAdvance ? false : deferSync, direct);
     }
     // A synchronous hook can still push output, enqueue work or destroy
     // the stream after cb(). Keep its queue position until it returns.
