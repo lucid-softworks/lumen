@@ -795,13 +795,20 @@ defineMethods(Writable, class extends Stream {
         // end callbacks and finish listeners run inside the final
         // callback here. Their EOF is later than a same-turn read.
         const awaitingEOF = state.readAfterEnd && !this._readableState.ended;
+        const successful = !finalError && !(entry.deferPendingAtFinish && state.destroyed);
         if (finalError) queueMicrotask(() => settle(finalError));
         else if (entry.deferPendingAtFinish && state.destroyed)
           settle(state.errored ?? destroyedOperationError("end"));
-        else settle(null);
-        // Queue deferred destruction ahead of jobs submitted by finish
-        // listeners; jobs the finalizer queued earlier still run first.
-        if (deferDestroy) queueMicrotask(() => maybeAutoDestroy(this));
+        else {
+          // Queue deferred destruction ahead of jobs submitted by end
+          // callbacks and finish listeners; jobs the finalizer queued
+          // earlier still run first. A throwing end callback cancels
+          // the queued cleanup, as the throw preempts it on the stack.
+          let cleanupCanceled = false;
+          if (deferDestroy) queueMicrotask(() => { if (!cleanupCanceled) maybeAutoDestroy(this); });
+          try { settle(null); } catch (err) { cleanupCanceled = true; throw err; }
+        }
+        if (deferDestroy && !successful) queueMicrotask(() => maybeAutoDestroy(this));
         this.emit("finish");
         if (awaitingEOF && this._readableState.ended) state.readAfterEnd = false;
         if (pending) pending.allowMicrotasks = false;

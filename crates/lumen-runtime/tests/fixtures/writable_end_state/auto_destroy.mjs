@@ -1099,6 +1099,48 @@ for (const api of ["callback", "promise"]) {
   assert.ok(events.includes(failure));
 }
 
+// Deferred auto-destruction is also queued ahead of jobs submitted by
+// end callbacks: a destroy(error) microtask queued inside the end
+// callback cannot replace the successful finish for finished() observers.
+for (const api of ["callback", "promise"]) {
+  const failure = new Error("failure");
+  const events = [];
+  const s = new PassThrough({ readable: false });
+  s.on("error", error => events.push(error));
+  s.on("finish", () => events.push("finish"));
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  const opts = { writable: true, readable: false };
+  if (api === "callback") finished(s, opts, complete);
+  else finishedPromise(s, opts).then(() => complete(null), complete);
+  s.end(() => queueMicrotask(() => s.destroy(failure)));
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"], api);
+  assert.ok(events.includes("finish"), api);
+  assert.equal(s.errored, null, api);
+  assert.equal(s.closed, true, api);
+}
+{ // A synchronous destroy inside the end callback still surfaces after finish.
+  const failure = new Error("failure");
+  const events = [];
+  const s = new PassThrough({ readable: false });
+  s.on("error", error => events.push(error));
+  s.on("finish", () => events.push("finish"));
+  const results = [];
+  const opts = { writable: true, readable: false };
+  finished(s, opts, error => results.push(error ?? "done"));
+  finishedPromise(s, opts).then(() => results.push("done"), error => results.push(error));
+  s.end(() => s.destroy(failure));
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done", "done"]);
+  assert.ok(events.indexOf("finish") < events.indexOf(failure));
+  assert.equal(s.errored, failure);
+}
+
 // Without a _final hook, finish commits at a checkpoint after jobs the
 // asynchronous write hook queued during completion, so its destroy wins.
 {
