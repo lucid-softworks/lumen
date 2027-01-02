@@ -851,6 +851,30 @@ for (const api of ["callback", "promise"]) {
   assert.equal(code, "ERR_STREAM_UNABLE_TO_PIPE");
 }
 
+// A zero highWaterMark writer still drains once it becomes empty, so a
+// pipeline through it in flowing mode settles instead of stalling.
+for (const api of ["callback", "promise"]) {
+  const events = [];
+  const sink = new Writable({
+    highWaterMark: 0,
+    write(chunk, _encoding, cb) { events.push("write:" + chunk); setImmediate(cb); },
+  });
+  sink.on("drain", () => events.push("drain"));
+  sink.on("finish", () => events.push("finish"));
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  if (api === "callback") pipeline(Readable.from(["a", "b"]), sink, complete);
+  else pipelinePromise(Readable.from(["a", "b"]), sink).then(() => complete(null), complete);
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+  assert.ok(events.includes("write:a"));
+  assert.ok(events.includes("write:b"));
+  assert.ok(events.includes("drain"));
+  assert.ok(events.includes("finish"));
+}
+
 // With no readable side at all, the destination still owns its teardown.
 for (const api of ["callback", "promise"]) {
   const failure = new Error("cleanup");

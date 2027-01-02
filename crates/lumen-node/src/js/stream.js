@@ -1361,21 +1361,33 @@ function dispatchWrite(stream, entry, inline = false) {
     // An asynchronously completed direct write notifies its caller after
     // the successor hook has started, but still synchronously.
     const deferToAdvance = inline && !synchronous;
+    const direct = inline || !synchronous;
     let deferredCbs = null;
     const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {
       // The batch is complete before any item callback runs.
       current.completed = true;
-      if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false); return cb; });
-      else for (const item of current.batch) completeWrite(stream, item, err, inline);
+      if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; });
+      else for (const item of current.batch) completeWrite(stream, item, err, inline, direct);
     } else {
       if (deferToAdvance) deferredCbs = [takeCb(current)];
-      completeWrite(stream, current, err, deferToAdvance ? false : inline);
+      completeWrite(stream, current, err, deferToAdvance ? false : inline, direct);
     }
     // A synchronous hook can still push output, enqueue work or destroy
     // the stream after cb(). Keep its queue position until it returns.
     if (inline && synchronous) completed = true;
-    else advance();
+    else {
+      // The last write callback retires before finalization starts, so a
+      // destroy there still cancels the queued finish. Ordinary queued
+      // writes keep starting ahead of the callback.
+      const nextEntry = state.pendingIndex < state.pending.length
+        ? state.pending[state.pendingIndex] : state.corkBuffer[0];
+      if (deferredCbs && nextEntry?.kind === "finish" && !state.cancelDestroyedWrites) {
+        for (const cb of deferredCbs) if (cb) cb(err);
+        deferredCbs = null;
+      }
+      advance();
+    }
     if (deferredCbs) for (const cb of deferredCbs) if (cb) cb(err);
   };
   const advance = (defer = false) => {
@@ -1491,7 +1503,7 @@ function settleWriteFailure(stream, state, error, synchronous) {
   if (synchronous) for (const cb of ends) cb(error);
 }
 
-function completeWrite(stream, entry, error, deferCallback = false) {
+function completeWrite(stream, entry, error, deferCallback = false, direct = false) {
   const state = stream._writableState;
   state.length -= entry.length;
   if (state.ended && state.length === 0) state.endDrained = true;
@@ -1536,7 +1548,13 @@ function completeWrite(stream, entry, error, deferCallback = false) {
     if (error) stream.emit("error", error);
     if (cb) cb(error);
   }
-  if (state.needDrain && state.length < state.highWaterMark) { state.needDrain = false; queueMicrotask(state.drain); }
+  maybeDrain(state, direct);
+}
+function maybeDrain(state, direct = false) {
+  if (state.needDrain && (state.length < state.highWaterMark || (direct && state.length === 0))) {
+    state.needDrain = false;
+    queueMicrotask(state.drain);
+  }
 }
 
 // Duplex: readable + writable. Compose by inheriting Readable and copying Writable's methods.

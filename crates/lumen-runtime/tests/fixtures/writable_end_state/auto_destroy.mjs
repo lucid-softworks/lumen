@@ -109,6 +109,35 @@ for (const asyncFinal of [false, true]) {
   assert.equal(s.errored, failure, String(asyncFinal));
 }
 
+// The last write callback retires before a queued finalizer starts, so a
+// destroy there cancels the finish instead of racing it.
+for (const batched of [false, true]) {
+  const failure = new Error("failure");
+  const events = [];
+  let finalRan = false;
+  const options = {
+    final(cb) { finalRan = true; cb(); },
+    destroy(error, cb) { events.push("destroy-hook"); cb(error); },
+  };
+  if (batched) options.writev = (entries, cb) => { events.push("hook"); setImmediate(cb); };
+  else options.write = (_chunk, _encoding, cb) => { events.push("hook"); setImmediate(cb); };
+  const s = new Writable(options);
+  s.on("finish", () => events.push("finish"));
+  s.on("error", () => events.push("error"));
+  let endResult = "pending";
+  if (batched) s.cork();
+  s.write("x", () => { events.push("write-cb"); s.destroy(failure); });
+  if (batched) { s.write("y"); s.uncork(); }
+  s.end(error => { endResult = error ?? null; });
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(finalRan, false);
+  assert.equal(endResult, failure);
+  assert.ok(!events.includes("finish"));
+  assert.ok(events.indexOf("write-cb") < events.indexOf("destroy-hook"));
+}
+
 // Whichever side completes last must deliver its event before destruction.
 for (const readableFirst of [false, true]) {
   const s = new Duplex({ read() {} });
