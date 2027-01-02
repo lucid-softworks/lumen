@@ -29,6 +29,10 @@ fn url_resolve_keeps_relative_sources_relative() {
           ["https://h/a", "http:g/x", "http://g/x"],
           ["file:///a/b", "../c", "file:///c"],
           ["mailto:a@b", "c@d", "mailto:c@d"],
+          ["mailto:a@b", "d", "mailto:a@d"],
+          ["mailto:a@b", "?subject=hi", "mailto:a@b?subject=hi"],
+          ["foo://h/a/b", "/c", "foo:///c"],
+          ["foo://h/a/b", "../../../c", "foo://c"],
         ];
         for (const [from, to, expected] of cases) {
           assert.strictEqual(url.resolve(from, to), expected, `${from} + ${to}`);
@@ -37,6 +41,28 @@ fn url_resolve_keeps_relative_sources_relative() {
         const { href, host, path, search, hash } = url.resolveObject("http://a/b?c", "d#e");
         assert.deepStrictEqual([href, host, path, search, hash], ["http://a/d#e", "a", "/d", null, "#e"]);
         assert.strictEqual(url.resolveObject("", "x"), "x");
+
+        for (const [target, auth] of [["c@d", "c"], ["d", "a"]]) {
+            const mail = url.resolveObject("mailto:a@b", target);
+            assert.deepStrictEqual([mail.auth, mail.host, mail.hostname, mail.pathname, mail.path],
+                [auth, "d", "d", null, null]);
+        }
+
+        for (const [from, to, expected, host, pathname] of [
+            ["foo:", "d", "foo:d", "d", null],
+            ["foo:/x", "../b", "foo:/b", "", "/b"],
+            ["foo:/a/b", "../../../c", "foo:/c", "", "/c"],
+            ["mailto:a@b", ".", "mailto:", "", null],
+            ["mailto:a@b", "..", "mailto:", "", null],
+            ["mailto:a@b", "./", "mailto:/", "", "/"],
+            ["foo:h", "foo:x", "foo:x", "x", null],
+            ["foo:h", "foo:x/", "foo:x/", "x", "/"],
+        ]) {
+            const resolved = url.resolveObject(from, to);
+            assert.strictEqual(url.resolve(from, to), expected);
+            assert.deepStrictEqual([resolved.href, resolved.host, resolved.pathname],
+                [expected, host, pathname]);
+        }
 
         const normalized = url.resolveObject("http://h/a/../b", "#x");
         assert.deepStrictEqual([normalized.pathname, normalized.path, normalized.href], ["/b", "/b", "http://h/b#x"]);
