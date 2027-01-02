@@ -791,6 +791,9 @@
     return true;
   }
 
+  // Keys such as "01" and "4294967295" are ordinary properties of an array.
+  const isArrayIndex = (key) => typeof key === "string" && String(key >>> 0) === key && key !== "4294967295";
+
   // Arrays match when `expected` appears in the same order, with any other items in between.
   function partialArrayMatch(actual, expected, seen) {
     if (expected.length > actual.length) return false;
@@ -870,7 +873,7 @@
     }
     for (const k of enumerableKeys(expected, true)) {
       // The items of an array were matched by order above.
-      if (Array.isArray(expected) && typeof k === "string" && /^\d+$/.test(k)) continue;
+      if (Array.isArray(expected) && isArrayIndex(k)) continue;
       if (!(k in actual)) return false;
       if (!partialMatch(actual[k], expected[k], seen)) return false;
     }
