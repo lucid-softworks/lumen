@@ -775,7 +775,6 @@
   // Buffers, DataViews and boxed primitives hold their value outside their enumerable keys.
   const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
   const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer"]);
-  const BOXED_TAGS = new Set(["Number", "String", "Boolean", "Symbol", "BigInt"]);
   function sameHiddenValue(a, b) {
     const tag = tagOf(a), other = tagOf(b);
     const left = dataViewBytes(a), right = dataViewBytes(b);
@@ -794,20 +793,31 @@
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
   const { getTime: dateGetTime } = Date.prototype;
+  // These methods throw without the internal slot, so a changed prototype can't hide or fake the type.
+  const hasSlot = (method) => (v) => { try { method.call(v); return true; } catch { return false; } };
+  const getterOf = (type, key) => Object.getOwnPropertyDescriptor(type.prototype, key).get;
+  const isDate = hasSlot(dateGetTime);
+  const isMap = hasSlot(getterOf(Map, "size"));
+  const isSet = hasSlot(getterOf(Set, "size"));
+  const hasSource = hasSlot(getterOf(RegExp, "source"));
+  const isRegExp = (v) => v !== RegExp.prototype && hasSource(v);
+  const isBuffer = hasSlot(getterOf(ArrayBuffer, "byteLength"));
+  const isSharedBuffer = hasSlot(getterOf(SharedArrayBuffer, "byteLength"));
+  const looseEq = (a, b) => a == b || (a !== a && b !== b);
   function deepEq(a, b, strict, seen) {
     if (strict ? Object.is(a, b) : a === b) return true;
     // `==` would convert an object to compare it with a primitive. Node doesn't.
     if (isObject(a) !== isObject(b)) return false;
     if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
-      return strict ? Object.is(a, b) : a == b;
+      return strict ? Object.is(a, b) : looseEq(a, b);
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date || b instanceof Date) {
-      if (!(a instanceof Date && b instanceof Date)) return false;
+    if (isDate(a) || isDate(b)) {
+      if (!(isDate(a) && isDate(b))) return false;
       if (!Object.is(dateGetTime.call(a), dateGetTime.call(b))) return false;
     }
-    if (a instanceof RegExp || b instanceof RegExp) {
-      if (!(a instanceof RegExp && b instanceof RegExp)) return false;
+    if (isRegExp(a) || isRegExp(b)) {
+      if (!(isRegExp(a) && isRegExp(b))) return false;
       if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
     }
     // Track only active pairs. A rejected candidate must leave no matches
@@ -833,8 +843,10 @@
     if (a instanceof Map && b instanceof Map && !collectionEqual(a, b, true, strict, seen)) return false;
     if (a instanceof Set && b instanceof Set && !collectionEqual(a, b, false, strict, seen)) return false;
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView)) {
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      if (typedArrayName(a) !== typedArrayName(b) || a.length !== b.length) return false;
+      // Raw bits tell 0 from -0, and one NaN from another.
+      const x = strict ? typedArrayBits(a) : a, y = strict ? typedArrayBits(b) : b;
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
     }
     const ka = enumerableKeys(a, strict), kb = enumerableKeys(b, strict);
     if (ka.length !== kb.length) return false;
@@ -845,28 +857,142 @@
     return true;
   }
 
+  // Keys such as "01" and "4294967295" are ordinary properties of an array.
+  const isArrayIndex = (key) => typeof key === "string" && String(key >>> 0) === key && key !== "4294967295";
+
+  // Arrays match when `expected` appears in the same order, with any other items in between.
+  function partialArrayMatch(actual, expected, seen) {
+    if (expected.length > actual.length) return false;
+    let next = 0;
+    for (let i = 0; i < expected.length; i++, next++) {
+      if (!(i in expected)) return partialSparseMatch(actual, expected, next, i, seen);
+      // Leave a position in `actual` for each item that is still expected.
+      for (const last = actual.length - expected.length + i; ; next++) {
+        if (next > last) return false;
+        if (!(next in actual)) return partialSparseMatch(actual, expected, next, i, seen);
+        if (partialMatch(actual[next], expected[i], seen)) break;
+      }
+    }
+    return true;
+  }
+
+  // From the first hole in either array, Node compares only the keys that exist.
+  function partialSparseMatch(actual, expected, next, i, seen) {
+    const actualKeys = Object.keys(actual), expectedKeys = Object.keys(expected);
+    for (; i < expectedKeys.length; i++, next++) {
+      const last = actualKeys.length - expectedKeys.length + i;
+      while (next <= last && !partialMatch(actual[actualKeys[next]], expected[expectedKeys[i]], seen)) next++;
+      if (next > last) return false;
+    }
+    return true;
+  }
+
+  // Each expected entry needs an entry of its own in `actual`. Object keys match by content.
+  function partialCollectionMatch(actual, expected, isMap, seen) {
+    if (expected.size > actual.size) return false;
+    const remaining = new Set(actual.keys());
+    for (const key of expected.keys()) {
+      const sameValue = (candidate) => !isMap || partialMatch(actual.get(candidate), expected.get(key), seen);
+      let found = remaining.has(key) && sameValue(key);
+      if (found) remaining.delete(key);
+      else if (key !== null && typeof key === "object") {
+        for (const candidate of remaining) {
+          if (candidate === null || typeof candidate !== "object") continue;
+          if (!partialMatch(candidate, key, seen) || !sameValue(candidate)) continue;
+          remaining.delete(candidate);
+          found = true;
+          break;
+        }
+      }
+      if (!found) return false;
+    }
+    return true;
+  }
+
+  // The types whose contents are not in their keys.
+  function kindOf(v) {
+    if (Array.isArray(v)) return "Array";
+    if (ArrayBuffer.isView(v)) return typedArrayName(v) ?? "DataView";
+    if (isSet(v)) return "Set";
+    if (isMap(v)) return "Map";
+    if (isDate(v)) return "Date";
+    if (isRegExp(v)) return "RegExp";
+    if (isBuffer(v) || isSharedBuffer(v)) return "ArrayBuffer";
+  }
+
   // `expected` (a subset) deep-strict-matches the corresponding parts of `actual`.
   function partialMatch(actual, expected, seen) {
     if (Object.is(actual, expected)) return true;
     if (typeof expected !== "object" || expected === null) return Object.is(actual, expected);
     if (typeof actual !== "object" || actual === null) return false;
+    // Track only active pairs, like deepEq. The search above can try a rejected
+    // pair again, and a cycle must return to the same pair on both sides.
+    seen ??= { left: new Map(), right: new Map() };
+    if (seen.left.has(actual) || seen.right.has(expected)) return seen.left.get(actual) === expected;
+    seen.left.set(actual, expected);
+    seen.right.set(expected, actual);
+    const matched = partialObjectMatch(actual, expected, seen);
+    seen.left.delete(actual);
+    seen.right.delete(expected);
+    return matched;
+  }
+
+  // Follows the order of Node's objectComparisonStart. An object whose tag is just "Object",
+  // such as a Map without its prototype, is compared only by its keys.
+  function partialObjectMatch(actual, expected, seen) {
+    // Checked first because URL and URLSearchParams have no tag of their own in Lumen.
     if (!sameURLValue(actual, expected)) return false;
-    seen = seen || new Map();
-    if (seen.get(expected) === actual) return true;
-    seen.set(expected, actual);
-    const actualIsError = actual instanceof Error;
-    const expectedIsError = expected instanceof Error;
-    if (actualIsError !== expectedIsError) return false;
-    if (actualIsError) {
-      if (!Object.is(actual.name, expected.name)) return false;
-      if (expected.message !== "" && !Object.is(actual.message, expected.message)) return false;
-      if (Object.prototype.hasOwnProperty.call(expected, "cause")) {
-        if (!Object.prototype.hasOwnProperty.call(actual, "cause")) return false;
-        if (!partialMatch(actual.cause, expected.cause, seen)) return false;
-      }
+    if (actual[Symbol.toStringTag] === undefined && tagOf(actual) === "Object") {
+      return tagOf(expected) === "Object" && partialKeysMatch(actual, expected, false, seen);
     }
-    for (const k of Object.keys(expected)) {
-      if (!(k in actual)) return false;
+    const kind = kindOf(actual);
+    if (kind !== kindOf(expected)) return false;
+    const isView = ArrayBuffer.isView(actual);
+    if (kind === undefined) {
+      if (tagOf(actual) !== tagOf(expected) || !partialValueMatch(actual, expected, seen)) return false;
+    } else if (!isView && actual[Symbol.toStringTag] !== expected[Symbol.toStringTag]) return false;
+    const hasItems = kind === "Array" || (isView && kind !== "DataView");
+    if (hasItems) {
+      const [items, expectedItems] = isView ? [typedArrayBits(actual), typedArrayBits(expected)] : [actual, expected];
+      if (!partialArrayMatch(items, expectedItems, seen)) return false;
+    } else if (kind === "Map" || kind === "Set") {
+      if (!partialCollectionMatch(actual, expected, kind === "Map", seen)) return false;
+    } else if (kind === "Date") {
+      if (!Object.is(dateGetTime.call(actual), dateGetTime.call(expected))) return false;
+    } else if (kind === "RegExp") {
+      const { source, flags, lastIndex } = expected;
+      if (actual.source !== source || actual.flags !== flags || actual.lastIndex !== lastIndex) return false;
+    } else if (kind !== undefined) {
+      const bytes = (v) => dataViewBytes(v) ?? new Uint8Array(v);
+      if (!partialArrayMatch(bytes(actual), bytes(expected), seen)) return false;
+    }
+    // The items of arrays and typed arrays were matched by order above.
+    return partialKeysMatch(actual, expected, hasItems, seen);
+  }
+
+  // Errors, boxed primitives and the objects that can't be read.
+  function partialValueMatch(actual, expected, seen) {
+    const isError = (v) => isNativeError(v) || v instanceof Error;
+    if (isError(actual) !== isError(expected)) return false;
+    if (isError(expected)) {
+      for (const key of ["message", "name", "cause", "errors"]) {
+        // Enumerable fields are compared with the other keys.
+        if (Object.prototype.propertyIsEnumerable.call(expected, key)) continue;
+        const value = expected[key];
+        if (value === undefined || (key === "message" && value === "")) continue;
+        if (!partialMatch(actual[key], value, seen)) return false;
+      }
+      if (Object.hasOwn(expected, "cause") && !Object.hasOwn(actual, "cause")) return false;
+    }
+    if (!Object.is(boxedValue(actual), boxedValue(expected))) return false;
+    // Weak collections and promises can't be read, so only the same object is equal.
+    return ![WeakMap, WeakSet, Promise].some((type) => actual instanceof type);
+  }
+
+  function partialKeysMatch(actual, expected, skipItems, seen) {
+    for (const k of enumerableKeys(expected, true)) {
+      if (skipItems && isArrayIndex(k)) continue;
+      if (!Object.prototype.propertyIsEnumerable.call(actual, k)) return false;
       if (!partialMatch(actual[k], expected[k], seen)) return false;
     }
     return true;
@@ -874,8 +1000,8 @@
 
   const strictEqual = (a, b, m) => { if (!Object.is(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "strictEqual" }); };
   const notStrictEqual = (a, b, m) => { if (Object.is(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notStrictEqual" }); };
-  const equal = (a, b, m) => { if (a != b) throw new AssertionError({ message: m, actual: a, expected: b, operator: "==" }); };
-  const notEqual = (a, b, m) => { if (a == b) throw new AssertionError({ message: m, actual: a, expected: b, operator: "!=" }); };
+  const equal = (a, b, m) => { if (!looseEq(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "==" }); };
+  const notEqual = (a, b, m) => { if (looseEq(a, b)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "!=" }); };
   const deepEqual = (a, b, m) => { if (!deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "deepEqual" }); };
   const notDeepEqual = (a, b, m) => { if (deepEq(a, b, false)) throw new AssertionError({ message: m, actual: a, expected: b, operator: "notDeepEqual" }); };
   function prototypeLabel(proto) {
