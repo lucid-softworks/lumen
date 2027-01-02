@@ -33,6 +33,6 @@ body:
     id: expected
     attributes:
       label: Expected
-      description: Describe the correct behavior. For compatibility bugs, cite the reference runtime and version or specification.
+      description: Describe the correct behavior. For compatibility bugs, cite the reference runtime and version or specification. Use Node.js 26 for Node.js behavior.
     validations:
       required: true
