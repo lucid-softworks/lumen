@@ -237,11 +237,20 @@ function formatValue(value, options, seen, depth) {
   if (value === null) return "null";
 
   const original = value;
-  value = unwrapProxy(value);
-  if (value === null) return "<Revoked Proxy>";
+  let labels = 0;
+  for (let target; (target = __node.proxyTarget(value)) !== undefined; value = target) {
+    if (target !== null && !hostProxies.has(value)) labels++;
+  }
+  if (value !== null) {
+    const custom = formatCustom(value, original, options, seen, depth);
+    if (custom !== undefined) return custom;
+    if (seen.has(value)) return "[Circular *1]";
+  }
+  const text = value === null ? "<Revoked Proxy>" : formatObject(value, options, seen, depth);
+  return "Proxy(".repeat(labels) + text + ")".repeat(labels);
+}
 
-  const custom = formatCustom(value, original, options, seen, depth);
-  if (custom !== undefined) return custom;
+function formatObject(value, options, seen, depth) {
   if (typeof value === "function") {
     const name = functionName(value);
     return name ? `[Function: ${name}]` : "[Function (anonymous)]";
@@ -260,7 +269,6 @@ function formatValue(value, options, seen, depth) {
     return `<Buffer ${hex}${value.length > 50 ? " ..." : ""}>`;
   }
 
-  if (seen.has(value)) return "[Circular *1]";
   const truncated = options.depth !== null && depth > options.depth;
   const nullProto = Object.getPrototypeOf(value) === null;
   const boxed = formatBoxed(value, options);
