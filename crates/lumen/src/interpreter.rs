@@ -45,6 +45,24 @@ pub struct SharedBufferHandle {
     growable: bool,
 }
 
+impl SharedBufferHandle {
+    pub fn new(id: u64, max_byte_length: usize, growable: bool) -> Self {
+        Self {
+            id,
+            max_byte_length,
+            growable,
+        }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn max_byte_length(&self) -> usize {
+        self.max_byte_length
+    }
+}
+
 /// Process-global backing store for SharedArrayBuffer memory, keyed by a unique id so it can be
 /// shared across agent threads (each agent runs its own single-threaded `Interp`).
 pub type SharedMem = Arc<Mutex<Vec<u8>>>;
@@ -1275,6 +1293,9 @@ pub struct Interp {
     /// SharedArrayBuffer pointers → global shared-memory ids. The local buffer entry
     /// marks attachment only. Both length and contents live in the shared block.
     pub(crate) shared_buffers: crate::fasthash::FastMap<usize, u64>,
+    /// Fixed byte lengths for non-growable SharedArrayBuffer views (for example, pre-growth
+    /// `WebAssembly.Memory` buffers whose underlying shared block can later grow).
+    pub(crate) shared_fixed_lens: crate::fasthash::FastMap<usize, usize>,
     /// Immutable ArrayBuffer pointers (created via `transferToImmutable`/`sliceToImmutable`): their
     /// bytes can be read but never written, resized, detached, or transferred.
     pub(crate) immutable_buffers: std::collections::HashSet<usize>,
@@ -2134,6 +2155,7 @@ impl Interp {
             extra_protos: Default::default(),
             array_buffers: Default::default(),
             shared_buffers: Default::default(),
+            shared_fixed_lens: Default::default(),
             immutable_buffers: std::collections::HashSet::new(),
             can_block: true,
             pending_async_waits: Vec::new(),
@@ -2747,6 +2769,9 @@ impl Interp {
             growable: handle.growable,
         };
         self.shared_buffers.insert(ptr, handle.id);
+        if !handle.growable {
+            self.shared_fixed_lens.insert(ptr, handle.max_byte_length);
+        }
         Value::Obj(object)
     }
 
@@ -5524,7 +5549,12 @@ impl Interp {
 
     pub(crate) fn buffer_len(&self, ptr: usize) -> Option<usize> {
         if let Some(&id) = self.shared_buffers.get(&ptr) {
-            return Some(shared_mem_get(id)?.lock().unwrap().len());
+            let len = shared_mem_get(id)?.lock().unwrap().len();
+            return Some(
+                self.shared_fixed_lens
+                    .get(&ptr)
+                    .map_or(len, |&fixed| len.min(fixed)),
+            );
         }
         Some(self.array_buffers.get(&ptr)?.len())
     }
@@ -6375,6 +6405,7 @@ impl Interp {
                     self.temporal.remove(&ptr);
                     self.array_buffers.remove(&ptr);
                     self.shared_buffers.remove(&ptr);
+                    self.shared_fixed_lens.remove(&ptr);
                     self.immutable_buffers.remove(&ptr);
                     self.generators.remove(&ptr);
                     self.parked_async.remove(&ptr);
@@ -10426,8 +10457,7 @@ impl Interp {
                     Stmt::For { .. } | Stmt::While { .. } | Stmt::DoWhile { .. }
                 )
                 .then(|| {
-                    locations
-                        .and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
+                    locations.and_then(|l| l.offsets.get(index).map(|&off| (l.file.clone(), off)))
                 })
                 .flatten();
                 self.try_run_top_loop(stmt, &env, loc)
@@ -10599,8 +10629,7 @@ impl Interp {
                 Stmt::Switch { disc, cases } => {
                     expr_safe(disc)
                         && cases.iter().all(|c| {
-                            c.test.as_ref().is_none_or(expr_safe)
-                                && c.body.iter().all(stmt_safe)
+                            c.test.as_ref().is_none_or(expr_safe) && c.body.iter().all(stmt_safe)
                         })
                 }
                 Stmt::Try {
@@ -10610,8 +10639,7 @@ impl Interp {
                 } => {
                     block.statements.iter().all(stmt_safe)
                         && handler.as_deref().is_none_or(|(pat, b)| {
-                            pat.as_ref().is_none_or(pat_safe)
-                                && b.statements.iter().all(stmt_safe)
+                            pat.as_ref().is_none_or(pat_safe) && b.statements.iter().all(stmt_safe)
                         })
                         && finalizer
                             .as_ref()
