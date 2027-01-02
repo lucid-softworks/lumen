@@ -899,16 +899,54 @@
     throw error;
   }
 
+  const invalidArg = (code, message) => Object.assign(new TypeError(message), { code });
+
+  // Without this, calling something that isn't a function would count as the expected exception.
+  function checkFn(fn) {
+    if (typeof fn === "function") return;
+    throw invalidArg("ERR_INVALID_ARG_TYPE", `The "fn" argument must be of type function. Received ${describeReceived(fn)}`);
+  }
+
+  // `throws(fn, "text")` takes the text as the message, never as the expected error.
+  function checkExpectedError(expected, argCount) {
+    if (expected == null || typeof expected === "function" || typeof expected === "object") return;
+    if (typeof expected === "string" && argCount < 3) return;
+    throw invalidArg("ERR_INVALID_ARG_TYPE",
+      `The "error" argument must be of type function or an instance of Error, RegExp, or Object. Received ${describeReceived(expected)}`);
+  }
+
+  // Passing the thrown text as the message looks like a check of the error, but checks nothing.
+  function checkAmbiguousMessage(err, message) {
+    const fromError = typeof err === "object" && err !== null;
+    if ((fromError ? err.message : err) !== message) return;
+    throw invalidArg("ERR_AMBIGUOUS_ARGUMENT",
+      `The "error/message" argument is ambiguous. The error ${fromError ? "message " : ""}"${message}" is identical to the message.`);
+  }
+
+  // An object without keys would match any error.
+  function checkEmptyExpected(err, expected) {
+    if (typeof expected !== "object" || expected === null || expected instanceof RegExp || expected instanceof Error) return;
+    if (err === null || typeof err !== "object" || Object.keys(expected).length > 0) return;
+    throw invalidArg("ERR_INVALID_ARG_VALUE",
+      `The argument 'error' may not be an empty object. Received ${__builtins.get("util").inspect(expected)}`);
+  }
+
   function throws(fn, expected, message) {
-    if (typeof expected === "string") { message = expected; expected = undefined; }
+    checkFn(fn);
+    checkExpectedError(expected, arguments.length);
+    const textOnly = typeof expected === "string";
+    if (textOnly) { message = expected; expected = undefined; }
     let err, thrown = false;
     try { fn(); } catch (e) { thrown = true; err = e; }
     if (!thrown) fail(message || "Missing expected exception.");
+    if (textOnly) checkAmbiguousMessage(err, message);
+    checkEmptyExpected(err, expected);
     if (expected !== undefined && !matchError(err, expected)) {
       throw new AssertionError({ message: message || "The error did not match the expected criteria.", actual: err, expected, operator: "throws" });
     }
   }
   function doesNotThrow(fn, expected, message) {
+    checkFn(fn);
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { fn(); } catch (e) {
       if (matchUnwantedError(e, expected)) {
@@ -918,11 +956,15 @@
     }
   }
   async function rejects(promiseOrFn, expected, message) {
-    if (typeof expected === "string") { message = expected; expected = undefined; }
+    checkExpectedError(expected, arguments.length);
+    const textOnly = typeof expected === "string";
+    if (textOnly) { message = expected; expected = undefined; }
     let err, rejected = false;
     try { await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn); }
     catch (e) { rejected = true; err = e; }
     if (!rejected) fail(message || "Missing expected rejection.");
+    if (textOnly) checkAmbiguousMessage(err, message);
+    checkEmptyExpected(err, expected);
     if (expected !== undefined && !matchError(err, expected)) {
       throw new AssertionError({ message: message || "The error did not match the expected criteria.", actual: err, expected, operator: "rejects" });
     }
