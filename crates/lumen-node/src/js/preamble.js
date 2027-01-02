@@ -135,6 +135,17 @@ function dataViewBytes(value) {
   return new Uint8Array(buffer, viewOffset.call(value), viewLength.call(value));
 }
 
+// The items of a typed array, with floats as their raw bits: two NaN values can have different bits.
+const typedArrayGetters = Object.getOwnPropertyDescriptors(Object.getPrototypeOf(Uint8Array.prototype));
+const FLOAT_BITS = { Float16Array: Uint16Array, Float32Array: Uint32Array, Float64Array: BigUint64Array };
+const typedArrayName = (view) => typedArrayGetters[Symbol.toStringTag].get.call(view);
+function typedArrayBits(view) {
+  const Bits = FLOAT_BITS[typedArrayName(view)];
+  if (!Bits) return view;
+  const { buffer, byteOffset, length } = typedArrayGetters;
+  return new Bits(buffer.get.call(view), byteOffset.get.call(view), length.get.call(view));
+}
+
 // The primitive inside a boxed value. Undefined for anything else, including an object that only
 // claims a boxed tag through Symbol.toStringTag. Reads the internal slot, so no `valueOf` runs.
 const boxedValue = (v) => __node.boxedPrimitive(v);
