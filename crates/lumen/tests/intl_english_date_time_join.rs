@@ -18,7 +18,7 @@ fn english_date_time_join() {
         ]) {
             const f = new Intl.DateTimeFormat("en-US", {timeZone:"UTC", ...options});
             const parts = f.formatToParts(date);
-            if (f.format(date) !== expected || parts.map(p => p.value).join("").replaceAll("\u202f", " ") !== expected)
+            if (f.format(date) !== expected || parts.map(p => p.value).join("") !== expected)
                 throw Error(JSON.stringify(parts) + " expected " + expected);
             if (expected.includes(" at ") && !parts.some(p => p.type === "literal" && p.value === " at "))
                 throw Error("missing connector literal");
