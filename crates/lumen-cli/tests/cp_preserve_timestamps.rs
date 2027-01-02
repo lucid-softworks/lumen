@@ -1,5 +1,3 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
-
 use std::{fs, process::Command};
 
 #[test]

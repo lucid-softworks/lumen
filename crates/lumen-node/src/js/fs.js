@@ -517,7 +517,7 @@ const nodeFs = {
   fdatasyncSync(fd) { __fs_native.fdatasyncSync(fd); },
   fchmodSync(fd, mode) { __fs_native.fchmodSync(fd, parseRequiredMode(mode)); },
   futimesSync(fd, atime, mtime) {
-    __fs_native.futimesSync(fd, toUnixSeconds(atime), toUnixSeconds(mtime));
+    __fs_native.futimesSync(fd, toUnixSeconds(atime, "atime"), toUnixSeconds(mtime, "mtime"));
   },
   // Read through EOF from the descriptor's current position without closing it.
   readvBytes(fd) {
@@ -583,13 +583,18 @@ const nodeFs = {
 nodeFs.realpathSync.native = nodeFs.realpathSync;
 
 // _toUnixTimestamp: seconds since epoch, from a number|string|Date (Node's internal helper).
-function toUnixSeconds(time) {
-  if (time == null) return Date.now() / 1000;
+// A negative number means now, as in Node. Only a Date can name a time before 1970.
+function toUnixSeconds(time, name = "time") {
+  if (typeof time === "string" && !Number.isNaN(Number(time))) {
+    const seconds = Number(time);
+    return seconds === Infinity ? Date.now() / 1000 : seconds;
+  }
+  if (Number.isFinite(time)) return time < 0 ? Date.now() / 1000 : time;
   if (time instanceof Date) return time.getTime() / 1000;
-  if (typeof time === "number") return time > 1e11 ? time / 1000 : time;
-  const n = Number(time);
-  if (!Number.isNaN(n)) return n;
-  return new Date(time).getTime() / 1000;
+  throw Object.assign(
+    new TypeError(`The "${name}" argument must be an instance of Date or an Time in seconds. Received ${describeReceived(time)}`),
+    { code: "ERR_INVALID_ARG_TYPE" }
+  );
 }
 nodeFs._toUnixTimestamp = toUnixSeconds;
 
@@ -710,7 +715,7 @@ nodeFs.readFile = function (...args) {
 };
 for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
                     "link", "stat", "lstat", "statfs", "readlink", "symlink", "access", "chown",
-                    "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
+                    "lchown", "mkdtemp", "realpath", "truncate", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
 }
 nodeFs.realpath.native = nodeFs.realpath;
@@ -742,8 +747,18 @@ nodeFs.lchmod = (path, mode, cb) => {
   const bits = parseRequiredMode(mode);
   deliverFs(pathOp("lchmod", toPath(path), bits), cb);
 };
+for (const name of ["utimes", "lutimes"]) {
+  nodeFs[name] = (path, atime, mtime, cb) => {
+    assertCallback(cb);
+    deliverFs(pathOp(name, toPath(path), toUnixSeconds(atime), toUnixSeconds(mtime)), cb);
+  };
+}
+nodeFs.futimes = (fd, atime, mtime, cb) => {
+  const times = [toUnixSeconds(atime, "atime"), toUnixSeconds(mtime, "mtime")];
+  assertCallback(cb);
+  deliverFs(fileOp("futimes", fd, ...times), cb);
+};
 nodeFs.fchown = callbackify((fd, uid, gid) => fileOp("fchown", fd, Number(uid), Number(gid)));
-nodeFs.futimes = callbackify((fd, a, m) => fileOp("futimes", fd, toUnixSeconds(a), toUnixSeconds(m)));
 nodeFs.fstat = callbackify((fd, options) => asyncStat("fstat", fd, options));
 nodeFs.ftruncate = callbackify((fd, len) => fileOp("ftruncate", fd, Number(len) || 0));
 nodeFs.fsync = callbackify(fd => fileOp("fsync", fd));

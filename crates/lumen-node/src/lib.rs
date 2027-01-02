@@ -30,6 +30,8 @@ mod buffer;
 mod bunhash;
 mod child;
 mod crypto;
+#[cfg(windows)]
+mod disk_space;
 mod dns;
 mod dylib;
 mod events;
@@ -630,10 +632,10 @@ fn realpath_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result
 /// `isFile()`/`isDirectory()`/… methods). `kind` lets the glue answer those without re-probing.
 fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     let ms = |t: std::io::Result<std::time::SystemTime>| -> f64 {
-        t.ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64() * 1000.0)
-            .unwrap_or(0.0)
+        t.map_or(0.0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_secs_f64() * 1000.0,
+            Err(before) => before.duration().as_secs_f64() * -1000.0,
+        })
     };
     let ns = |t: std::io::Result<std::time::SystemTime>| -> i128 {
         t.map_or(0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
@@ -1487,6 +1489,17 @@ fn ownership_path(
     )
 }
 
+/// Windows has no numeric owners. Node reports success there and does not look at the path.
+#[cfg(not(unix))]
+fn ignore_ownership(
+    ctx: &mut Ctx,
+    args: &[Value],
+    callback: Option<Value>,
+) -> Result<Value, Value> {
+    arg_path(ctx, args)?;
+    dispatch(ctx, callback, || (), |_, ()| Ok(Value::Undefined))
+}
+
 fn op_chown(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     chown_io(ctx, args, None)
 }
@@ -1497,10 +1510,7 @@ fn chown_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Va
         ownership_path(ctx, args, "chown", true, callback)
     }
     #[cfg(not(unix))]
-    {
-        let _ = args;
-        Err(ctx.make_error("Error", "ENOSYS: chown is not supported on this platform"))
-    }
+    ignore_ownership(ctx, args, callback)
 }
 
 fn op_lchown(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
@@ -1513,10 +1523,7 @@ fn lchown_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<V
         ownership_path(ctx, args, "lchown", false, callback)
     }
     #[cfg(not(unix))]
-    {
-        let _ = args;
-        Err(ctx.make_error("Error", "ENOSYS: lchown is not supported on this platform"))
-    }
+    ignore_ownership(ctx, args, callback)
 }
 
 fn op_lchmod(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
@@ -1629,32 +1636,7 @@ fn link_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Val
 }
 
 /// `utimes(path, atimeSec, mtimeSec)` / `lutimes(...)` — set access/modification times.
-/// Backed by the BSD `utimes(2)`/`lutimes(2)` (present on macOS and glibc Linux); a clean
-/// ENOSYS error elsewhere. `lutimes` acts on the link itself rather than its target.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-#[repr(C)]
-struct Timeval {
-    tv_sec: i64,
-    #[cfg(target_os = "macos")]
-    tv_usec: i32,
-    #[cfg(target_os = "linux")]
-    tv_usec: i64,
-}
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn timeval_from_secs(secs: f64) -> Timeval {
-    let s = secs.floor();
-    let usec = ((secs - s) * 1_000_000.0).round();
-    Timeval {
-        tv_sec: s as i64,
-        tv_usec: usec as _,
-    }
-}
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-extern "C" {
-    fn utimes(path: *const std::os::raw::c_char, times: *const Timeval) -> i32;
-    fn lutimes(path: *const std::os::raw::c_char, times: *const Timeval) -> i32;
-}
-
+/// `lutimes` acts on the link itself rather than its target.
 fn set_times(
     ctx: &mut Ctx,
     args: &[Value],
@@ -1665,47 +1647,16 @@ fn set_times(
     let p = arg_path(ctx, args)?;
     let atime = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let mtime = ctx.coerce_number(args.get(2).unwrap_or(&Value::Undefined))?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let c_path = match std::ffi::CString::new(p.clone()) {
-            Ok(c) => c,
-            Err(_) => return Err(ctx.make_error("Error", "path contains a NUL byte")),
-        };
-        let times = [timeval_from_secs(atime), timeval_from_secs(mtime)];
-        dispatch(
-            ctx,
-            callback,
-            move || {
-                // SAFETY: `c_path` is a valid NUL-terminated string; `times` is a 2-element array.
-                let rc = unsafe {
-                    if follow {
-                        utimes(c_path.as_ptr(), times.as_ptr())
-                    } else {
-                        lutimes(c_path.as_ptr(), times.as_ptr())
-                    }
-                };
-                if rc != 0 {
-                    return Err((p, std::io::Error::last_os_error()));
-                }
-                Ok(())
-            },
-            move |ctx, result| {
-                result
-                    .map(|()| Value::Undefined)
-                    .map_err(|(p, e)| fs_error(ctx, op, &p, &e))
-            },
-        )
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (atime, mtime, follow, op);
-        let err = ctx.make_error(
-            "Error",
-            format!("ENOSYS: {op} is not supported on this platform, {op} '{p}'"),
-        );
-        let _ = ctx.set_member(&err, "code", Value::str("ENOSYS"));
-        Err(err)
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || lumen_fs::set_path_times(&p, atime, mtime, follow).map_err(|e| (p, e)),
+        move |ctx, result| {
+            result
+                .map(|()| Value::Undefined)
+                .map_err(|(p, e)| fs_error(ctx, op, &p, &e))
+        },
+    )
 }
 
 fn op_utimes(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
@@ -1724,11 +1675,8 @@ fn lutimes_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<
     set_times(ctx, args, false, "lutime", callback)
 }
 
-/// `statfs(path)` — filesystem statistics via `statvfs(3)`. Returns the fields Node's
-/// `fs.statfs` reports (`type`, `bsize`, `blocks`, `bfree`, `bavail`, `files`, `ffree`);
-/// `type` is 0 because `statvfs` carries no filesystem-type magic. Backed on macOS and Linux;
-/// a clean ENOSYS error elsewhere. The trailing padding keeps our buffer at least as large as
-/// the platform's `struct statvfs`, so the call can never write out of bounds.
+/// The result of `statvfs(3)`. The trailing padding keeps our buffer at least as large as the
+/// platform's `struct statvfs`, so the call can never write out of bounds.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct Statvfs {
@@ -1766,58 +1714,67 @@ extern "C" {
     fn statvfs(path: *const std::os::raw::c_char, buf: *mut Statvfs) -> i32;
 }
 
+/// The fields of `fs.statfs` in the order of `STATFS_FIELDS`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn volume_stats(path: &str) -> std::io::Result<[f64; 7]> {
+    let path = std::ffi::CString::new(path)?;
+    let mut buf: std::mem::MaybeUninit<Statvfs> = std::mem::MaybeUninit::zeroed();
+    // SAFETY: `path` is NUL-terminated; `buf` is a zeroed struct at least as large as the
+    // platform's `struct statvfs` (extra trailing padding), so the write stays in bounds.
+    if unsafe { statvfs(path.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: statvfs succeeded and the padding was zero initialized.
+    let s = unsafe { buf.assume_init() };
+    Ok([
+        // `statvfs` has no number for the type of the filesystem.
+        0.0,
+        s.f_bsize as f64,
+        s.f_blocks as f64,
+        s.f_bfree as f64,
+        s.f_bavail as f64,
+        s.f_files as f64,
+        s.f_ffree as f64,
+    ])
+}
+
+/// Windows has no type number and no count of files. Node reports 0 for them too.
+#[cfg(windows)]
+fn volume_stats(path: &str) -> std::io::Result<[f64; 7]> {
+    let space = disk_space::disk_space(path)?;
+    let [size, blocks, free, available] = space.map(|value| value as f64);
+    Ok([0.0, size, blocks, free, available, 0.0, 0.0])
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn volume_stats(_path: &str) -> std::io::Result<[f64; 7]> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+const STATFS_FIELDS: [&str; 7] = [
+    "type", "bsize", "blocks", "bfree", "bavail", "files", "ffree",
+];
+
+/// `statfs(path)` — filesystem statistics.
 fn op_statfs(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     statfs_io(ctx, args, None)
 }
 
 fn statfs_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let c_path = match std::ffi::CString::new(p.clone()) {
-            Ok(c) => c,
-            Err(_) => return Err(ctx.make_error("Error", "path contains a NUL byte")),
-        };
-        dispatch(
-            ctx,
-            callback,
-            move || {
-                let mut buf: std::mem::MaybeUninit<Statvfs> = std::mem::MaybeUninit::zeroed();
-                // SAFETY: `c_path` is NUL-terminated; `buf` is a zeroed struct at least as large as the
-                // platform's `struct statvfs` (extra trailing padding), so the write stays in bounds.
-                let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
-                if rc != 0 {
-                    return Err((p, std::io::Error::last_os_error()));
-                }
-                // SAFETY: statvfs succeeded and the padding was zero initialized.
-                Ok(unsafe { buf.assume_init() })
-            },
-            |ctx, result| {
-                let s = result.map_err(|(p, e)| fs_error(ctx, "statfs", &p, &e))?;
-                let o = Value::Obj(ctx.new_object());
-                let set = |k: &str, v: f64, ctx: &mut Ctx| {
-                    let _ = ctx.set_member(&o, k, Value::Num(v));
-                };
-                set("type", 0.0, ctx);
-                set("bsize", s.f_bsize as f64, ctx);
-                set("blocks", s.f_blocks as f64, ctx);
-                set("bfree", s.f_bfree as f64, ctx);
-                set("bavail", s.f_bavail as f64, ctx);
-                set("files", s.f_files as f64, ctx);
-                set("ffree", s.f_ffree as f64, ctx);
-                Ok(o)
-            },
-        )
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let err = ctx.make_error(
-            "Error",
-            format!("ENOSYS: statfs is not supported on this platform, statfs '{p}'"),
-        );
-        let _ = ctx.set_member(&err, "code", Value::str("ENOSYS"));
-        Err(err)
-    }
+    dispatch(
+        ctx,
+        callback,
+        move || volume_stats(&p).map_err(|e| (p, e)),
+        |ctx, result| {
+            let stats = result.map_err(|(p, e)| fs_error(ctx, "statfs", &p, &e))?;
+            let o = Value::Obj(ctx.new_object());
+            for (name, value) in STATFS_FIELDS.into_iter().zip(stats) {
+                let _ = ctx.set_member(&o, name, Value::Num(value));
+            }
+            Ok(o)
+        },
+    )
 }
 
 fn op_enable_error_stack_limits(

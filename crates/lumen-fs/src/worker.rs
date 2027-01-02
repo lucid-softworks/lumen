@@ -247,15 +247,9 @@ fn file_operation(
         }
         #[cfg(unix)]
         "fchown" => std::os::unix::fs::fchown(&*file, Some(a as u32), Some(b as u32))?,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        "futimes" => {
-            use std::os::fd::AsRawFd;
-            let times = [timeval_from_secs(a), timeval_from_secs(b)];
-            // SAFETY: the worker owns the descriptor and both timevals for this call.
-            if unsafe { futimes(file.as_raw_fd(), times.as_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        #[cfg(not(unix))]
+        "fchown" => {}
+        "futimes" => set_file_times(file, a, b)?,
         _ => return Err(io::ErrorKind::Unsupported.into()),
     }
     Ok(Output::Done)
