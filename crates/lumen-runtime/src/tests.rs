@@ -863,7 +863,7 @@ fn global_console_formats_its_arguments() {
             "[] [ '[  ]' ]",
             "{ constructor: [Getter] }",
             "[ [Getter] ]",
-            "{ a: 1 }",
+            "Proxy({ a: 1 })",
             "<[ 2 ]>",
         ]
     );

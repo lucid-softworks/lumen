@@ -111,6 +111,7 @@ fn printing_an_object_does_not_run_its_getters() {
 
 #[test]
 fn printing_a_proxy_shows_its_target_without_running_traps() {
+    // Expected strings are the output of Node.js 26.15.1.
     run(r#"
         const ran = () => { throw new Error("trap ran"); };
         const traps = new Proxy({}, { get: ran });
@@ -125,13 +126,23 @@ fn printing_a_proxy_shows_its_target_without_running_traps() {
             [new (class Foo { x = 1; })(), "Foo { x: 1 }"],
         ];
         for (const [target, text] of cases) {
-            assert.strictEqual(logged(new Proxy(target, traps)), text);
-            assert.strictEqual(logged({ p: new Proxy(new Proxy(target, traps), traps) }), `{ p: ${text} }`);
+            assert.strictEqual(logged(new Proxy(target, traps)), `Proxy(${text})`);
+            assert.strictEqual(logged({ p: new Proxy(new Proxy(target, traps), traps) }), `{ p: Proxy(Proxy(${text})) }`);
         }
-        assert.strictEqual(logged("%s", new Proxy({ a: 1 }, traps)), "{ a: 1 }");
+        assert.strictEqual(logged("%s", new Proxy({ a: 1 }, traps)), "Proxy({ a: 1 })");
+        assert.strictEqual(util.inspect({ p: new Proxy({ a: 1 }, traps) }, { depth: 0 }), "{ p: Proxy([Object]) }");
+
+        // These are plain objects in Node, so they have no label.
+        const { default: vm } = await import("node:vm");
+        const { WASI } = await import("node:wasi");
+        assert.strictEqual(logged(vm.runInNewContext("globalThis", { a: 1 })), "{ a: 1 }");
+        assert.ok(!logged(process.env).startsWith("Proxy"));
+        assert.ok(!logged(new WASI({ version: "preview1" }).wasiImport).startsWith("Proxy"));
 
         const { proxy, revoke } = Proxy.revocable([], {});
+        const outer = new Proxy(proxy, {});
         revoke();
+        assert.strictEqual(logged(outer), "Proxy(<Revoked Proxy>)");
         assert.strictEqual(logged(proxy, { proxy }), "<Revoked Proxy> { proxy: <Revoked Proxy> }");
         assert.strictEqual(logged("%s", proxy), "<Revoked Proxy>");
     "#);
