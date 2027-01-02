@@ -217,6 +217,60 @@ for (const Writer of [Writable, Duplex]) {
   assert.ok(events.indexOf("write-cb") < events.indexOf("final"));
 }
 
+// A queued finalizer waits for the outer write's owed callback when a
+// nested dispatch completes the next write: destroy in the outer
+// callback cancels _final, while destroy in the nested write's own
+// callback arrives after _final has committed.
+for (const mode of ["outer-destroy", "nested-destroy", "outer-clean"]) {
+  const failure = new Error("failure");
+  const events = [];
+  let releaseFirst;
+  let finalRan = false;
+  const s = new Writable({
+    write(chunk, _encoding, cb) {
+      events.push("hook:" + chunk.toString());
+      if (chunk.toString() === "1") releaseFirst = cb;
+      else cb();
+    },
+    final(cb) { finalRan = true; events.push("final"); cb(); },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", () => events.push("error"));
+  let finishedResult = "pending";
+  let finishedPromiseResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  finishedPromise(s).then(() => { finishedPromiseResult = null; }, error => { finishedPromiseResult = error; });
+  s.write("1", () => {
+    events.push("cb1");
+    if (mode === "outer-destroy") s.destroy(failure);
+  });
+  s.write("2", () => {
+    events.push("cb2");
+    if (mode === "nested-destroy") s.destroy(failure);
+  });
+  s.end();
+  releaseFirst();
+  await turn();
+  await turn();
+  await turn();
+  if (mode === "nested-destroy") {
+    assert.equal(finalRan, true, mode);
+    assert.ok(events.includes("finish"), mode);
+    assert.equal(finishedResult, null, mode);
+    assert.equal(finishedPromiseResult, null, mode);
+  } else if (mode === "outer-destroy") {
+    assert.equal(finalRan, false, mode);
+    assert.ok(!events.includes("finish"), mode);
+    assert.equal(finishedResult, failure, mode);
+    assert.equal(finishedPromiseResult, failure, mode);
+  } else {
+    assert.equal(finalRan, true, mode);
+    assert.ok(events.includes("finish"), mode);
+    assert.equal(finishedResult, null, mode);
+    assert.ok(events.indexOf("cb1") < events.indexOf("final"), mode);
+  }
+}
+
 // A deferred synchronous write callback that destroys the stream settles
 // the accepted end callbacks with that error, even though finish committed.
 for (const destroyError of [true, false]) {
@@ -322,6 +376,37 @@ for (const mode of ["clean", "failure"]) {
       assert.deepEqual(results, [null, null], mode + ":" + registerFirst);
     }
   }
+}
+
+// Finish-held callbacks count as outstanding work: observers attached
+// synchronously after write()+destroy() wait for the async cleanup
+// error instead of settling on the still-held callback's account.
+for (const reentrantEnd of [true, false]) {
+  const cleanupError = new Error("cleanup");
+  let cleanupDone = false;
+  const s = new Writable({
+    emitClose: false,
+    write(_chunk, _encoding, cb) {
+      if (reentrantEnd) this.end();
+      cb();
+    },
+    destroy(_error, cb) { setImmediate(() => { cleanupDone = true; cb(cleanupError); }); },
+  });
+  s.on("error", () => {});
+  s.write("x", () => {});
+  s.destroy();
+  const results = [];
+  finished(s, { writable: true, readable: false }, error => results.push([error, cleanupDone]));
+  finishedPromise(s, { writable: true, readable: false }).then(
+    () => results.push([null, cleanupDone]), error => results.push([error, cleanupDone]));
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(results.length, 2, String(reentrantEnd));
+  assert.equal(results[0][0], cleanupError, String(reentrantEnd));
+  assert.equal(results[1][0], cleanupError, String(reentrantEnd));
+  assert.ok(results[0][1] && results[1][1], String(reentrantEnd));
 }
 
 // An async finalizer completing from a macrotask joins the tick queue

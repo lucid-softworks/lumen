@@ -1390,18 +1390,25 @@ function dispatchWrite(stream, entry, inline = false) {
       ? state.pending[state.pendingIndex] : state.corkBuffer[0];
     const holdForFinish = inline && synchronous && deferSync && !state.cancelDestroyedWrites &&
       state.deferPending === 0 && !state.deferExecuting && !state.advanceDepth && nextPeek?.kind === "finish";
+    // A nested dispatch inside an outer write's advance(): the outer
+    // frame still owes its deferred callbacks, and Node settles the
+    // finish only after those run (but before this write's own callback).
+    const finishAfterOuter = inline && synchronous && deferSync && !state.cancelDestroyedWrites &&
+      state.outerDeferredOwed > 0 && nextPeek?.kind === "finish";
     let deferredCbs = null;
     const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {
       // The batch is complete before any item callback runs.
       current.completed = true;
       if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; });
-      else if (holdForFinish) { finishHeldCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; }); finishHeldErr = err; }
+      else if (holdForFinish) { finishHeldCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; }); finishHeldErr = err; state.deferPending++; }
+      else if (finishAfterOuter) (state.finishAfterCbs ??= []).push(...current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return [cb, err]; }));
       else for (const item of current.batch) completeWrite(stream, item, err, deferSync, direct);
     } else {
       if (deferToAdvance) deferredCbs = [takeCb(current)];
-      if (holdForFinish) { finishHeldCbs = [takeCb(current)]; finishHeldErr = err; }
-      completeWrite(stream, current, err, deferToAdvance || holdForFinish ? false : deferSync, direct);
+      if (holdForFinish) { finishHeldCbs = [takeCb(current)]; finishHeldErr = err; state.deferPending++; }
+      if (finishAfterOuter) (state.finishAfterCbs ??= []).push([takeCb(current), err]);
+      completeWrite(stream, current, err, deferToAdvance || holdForFinish || finishAfterOuter ? false : deferSync, direct);
     }
     // A synchronous hook can still push output, enqueue work or destroy
     // the stream after cb(). Keep its queue position until it returns.
@@ -1418,18 +1425,22 @@ function dispatchWrite(stream, entry, inline = false) {
         finally { state.deferExecuting--; }
         deferredCbs = null;
       }
-      advance();
-    }
-    if (deferredCbs) {
-      state.deferExecuting = (state.deferExecuting || 0) + 1;
-      try { for (const cb of deferredCbs) if (cb) cb(err); }
-      finally { state.deferExecuting--; }
+      if (deferredCbs) state.outerDeferredOwed = (state.outerDeferredOwed || 0) + 1;
+      try { advance(); }
+      finally {
+        if (deferredCbs) {
+          state.deferExecuting = (state.deferExecuting || 0) + 1;
+          try { for (const cb of deferredCbs) if (cb) cb(err); }
+          finally { state.deferExecuting--; state.outerDeferredOwed--; }
+        }
+      }
     }
   };
   const runFinishHeld = () => {
     if (!finishHeldCbs) return;
     const cbs = finishHeldCbs;
     finishHeldCbs = null;
+    state.deferPending--;
     state.deferExecuting = (state.deferExecuting || 0) + 1;
     try { for (const cb of cbs) if (cb) cb(finishHeldErr); }
     finally { state.deferExecuting--; }
@@ -1457,6 +1468,33 @@ function dispatchWrite(stream, entry, inline = false) {
     state.active = null;
     if (state.cancelDestroyedWrites) {
       cancelPendingWrites(state);
+      return;
+    }
+    // A queued finish reached from a nested dispatch waits until the
+    // outer frame has notified its deferred callbacks; this write's own
+    // callbacks (finishAfterCbs) then run after the finish advance.
+    const peeked = state.pendingIndex < state.pending.length
+      ? state.pending[state.pendingIndex] : state.corkBuffer[0];
+    if (inline && peeked?.kind === "finish" && state.outerDeferredOwed > 0 && !state.finishAdvanceDeferred) {
+      state.finishAdvanceDeferred = true;
+      queueMicrotask(() => {
+        state.finishAdvanceDeferred = false;
+        synchronous = true;
+        try { advance(); }
+        finally { synchronous = false; }
+        const afterCbs = state.finishAfterCbs;
+        if (afterCbs?.length) {
+          state.finishAfterCbs = null;
+          state.deferExecuting = (state.deferExecuting || 0) + 1;
+          try { for (const [cb, cbErr] of afterCbs) if (cb) cb(cbErr); }
+          finally { state.deferExecuting--; }
+        }
+        if (successor && successor.kind !== "finish") {
+          const next = successor;
+          successor = undefined;
+          startWrite(stream, state, next);
+        }
+      });
       return;
     }
     const next = takePendingEntry(state);
