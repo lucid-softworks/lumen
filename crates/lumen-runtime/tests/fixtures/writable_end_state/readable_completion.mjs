@@ -186,6 +186,47 @@ for (const install of ["sync", "microtask", "turn"]) {
   }
 }
 
+// An empty byte chunk pushed by end() does not buffer: it neither
+// wakes readers nor strands EOF behind it. In object mode the same
+// empty chunk is a real item that blocks completion until read.
+for (const objectMode of [false, true]) {
+  const s = new PassThrough({ objectMode });
+  const results = [];
+  s.on("readable", () => {});
+  finished(s, error => results.push(["cb", error ?? null]));
+  finishedPromise(s).then(() => results.push(["promise", null]), error => results.push(["promise", error]));
+  s.end(Buffer.alloc(0));
+  await turn();
+  await turn();
+  if (objectMode) {
+    assert.deepEqual(results, [], String(objectMode));
+    assert.equal(s.closed, false, String(objectMode));
+    assert.equal(s.readableLength, 1, String(objectMode));
+    const item = s.read();
+    assert.equal(item?.length, 0, String(objectMode));
+    await turn();
+    await turn();
+  }
+  assert.equal(s.closed, true, String(objectMode));
+  assert.equal(s.readableLength, 0, String(objectMode));
+  const byName = Object.fromEntries(results);
+  assert.equal(byName.cb, null, String(objectMode));
+  assert.equal(byName.promise, null, String(objectMode));
+}
+{ // Flowing byte streams never emit empty data events.
+  const s = new PassThrough();
+  const seen = [];
+  s.on("data", chunk => seen.push(chunk.toString()));
+  s.write("");
+  s.write("x");
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(seen, ["x"]);
+  assert.equal(s.closed, true);
+}
+
 // A prepended readable listener installed after an inline EOF is
 // woken for the buffered EOF just like on/once subscriptions are.
 // Node v26 strands this too; Lumen completes it like the parent.

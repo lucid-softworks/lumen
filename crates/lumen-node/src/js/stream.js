@@ -171,6 +171,10 @@ defineMethods(Readable, class extends Stream {
       return false;
     }
     if (state.destroyed) return false;
+    // An empty byte chunk is a no-op in Node: it neither buffers nor
+    // wakes readers, and must not strand the EOF behind it. Object
+    // mode items always count, empty or not.
+    if (!state.objectMode && chunk.length === 0) return true;
     // New data supersedes an earlier drain while _final was pending.
     // A listener draining this chunk sets the marker again. Stamp
     // that drain with this delivery's execution so an EOF pushed by
