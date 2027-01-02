@@ -481,7 +481,10 @@ pub mod embed {
     pub use crate::host_plan::{HostExpr, HostFunctionPlan};
     /// The context a [`NativeFn`] receives: a curated view of the interpreter. Only the
     /// audited embedder-safe methods are `pub`; the rest of the interpreter is `pub(crate)`.
-    pub use crate::interpreter::{Interp as Ctx, PromiseHooks, SharedBufferHandle};
+    pub use crate::interpreter::{
+        alloc_shared_mem, shared_mem_get, Interp as Ctx, PromiseHooks, SharedBufferHandle,
+        SharedMem,
+    };
     /// Decode the engine's internal string representation into JavaScript UTF-16 units.
     pub use crate::jstr::{from_units as string_from_utf16, units as string_utf16_units};
     pub use crate::prepared::PreparedScript;

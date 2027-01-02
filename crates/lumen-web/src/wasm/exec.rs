@@ -166,10 +166,38 @@ impl TableEntity {
 }
 
 pub struct MemEntity {
-    /// Even grow(0) replaces the JS buffer on success.
+    /// Even grow(0) replaces the JS buffer on success for unshared memory.
     pub grown: bool,
     pub bytes: Vec<u8>,
+    pub shared: Option<(u64, lumen_host::SharedMem)>,
     pub max: Option<u32>,
+}
+
+impl MemEntity {
+    pub fn is_shared(&self) -> bool {
+        self.shared.is_some()
+    }
+
+    pub fn shared_id(&self) -> Option<u64> {
+        self.shared.as_ref().map(|(id, _)| *id)
+    }
+
+    pub fn byte_len(&self) -> usize {
+        match &self.shared {
+            Some((_, mem)) => mem.lock().unwrap().len(),
+            None => self.bytes.len(),
+        }
+    }
+
+    pub fn with_bytes_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        match &self.shared {
+            Some((_, mem)) => {
+                let mut guard = mem.lock().unwrap();
+                f(&mut guard)
+            }
+            None => f(&mut self.bytes),
+        }
+    }
 }
 
 pub struct GlobalEntity {
@@ -726,7 +754,7 @@ impl Store {
                 0x3f => {
                     ip += 1; // reserved
                     let ma = mem_addr.ok_or("wasm: no memory")?;
-                    stack.push(Val::I32((self.memories[ma].bytes.len() / PAGE_SIZE) as i32));
+                    stack.push(Val::I32((self.memories[ma].byte_len() / PAGE_SIZE) as i32));
                 }
                 0x40 => {
                     ip += 1;
@@ -766,27 +794,55 @@ impl Store {
             return -1;
         }
         let mem = &mut self.memories[mem_addr];
-        let old_pages = (mem.bytes.len() / PAGE_SIZE) as u32;
-        let new_pages = old_pages.saturating_add(delta as u32);
-        if let Some(max) = mem.max {
-            if new_pages > max {
-                return -1;
+        let max = mem.max;
+        let is_shared = mem.is_shared();
+        let grown_from = mem.with_bytes_mut(|bytes| {
+            let old_pages = (bytes.len() / PAGE_SIZE) as u32;
+            let new_pages = old_pages.saturating_add(delta as u32);
+            if let Some(max) = max {
+                if new_pages > max {
+                    return None;
+                }
             }
+            if new_pages > 65536 {
+                return None;
+            }
+            if delta > 0 {
+                bytes.resize(new_pages as usize * PAGE_SIZE, 0);
+            }
+            Some(old_pages as i32)
+        });
+        match grown_from {
+            Some(old_pages) => {
+                // Unshared memory always detaches and replaces its ArrayBuffer, even on grow(0).
+                // Shared memory replaces its SharedArrayBuffer wrapper only when the byte length grows.
+                if !is_shared || delta > 0 {
+                    mem.grown = true;
+                }
+                old_pages
+            }
+            None => -1,
         }
-        if new_pages > 65536 {
-            return -1;
-        }
-        mem.grown = true;
-        mem.bytes.resize(new_pages as usize * PAGE_SIZE, 0);
-        old_pages as i32
     }
 
-    pub fn alloc_memory(&mut self, min_pages: usize, max: Option<u32>) -> usize {
-        self.memories.push(MemEntity {
-            grown: false,
-            bytes: vec![0u8; min_pages * PAGE_SIZE],
-            max,
-        });
+    pub fn alloc_memory(&mut self, min_pages: usize, max: Option<u32>, shared: bool) -> usize {
+        if shared {
+            let id = lumen_host::alloc_shared_mem(min_pages * PAGE_SIZE);
+            let mem = lumen_host::shared_mem_get(id).expect("freshly allocated shared memory");
+            self.memories.push(MemEntity {
+                grown: false,
+                bytes: Vec::new(),
+                shared: Some((id, mem)),
+                max,
+            });
+        } else {
+            self.memories.push(MemEntity {
+                grown: false,
+                bytes: vec![0u8; min_pages * PAGE_SIZE],
+                shared: None,
+                max,
+            });
+        }
         self.memories.len() - 1
     }
     pub fn alloc_table(&mut self, min: usize, max: Option<u32>, external: bool) -> usize {
@@ -832,8 +888,26 @@ impl Store {
                     }
                     table_addrs.push(addr);
                 }
-                crate::wasm::ImportKind::Memory(_) => {
-                    mem_addrs.push(imports.mem_addr.ok_or("wasm: missing memory import")?);
+                crate::wasm::ImportKind::Memory(limits) => {
+                    let addr = imports.mem_addr.ok_or("wasm: missing memory import")?;
+                    let mem = self
+                        .memories
+                        .get(addr)
+                        .ok_or("wasm: invalid memory import")?;
+                    if mem.is_shared() != limits.shared {
+                        return Err("wasm: incompatible memory sharing".into());
+                    }
+                    if (mem.byte_len() / PAGE_SIZE) < limits.min as usize {
+                        return Err("wasm: imported memory smaller than declared minimum".into());
+                    }
+                    if let Some(limit_max) = limits.max {
+                        if mem.max.is_none_or(|m| m > limit_max) {
+                            return Err(
+                                "wasm: imported memory maximum exceeds declared limit".into()
+                            );
+                        }
+                    }
+                    mem_addrs.push(addr);
                 }
                 crate::wasm::ImportKind::Global(_) => {
                     global_addrs.push(imp_globals.next().ok_or("wasm: missing global import")?);
@@ -859,7 +933,7 @@ impl Store {
         }
         // Defined memory (single, MVP) and tables.
         if let Some(l) = module.memories.first() {
-            let a = self.alloc_memory(l.min as usize, l.max);
+            let a = self.alloc_memory(l.min as usize, l.max, l.shared);
             mem_addrs.push(a);
         }
         for t in &module.tables {
@@ -919,14 +993,16 @@ impl Store {
                     .mem_addrs
                     .first()
                     .ok_or("wasm: data segment but no memory")?;
-                let mem = &mut self.memories[mem_addr].bytes;
                 let end = offset
                     .checked_add(seg.bytes.len())
                     .ok_or("wasm: data offset overflow")?;
-                if end > mem.len() {
-                    return Err("wasm: data segment out of memory bounds".into());
-                }
-                mem[offset..end].copy_from_slice(&seg.bytes);
+                self.memories[mem_addr].with_bytes_mut(|mem| -> Result<(), String> {
+                    if end > mem.len() {
+                        return Err("wasm: data segment out of memory bounds".into());
+                    }
+                    mem[offset..end].copy_from_slice(&seg.bytes);
+                    Ok(())
+                })?;
             }
         }
         Ok(inst_idx)
@@ -976,69 +1052,70 @@ impl Store {
         ip: &mut usize,
         stack: &mut Vec<Val>,
     ) -> Result<(), String> {
-        let mem = &mut self.memories[mem_addr].bytes;
-        macro_rules! load {
-            ($size:expr, $conv:expr) => {{
-                let a = Self::mem_effective_addr(mem.len(), code, ip, stack, $size)?;
-                let bytes = &mem[a..a + $size];
-                stack.push($conv(bytes));
-            }};
-        }
-        macro_rules! store {
-            ($t:ident, $size:expr, $bytes:expr) => {{
-                let v = stack.pop().ok_or("wasm: stack underflow")?.$t();
-                let a = Self::mem_effective_addr(mem.len(), code, ip, stack, $size)?;
-                let b = $bytes(v);
-                mem[a..a + $size].copy_from_slice(&b);
-            }};
-        }
-        match op {
-            0x28 => load!(4, |b: &[u8]| Val::I32(i32::from_le_bytes(
-                b.try_into().unwrap()
-            ))),
-            0x29 => load!(8, |b: &[u8]| Val::I64(i64::from_le_bytes(
-                b.try_into().unwrap()
-            ))),
-            0x2a => load!(4, |b: &[u8]| Val::F32(f32::from_le_bytes(
-                b.try_into().unwrap()
-            ))),
-            0x2b => load!(8, |b: &[u8]| Val::F64(f64::from_le_bytes(
-                b.try_into().unwrap()
-            ))),
-            0x2c => load!(1, |b: &[u8]| Val::I32(b[0] as i8 as i32)),
-            0x2d => load!(1, |b: &[u8]| Val::I32(b[0] as i32)),
-            0x2e => load!(2, |b: &[u8]| Val::I32(
-                i16::from_le_bytes(b.try_into().unwrap()) as i32
-            )),
-            0x2f => load!(2, |b: &[u8]| Val::I32(
-                u16::from_le_bytes(b.try_into().unwrap()) as i32
-            )),
-            0x30 => load!(1, |b: &[u8]| Val::I64(b[0] as i8 as i64)),
-            0x31 => load!(1, |b: &[u8]| Val::I64(b[0] as i64)),
-            0x32 => load!(2, |b: &[u8]| Val::I64(
-                i16::from_le_bytes(b.try_into().unwrap()) as i64
-            )),
-            0x33 => load!(2, |b: &[u8]| Val::I64(
-                u16::from_le_bytes(b.try_into().unwrap()) as i64
-            )),
-            0x34 => load!(4, |b: &[u8]| Val::I64(
-                i32::from_le_bytes(b.try_into().unwrap()) as i64
-            )),
-            0x35 => load!(4, |b: &[u8]| Val::I64(
-                u32::from_le_bytes(b.try_into().unwrap()) as i64
-            )),
-            0x36 => store!(i32, 4, |v: i32| v.to_le_bytes()),
-            0x37 => store!(i64, 8, |v: i64| v.to_le_bytes()),
-            0x38 => store!(f32, 4, |v: f32| v.to_le_bytes()),
-            0x39 => store!(f64, 8, |v: f64| v.to_le_bytes()),
-            0x3a => store!(i32, 1, |v: i32| [(v as u8)]),
-            0x3b => store!(i32, 2, |v: i32| (v as u16).to_le_bytes()),
-            0x3c => store!(i64, 1, |v: i64| [(v as u8)]),
-            0x3d => store!(i64, 2, |v: i64| (v as u16).to_le_bytes()),
-            0x3e => store!(i64, 4, |v: i64| (v as u32).to_le_bytes()),
-            _ => return Err("wasm: bad memory opcode".into()),
-        }
-        Ok(())
+        self.memories[mem_addr].with_bytes_mut(|mem| {
+            macro_rules! load {
+                ($size:expr, $conv:expr) => {{
+                    let a = Self::mem_effective_addr(mem.len(), code, ip, stack, $size)?;
+                    let bytes = &mem[a..a + $size];
+                    stack.push($conv(bytes));
+                }};
+            }
+            macro_rules! store {
+                ($t:ident, $size:expr, $bytes:expr) => {{
+                    let v = stack.pop().ok_or("wasm: stack underflow")?.$t();
+                    let a = Self::mem_effective_addr(mem.len(), code, ip, stack, $size)?;
+                    let b = $bytes(v);
+                    mem[a..a + $size].copy_from_slice(&b);
+                }};
+            }
+            match op {
+                0x28 => load!(4, |b: &[u8]| Val::I32(i32::from_le_bytes(
+                    b.try_into().unwrap()
+                ))),
+                0x29 => load!(8, |b: &[u8]| Val::I64(i64::from_le_bytes(
+                    b.try_into().unwrap()
+                ))),
+                0x2a => load!(4, |b: &[u8]| Val::F32(f32::from_le_bytes(
+                    b.try_into().unwrap()
+                ))),
+                0x2b => load!(8, |b: &[u8]| Val::F64(f64::from_le_bytes(
+                    b.try_into().unwrap()
+                ))),
+                0x2c => load!(1, |b: &[u8]| Val::I32(b[0] as i8 as i32)),
+                0x2d => load!(1, |b: &[u8]| Val::I32(b[0] as i32)),
+                0x2e => load!(2, |b: &[u8]| Val::I32(
+                    i16::from_le_bytes(b.try_into().unwrap()) as i32
+                )),
+                0x2f => load!(2, |b: &[u8]| Val::I32(
+                    u16::from_le_bytes(b.try_into().unwrap()) as i32
+                )),
+                0x30 => load!(1, |b: &[u8]| Val::I64(b[0] as i8 as i64)),
+                0x31 => load!(1, |b: &[u8]| Val::I64(b[0] as i64)),
+                0x32 => load!(2, |b: &[u8]| Val::I64(
+                    i16::from_le_bytes(b.try_into().unwrap()) as i64
+                )),
+                0x33 => load!(2, |b: &[u8]| Val::I64(
+                    u16::from_le_bytes(b.try_into().unwrap()) as i64
+                )),
+                0x34 => load!(4, |b: &[u8]| Val::I64(
+                    i32::from_le_bytes(b.try_into().unwrap()) as i64
+                )),
+                0x35 => load!(4, |b: &[u8]| Val::I64(
+                    u32::from_le_bytes(b.try_into().unwrap()) as i64
+                )),
+                0x36 => store!(i32, 4, |v: i32| v.to_le_bytes()),
+                0x37 => store!(i64, 8, |v: i64| v.to_le_bytes()),
+                0x38 => store!(f32, 4, |v: f32| v.to_le_bytes()),
+                0x39 => store!(f64, 8, |v: f64| v.to_le_bytes()),
+                0x3a => store!(i32, 1, |v: i32| [(v as u8)]),
+                0x3b => store!(i32, 2, |v: i32| (v as u16).to_le_bytes()),
+                0x3c => store!(i64, 1, |v: i64| [(v as u8)]),
+                0x3d => store!(i64, 2, |v: i64| (v as u16).to_le_bytes()),
+                0x3e => store!(i64, 4, |v: i64| (v as u32).to_le_bytes()),
+                _ => return Err("wasm: bad memory opcode".into()),
+            }
+            Ok(())
+        })
     }
 
     fn op_fc(
@@ -1087,28 +1164,34 @@ impl Store {
             10 => {
                 // memory.copy
                 *ip += 2;
-                let mem = &mut self.memories[mem_addr.ok_or("wasm: no memory")?].bytes;
+                let ma = mem_addr.ok_or("wasm: no memory")?;
                 let n = stack.pop().unwrap().i32() as usize;
                 let src = stack.pop().unwrap().i32() as u32 as usize;
                 let dst = stack.pop().unwrap().i32() as u32 as usize;
-                if src + n > mem.len() || dst + n > mem.len() {
-                    return Err("wasm: out of bounds memory.copy".into());
-                }
-                mem.copy_within(src..src + n, dst);
+                self.memories[ma].with_bytes_mut(|mem| -> Result<(), String> {
+                    if src + n > mem.len() || dst + n > mem.len() {
+                        return Err("wasm: out of bounds memory.copy".into());
+                    }
+                    mem.copy_within(src..src + n, dst);
+                    Ok(())
+                })?;
             }
             11 => {
                 // memory.fill
                 *ip += 1;
-                let mem = &mut self.memories[mem_addr.ok_or("wasm: no memory")?].bytes;
+                let ma = mem_addr.ok_or("wasm: no memory")?;
                 let n = stack.pop().unwrap().i32() as usize;
                 let val = stack.pop().unwrap().i32() as u8;
                 let dst = stack.pop().unwrap().i32() as u32 as usize;
-                if dst + n > mem.len() {
-                    return Err("wasm: out of bounds memory.fill".into());
-                }
-                for b in &mut mem[dst..dst + n] {
-                    *b = val;
-                }
+                self.memories[ma].with_bytes_mut(|mem| -> Result<(), String> {
+                    if dst + n > mem.len() {
+                        return Err("wasm: out of bounds memory.fill".into());
+                    }
+                    for b in &mut mem[dst..dst + n] {
+                        *b = val;
+                    }
+                    Ok(())
+                })?;
             }
             15 | 16 => {
                 let idx = read_uleb(code, ip)? as usize;

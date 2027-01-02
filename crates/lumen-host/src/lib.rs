@@ -19,11 +19,11 @@ use std::collections::VecDeque;
 use std::sync::{mpsc, Arc, Mutex};
 
 pub use lumen::bytecode::Tier;
-pub use lumen::embed::{string_from_utf16, string_utf16_units};
 pub use lumen::embed::{
-    Ctx, HostHandle, NativeClosure, NativeFn, OpState, PromiseHooks, ResourceId, ResourceTable,
-    SharedBufferHandle, Value,
+    alloc_shared_mem, shared_mem_get, Ctx, HostHandle, NativeClosure, NativeFn, OpState,
+    PromiseHooks, ResourceId, ResourceTable, SharedBufferHandle, SharedMem, Value,
 };
+pub use lumen::embed::{string_from_utf16, string_utf16_units};
 pub use lumen::embed::{HostExpr, HostFunctionPlan};
 
 /// Convert native Unicode scalar text into the engine's UTF-16 string encoding.

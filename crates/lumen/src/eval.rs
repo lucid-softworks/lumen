@@ -5641,6 +5641,9 @@ impl Interp {
                         if let Some(v) = self.shared_buffers.remove(&sp) {
                             self.shared_buffers.insert(dp, v);
                         }
+                        if let Some(v) = self.shared_fixed_lens.remove(&sp) {
+                            self.shared_fixed_lens.insert(dp, v);
+                        }
                         if let Some(v) = self.regexps.remove(&sp) {
                             self.regexps.insert(dp, v);
                         }

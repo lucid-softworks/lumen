@@ -56,8 +56,16 @@ class Memory {
     if (descriptor && descriptor.__addr !== undefined) {
       this._addr = descriptor.__addr; // bound to an existing store memory (an export)
     } else {
-      const initial = (descriptor && descriptor.initial) || 0;
-      this._addr = __wasm.allocMemory(initial, descriptor && descriptor.maximum);
+      if (!descriptor || typeof descriptor !== "object") {
+        throw new TypeError("WebAssembly.Memory(): Argument 0 must be a memory descriptor");
+      }
+      const initial = descriptor.initial !== undefined ? descriptor.initial : 0;
+      const maximum = descriptor.maximum;
+      const shared = Boolean(descriptor.shared);
+      if (shared && maximum === undefined) {
+        throw new TypeError("WebAssembly.Memory(): shared memory requires maximum");
+      }
+      this._addr = __wasm.allocMemory(initial, maximum, shared);
     }
   }
   get buffer() { return __wasm.memBuffer(this._addr); }

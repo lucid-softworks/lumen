@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use lumen_host::{Ctx, Value};
+use lumen_host::{Ctx, SharedBufferHandle, Value};
 
 use crate::wasm;
 use crate::wasm::exec::{Host, Imports, Store, TableSlot, Val};
@@ -51,6 +51,9 @@ const BUFFERS: &str = "lumen.web.wasm.buffers";
 fn enter_wasm(ctx: &mut Ctx, store: &mut Store) {
     let buffers = realm_registry(ctx, BUFFERS);
     for (addr, memory) in store.memories.iter_mut().enumerate() {
+        if memory.is_shared() {
+            continue;
+        }
         if let Ok(buffer) = ctx.member_get_index(&buffers, addr) {
             if let Some(bytes) = ctx.take_host_buffer(&buffer) {
                 memory.bytes = bytes;
@@ -66,6 +69,14 @@ fn enter_js(ctx: &mut Ctx, store: &mut Store) {
             continue;
         };
         let grown = std::mem::take(&mut memory.grown);
+        if let Some(id) = memory.shared_id() {
+            if grown {
+                let buffer =
+                    ctx.make_shared_buffer(SharedBufferHandle::new(id, memory.byte_len(), false));
+                let _ = ctx.member_set(&buffers, &addr.to_string(), buffer);
+            }
+            continue;
+        }
         let buffer = ctx.publish_host_buffer(&old, std::mem::take(&mut memory.bytes), grown);
         if grown {
             let _ = ctx.member_set(&buffers, &addr.to_string(), buffer);
@@ -316,11 +327,27 @@ pub(crate) fn op_module_imports(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result
 
 // Standalone entity allocation (for `new WebAssembly.Memory/Table/Global`).
 pub(crate) fn op_alloc_memory(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    let min = num(a, 0) as usize;
-    let max = a.get(1).and_then(Value::as_num_opt).map(|n| n as u32);
+    let min = unsigned(ctx, a.first().unwrap_or(&Value::Num(0.0)))?;
+    let max = match a.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(unsigned(ctx, v)? as u32),
+    };
+    let shared = matches!(a.get(2), Some(Value::Bool(true)));
+    if shared && max.is_none() {
+        return Err(ctx.make_error(
+            "TypeError",
+            "WebAssembly.Memory(): shared memory requires maximum",
+        ));
+    }
+    if min > 65536 || max.is_some_and(|m| m > 65536 || min > m as usize) {
+        return Err(ctx.make_error(
+            "RangeError",
+            "WebAssembly.Memory(): invalid memory size limits",
+        ));
+    }
     let state = realm_store(ctx);
     let mut ws = state.borrow_mut();
-    Ok(Value::Num(ws.store.alloc_memory(min, max) as f64))
+    Ok(Value::Num(ws.store.alloc_memory(min, max, shared) as f64))
 }
 pub(crate) fn op_alloc_table(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Value, Value> {
     let desc = a.first().unwrap_or(&Value::Undefined);
@@ -539,9 +566,6 @@ pub(crate) fn op_mem_buffer(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Val
     let addr = num(a, 0) as usize;
     let buffers = realm_registry(ctx, BUFFERS);
     let old = ctx.member_get_index(&buffers, addr)?;
-    if !matches!(old, Value::Undefined) {
-        return Ok(old);
-    }
     let state = realm_store(ctx);
     let mut ws = state.borrow_mut();
     let memory = ws
@@ -549,6 +573,23 @@ pub(crate) fn op_mem_buffer(ctx: &mut Ctx, _t: Value, a: &[Value]) -> Result<Val
         .memories
         .get_mut(addr)
         .ok_or_else(|| ctx.make_error("Error", "wasm: bad memory address"))?;
+    if let Some(id) = memory.shared_id() {
+        let byte_len = memory.byte_len();
+        memory.grown = false;
+        if !matches!(old, Value::Undefined)
+            && ctx
+                .shared_buffer_handle(&old)
+                .is_some_and(|h| h.id() == id && h.max_byte_length() == byte_len)
+        {
+            return Ok(old);
+        }
+        let buffer = ctx.make_shared_buffer(SharedBufferHandle::new(id, byte_len, false));
+        ctx.member_set(&buffers, &addr.to_string(), buffer.clone())?;
+        return Ok(buffer);
+    }
+    if !matches!(old, Value::Undefined) {
+        return Ok(old);
+    }
     memory.grown = false;
     let buffer = ctx.publish_host_buffer(&old, std::mem::take(&mut memory.bytes), false);
     ctx.member_set(&buffers, &addr.to_string(), buffer.clone())?;

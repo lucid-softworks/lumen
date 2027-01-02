@@ -40,6 +40,7 @@ pub struct Import {
 pub struct Limits {
     pub min: u32,
     pub max: Option<u32>,
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -216,9 +217,14 @@ fn val_type(b: u8) -> Result<ValType, String> {
 
 fn limits(r: &mut Reader) -> Result<Limits, String> {
     let flag = r.byte()?;
+    let has_max = flag & 1 != 0;
+    let shared = flag & 2 != 0;
+    if shared && !has_max {
+        return Err("wasm: shared memory must have a maximum".into());
+    }
     let min = r.u32()?;
-    let max = if flag & 1 != 0 { Some(r.u32()?) } else { None };
-    Ok(Limits { min, max })
+    let max = if has_max { Some(r.u32()?) } else { None };
+    Ok(Limits { min, max, shared })
 }
 
 fn table_type(r: &mut Reader) -> Result<TableType, String> {
