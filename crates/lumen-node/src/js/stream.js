@@ -170,7 +170,7 @@ defineMethods(Readable, class extends Stream {
     // that drain with this delivery's execution so an EOF pushed by
     // the same asynchronous callback can still consume it, without
     // extending the marker across a later asynchronous boundary.
-    const deliveryId = this._writableState?.finalPending ? __asyncContext.executionAsyncId() : 0;
+    const deliveryId = __asyncContext.executionAsyncId();
     if (this._writableState) {
       this._writableState.drainedWhileFinalPending = false;
       this._writableState.drainedDeliveryId = 0;
@@ -594,9 +594,14 @@ function maybeEndAfterRead(stream, size, count) {
   // which covers a drain delivered after its callback.
   const readable = stream._readableState;
   const writable = stream._writableState;
-  if ((writable?.finalPending || writable?.finishQueued) && writable.ended && !writable.destroyed && !readable.destroyed &&
-      !readable.ended && !readable.buffer.length && autoClosingDuplex(stream))
+  if (writable && !(writable.ended && !writable.finalPending && !writable.finishQueued && !writable.finished) &&
+      !writable.destroyed && !readable.destroyed &&
+      !readable.ended && !readable.buffer.length && autoClosingDuplex(stream)) {
     writable.drainedWhileFinalPending = true;
+    // Seal with this invocation so only an EOF produced here can
+    // consume the drain; later boundaries expire it by async id.
+    writable.drainedDeliveryId = __asyncContext.executionAsyncId();
+  }
   maybeEmitEnd(stream, true);
 }
 

@@ -1714,6 +1714,53 @@ for (const beforeCallback of [true, false]) {
   assert.equal(s.closed, true);
 }
 
+// Output produced after the writable side finished seals its drain
+// the same way: a same-invocation EOF after cb() is consumed, while
+// an EOF from a later macrotask still needs an explicit read.
+for (const sameTurn of [true, false]) {
+  const s = new Duplex({ read() {} });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  await turn();
+  await turn();
+  assert.deepEqual(events, ["finish"]);
+  assert.equal(s.writableFinished, true);
+  setImmediate(() => {
+    s.push("x");
+    if (sameTurn) s.push(null);
+    else setImmediate(() => s.push(null));
+  });
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x", String(sameTurn));
+  if (sameTurn) {
+    assert.ok(events.includes("end"), String(sameTurn));
+    assert.ok(events.includes("close"), String(sameTurn));
+    assert.ok(events.includes("callback"), String(sameTurn));
+    assert.ok(events.includes("promise"), String(sameTurn));
+    assert.equal(s.closed, true, String(sameTurn));
+  } else {
+    assert.deepEqual(events, ["finish"], String(sameTurn));
+    assert.equal(s.closed, false, String(sameTurn));
+    s.read(0);
+    await turn();
+    await turn();
+    assert.ok(events.includes("end"), String(sameTurn));
+    assert.ok(events.includes("close"), String(sameTurn));
+    assert.ok(events.includes("callback"), String(sameTurn));
+    assert.ok(events.includes("promise"), String(sameTurn));
+    assert.equal(s.closed, true, String(sameTurn));
+  }
+}
+
 // A delivery read recorded before finalization reaches EOF through
 // a microtask-only flush, but not through a tick/immediate flush.
 for (const defer of [
