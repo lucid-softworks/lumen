@@ -24,7 +24,7 @@ use std::path::Path;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
-use lumen_fs::dispatch;
+use lumen_fs::{dispatch, file_error};
 mod async_context;
 mod buffer;
 mod bunhash;
@@ -494,12 +494,15 @@ fn op_read_bytes(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
 }
 
 fn read_error(ctx: &mut Ctx, path: &str, e: std::io::Error) -> Value {
-    let op = if e.kind() == std::io::ErrorKind::IsADirectory {
-        "read"
-    } else {
-        "open"
-    };
-    fs_error(ctx, op, path, &e)
+    // Node opens a directory and fails on the read. Windows refuses the open here instead.
+    let refused = cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied;
+    if e.kind() == std::io::ErrorKind::IsADirectory
+        || refused && std::path::Path::new(path).is_dir()
+    {
+        let e = std::io::ErrorKind::IsADirectory.into();
+        return file_error(ctx, "read", None, None, &e);
+    }
+    fs_error(ctx, "open", path, &e)
 }
 
 struct ReadBufferPrototype(Value);
@@ -738,12 +741,10 @@ fn stat_object(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     o
 }
 
-/// An errno-tagged filesystem error (the `code` Node users switch on), from a `std::io::Error`.
 fn fs_error(ctx: &mut Ctx, op: &str, path: &str, e: &std::io::Error) -> Value {
-    fs_error_with_dest(ctx, op, path, None, e)
+    file_error(ctx, op, Some(path), None, e)
 }
 
-/// `fs_error` for the operations that take a second path, which becomes `error.dest`.
 fn fs_error_with_dest(
     ctx: &mut Ctx,
     op: &str,
@@ -751,45 +752,7 @@ fn fs_error_with_dest(
     dest: Option<&str>,
     e: &std::io::Error,
 ) -> Value {
-    let code = match e.kind() {
-        std::io::ErrorKind::InvalidInput => "EINVAL",
-        std::io::ErrorKind::NotADirectory => "ENOTDIR",
-        std::io::ErrorKind::NotFound => "ENOENT",
-        std::io::ErrorKind::PermissionDenied => "EACCES",
-        std::io::ErrorKind::AlreadyExists => "EEXIST",
-        std::io::ErrorKind::Unsupported => "ENOTSUP",
-        std::io::ErrorKind::CrossesDevices => "EXDEV",
-        std::io::ErrorKind::StorageFull => "ENOSPC",
-        std::io::ErrorKind::IsADirectory => "EISDIR",
-        std::io::ErrorKind::DirectoryNotEmpty => "ENOTEMPTY",
-        _ => match e.raw_os_error() {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Some(36) => "ENAMETOOLONG",
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Some(40) => "ELOOP",
-            #[cfg(target_vendor = "apple")]
-            Some(63) => "ENAMETOOLONG",
-            #[cfg(target_vendor = "apple")]
-            Some(62) => "ELOOP",
-            _ => "EIO",
-        },
-    };
-    let mut message = format!("{code}: {e}, {op} '{path}'");
-    if let Some(dest) = dest {
-        message.push_str(&format!(" -> '{dest}'"));
-    }
-    let err = ctx.make_error("Error", message);
-    let _ = ctx.set_member(&err, "code", Value::str(code));
-    #[cfg(unix)]
-    if let Some(errno) = e.raw_os_error() {
-        let _ = ctx.set_member(&err, "errno", Value::Num(-f64::from(errno)));
-    }
-    let _ = ctx.set_member(&err, "path", Value::str(path));
-    if let Some(dest) = dest {
-        let _ = ctx.set_member(&err, "dest", Value::str(dest));
-    }
-    let _ = ctx.set_member(&err, "syscall", Value::str(op));
-    err
+    file_error(ctx, op, Some(path), dest, e)
 }
 
 /// `stat(path)` — follow symlinks.
@@ -1599,7 +1562,7 @@ fn mkdtemp_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<
                 match builder.create(&candidate) {
                     Ok(()) => return Ok(candidate),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(e) => return Err((candidate, e)),
+                    Err(e) => return Err((format!("{prefix}XXXXXX"), e)),
                 }
             }
             Err((prefix, std::io::Error::other("exhausted candidates")))

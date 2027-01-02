@@ -73,6 +73,7 @@ fn worker_results_preserve_buffers_positions_and_error_paths() {
         "fs-worker-results",
         r#"
         import fs from "node:fs";
+        import path from "node:path";
         const fsp = fs.promises;
         const h = await fsp.open("file", "w+");
         const chunks = [Buffer.from("ab"), Buffer.from("cd")];
@@ -101,7 +102,9 @@ fn worker_results_preserve_buffers_positions_and_error_paths() {
         if (await pending !== "abcd") throw Error("pending read lost its descriptor");
         let error;
         try { await fsp.rename("missing", "target"); } catch (e) { error = e; }
-        if (error?.code !== "ENOENT" || error.path !== "missing" || error.dest !== "target")
+        // Node shows full paths on Windows, and the paths as given elsewhere.
+        const shown = (file) => process.platform === "win32" ? path.resolve(file) : file;
+        if (error?.code !== "ENOENT" || error.path !== shown("missing") || error.dest !== shown("target"))
           throw Error("rename error");
         console.log("ok");
     "#,

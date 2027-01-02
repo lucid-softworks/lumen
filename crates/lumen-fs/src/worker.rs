@@ -61,15 +61,11 @@ pub fn op_file_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
                 |ctx, result| {
                     result.map_err(|e| match e {
                         WriteError::Open(path, e) => {
-                            io_error(ctx, "openSync", &path.to_string_lossy(), e)
+                            file_error(ctx, "open", Some(&path.to_string_lossy()), None, &e)
                         }
-                        WriteError::Write(e) => io_error(ctx, "write", "fd", e),
-                        WriteError::Close(e) => close_error(ctx, e),
-                        WriteError::ReadOnly => {
-                            let error = ctx.make_error("Error", "EBADF: descriptor is read-only");
-                            let _ = ctx.member_set(&error, "code", Value::str("EBADF"));
-                            error
-                        }
+                        WriteError::Write(e) => file_error(ctx, "write", None, None, &e),
+                        WriteError::Close(e) => file_error(ctx, "close", None, None, &e),
+                        WriteError::ReadOnly => bad_descriptor(ctx, "write"),
                     })?;
                     Ok(Value::Undefined)
                 },
@@ -80,8 +76,9 @@ pub fn op_file_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
             callback,
             move || options.open(&path).map_err(|e| (path, e)),
             move |ctx, result| {
-                let file = result
-                    .map_err(|(path, e)| io_error(ctx, "openSync", &path.to_string_lossy(), e))?;
+                let file = result.map_err(|(path, e)| {
+                    file_error(ctx, "open", Some(&path.to_string_lossy()), None, &e)
+                })?;
                 Ok(register_file(ctx, file, read_only))
             },
         );
@@ -94,7 +91,7 @@ pub fn op_file_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
             callback,
             move || close_file(file),
             |ctx, result| {
-                result.map_err(|e| close_error(ctx, e))?;
+                result.map_err(|e| file_error(ctx, "close", None, None, &e))?;
                 Ok(Value::Undefined)
             },
         );
@@ -108,14 +105,20 @@ pub fn op_file_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
         .filter(|n| n.is_finite() && *n >= 0.0)
         .map(|n| n as u64);
     let op = op.to_string();
+    let syscall = match op.as_str() {
+        "readFile" => "read",
+        "futimes" => "futime",
+        op => op,
+    }
+    .to_owned();
     let stdin =
         matches!(args.first(), Some(Value::Num(0.0))) && matches!(op.as_str(), "read" | "readFile");
     let mut file = if stdin {
         None
     } else {
-        let handle = fd_handle(ctx, args)?;
+        let handle = fd_handle(ctx, args, &syscall)?;
         if matches!(op.as_str(), "write" | "ftruncate") {
-            handle.check_write(ctx)?;
+            handle.check_write(ctx, &syscall)?;
         }
         // A duplicate shares the cursor but owns its lifetime independently
         // of closeSync and removal from the realm's resource table.
@@ -123,7 +126,7 @@ pub fn op_file_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
             .file
             .borrow()
             .try_clone()
-            .map_err(|e| io_error(ctx, &op, "fd", e))?;
+            .map_err(|e| file_error(ctx, &syscall, None, None, &e))?;
         Some(file)
     };
     let bytes = if op == "write" {
@@ -137,16 +140,10 @@ pub fn op_file_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, V
         callback,
         move || {
             let result = file_operation(&op, file.as_mut(), a, b, position, bytes);
-            (op, result)
+            (syscall, result)
         },
-        move |ctx, (op, result)| {
-            let value = result.map_err(|e| {
-                if stdin {
-                    stdin_error(ctx, e)
-                } else {
-                    io_error(ctx, &op, "fd", e)
-                }
-            })?;
+        move |ctx, (syscall, result)| {
+            let value = result.map_err(|e| file_error(ctx, &syscall, None, None, &e))?;
             match value {
                 Output::Bytes(bytes) => ctx.make_owned_uint8array(bytes),
                 Output::Count(n) => Ok(Value::Num(n as f64)),
