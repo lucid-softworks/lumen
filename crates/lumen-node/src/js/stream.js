@@ -1366,7 +1366,7 @@ function dispatchWrite(stream, entry, inline = false) {
         state.needDrain = false;
         queueMicrotask(() => settleSynchronousWriteError(stream, state, err));
       } else {
-        failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite, inline && synchronous);
+        failWriteQueue(stream, err, synchronous && !state.endWaitedForWrite, synchronous);
       }
       return;
     }
@@ -1532,6 +1532,16 @@ function completeWrite(stream, entry, error, deferCallback = false, direct = fal
   // A synchronous transform releases the queue immediately, but the
   // caller cannot observe its write callback until write() returns.
   if (deferCallback) {
+    // Transport streams do not own close: a deferred failure still has
+    // to reach destroy(error) so the error propagates instead of being
+    // absorbed by the queued callback alone.
+    if (error && !ownsWritableClose(state)) {
+      if (!state.errored) {
+        state.errored = error;
+        if (stream._readableState) stream._readableState.errored = error;
+      }
+      if (!state.destroyed && !state.cancelFileWrites) stream.destroy(error);
+    }
     if (cb) {
       const canceledEnds = state.afterWrite = [];
       // A completed inline write whose user callback is still queued is

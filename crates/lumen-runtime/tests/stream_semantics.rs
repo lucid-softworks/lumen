@@ -313,6 +313,57 @@ fn writable_inline_destroy_returns_false_and_settles_callback_once() {
 }
 
 #[test]
+fn transport_synchronous_write_failure_propagates_through_deferred_callback() {
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const net = require("node:net");
+        const boom = new Error("boom");
+        globalThis.transportCases = [];
+        {
+            const events = [];
+            class FailingSocket extends net.Socket {
+                _write(_chunk, _encoding, done) { done(boom); }
+            }
+            const socket = new FailingSocket();
+            socket.on("error", err => events.push(err === boom ? "error:boom" : "error:other"));
+            socket.on("close", () => events.push("close"));
+            socket.write("x", err => events.push(err === boom ? "write-cb:boom" : "write-cb:other"));
+            transportCases.push({events, socket, boom});
+        }
+        {
+            const events = [];
+            const socket = new net.Socket();
+            socket.on("error", () => events.push("error"));
+            socket.on("close", () => events.push("close"));
+            socket.write("x", () => events.push("write-cb"));
+            transportCases.push({events, socket, boom: null});
+        }
+    "#;
+    let verify = r#"
+        const [failing, unconnected] = transportCases;
+        assert.equal(failing.socket.errored, failing.boom);
+        assert.equal(failing.socket.destroyed, true);
+        assert.deepEqual(
+            failing.events.filter(name => name.startsWith("error") || name === "close"),
+            ["error:boom", "close"],
+        );
+        assert.ok(failing.events.includes("write-cb:boom"));
+        assert.notEqual(unconnected.socket.errored, null);
+        assert.equal(unconnected.socket.destroyed, true);
+        assert.ok(unconnected.events.includes("error"));
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn writable_accounts_for_synchronous_callback_errors() {
     let source = r#"
         const assert = require("node:assert/strict");

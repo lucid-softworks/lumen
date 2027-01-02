@@ -297,6 +297,43 @@ await turn();
   assert.ok(events.indexOf("hook-after-cb:b") < events.indexOf("write-cb:b"));
 }
 
+// The same deferred dispatch with a synchronous failure: the write and
+// end callbacks (and the error event) notify after the hook returns.
+{
+  const events = [];
+  const failure = new Error("failure");
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "a") {
+        this.push("a");
+        setImmediate(cb);
+      } else {
+        cb(failure);
+        events.push("hook-after-cb:b");
+      }
+    },
+  });
+  s.on("data", chunk => events.push("data:" + chunk));
+  s.on("error", err => events.push("error:" + err.message));
+  await new Promise(resolve => setTimeout(() => {
+    s.write("a");
+    Promise.resolve().then(() => {
+      s.write("b", err => events.push("write-cb:b:" + err.message));
+      s.end(err => events.push("end-cb:" + err.message));
+      resolve();
+    });
+  }, 1));
+  await turn();
+  await turn();
+  await turn();
+  const hookAfter = events.indexOf("hook-after-cb:b");
+  assert.ok(hookAfter >= 0);
+  assert.ok(hookAfter < events.indexOf("write-cb:b:failure"));
+  assert.ok(hookAfter < events.indexOf("end-cb:failure"));
+  assert.ok(events.indexOf("end-cb:failure") < events.indexOf("error:failure"));
+}
+
 function record(stream) {
   const events = [];
   for (const name of ["finish", "end", "close"]) stream.on(name, () => events.push(name));
