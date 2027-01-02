@@ -23,11 +23,7 @@ fn assert_matches_node(source: &str) {
         runtime.engine().set_tier_threshold(0);
         eval_ok(&mut runtime, source);
         assert_eq!(output.lines().join("\n") + "\n", expected, "{tier:?}");
-        assert!(
-            errors.lines().iter().all(|line| line.contains("DEP0172")),
-            "{tier:?}: {:?}",
-            errors.lines()
-        );
+        assert!(errors.lines().is_empty(), "{tier:?}: {:?}", errors.lines());
     }
 }
 
@@ -145,7 +141,7 @@ fn async_resources_and_hooks_match_node() {
         const bound = child.bind(add, receiver);
         assert.equal(bound.length, 1);
         assert.equal(bound(3), 7);
-        assert.equal(bound.asyncResource, child);
+        assert.equal('asyncResource' in bound, false);
         parent.emitDestroy().emitDestroy();
         child.emitDestroy();
         // A timer can expire before Node dispatches the pending destroy hooks.

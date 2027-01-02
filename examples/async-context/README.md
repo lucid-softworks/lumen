@@ -13,7 +13,7 @@ target/release/lumen-cli examples/async-context/promise-lifecycle.cjs
 target/release/lumen-cli examples/async-context/domain-isolation.cjs
 ```
 
-The same scripts run with Node.js 24.22.1. Replace `target/release/lumen-cli` with `node`.
+The same scripts run with Node.js 26.15.1. Replace `target/release/lumen-cli` with `node`.
 
 - `request-pipeline.cjs` sends three concurrent requests to a local HTTP server. Two independent
   `AsyncLocalStorage` instances track request IDs and nested spans through filesystem reads,

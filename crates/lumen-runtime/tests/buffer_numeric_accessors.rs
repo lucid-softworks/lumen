@@ -1,6 +1,6 @@
 use lumen_runtime::{Completion, Runtime};
 
-// Expected values and errors come from Node.js 24.
+// Expected values and errors come from Node.js 26.15.1.
 fn check(source: &str) {
     if let Completion::Throw { name, message } = Runtime::new().eval(source).unwrap() {
         panic!("{name}: {message}");

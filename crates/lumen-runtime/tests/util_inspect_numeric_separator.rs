@@ -1,6 +1,6 @@
 use lumen_runtime::{Completion, Runtime};
 
-// Expected strings are the output of Node 22.
+// Expected strings are the output of Node.js 26.15.1.
 #[test]
 fn numeric_separator_groups_numbers_and_bigints() {
     let source = r#"
