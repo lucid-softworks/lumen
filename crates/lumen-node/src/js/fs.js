@@ -91,6 +91,80 @@ function makeDirent(name, kind, parentPath) {
   return new Dirent(name, kind, parentPath);
 }
 
+// The entries of a listing as Node gives them, in the encoding asked for. Each entry comes
+// with the directory it is in, relative to `root` and empty for `root` itself.
+function readdirResult(entries, root, options) {
+  const { join, sep } = pathMod();
+  const encoding = rawNamesEncoding(options);
+  const binary = encoding === "buffer";
+  const name = (raw) => {
+    if (!encoding) return raw;
+    const bytes = Buffer.from(raw);
+    return binary ? bytes : bytes.toString(encoding);
+  };
+  const within = (dir, raw) =>
+    !dir.length ? raw : encoding ? Buffer.concat([dir, Buffer.from(sep), raw]) : dir + sep + raw;
+  if (!options?.withFileTypes) return entries.map(([raw, , dir]) => name(within(dir, raw)));
+  const parentPath = (dir) => {
+    if (!dir.length) return root;
+    const isText = typeof root === "string";
+    if (isText && !binary) return join(root, name(dir));
+    const base = isText ? [Buffer.from(join(root, sep))] : [root, Buffer.from(sep)];
+    return Buffer.concat([...base, Buffer.from(name(dir))]);
+  };
+  return entries.map(([raw, kind, dir]) => makeDirent(name(raw), kind, parentPath(dir)));
+}
+// The encoding to apply to the bytes of a name, if it is not the usual text. Only a getter can
+// still give an unknown one here, and Node then uses text.
+function rawNamesEncoding({ encoding }) {
+  if (encoding === "buffer") return encoding;
+  return Buffer.isEncoding(encoding) && !/^utf-?8$/i.test(encoding) ? encoding : undefined;
+}
+// The arguments of the native listing (path, readdir or opendir, recursive, names as bytes),
+// with the root and format for `readdirResult`. `form` is "sync", "callback" or "promise".
+// A getter can see and change each read of an option, so the reads are those of Node, in its
+// order. All of them come before the listing, so a later change to the object has no effect.
+function readdirCall(path, options, form) {
+  if (typeof options === "string") options = { encoding: options };
+  options ??= {};
+  if (options.encoding !== "buffer") checkEncoding(options.encoding);
+  if (form === "promise") {
+    const copy = {};
+    for (const key in options) copy[key] = options[key];
+    options = copy;
+  }
+  const native = openPath(path);
+  if (form !== "promise") checkRecursive(options);
+  const recursive = !!options.recursive;
+  // Without `recursive`, the sync and callback forms read `withFileTypes` twice.
+  if (!recursive && form === "callback") options.withFileTypes;
+  let encoding, withFileTypes;
+  if (recursive) ({ withFileTypes, encoding } = options);
+  else ({ encoding, withFileTypes } = options);
+  if (!recursive && form === "sync") withFileTypes = options.withFileTypes;
+  const format = { encoding, withFileTypes: !!withFileTypes };
+  return {
+    args: [native, true, recursive, !!rawNamesEncoding(format)],
+    // Entries are reported under the path as given. A Buffer stays one, on Windows too.
+    root: path instanceof Uint8Array ? path : native,
+    format,
+  };
+}
+function checkEncoding(encoding) {
+  if (!encoding || Buffer.isEncoding(encoding)) return;
+  const received = typeof encoding === "string" ? `'${encoding}'` : String(encoding);
+  throw Object.assign(new TypeError(`The argument 'encoding' is invalid encoding. Received ${received}`), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
+}
+function checkRecursive(options) {
+  if (options?.recursive != null && typeof options.recursive !== "boolean") {
+    throw Object.assign(new TypeError('The "options.recursive" property must be of type boolean'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
+}
+
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
 
 // The mode of a file or directory to create, which may be an octal string. A bad one must
@@ -428,12 +502,11 @@ const nodeFs = {
     __node.rm(toPath(path), !!(options && options.recursive), !!(options && options.force));
   },
   readdirSync(path, options) {
-    const p = toPath(path);
-    if (options && options.withFileTypes) {
-      return __node.readdirTypes(p, true).map(([name, kind]) => makeDirent(name, kind, p));
-    }
-    const names = __fs_native.readdirSync(p);
-    return encOf(options) === "buffer" ? names.map((n) => Buffer.from(n, "utf8")) : names;
+    const { args, root, format } = readdirCall(path, options, "sync");
+    const [native, , recursive, raw] = args;
+    const plain = !recursive && !raw && !format.withFileTypes;
+    if (plain && typeof native === "string") return __fs_native.readdirSync(native);
+    return readdirResult(__node.readdirTypes(...args), root, format);
   },
   unlinkSync(path) {
     __fs_native.unlinkSync(toPath(path));
@@ -654,12 +727,8 @@ async function asyncStat(op, path, options) {
     : await pathOp(op, toPath(path), options?.throwIfNoEntry === false, bigint);
   return raw === undefined ? undefined : makeStats(raw, bigint);
 }
-async function readdirAsync(path, options) {
-  const p = toPath(path);
-  const entries = await pathOp("scandir", p, true);
-  if (options?.withFileTypes) return entries.map(([name, kind]) => makeDirent(name, kind, p));
-  const binary = encOf(options) === "buffer";
-  return entries.map(([name]) => binary ? Buffer.from(name, "utf8") : name);
+async function readdirAsync({ args, root, format }) {
+  return readdirResult(await pathOp("scandir", ...args), root, format);
 }
 
 // Invoke user callbacks outside promise reactions so thrown errors reach the
@@ -708,7 +777,7 @@ nodeFs.readFile = function (...args) {
   };
   fsBinding.open(path, 0, 0o666, req);
 };
-for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
+for (const name of ["writeFile", "appendFile", "rmdir", "rm", "unlink", "rename",
                     "link", "stat", "lstat", "statfs", "readlink", "symlink", "access", "chown",
                     "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
@@ -720,6 +789,11 @@ nodeFs.mkdir = function (path, options, cb) {
   const args = mkdirArgs(path, options);
   assertCallback(cb);
   deliverFs(pathOp("mkdir", ...args), cb);
+};
+nodeFs.readdir = function (path, options, cb) {
+  if (typeof options === "function") { cb = options; options = undefined; }
+  assertCallback(cb);
+  deliverFs(readdirAsync(readdirCall(path, options, "callback")), cb);
 };
 nodeFs.copyFile = function (from, to, mode, cb) {
   if (typeof mode === "function") { cb = mode; mode = undefined; }
@@ -1128,12 +1202,13 @@ class Dir {
     }
   }
 }
-function opendirSyncImpl(path) {
+// Like Node, a recursive Dir lists a linked directory without entering it.
+function opendirSyncImpl(path, options) {
   const p = toPath(path);
-  const entries = __node.readdirTypes(p).map(([name, kind]) => makeDirent(name, kind, p));
-  return new Dir(p, entries);
+  const entries = __node.readdirTypes(p, false, !!options?.recursive);
+  return new Dir(p, readdirResult(entries, p, { withFileTypes: true }));
 }
-nodeFs.opendirSync = function (path, options) { return opendirSyncImpl(path); };
+nodeFs.opendirSync = function (path, options) { return opendirSyncImpl(path, options); };
 // ---- openAsBlob ----
 nodeFs.openAsBlob = async function (path, options) {
   try {
@@ -1643,7 +1718,7 @@ const fsPromises = {
   async mkdir(path, options) { return pathOp("mkdir", ...mkdirArgs(path, options)); },
   async rmdir(path, options) { return pathOp("rm", toPath(path), !!options?.recursive, false, true); },
   async rm(path, options) { return pathOp("rm", toPath(path), !!options?.recursive, !!options?.force); },
-  readdir: readdirAsync,
+  async readdir(path, options) { return readdirAsync(readdirCall(path, options, "promise")); },
   async unlink(path) { return pathOp("unlink", toPath(path)); },
   async rename(from, to) { return pathOp("rename", toPath(from), toPath(to)); },
   async copyFile(from, to, mode) { return pathOp("copyfile", openPath(from), openPath(to), parseCopyMode(mode)); },
@@ -1675,10 +1750,10 @@ const fsPromises = {
     return { __proto__: null, path, remove, [Symbol.asyncDispose]: remove };
   },
   async realpath(path) { return pathOp("realpath", toPath(path)); },
-  async opendir(path) {
+  async opendir(path, options) {
     const p = toPath(path);
-    const entries = await pathOp("scandir", p, false);
-    return new Dir(p, entries.map(([name, kind]) => makeDirent(name, kind, p)));
+    const entries = await pathOp("scandir", p, false, !!options?.recursive);
+    return new Dir(p, readdirResult(entries, p, { withFileTypes: true }));
   },
   glob: (pattern, options) => {
     return (async function* () { for (const m of await globAsync(pattern, options)) yield m; })();
