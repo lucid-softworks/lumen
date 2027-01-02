@@ -650,6 +650,50 @@ for (const api of ["callback", "promise"]) {
   assert.equal(s.errored, null);
 }
 
+// With a real _final hook, deferred auto-destruction is queued ahead of
+// jobs submitted by finish listeners, while jobs the hook itself queued
+// before finishing still win.
+for (const api of ["callback", "promise"]) {
+  const failure = new Error("failure");
+  const s = new Writable({
+    write(_chunk, _encoding, cb) { queueMicrotask(cb); },
+    final(cb) { cb(); },
+  });
+  s.on("error", () => {});
+  let destroyedAtJob = null;
+  s.on("finish", () => queueMicrotask(() => {
+    destroyedAtJob = s.destroyed;
+    s.destroy(failure);
+  }));
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  if (api === "callback") finished(s, complete);
+  else finishedPromise(s).then(() => complete(null), complete);
+  s.write("x");
+  s.end();
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+  assert.equal(destroyedAtJob, true);
+  assert.equal(s.errored, null);
+}
+{
+  const failure = new Error("failure");
+  const events = [];
+  const s = new Writable({
+    write(_chunk, _encoding, cb) { cb(); },
+    final(cb) { queueMicrotask(() => s.destroy(failure)); cb(); },
+  });
+  s.on("error", error => events.push(error));
+  finishedPromise(s).then(() => events.push("done"), error => events.push(error));
+  s.write("x");
+  s.end();
+  await turn();
+  await turn();
+  assert.equal(s.errored, failure);
+  assert.ok(events.includes(failure));
+}
+
 // At close an empty EOF is complete even without a delivered end event.
 // Buffered data still needs a consumer. Check observers on both sides of close.
 for (const buffered of [false, true]) {

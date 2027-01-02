@@ -823,6 +823,34 @@ for (const api of ["callback", "promise"]) {
   assert.equal(s.closed, true);
 }
 
+// A receiving stage that is already destroyed or closed cannot be piped
+// to: pipeline throws synchronously (callback API) or rejects (promises).
+for (const api of ["callback", "promise"]) {
+  const dest = new PassThrough();
+  dest._destroy = (_error, cb) => setImmediate(() => cb());
+  dest.destroy();
+  let code = null;
+  if (api === "callback") {
+    try { pipeline(Readable.from(["x"]), dest, () => {}); } catch (error) { code = error.code; }
+  } else {
+    try { await pipelinePromise(Readable.from(["x"]), dest); } catch (error) { code = error.code; }
+  }
+  assert.equal(code, "ERR_STREAM_UNABLE_TO_PIPE");
+  assert.equal(dest.writableFinished, false);
+}
+{
+  const mid = new Transform({
+    transform(chunk, _encoding, cb) { cb(null, chunk); },
+  });
+  mid._destroy = (_error, cb) => setImmediate(() => cb());
+  mid.destroy();
+  const dest = new PassThrough();
+  dest.resume();
+  let code = null;
+  try { await pipelinePromise(Readable.from(["x"]), mid, dest); } catch (error) { code = error.code; }
+  assert.equal(code, "ERR_STREAM_UNABLE_TO_PIPE");
+}
+
 // With no readable side at all, the destination still owns its teardown.
 for (const api of ["callback", "promise"]) {
   const failure = new Error("cleanup");

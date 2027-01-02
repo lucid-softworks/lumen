@@ -787,6 +787,9 @@ defineMethods(Writable, class extends Stream {
         const awaitingEOF = state.readAfterEnd && !this._readableState.ended;
         if (finalError) queueMicrotask(() => settle(finalError));
         else settle(null);
+        // Queue deferred destruction ahead of jobs submitted by finish
+        // listeners; jobs the finalizer queued earlier still run first.
+        if (deferDestroy) queueMicrotask(() => maybeAutoDestroy(this));
         this.emit("finish");
         if (awaitingEOF && this._readableState.ended) state.readAfterEnd = false;
         if (pending) pending.allowMicrotasks = false;
@@ -794,8 +797,7 @@ defineMethods(Writable, class extends Stream {
           state.initialRead = null;
           pending.read();
         }
-        if (deferDestroy) queueMicrotask(() => maybeAutoDestroy(this));
-        else maybeAutoDestroy(this);
+        if (!deferDestroy) maybeAutoDestroy(this);
       };
       const deliverFinish = () => {
         if (ownsWritableClose(state)) state.finishScheduled = entry;
@@ -1671,6 +1673,15 @@ function pipeline(...args) {
   return runPipeline(args, cb, false);
 }
 
+function assertPipeable(part) {
+  const w = part?._writableState, r = part?._readableState;
+  if (w?.destroyed || w?.closed || r?.destroyed || r?.closed) {
+    const err = new Error("Cannot pipe to a closed or destroyed stream");
+    err.code = "ERR_STREAM_UNABLE_TO_PIPE";
+    throw err;
+  }
+}
+
 function runPipeline(args, cb, drainOutput) {
   const parts = args.flat();
   if (parts.length < 2) throw new Error("pipeline requires at least 2 streams");
@@ -1685,6 +1696,7 @@ function runPipeline(args, cb, drainOutput) {
       err.code = "ERR_INVALID_ARG_TYPE";
       throw err;
     }
+    assertPipeable(part);
   }
 
   const nodes = [];
@@ -1759,6 +1771,7 @@ function runPipeline(args, cb, drainOutput) {
           });
         };
       }
+      assertPipeable(part);
       current.pipe(part);
       nodes.push(part);
       current = part;
