@@ -508,3 +508,28 @@ fn jobs_starting_without_context_cannot_leak_one() {
         "undefined,undefined,undefined | undefined",
     );
 }
+
+#[test]
+fn await_resumes_in_the_suspended_functions_realm() {
+    assert_on_every_tier(
+        r#"
+        var child = $262.createRealm().global;
+        var log = [];
+        child.log = log;
+        child.eval(`
+            const original = globalThis;
+            (async () => {
+                await 0;
+                log.push(globalThis === original);
+                try {
+                    await Promise.reject(42);
+                } catch (e) {
+                    log.push(e === 42 && globalThis === original);
+                }
+            })();
+        `);
+        "#,
+        "log.join(' ') + ' ' + (globalThis !== child)",
+        "true true true",
+    );
+}

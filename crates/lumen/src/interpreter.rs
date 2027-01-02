@@ -1076,6 +1076,7 @@ impl GcScratch {
 // Only suspended callers keep frames alive. Weak links avoid retaining an
 // entire chain of completed async functions or JS objects.
 struct AsyncFrame {
+    global: Gc,
     name: String,
     parent: std::rc::Weak<AsyncFrame>,
 }
@@ -9546,6 +9547,7 @@ impl Interp {
         // A synchronously completing async function never needs a pinned
         // coroutine entry. Only publish the coroutine if it actually suspends.
         let frame = Rc::new(AsyncFrame {
+            global: self.global.clone(),
             name: func.name.clone().unwrap_or_else(|| "<anonymous>".into()),
             parent: self
                 .active_async
@@ -9632,9 +9634,26 @@ impl Interp {
             None => return,
         };
         let frame = self.parked_async.remove(&key);
+        // The job queue may be drained by a different realm from the one
+        // that suspended. Restore the function's intrinsics for either outcome.
+        let saved = frame.as_ref().and_then(|frame| {
+            if Rc::ptr_eq(&frame.global, &self.global) {
+                return None;
+            }
+            let target = self
+                .realms
+                .get(&(Rc::as_ptr(&frame.global) as usize))?
+                .snapshot_clone();
+            let saved = self.snapshot_realm();
+            self.restore_realm(&target);
+            Some(saved)
+        });
         let active = std::mem::replace(&mut self.active_async, frame.clone());
         let resumed = std::mem::replace(&mut self.resumed_async, frame);
         self.resume_async(coro, promise, signal, draining, false);
+        if let Some(saved) = saved {
+            self.restore_realm(&saved);
+        }
         self.resumed_async = resumed;
         self.active_async = active;
     }
