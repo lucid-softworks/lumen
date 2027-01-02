@@ -763,12 +763,6 @@ for (const name of Object.getOwnPropertyNames(Buffer.prototype)) {
   });
 }
 
-// Node deprecated SlowBuffer (it used to return an un-pooled Buffer); we never pool, so it is just
-// an un-pooled allocation.
-function SlowBuffer(length) {
-  return Buffer.allocUnsafeSlow(length);
-}
-
 // Coerce the ArrayBuffer and TypedArray inputs that isAscii/isUtf8 accept into a byte view,
 // throwing Node's ERR_INVALID_ARG_TYPE for anything else (notably strings, which Node rejects).
 function bytesOf(input, name) {
@@ -849,7 +843,6 @@ const kStringMaxLength = 536870888;
 globalThis.Buffer = Buffer;
 __builtins.set("buffer", {
   Buffer,
-  SlowBuffer,
   // Node exposes MAX_LENGTH/MAX_STRING_LENGTH here too (mirrors the k* aliases below).
   constants: { MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: kStringMaxLength },
   kMaxLength,
