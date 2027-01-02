@@ -800,10 +800,25 @@
   function partialArrayMatch(actual, expected, seen) {
     if (expected.length > actual.length) return false;
     let next = 0;
-    for (let i = 0; i < expected.length; i++) {
-      if (!(i in expected)) continue;
-      while (next < actual.length && !(next in actual && partialMatch(actual[next], expected[i], seen))) next++;
-      if (next++ >= actual.length) return false;
+    for (let i = 0; i < expected.length; i++, next++) {
+      if (!(i in expected)) return partialSparseMatch(actual, expected, next, i, seen);
+      // Leave a position in `actual` for each item that is still expected.
+      for (const last = actual.length - expected.length + i; ; next++) {
+        if (next > last) return false;
+        if (!(next in actual)) return partialSparseMatch(actual, expected, next, i, seen);
+        if (partialMatch(actual[next], expected[i], seen)) break;
+      }
+    }
+    return true;
+  }
+
+  // From the first hole in either array, Node compares only the keys that exist.
+  function partialSparseMatch(actual, expected, next, i, seen) {
+    const actualKeys = Object.keys(actual), expectedKeys = Object.keys(expected);
+    for (; i < expectedKeys.length; i++, next++) {
+      const last = actualKeys.length - expectedKeys.length + i;
+      while (next <= last && !partialMatch(actual[actualKeys[next]], expected[expectedKeys[i]], seen)) next++;
+      if (next > last) return false;
     }
     return true;
   }
