@@ -1610,6 +1610,80 @@ for (const beforeCallback of [true, false]) {
   assert.equal(s.closed, true, beforeCallback);
 }
 
+// A drain sealed by a data push inside the finalizer's own macrotask
+// invocation also reaches an EOF pushed later in that same invocation,
+// after cb(): the final callback must not erase a same-invocation seal,
+// and a sealed drain is not consumable from a later checkpoint.
+{
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      setImmediate(() => {
+        this.push("x");
+        cb();
+        this.push(null);
+      });
+    },
+  });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x");
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("finish"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+{
+  // The same EOF from a later macrotask does not consume the seal.
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      setImmediate(() => {
+        this.push("x");
+        cb();
+        setImmediate(() => this.push(null));
+      });
+    },
+  });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x");
+  assert.deepEqual(events, ["finish"]);
+  assert.equal(s.closed, false);
+  s.read(0);
+  await turn();
+  await turn();
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
 // A delivery read recorded before finalization reaches EOF through
 // a microtask-only flush, but not through a tick/immediate flush.
 for (const defer of [

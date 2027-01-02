@@ -156,8 +156,8 @@ defineMethods(Readable, class extends Stream {
         const drainedDelivery = writable.drainedDeliveryId || 0;
         if (drainedDelivery) writable.drainedDeliveryId = 0;
         if ((writable.finalPending && writable.readAfterEnd) ||
-            (drained && (__asyncContext.inMicrotaskCheckpoint() ||
-              (drainedDelivery !== 0 && drainedDelivery === __asyncContext.executionAsyncId()))))
+            (drained && ((drainedDelivery !== 0 && drainedDelivery === __asyncContext.executionAsyncId()) ||
+              (drainedDelivery === 0 && __asyncContext.inMicrotaskCheckpoint()))))
           maybeEmitEnd(this, true);
         return false;
       }
@@ -862,7 +862,8 @@ defineMethods(Writable, class extends Stream {
         state.finalPending = false;
         // The flush callback is where a microtask-only drain expires:
         // outside a job checkpoint it must not reach a later EOF.
-        if (!__asyncContext.inMicrotaskCheckpoint()) {
+        if (!__asyncContext.inMicrotaskCheckpoint() &&
+            (!state.drainedDeliveryId || state.drainedDeliveryId !== __asyncContext.executionAsyncId())) {
           state.drainedWhileFinalPending = false;
           state.drainedDeliveryId = 0;
         }
