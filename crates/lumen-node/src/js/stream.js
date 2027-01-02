@@ -769,7 +769,7 @@ defineMethods(Writable, class extends Stream {
       // for automatic destruction only: finish itself stays in order,
       // but a destroy(error) queued by the hook after cb() must win
       // over the clean auto-destroy.
-      const deferDestroy = !inline;
+      const deferDestroy = !inline && (entry.hasFinal ?? typeof this._final === "function");
       const done = () => {
         if (state.finished || (finishCanceled(state) && !state.finishQueued)) return;
         state.finishQueued = false;
@@ -1757,14 +1757,25 @@ function runPipeline(args, cb, drainOutput) {
   }
 
   const nodeErrorListeners = new Map();
+  const releasedNodes = new Set();
   for (const n of nodes) if (isNodeStream(n)) {
-    const listener = (e) => finish(e);
+    const listener = (e) => { if (!releasedNodes.has(n)) finish(e); };
     nodeErrorListeners.set(n, listener);
     n.on("error", listener);
   }
   const releaseNode = (node) => {
     const listener = nodeErrorListeners.get(node);
-    if (listener) node.removeListener("error", listener);
+    const closed = node._writableState?.closed || node._readableState?.closed;
+    if (listener && !closed) {
+      // Degrade the pipeline listener to a teardown observer: absorb a
+      // cleanup error from the intentional destroy (until close) without
+      // flipping the successful result or leaving the emission unhandled.
+      releasedNodes.add(node);
+      node.once("close", () => {
+        node.removeListener("error", listener);
+        releasedNodes.delete(node);
+      });
+    }
     // The canceled input is destroyed before completion is reported;
     // its cleanup must not flip an otherwise successful pipeline.
     if (!isDestroyed(node)) node.destroy();

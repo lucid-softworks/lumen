@@ -770,6 +770,34 @@ for (const api of ["callback", "promise"]) {
   assert.equal(source.closed, true);
 }
 
+// Without a user error listener, the canceled source's cleanup error is
+// absorbed by the retained teardown observer instead of going uncaught.
+for (const api of ["callback", "promise"]) {
+  const events = [];
+  let uncaught = null;
+  const onUncaught = error => { uncaught = error; events.push("uncaught"); };
+  process.once("uncaughtException", onUncaught);
+  const failure = new Error("cleanup");
+  const source = new Duplex({ writable: false, objectMode: true, read() {} });
+  source._destroy = (_error, cb) => { events.push("destroy"); cb(failure); };
+  source.on("close", () => events.push("close"));
+  const output = new PassThrough({ objectMode: true });
+  output.resume();
+  const complete = error => events.push(error ? "callback:err" : "callback:done");
+  const gen = async function* () { return; };
+  if (api === "callback") pipeline(source, gen, output, complete);
+  else pipelinePromise(source, gen, output).then(() => complete(null), complete);
+  queueMicrotask(() => { source.push("x"); source.push(null); });
+  await turn();
+  await turn();
+  process.removeListener("uncaughtException", onUncaught);
+  assert.equal(uncaught, null);
+  assert.equal(source.destroyed, true);
+  assert.equal(source.closed, true);
+  assert.ok(events.indexOf("close") < events.indexOf("callback:done"));
+  assert.ok(events.includes("callback:done"));
+}
+
 // A one-shot readable reader that re-arms in a microtask still gets its
 // EOF consumed after the final exact read.
 {

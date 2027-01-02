@@ -579,6 +579,30 @@ for (const emitClose of [true, false]) {
   await turn();
   assert.deepEqual(results, [failure, failure]);
 }
+// Without a _final hook, automatic destruction starts before jobs queued
+// by finish listeners, so their later destroy(error) cannot replace success.
+for (const api of ["callback", "promise"]) {
+  const failure = new Error("failure");
+  const s = new Writable({ write(_chunk, _encoding, cb) { cb(); } });
+  s.on("error", () => {});
+  let destroyedAtJob = null;
+  s.on("finish", () => queueMicrotask(() => {
+    destroyedAtJob = s.destroyed;
+    s.destroy(failure);
+  }));
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  if (api === "callback") finished(s, complete);
+  else finishedPromise(s).then(() => complete(null), complete);
+  s.write("x");
+  s.end();
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+  assert.equal(destroyedAtJob, true);
+  assert.equal(s.errored, null);
+}
+
 // At close an empty EOF is complete even without a delivered end event.
 // Buffered data still needs a consumer. Check observers on both sides of close.
 for (const buffered of [false, true]) {
