@@ -780,7 +780,7 @@
     if (isNativeError(a) || isNativeError(b)) {
       if (!sameErrorFields(a, b, (x, y) => deepEq(x, y, strict, seen))) return false;
     }
-    if (!sameHiddenValue(a, b)) return false;
+    if (!sameURLValue(a, b) || !sameHiddenValue(a, b)) return false;
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     }
@@ -804,6 +804,7 @@
     if (Object.is(actual, expected)) return true;
     if (typeof expected !== "object" || expected === null) return Object.is(actual, expected);
     if (typeof actual !== "object" || actual === null) return false;
+    if (!sameURLValue(actual, expected)) return false;
     seen = seen || new Map();
     if (seen.get(expected) === actual) return true;
     seen.set(expected, actual);

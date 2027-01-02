@@ -354,9 +354,13 @@ function formatObject(value, options, seen, depth) {
 
 const formatRegExp = /%[sdifjoOc%]/g;
 
+const searchParamsPrototype = globalThis.URLSearchParams?.prototype;
+const urlPrototype = globalThis.URL.prototype;
+const urlHrefGetter = Object.getOwnPropertyDescriptor(urlPrototype, "href").get;
+
 // Whether `%s` would only reach a built-in toString(), which says less than inspect() does.
-function hasBuiltInToString(value) {
-  value = unwrapProxy(value);
+function hasBuiltInToString(original) {
+  const value = unwrapProxy(original);
   if (value === null) return true;
   const methods = ["toString", Symbol.toPrimitive].filter((key) => typeof value[key] === "function");
   if (methods.length === 0) return true;
@@ -364,6 +368,20 @@ function hasBuiltInToString(value) {
   let owner = value;
   while (owner !== null && !hasOwnMethod(owner)) owner = Object.getPrototypeOf(owner);
   if (owner === value || owner === null) return false;
+  // %s uses the query string, not the custom inspection of URLSearchParams.
+  // Do not stringify through a proxy or read a replaced backing getter.
+  if (owner === searchParamsPrototype)
+    return original !== value || !Array.isArray(Object.getOwnPropertyDescriptor(value, "_list")?.value);
+  if (owner === urlPrototype) {
+    const c = Object.getOwnPropertyDescriptor(value, "_c")?.value;
+    if (original !== value || !c || typeof Object.getOwnPropertyDescriptor(c, "href")?.value !== "string") return true;
+    // URL.toString reads href. Only use it when that accessor is the built-in one.
+    for (let proto = value; proto !== null; proto = Object.getPrototypeOf(proto)) {
+      const descriptor = Object.getOwnPropertyDescriptor(proto, "href");
+      if (descriptor) return descriptor.get !== urlHrefGetter;
+    }
+    return true;
+  }
   const descriptor = Object.getOwnPropertyDescriptor(owner, "constructor");
   const constructor = descriptor && descriptor.value;
   return typeof constructor === "function" && globalThis[constructor.name] === constructor;
@@ -868,6 +886,7 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
 }
 
 function sameContents(a, b, tag, seen, skipPrototype) {
+  if (!sameURLValue(a, b)) return false;
   if (isNativeError(a) || isNativeError(b)) {
     if (!sameErrorFields(a, b, (x, y) => deepStrictEqual(x, y, seen, skipPrototype))) return false;
   }

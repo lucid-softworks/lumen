@@ -120,6 +120,14 @@ function sameErrorFields(a, b, equal) {
   return true;
 }
 
+// Node compares URLs by href, but URLSearchParams only by their enumerable properties.
+const { URL: URLClass, URLSearchParams: ParamsClass } = globalThis;
+function sameURLValue(a, b) {
+  const left = a instanceof URLClass, right = b instanceof URLClass;
+  if (left || right) return left && right && a.href === b.href;
+  return (a instanceof ParamsClass) === (b instanceof ParamsClass);
+}
+
 function bytesEqual(a, b) {
   if (a.byteLength !== b.byteLength) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
