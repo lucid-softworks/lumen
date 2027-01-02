@@ -18,7 +18,7 @@ function inspect(value, opts) {
   return formatValue(value, options, new Set(), 0);
 }
 inspect.custom = Symbol.for("nodejs.util.inspect.custom");
-inspect.defaultOptions = { depth: 2, maxArrayLength: 100, breakLength: 80 };
+inspect.defaultOptions = { depth: 2, maxArrayLength: 100, maxStringLength: 10000, breakLength: 80, sorted: false, getters: false };
 
 function normalizeInspectOptions(opts) {
   return { ...inspect.defaultOptions, showHidden: false, colors: false,
@@ -56,12 +56,43 @@ function quoteString(value) {
   return quote + escaped + quote;
 }
 
+// Only the part of a string within `maxStringLength` is quoted, followed by how much is missing.
+function formatString(value, { maxStringLength }) {
+  const rest = value.length - (maxStringLength ?? Infinity);
+  if (!(rest > 0)) return quoteString(value);
+  return `${quoteString(value.slice(0, maxStringLength))}... ${rest} more character${rest > 1 ? "s" : ""}`;
+}
+
+// Sorts the printed entries from `start` on. `sorted` is true or a comparator.
+function sortEntries(items, { sorted }, start = 0) {
+  if (!sorted) return items;
+  return items.slice(0, start).concat(items.slice(start).sort(sorted === true ? undefined : sorted));
+}
+
 const formatNumber = (value) => Object.is(value, -0) ? "-0" : String(value);
 
-// Accessors are described rather than called: printing an object must not run its getters.
+// Runs a getter for the `getters` option and puts its result next to the label.
+function formatGetter(object, getter, label, options, seen, depth) {
+  try {
+    const value = getter.call(object);
+    const text = formatValue(value, options, seen, depth);
+    return Object(value) === value ? `[${label}] ${text}` : `[${label}: ${text}]`;
+  } catch (error) {
+    return `[${label}: <Inspection threw (${formatValue(error, options, seen, depth)})>]`;
+  }
+}
+
+// Accessors are described rather than called, unless the `getters` option asks for their values.
 function formatProperty(object, key, options, seen, depth) {
   const descriptor = Object.getOwnPropertyDescriptor(object, key);
-  if (descriptor && descriptor.get) return descriptor.set ? "[Getter/Setter]" : "[Getter]";
+  if (descriptor && descriptor.get) {
+    const label = descriptor.set ? "Getter/Setter" : "Getter";
+    const { getters } = options;
+    if (getters === true || getters === (descriptor.set ? "set" : "get")) {
+      return formatGetter(object, descriptor.get, label, options, seen, depth);
+    }
+    return `[${label}]`;
+  }
   if (descriptor && descriptor.set) return "[Setter]";
   return formatValue(descriptor ? descriptor.value : object[key], options, seen, depth);
 }
@@ -142,7 +173,7 @@ function formatErrorWithProperties(error, options, seen, depth) {
       const label = propertyLabel(error, key, { ...options, showHidden: true });
       return `${label}: ${formatProperty(error, key, options, seen, depth + 1)}`;
     });
-    return formatContainer(indented + " {", items, "}", options, depth);
+    return formatContainer(indented + " {", sortEntries(items, options), "}", options, depth);
   } finally {
     seen.delete(error);
   }
@@ -223,7 +254,7 @@ function formatBoxed(value, options) {
 function formatValue(value, options, seen, depth) {
   switch (typeof value) {
     case "string":
-      return quoteString(value);
+      return formatString(value, options);
     case "number":
     case "bigint":
       return formatNumeric(value, options.numericSeparator);
@@ -275,11 +306,12 @@ function formatValue(value, options, seen, depth) {
       if (truncated) return Array.isArray(value) ? "[Array]" : "[Object]";
       const limit = options.maxArrayLength === null ? Infinity : options.maxArrayLength;
       const items = formatEntries(value, limit, options, seen, depth + 1);
+      const extraStart = items.length;
       for (const key of options.showHidden ? Reflect.ownKeys(value) : Object.keys(value)) {
         if (typeof key === "string" && isArrayIndex(key) && Number(key) < value.length) continue;
         items.push(propertyLabel(value, key, options) + ": " + formatProperty(value, key, options, seen, depth + 1));
       }
-      const list = formatContainer("[", items, "]", options, depth);
+      const list = formatContainer("[", sortEntries(items, options, extraStart), "]", options, depth);
       return typedArray ? `${constructorName(value)}(${value.length}) ${list}` : list;
     }
     let mapSize;
@@ -290,7 +322,7 @@ function formatValue(value, options, seen, depth) {
         ([k, v]) => `${formatValue(k, options, seen, depth + 1)} => ${formatValue(v, options, seen, depth + 1)}`,
       );
       const header = nullProto ? `[Map(${mapSize}): null prototype]` : `Map(${mapSize})`;
-      return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
+      return items.length === 0 ? `${header} {}` : `${header} { ${sortEntries(items, options).join(", ")} }`;
     }
     let setSize;
     try { setSize = setSizeGetter.call(value); } catch {}
@@ -298,7 +330,7 @@ function formatValue(value, options, seen, depth) {
       if (truncated) return "[Object]";
       const items = [...setValues.call(value)].map((v) => formatValue(v, options, seen, depth + 1));
       const header = nullProto ? `[Set(${setSize}): null prototype]` : `Set(${setSize})`;
-      return items.length === 0 ? `${header} {}` : `${header} { ${items.join(", ")} }`;
+      return items.length === 0 ? `${header} {}` : `${header} { ${sortEntries(items, options).join(", ")} }`;
     }
     if (__node.isArrayBuffer(value)) {
       if (truncated) return "[Object]";
@@ -336,7 +368,7 @@ function formatValue(value, options, seen, depth) {
       const label = propertyLabel(value, k, options);
       return `${label}: ${formatProperty(value, k, options, seen, depth + 1)}`;
     });
-    return formatContainer(prefix + "{", items, "}", options, depth);
+    return formatContainer(prefix + "{", sortEntries(items, options), "}", options, depth);
   } finally {
     seen.delete(value);
   }
