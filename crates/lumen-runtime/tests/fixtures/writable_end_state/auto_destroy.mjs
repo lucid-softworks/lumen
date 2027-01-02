@@ -630,6 +630,51 @@ for (const Writer of [Writable, Duplex]) {
   assert.equal(finishedResult, failure);
 }
 
+// A checkpoint-deferred final write keeps its queued ticks ahead of
+// the no-_final finish: the successor dispatched after a checkpoint
+// mismatch (or enqueued synchronously behind an async write) carries
+// asyncOrigin into the fallback, which honors it with a tick join.
+for (const fromPromise of [true, false]) {
+  const failure = new Error("failure");
+  const events = [];
+  let releaseFirst;
+  const s = new Duplex({
+    readable: false,
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "1") releaseFirst = cb;
+      else {
+        cb();
+        process.nextTick(() => { events.push("tick-destroy"); s.destroy(failure); });
+      }
+    },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  const results = [];
+  finished(s, error => results.push(["cb", error ?? null]));
+  finishedPromise(s).then(() => results.push(["promise", null]), error => results.push(["promise", error]));
+  s.write("1");
+  const queueSecond = () => {
+    s.write("2");
+    s.end(error => results.push(["end", error ?? null]));
+  };
+  if (fromPromise) Promise.resolve().then(queueSecond);
+  else queueSecond();
+  setImmediate(() => releaseFirst());
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(s.errored, failure, String(fromPromise));
+  assert.ok(events.indexOf("tick-destroy") < events.indexOf(failure), String(fromPromise));
+  assert.ok(!events.includes("finish"), String(fromPromise));
+  const byName = Object.fromEntries(results);
+  assert.equal(byName.end, failure, String(fromPromise));
+  assert.equal(byName.cb, failure, String(fromPromise));
+  assert.equal(byName.promise, failure, String(fromPromise));
+}
+
 // Whichever side completes last must deliver its event before destruction.
 for (const readableFirst of [false, true]) {
   const s = new Duplex({ read() {} });

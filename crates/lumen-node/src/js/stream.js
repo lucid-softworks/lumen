@@ -868,7 +868,14 @@ defineMethods(Writable, class extends Stream {
       };
       if (!(entry.hasFinal ?? this._final)) {
         if (state.readAfterEnd) finishDeferredRead(this, state);
-        if (!inline) return deliverFinish();
+        if (!inline) {
+          if (entry.asyncOrigin && (__asyncContext.inMicrotaskCheckpoint() || __asyncContext.executionAsyncId() > 1)) {
+            state.finalPending = true;
+            process.nextTick(() => { state.finalPending = false; deliverFinish(); });
+            return;
+          }
+          return deliverFinish();
+        }
         state.finalPending = true;
         const runFinish = () => { state.finalPending = false; deliverFinish(); };
         if (entry.asyncOrigin) {
@@ -1354,6 +1361,7 @@ function startWrite(stream, state, entry, origin = entry.tickOrigin) {
     if (entry.kind === "finish" || state.cancelFileWrites || state.deferWriteDispatch ||
         (duplexKinds.has(state) && (!origin || origin.beforeJobs !== entry.tickOrigin?.beforeJobs ||
             !inlineDuplexWrite(state)))) {
+      entry.deferredDispatch = true;
       queueMicrotask(state.dispatch);
       return;
     }
@@ -1389,6 +1397,8 @@ function dispatchWrite(stream, entry, inline = false) {
   // already queued dispatch microtask must not submit that entry again.
   if (entry.dispatched) return;
   entry.dispatched = true;
+  const frameDeferredDispatch = entry.deferredDispatch;
+  const frameAsyncOrigin = entry.asyncOrigin;
   if (entry.kind === "finish") {
     // Let drain notifications queued by the last write run before finish. File
     // writers retain the entry until then so cancellation can settle its callback.
@@ -1580,13 +1590,17 @@ function dispatchWrite(stream, entry, inline = false) {
     if (next) {
       if (defer) startWrite(stream, state, next, null);
       else if (inline && next.kind === "finish") {
-        if (!synchronous) next.asyncOrigin = true;
+        if (!synchronous || frameDeferredDispatch || frameAsyncOrigin) next.asyncOrigin = true;
         state.tickOrigin = next.tickOrigin;
         // Pressure has already deferred the finish off the write stack.
         next.finish(!pressureDeferred);
       } else if (inline && synchronous) {
+        if (frameDeferredDispatch || frameAsyncOrigin) next.asyncOrigin = true;
         successor = state.active = next;
-      } else startWrite(stream, state, next, inline ? state.tickOrigin : null);
+      } else {
+        if (!synchronous || frameDeferredDispatch || frameAsyncOrigin) next.asyncOrigin = true;
+        startWrite(stream, state, next, inline ? state.tickOrigin : null);
+      }
     }
   };
   try {
