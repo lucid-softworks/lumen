@@ -1402,12 +1402,20 @@ function dispatchWrite(stream, entry, inline = false) {
       current.completed = true;
       if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; });
       else if (holdForFinish) { finishHeldCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; }); finishHeldErr = err; state.deferPending++; }
-      else if (finishAfterOuter) (state.finishAfterCbs ??= []).push(...current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return [cb, err]; }));
+      else if (finishAfterOuter) {
+        const pairs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return [cb, err]; });
+        (state.finishAfterCbs ??= []).push(...pairs);
+        if (pairs.some(([cb]) => cb)) { state.deferPending++; state.finishAfterPending = (state.finishAfterPending || 0) + 1; }
+      }
       else for (const item of current.batch) completeWrite(stream, item, err, deferSync, direct);
     } else {
       if (deferToAdvance) deferredCbs = [takeCb(current)];
       if (holdForFinish) { finishHeldCbs = [takeCb(current)]; finishHeldErr = err; state.deferPending++; }
-      if (finishAfterOuter) (state.finishAfterCbs ??= []).push([takeCb(current), err]);
+      if (finishAfterOuter) {
+        const cb = takeCb(current);
+        (state.finishAfterCbs ??= []).push([cb, err]);
+        if (cb) { state.deferPending++; state.finishAfterPending = (state.finishAfterPending || 0) + 1; }
+      }
       completeWrite(stream, current, err, deferToAdvance || holdForFinish || finishAfterOuter ? false : deferSync, direct);
     }
     // A synchronous hook can still push output, enqueue work or destroy
@@ -1485,6 +1493,7 @@ function dispatchWrite(stream, entry, inline = false) {
         const afterCbs = state.finishAfterCbs;
         if (afterCbs?.length) {
           state.finishAfterCbs = null;
+          if (state.finishAfterPending) { state.deferPending -= state.finishAfterPending; state.finishAfterPending = 0; }
           state.deferExecuting = (state.deferExecuting || 0) + 1;
           try { for (const [cb, cbErr] of afterCbs) if (cb) cb(cbErr); }
           finally { state.deferExecuting--; }

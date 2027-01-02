@@ -409,6 +409,47 @@ for (const reentrantEnd of [true, false]) {
   assert.ok(results[0][1] && results[1][1], String(reentrantEnd));
 }
 
+// Callbacks parked by finishAfterOuter count as outstanding work:
+// observers registered inside the outer write callback wait for the
+// async cleanup error instead of settling on the canceled finish.
+for (const destroyInOuter of [true, false]) {
+  const cleanupError = new Error("cleanup");
+  let cleanupDone = false;
+  let releaseFirst;
+  const s = new Writable({
+    emitClose: false,
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "1") releaseFirst = cb;
+      else cb();
+    },
+    destroy(_error, cb) { setImmediate(() => { cleanupDone = true; cb(destroyInOuter ? cleanupError : null); }); },
+  });
+  s.on("error", () => {});
+  const results = [];
+  s.write("1", () => {
+    if (destroyInOuter) s.destroy();
+    finished(s, { writable: true, readable: false }, error => results.push([error, cleanupDone]));
+    finishedPromise(s, { writable: true, readable: false }).then(
+      () => results.push([null, cleanupDone]), error => results.push([error, cleanupDone]));
+  });
+  s.write("2", () => {});
+  s.end();
+  releaseFirst();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(results.length, 2, String(destroyInOuter));
+  if (destroyInOuter) {
+    assert.equal(results[0][0], cleanupError);
+    assert.equal(results[1][0], cleanupError);
+    assert.ok(results[0][1] && results[1][1]);
+  } else {
+    assert.equal(results[0][0] ?? null, null);
+    assert.equal(results[1][0], null);
+  }
+}
+
 // An async finalizer completing from a macrotask joins the tick queue
 // behind ticks already queued, so their destroy(error) is not preempted
 // by clean auto-destruction.
