@@ -445,8 +445,14 @@ function readableListenerRemoved(stream) {
   const state = stream._readableState;
   if (!state?.readableListening || state.destroyed || stream.listenerCount("readable")) return;
   // Replacing listeners within the same turn keeps the existing read.
+  // Record the drop synchronously: a same-turn re-subscription must be
+  // able to consume EOF even though the flag clears only on the tick.
+  state.readableListeningDropped = true;
   process.nextTick(() => {
-    if (!stream.listenerCount("readable")) state.readableListening = false;
+    if (!stream.listenerCount("readable")) {
+      state.readableListening = false;
+      state.readableListeningDropped = false;
+    }
   });
 }
 
@@ -455,6 +461,7 @@ function readableListenerAdded(stream, event) {
   const state = stream._readableState;
   if (event !== "readable" || state.destroyed || !autoClosingDuplex(stream)) return;
   if (!state.ended) {
+    state.readableListeningDropped = false;
     // prependListener registers an observer without requesting a read.
     // Only the first activating subscription schedules the initial read.
     if (state.readableListening) return;
@@ -489,7 +496,7 @@ function readableListenerAdded(stream, event) {
     return;
   }
   if (!state.buffer.length) {
-    if (state.endEmitted || state.readableListening) return;
+    if (state.endEmitted || (state.readableListening && !state.readableListeningDropped)) return;
     queueMicrotask(() => {
       // resume() can queue end before this job runs. The readable
       // notification is still owed until end is actually delivered.
@@ -498,6 +505,7 @@ function readableListenerAdded(stream, event) {
         state.pendingEOF = false;
         stream.emit("readable");
       }
+      state.readableListeningDropped = false;
       maybeEmitEnd(stream, true);
     });
     return;
@@ -1748,7 +1756,19 @@ function runPipeline(args, cb, drainOutput) {
     }
   }
 
-  for (const n of nodes) if (isNodeStream(n)) n.on("error", (e) => finish(e));
+  const nodeErrorListeners = new Map();
+  for (const n of nodes) if (isNodeStream(n)) {
+    const listener = (e) => finish(e);
+    nodeErrorListeners.set(n, listener);
+    n.on("error", listener);
+  }
+  const releaseNode = (node) => {
+    const listener = nodeErrorListeners.get(node);
+    if (listener) node.removeListener("error", listener);
+    // The canceled input is destroyed before completion is reported;
+    // its cleanup must not flip an otherwise successful pipeline.
+    if (!isDestroyed(node)) node.destroy();
+  };
   if (current) {
     if (observeCompatibilityCompletion) observeCompatibilityCompletion();
     // A terminal Duplex can retain unread output for its caller. Generator
@@ -1772,6 +1792,7 @@ function runPipeline(args, cb, drainOutput) {
           if (deliveredReadableEnds.has(rState)) continue;
           entry.settled = true;
           entry.cleanup();
+          releaseNode(entry.node);
           remaining--;
         }
       };
@@ -1827,6 +1848,7 @@ function runPipeline(args, cb, drainOutput) {
           if (deliveredReadableEnds.has(rState)) continue;
           entry.settled = true;
           entry.cleanup();
+          releaseNode(entry.node);
           remaining--;
         }
       };

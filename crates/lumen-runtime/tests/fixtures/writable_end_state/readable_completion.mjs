@@ -727,6 +727,74 @@ for (const api of ["callback", "promise"]) {
   assert.deepEqual(got, []);
 }
 
+// The canceled input is destroyed (and closes) before completion reports,
+// and a synchronous cleanup error there does not flip the result.
+for (const api of ["callback", "promise"]) {
+  for (const destroyError of [false, true]) {
+    const events = [];
+    const failure = new Error("cleanup");
+    const source = new Duplex({ writable: false, objectMode: true, read() {} });
+    source._destroy = (error, cb) => { events.push("destroy"); cb(destroyError ? failure : error); };
+    source.on("error", () => events.push("source-error"));
+    source.on("close", () => events.push("close"));
+    const output = new PassThrough({ objectMode: true });
+    output.resume();
+    const complete = error => events.push(error ? "callback:err" : "callback:done");
+    const gen = async function* () { return; };
+    if (api === "callback") pipeline(source, gen, output, complete);
+    else pipelinePromise(source, gen, output).then(() => complete(null), complete);
+    queueMicrotask(() => { source.push("x"); source.push("y"); source.push(null); });
+    await turn();
+    await turn();
+    assert.equal(source.destroyed, true);
+    assert.equal(source.closed, true);
+    assert.ok(events.indexOf("destroy") < events.indexOf("callback:done"));
+    assert.ok(events.indexOf("close") < events.indexOf("callback:done"));
+  }
+}
+{
+  const events = [];
+  const source = new Duplex({ writable: false, objectMode: true, read() {} });
+  source._destroy = (error, cb) => { events.push("destroy"); cb(error); };
+  source.on("close", () => events.push("close"));
+  const results = [];
+  pipelinePromise(source, async function* () { return; })
+    .then(() => { results.push("done"); events.push("callback:done"); }, error => results.push(error));
+  queueMicrotask(() => { source.push("x"); source.push(null); });
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+  assert.ok(events.indexOf("destroy") < events.indexOf("callback:done"));
+  assert.ok(events.indexOf("close") < events.indexOf("callback:done"));
+  assert.equal(source.destroyed, true);
+  assert.equal(source.closed, true);
+}
+
+// A one-shot readable reader that re-arms in a microtask still gets its
+// EOF consumed after the final exact read.
+{
+  const s = new PassThrough();
+  const seen = [];
+  let callbackDone = false;
+  let promiseDone = false;
+  finished(s, error => { callbackDone = !error; });
+  finishedPromise(s).then(() => { promiseDone = true; }, () => {});
+  const arm = () => s.once("readable", () => {
+    const chunk = s.read(1);
+    if (chunk) seen.push(chunk.toString());
+    queueMicrotask(arm);
+  });
+  arm();
+  await turn();
+  await Promise.resolve().then(() => { s.write("a"); s.end("b"); });
+  await turn();
+  await turn();
+  assert.deepEqual(seen, ["a", "b"]);
+  assert.equal(callbackDone, true);
+  assert.equal(promiseDone, true);
+  assert.equal(s.closed, true);
+}
+
 // With no readable side at all, the destination still owns its teardown.
 for (const api of ["callback", "promise"]) {
   const failure = new Error("cleanup");
