@@ -579,6 +579,53 @@ for (const emitClose of [true, false]) {
   await turn();
   assert.deepEqual(results, [failure, failure]);
 }
+// Registering late finished observers from inside a completed write's
+// callback settles them: the active entry already has its result, even
+// though advance() has not retired it yet. A cleanup error that arrives
+// later is emitted on the stream but does not change that settlement.
+for (const destroyError of [false, true]) {
+  const failure = new Error("cleanup failed");
+  const s = new Writable({
+    emitClose: false,
+    write(_chunk, _encoding, cb) { setImmediate(cb); },
+    destroy(_error, cb) { setImmediate(() => cb(destroyError ? failure : undefined)); },
+  });
+  s.on("error", () => {});
+  const results = [];
+  s.write("x", () => {
+    s.destroy();
+    finished(s, { readable: false }, error => results.push(error ?? "done"));
+    finishedPromise(s, { readable: false }).then(() => results.push("done"), error => results.push(error));
+  });
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done", "done"]);
+  assert.equal(s.destroyed, true);
+}
+// A write still queued behind the completed active entry keeps late
+// observers pending, exactly as in Node.
+{
+  const s = new Writable({
+    emitClose: false,
+    write(_chunk, _encoding, cb) { setImmediate(cb); },
+    destroy(_error, cb) { setImmediate(() => cb()); },
+  });
+  s.on("error", () => {});
+  const results = [];
+  s.write("x");
+  s.write("y", () => {
+    s.destroy();
+    finished(s, { readable: false }, error => results.push(error ?? "done"));
+    finishedPromise(s, { readable: false }).then(() => results.push("done"), error => results.push(error));
+  });
+  s.write("z");
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(results, []);
+}
+
 // Without a _final hook, automatic destruction starts before jobs queued
 // by finish listeners, so their later destroy(error) cannot replace success.
 for (const api of ["callback", "promise"]) {

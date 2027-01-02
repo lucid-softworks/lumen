@@ -1327,6 +1327,8 @@ function dispatchWrite(stream, entry, inline = false) {
       return;
     }
     if (current.kind === "batch") {
+      // The batch is complete before any item callback runs.
+      current.completed = true;
       for (const item of current.batch) completeWrite(stream, item, err, inline && synchronous);
     } else completeWrite(stream, current, err, inline && synchronous);
     // A synchronous hook can still push output, enqueue work or destroy
@@ -1417,7 +1419,9 @@ function completeWrite(stream, entry, error, deferCallback = false) {
   if (state.ended && state.length === 0) state.endDrained = true;
   const cb = entry.cb;
   entry.cb = null;
-  if (entry.admission !== undefined) entry.completed = true;
+  // The write has its result even while its callback is running and
+  // advance() has not retired the active entry yet.
+  entry.completed = true;
   // A synchronous transform releases the queue immediately, but the
   // caller cannot observe its write callback until write() returns.
   if (deferCallback) {
@@ -1639,7 +1643,12 @@ function finished(stream, opts, cb) {
     if (wState.closed) settle(closeError());
     else if (!waitForClose) {
       // A late single-side observer can settle once that side is inactive.
-      const pending = wState.active?.dispatched || wState.finishScheduled || wState.finalPending || wState.cancelPending || wState.deferPending;
+      // A completed active entry (its callback is running) is not
+      // outstanding, but writes still queued behind it are.
+      const active = wState.active;
+      const pending = (active?.dispatched && !active.completed) ||
+        wState.pending.length - wState.pendingIndex > 0 || wState.corkBuffer.length ||
+        wState.finishScheduled || wState.finalPending || wState.cancelPending || wState.deferPending;
       if ((!wantWritable && rState) || (!wantReadable && !pending)) settle(error);
     }
   } else if (error) {
