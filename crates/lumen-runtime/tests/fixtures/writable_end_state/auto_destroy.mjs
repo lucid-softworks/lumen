@@ -138,6 +138,60 @@ for (const batched of [false, true]) {
   assert.ok(events.indexOf("write-cb") < events.indexOf("destroy-hook"));
 }
 
+// A finish queued reentrantly before cb() waits for the deferred write
+// callback, so a destroy there still cancels _final and finish.
+for (const Writer of [Writable, Duplex]) {
+  const failure = new Error("failure");
+  const events = [];
+  let finalRan = false;
+  const s = new Writer({
+    read() {},
+    write(_chunk, _encoding, cb) {
+      events.push("hook");
+      this.end(error => events.push("end-cb:" + (error?.message ?? "null")));
+      cb();
+      events.push("hook-after-cb");
+    },
+    final(cb) { finalRan = true; events.push("final"); cb(); },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", () => events.push("error"));
+  let finishedResult = "pending";
+  let finishedPromiseResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  finishedPromise(s).then(() => { finishedPromiseResult = null; }, error => { finishedPromiseResult = error; });
+  s.write("x", () => { events.push("write-cb"); s.destroy(failure); });
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(finalRan, false);
+  assert.ok(!events.includes("finish"));
+  assert.equal(finishedResult, failure);
+  assert.equal(finishedPromiseResult, failure);
+  assert.ok(events.includes("end-cb:failure"));
+  assert.ok(events.indexOf("hook-after-cb") < events.indexOf("write-cb"));
+}
+
+// Without the destroy, the reentrantly queued finish still proceeds
+// after the write callback.
+{
+  const events = [];
+  const s = new Writable({
+    write(_chunk, _encoding, cb) { this.end(() => events.push("end-cb")); cb(); },
+    final(cb) { events.push("final"); cb(); },
+  });
+  s.on("finish", () => events.push("finish"));
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.write("x", () => events.push("write-cb"));
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(finishedResult, null);
+  assert.ok(events.includes("finish"));
+  assert.ok(events.indexOf("write-cb") < events.indexOf("final"));
+}
+
 // A deferred synchronous write callback that destroys the stream settles
 // the accepted end callbacks with that error, even though finish committed.
 for (const destroyError of [true, false]) {

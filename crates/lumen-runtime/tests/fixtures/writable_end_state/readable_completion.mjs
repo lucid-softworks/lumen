@@ -974,6 +974,47 @@ for (const api of ["callback", "promise"]) {
   await turn();
 }
 
+// A stage that is already ending (ended but not finished, because its
+// _flush is outstanding) also retains its predecessor: a source failure
+// landing after the flush still decides the pipeline result.
+for (const api of ["callback", "promise"]) {
+  const failure = Object.assign(new Error("source failure"), { code: "SRC_FAIL" });
+  const dest = new PassThrough({ autoDestroy: false, flush(cb) { setImmediate(cb); } });
+  dest.end("old");
+  assert.equal(dest.writableEnded, true);
+  assert.equal(dest.writableFinished, false);
+  const source = Readable.from((async function* () { await turn(); await turn(); await turn(); throw failure; })());
+  source.on("error", () => {});
+  dest.on("error", () => {});
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  if (api === "callback") pipeline(source, dest, complete);
+  else pipelinePromise(source, dest).then(() => complete(null), complete);
+  for (let i = 0; i < 10; i++) await turn();
+  assert.equal(results.length, 1, api);
+  assert.equal(results[0], failure, api + " identity");
+}
+{ // ending dest + sync-empty source still succeeds
+  const dest = new PassThrough({ autoDestroy: false, flush(cb) { setImmediate(cb); } });
+  dest.end("old");
+  assert.equal(dest.writableFinished, false);
+  const results = [];
+  pipelinePromise(Readable.from([]), dest).then(() => results.push("done"), e => results.push(e));
+  for (let i = 0; i < 6; i++) await turn();
+  assert.deepEqual(results, ["done"]);
+}
+{ // ending dest + source that never ends/errors: not settled by dest finish alone
+  const dest = new PassThrough({ autoDestroy: false, flush(cb) { setImmediate(cb); } });
+  dest.end("old");
+  const source = Readable.from((async function* () { await new Promise(() => {}); yield "x"; })());
+  const results = [];
+  pipelinePromise(source, dest).then(() => results.push("done"), e => results.push(e));
+  for (let i = 0; i < 6; i++) await turn();
+  assert.deepEqual(results, []);
+  source.destroy();
+  await turn();
+}
+
 // A manual backpressure-respecting producer over a writable-only Duplex
 // with a synchronous hook: the hook runs inline and drain still fires.
 {

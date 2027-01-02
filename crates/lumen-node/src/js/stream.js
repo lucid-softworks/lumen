@@ -1335,6 +1335,8 @@ function dispatchWrite(stream, entry, inline = false) {
   let synchronous = true;
   let successor;
   let completed = false;
+  let finishHeldCbs = null;
+  let finishHeldErr = null;
   const done = err => {
     if (!entry) return;
     if (!synchronous) {
@@ -1378,16 +1380,27 @@ function dispatchWrite(stream, entry, inline = false) {
     // returns, however it was dispatched. Transport cancel modes keep
     // their synchronous settlement branches.
     const deferSync = synchronous && !state.cancelFileWrites;
+    // A finish queued reentrantly before cb() must wait for this write's
+    // deferred callback so a destroy there can still cancel it. Earlier
+    // synchronous completions still awaiting their callbacks, and
+    // dispatches nested inside another write's advance(), have already
+    // committed the finish in Node and keep the immediate path.
+    const nextPeek = state.pendingIndex < state.pending.length
+      ? state.pending[state.pendingIndex] : state.corkBuffer[0];
+    const holdForFinish = inline && synchronous && deferSync && !state.cancelDestroyedWrites &&
+      state.deferPending === 0 && !state.advanceDepth && nextPeek?.kind === "finish";
     let deferredCbs = null;
     const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {
       // The batch is complete before any item callback runs.
       current.completed = true;
       if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; });
+      else if (holdForFinish) { finishHeldCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; }); finishHeldErr = err; }
       else for (const item of current.batch) completeWrite(stream, item, err, deferSync, direct);
     } else {
       if (deferToAdvance) deferredCbs = [takeCb(current)];
-      completeWrite(stream, current, err, deferToAdvance ? false : deferSync, direct);
+      if (holdForFinish) { finishHeldCbs = [takeCb(current)]; finishHeldErr = err; }
+      completeWrite(stream, current, err, deferToAdvance || holdForFinish ? false : deferSync, direct);
     }
     // A synchronous hook can still push output, enqueue work or destroy
     // the stream after cb(). Keep its queue position until it returns.
@@ -1406,7 +1419,17 @@ function dispatchWrite(stream, entry, inline = false) {
     }
     if (deferredCbs) for (const cb of deferredCbs) if (cb) cb(err);
   };
+  const runFinishHeld = () => {
+    if (!finishHeldCbs) return;
+    const cbs = finishHeldCbs;
+    finishHeldCbs = null;
+    for (const cb of cbs) if (cb) cb(finishHeldErr);
+  };
   const advance = (defer = false) => {
+    state.advanceDepth = (state.advanceDepth || 0) + 1;
+    try { advanceInner(defer); } finally { state.advanceDepth--; }
+  };
+  const advanceInner = (defer = false) => {
     const pressureDeferred = state.active?.pressureDeferred;
     state.active = null;
     if (state.cancelDestroyedWrites) {
@@ -1434,12 +1457,12 @@ function dispatchWrite(stream, entry, inline = false) {
     if (!entry) {
       // A throw after cb() exits the iterative dispatch loop. Release the
       // completed write and leave any successor runnable before rethrowing.
-      if (completed) advance(true);
+      if (completed) { runFinishHeld(); advance(true); }
       throw err;
     }
     done(err);
   }
-  if (completed) advance();
+  if (completed) { runFinishHeld(); advance(); }
   synchronous = false;
   // A synchronous write can supply EOF itself, or hand the read on to
   // the next queued write or finalizer. A held callback ends that window.
@@ -1823,7 +1846,7 @@ function runPipeline(args, cb, drainOutput) {
       throw err;
     }
     assertPipeable(part);
-    if (prefinishedStage < 0 && part._writableState?.finished &&
+    if (prefinishedStage < 0 && (part._writableState?.finished || part._writableState?.ended) &&
         !http2CompatibilityDestinations.has(part)) prefinishedStage = i;
   }
 
