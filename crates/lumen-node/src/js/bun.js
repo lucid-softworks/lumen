@@ -1942,6 +1942,7 @@ function mmap(path, options = {}) {
       return true;
     },
   });
+  hostProxies.add(proxy);
   return proxy;
 }
 // bun:ffi is registered before this module; Bun.FFI is the same live surface.
@@ -2280,6 +2281,7 @@ Object.defineProperty(Bun, "postgres", {
           return Reflect.apply(target, receiver, args);
         },
       });
+      hostProxies.add(defaultPostgresClient);
     }
     return defaultPostgresClient;
   },

@@ -43,6 +43,7 @@
       this.wasiImport = new Proxy(imports, {
         get(target, name) { return name in target ? target[name] : () => ERRNO_NOSYS; }
       });
+      hostProxies.add(this.wasiImport);
     }
 
     _imports() {

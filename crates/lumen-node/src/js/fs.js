@@ -93,6 +93,30 @@ function makeDirent(name, kind, parentPath) {
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
 
+// A function that puts a path into the encoding asked for: text by default, or a Buffer. It is
+// made before the operation, so that a bad encoding has no effect on the disk.
+function pathEncoder(options) {
+  if (typeof options === "string") options = { encoding: options };
+  if (options != null && typeof options !== "object" && typeof options !== "function") {
+    throw Object.assign(
+      new TypeError('The "options" argument must be of type string or an instance of Object'),
+      { code: "ERR_INVALID_ARG_TYPE" }
+    );
+  }
+  const encoding = options?.encoding;
+  if (encoding && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
+    throw Object.assign(
+      new TypeError(`The argument 'encoding' is invalid encoding. Received '${String(encoding)}'`),
+      { code: "ERR_INVALID_ARG_VALUE" }
+    );
+  }
+  return (path) => {
+    if (!encoding) return path;
+    const bytes = Buffer.from(path);
+    return encoding === "buffer" ? bytes : bytes.toString(encoding);
+  };
+}
+
 // The mode of a file or directory to create, which may be an octal string. A bad one must
 // throw: ignoring it would create the file with the default, wider permissions.
 function parseMode(mode) {
@@ -267,6 +291,21 @@ function flagToMode(flags) {
 
 // Resolve the options at call time. A callback may only receive errors from the operation
 // itself, not argument validation errors, and the caller can mutate its options afterwards.
+function symlinkArgs(target, path, type) {
+  if (type !== undefined && type !== null && !["dir", "file", "junction"].includes(type)) {
+    throw Object.assign(new TypeError(
+      `The argument 'type' must be one of: 'dir', 'file', 'junction', null, undefined. Received ${__builtins.get("util").inspect(type)}`
+    ), { code: "ERR_INVALID_ARG_VALUE" });
+  }
+  target = toPath(target);
+  path = toPath(path);
+  if (process.platform === "win32") {
+    // A junction holds a full path. Other links hold the target as given, but Windows does not
+    // follow one with forward slashes.
+    target = type === "junction" ? pathMod().resolve(path, "..", target) : target.replaceAll("/", "\\");
+  }
+  return [target, path, type];
+}
 function mkdirArgs(path, options) {
   const isMode = typeof options === "number" || typeof options === "string";
   const mode = parseMode(isMode ? options : options?.mode);
@@ -457,11 +496,12 @@ const nodeFs = {
     const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false, bigint);
     return raw === undefined ? undefined : makeStats(raw, bigint);
   },
-  readlinkSync(path) {
-    return __node.readlink(toPath(path));
+  readlinkSync(path, options) {
+    const encode = pathEncoder(options);
+    return encode(__node.readlink(toPath(path)));
   },
-  symlinkSync(target, path) {
-    __node.symlink(toPath(target), toPath(path));
+  symlinkSync(target, path, type) {
+    __node.symlink(...symlinkArgs(target, path, type));
   },
   accessSync(path, mode) {
     __node.access(toPath(path));
@@ -476,19 +516,20 @@ const nodeFs = {
     __node.lutimes(toPath(path), toUnixSeconds(atime), toUnixSeconds(mtime));
   },
   mkdtempSync(prefix, options) {
-    const dir = __node.mkdtemp(toPath(prefix));
-    return encOf(options) === "buffer" ? Buffer.from(dir, "utf8") : dir;
+    const encode = pathEncoder(options);
+    return encode(__node.mkdtemp(toPath(prefix)));
   },
   mkdtempDisposableSync(prefix, options) {
-    const path = nodeFs.mkdtempSync(prefix, options);
+    const encode = pathEncoder(options);
+    const dir = nodeFs.mkdtempSync(prefix);
     // Capture the absolute path before callers can change cwd or mutate a Buffer.
-    const raw = toPath(path);
-    const fullPath = __builtins.get("path").isAbsolute(raw) ? raw : process.cwd() + "/" + raw;
+    const fullPath = __builtins.get("path").isAbsolute(dir) ? dir : process.cwd() + "/" + dir;
     const remove = () => nodeFs.rmSync(fullPath, { recursive: true });
-    return { path, remove, [Symbol.dispose]: remove };
+    return { path: encode(dir), remove, [Symbol.dispose]: remove };
   },
-  realpathSync(path) {
-    return __node.realpath(toPath(path));
+  realpathSync(path, options) {
+    const encode = pathEncoder(options);
+    return encode(__node.realpath(toPath(path)));
   },
   statfsSync(path) {
     return __node.statfs(toPath(path));
@@ -709,12 +750,27 @@ nodeFs.readFile = function (...args) {
   fsBinding.open(path, 0, 0o666, req);
 };
 for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
-                    "link", "stat", "lstat", "statfs", "readlink", "symlink", "access", "chown",
-                    "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
+                    "link", "stat", "lstat", "statfs", "symlink", "access", "chown",
+                    "lchown", "utimes", "lutimes", "truncate", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
+}
+// A bad encoding throws here and does not reach the callback.
+for (const name of ["readlink", "mkdtemp", "realpath"]) {
+  nodeFs[name] = function (path, options, cb) {
+    if (typeof options === "function") { cb = options; options = undefined; }
+    assertCallback(cb);
+    const encode = pathEncoder(options);
+    deliverFs(fsPromises[name](path).then(encode), cb);
+  };
 }
 nodeFs.realpath.native = nodeFs.realpath;
 // These overloads validate before returning, including when the I/O will fail.
+nodeFs.symlink = function (target, path, type, cb) {
+  if (typeof type === "function") { cb = type; type = undefined; }
+  const args = symlinkArgs(target, path, type);
+  assertCallback(cb);
+  deliverFs(pathOp("symlink", ...args), cb);
+};
 nodeFs.mkdir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }
   const args = mkdirArgs(path, options);
@@ -1652,8 +1708,11 @@ const fsPromises = {
   stat: (path, options) => asyncStat("stat", path, options),
   async lstat(path, options) { return asyncStat("lstat", path, { bigint: options?.bigint }); },
   async statfs(path) { return pathOp("statfs", toPath(path)); },
-  async readlink(path) { return pathOp("readlink", toPath(path)); },
-  async symlink(target, path) { return pathOp("symlink", toPath(target), toPath(path)); },
+  async readlink(path, options) {
+    const encode = pathEncoder(options);
+    return encode(await pathOp("readlink", toPath(path)));
+  },
+  async symlink(target, path, type) { return pathOp("symlink", ...symlinkArgs(target, path, type)); },
   async access(path) { return pathOp("access", toPath(path)); },
   async chmod(path, mode) { return pathOp("chmod", toPath(path), parseRequiredMode(mode)); },
   async lchmod(path, mode) { return pathOp("lchmod", toPath(path), parseRequiredMode(mode)); },
@@ -1665,16 +1724,20 @@ const fsPromises = {
     return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, Number(len) || 0));
   },
   async mkdtemp(prefix, options) {
-    const dir = await pathOp("mkdtemp", toPath(prefix));
-    return encOf(options) === "buffer" ? Buffer.from(dir, "utf8") : dir;
+    const encode = pathEncoder(options);
+    return encode(await pathOp("mkdtemp", toPath(prefix)));
   },
   async mkdtempDisposable(prefix, options) {
-    const path = await fsPromises.mkdtemp(prefix, options);
-    const fullPath = pathMod().resolve(toPath(path));
+    const encode = pathEncoder(options);
+    const dir = await fsPromises.mkdtemp(prefix);
+    const fullPath = pathMod().resolve(dir);
     const remove = () => fsPromises.rm(fullPath, { recursive: true });
-    return { __proto__: null, path, remove, [Symbol.asyncDispose]: remove };
+    return { __proto__: null, path: encode(dir), remove, [Symbol.asyncDispose]: remove };
   },
-  async realpath(path) { return pathOp("realpath", toPath(path)); },
+  async realpath(path, options) {
+    const encode = pathEncoder(options);
+    return encode(await pathOp("realpath", toPath(path)));
+  },
   async opendir(path) {
     const p = toPath(path);
     const entries = await pathOp("scandir", p, false);

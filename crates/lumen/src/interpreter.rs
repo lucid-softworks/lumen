@@ -3800,9 +3800,8 @@ impl Interp {
         ok
     }
 
-    /// `o[n]` read fast path: an own dense data element on a plain object/array, fetched without
-    /// stringifying or hashing the index. `None` means "take the generic path" (miss, accessor,
-    /// exotic receiver, non-index number) — never "absent".
+    /// `o[n]` read fast path. `None` requests ordinary lookup; only a proven
+    /// miss on the receiver and its prototype chain yields `Some(Undefined)`.
     #[inline]
     pub(crate) fn fast_get_elem(&mut self, o: &Gc, n: f64) -> Option<Value> {
         let b = o.borrow();
@@ -3821,11 +3820,18 @@ impl Interp {
         if let Some(f) = b.props.mirror_get(n as u32) {
             return Some(Value::Num(f));
         }
-        let p = b.props.get_index(n as u32)?;
-        if p.accessor() {
+        if let Some(p) = b.props.get_index(n as u32) {
+            return (!p.accessor()).then(|| p.value());
+        }
+        if !matches!(b.exotic, Exotic::Array) || !b.props.eager_storage() {
             return None;
         }
-        Some(p.value())
+        if let Some(p) = b.props.far_index(n as u32) {
+            return (!p.accessor()).then(|| p.value());
+        }
+        (matches!(&b.proto, Some(p) if Rc::ptr_eq(p, &self.array_proto))
+            && self.array_prototypes_unshadowed())
+            .then_some(Value::Undefined)
     }
 
     /// `o[n] = v` write fast path: overwrite an existing own writable dense data element.

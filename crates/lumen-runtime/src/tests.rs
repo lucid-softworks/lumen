@@ -863,7 +863,7 @@ fn global_console_formats_its_arguments() {
             "[] [ '[  ]' ]",
             "{ constructor: [Getter] }",
             "[ [Getter] ]",
-            "{ a: 1 }",
+            "Proxy({ a: 1 })",
             "<[ 2 ]>",
         ]
     );
@@ -3096,7 +3096,7 @@ fn node_buffer_from_arraybuffer_shares_storage() {
 #[test]
 fn node_buffer_base64_matches_node() {
     let (mut rt, out, _err) = test_runtime();
-    // Generated with Node 24.22.2: short tails, padding, junk, URL-safe alphabet,
+    // Expected values come from Node.js 26.15.1: short tails, padding, junk, URL-safe alphabet,
     // non-ASCII UTF-16 units and deterministic randomized malformed strings.
     let source = format!(
         r#"
