@@ -33,6 +33,25 @@ fn assert_throws_arguments() {
                 check(await run(() => {}, {}), "ERR_ASSERTION", "Missing expected");
             }
 
+            // The function runs before the expected error is checked, also when it doesn't throw.
+            for (const args of [[5], ["a", "message"]]) {
+                for (const run of [throws, rejects]) {
+                    for (const end of [raise(a), () => {}]) {
+                        let calls = 0;
+                        check(await run(() => { calls++; end(); }, ...args), "ERR_INVALID_ARG_TYPE", 'The "error" argument');
+                        if (calls !== 1) throw Error(`the function ran ${calls} times`);
+                    }
+                }
+            }
+            // An invalid expected error must not leave the promise unhandled.
+            let unhandled = 0;
+            const count = () => { unhandled++; };
+            process.on("unhandledRejection", count);
+            check(await assert.rejects(Promise.reject(a), 5).catch((e) => e), "ERR_INVALID_ARG_TYPE", "Received type number (5)");
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            process.off("unhandledRejection", count);
+            if (unhandled !== 0) throw Error("the rejection was not handled");
+
             for (const args of [[], [undefined], [null], ["b"], [Error], [/a/], [{ message: "a" }], [new Error("a")], [() => true], [Error, "message"]]) {
                 assert.throws(raise(a), ...args);
                 await assert.rejects(Promise.reject(a), ...args);
