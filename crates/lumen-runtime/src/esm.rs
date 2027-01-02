@@ -354,7 +354,7 @@ fn resolve(
             target_suffix = extra;
             file
         };
-        let key = std::fs::canonicalize(&file)
+        let key = lumen_fs::canonicalize(&file)
             .unwrap_or_else(|_| file.to_path_buf())
             .to_string_lossy()
             .into_owned();
@@ -689,7 +689,7 @@ fn package_is_esm(pkg_dir: &Path) -> bool {
 
 /// Resolve the canonical key and source. CommonJS dependencies get a wrapper.
 fn module_key(file: &Path) -> String {
-    std::fs::canonicalize(file)
+    lumen_fs::canonicalize(file)
         .unwrap_or_else(|_| file.to_path_buf())
         .to_string_lossy()
         .into_owned()

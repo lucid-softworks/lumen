@@ -41,9 +41,7 @@ impl Graph {
         if let Some(id) = self.ids.get(file) {
             return Ok(*id);
         }
-        let path = file
-            .canonicalize()
-            .map_err(|e| format!("{}: {e}", file.display()))?;
+        let path = lumen_fs::canonicalize(file).map_err(|e| format!("{}: {e}", file.display()))?;
         Ok(*self.ids.entry(path.clone()).or_insert_with(|| {
             self.paths.push(path);
             self.paths.len() - 1

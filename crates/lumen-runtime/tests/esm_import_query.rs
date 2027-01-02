@@ -32,14 +32,17 @@ fn dynamic_import_preserves_query_in_module_identity() {
          export const meta = [import.meta.url, import.meta.filename, import.meta.dirname];\n",
     )
     .unwrap();
+    // Windows gives a verbatim path here, and modules have an ordinary one.
     let dir_canonical = fs::canonicalize(&dir)
         .unwrap_or_else(|_| dir.clone())
         .to_string_lossy()
-        .replace('\\', "/");
+        .replace('\\', "/")
+        .replace("//?/", "");
     let lit_dir_canonical = fs::canonicalize(&lit_dir)
         .unwrap_or_else(|_| lit_dir.clone())
         .to_string_lossy()
-        .replace('\\', "/");
+        .replace('\\', "/")
+        .replace("//?/", "");
     let mod_path = format!("{dir_canonical}/mod.mjs");
     let lit_mod_path = format!("{lit_dir_canonical}/mod.mjs");
     let entry_path = format!("{dir_canonical}/entry.mjs");

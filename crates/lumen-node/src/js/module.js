@@ -221,7 +221,7 @@ function resolvePackageImport(specifier, fromDir, conditions) {
   }
   if (!entry.startsWith("./")) return defaultResolveFilename(entry, scope.root, conditions);
   const target = packageExportFilename(scope.root, entry, scope.manifest);
-  if (readIfFile(target)) return __node.realpath(target);
+  if (readIfFile(target)) return __node.canonicalPath(target);
   throw Object.assign(new Error("Cannot find module '" + target + "'"), {code: "MODULE_NOT_FOUND"});
 }
 
@@ -251,7 +251,7 @@ function resolveNonCore(specifier, fromDir, conditions, paths) {
     for (const dir of paths ?? [fromDir]) {
       const base = path.resolve(dir, specifier);
       const found = directory ? loadAsDirectory(base, false) : loadAsFile(base) || loadAsDirectory(base);
-      if (found) return __node.realpath(found);
+      if (found) return __node.canonicalPath(found);
     }
     const e = new Error(`Cannot find module '${specifier}' from '${fromDir}'`);
     e.code = "MODULE_NOT_FOUND";
@@ -259,7 +259,7 @@ function resolveNonCore(specifier, fromDir, conditions, paths) {
   }
   if (specifier.startsWith("#")) return resolvePackageImport(specifier, fromDir, conditions);
   const found = loadNodeModules(specifier, fromDir, conditions, paths);
-  if (found) return __node.realpath(found);
+  if (found) return __node.canonicalPath(found);
   const e = new Error(`Cannot find module '${specifier}'`);
   e.code = "MODULE_NOT_FOUND";
   throw e;
@@ -361,7 +361,7 @@ function resolveFilename(specifier, fromDir, parentFilename) {
   });
   const url = String(result.url);
   if (url.startsWith("node:") || isBuiltin(url)) return url.startsWith("node:") ? url : "node:" + url;
-  if (url.startsWith("file://")) return __node.realpath(fileUrlToPath(url));
+  if (url.startsWith("file://")) return __node.canonicalPath(fileUrlToPath(url));
   throw new Error(
     `registerHooks: resolve returned unsupported URL scheme '${url}' (file:// and node: are supported in lumen)`,
   );
@@ -529,7 +529,7 @@ function runMain(filename, compiled, paths, bodies) {
       bundledPaths.get(from).set(specifier, target);
     }
   }
-  const resolved = compiled ? filename : __node.realpath(filename);
+  const resolved = compiled ? filename : __node.canonicalPath(filename);
   const module = new Module(resolved, null);
   module.id = ".";
   module.filename = resolved;
@@ -696,7 +696,7 @@ function _findPath(request, paths) {
   for (const p of paths || []) {
     const base = path.resolve(String(p), String(request));
     const found = loadAsFile(base) || loadAsDirectory(base);
-    if (found) return __node.realpath(found);
+    if (found) return __node.canonicalPath(found);
   }
   return false;
 }

@@ -503,7 +503,7 @@ const nodeFs = {
     return { path, remove, [Symbol.dispose]: remove };
   },
   realpathSync(path) {
-    return __node.realpath(toPath(path));
+    return __node.realpath(stepwisePath(path), "lstat");
   },
   statfsSync(path) {
     return __node.statfs(toPath(path));
@@ -595,7 +595,7 @@ const nodeFs = {
   fchownSync(fd, uid, gid) { __fs_native.fchownSync(fd, Number(uid), Number(gid)); },
   lchmodSync(path, mode) { __node.lchmod(toPath(path), parseRequiredMode(mode)); },
 };
-nodeFs.realpathSync.native = nodeFs.realpathSync;
+nodeFs.realpathSync.native = (path) => __node.realpath(toPath(path));
 
 // _toUnixTimestamp: seconds since epoch, from a number|string|Date (Node's internal helper).
 function toUnixSeconds(time) {
@@ -728,7 +728,8 @@ for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink
                     "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
 }
-nodeFs.realpath.native = nodeFs.realpath;
+nodeFs.realpath = Object.assign(callbackify(async (path) => pathOp("realpath", stepwisePath(path), "lstat")),
+                                { native: nodeFs.realpath });
 // These overloads validate before returning, including when the I/O will fail.
 nodeFs.symlink = function (target, path, type, cb) {
   if (typeof type === "function") { cb = type; type = undefined; }
@@ -824,6 +825,9 @@ nodeFs.writev = function (fd, buffers, position, cb) {
 
 // ---- cp / cpSync (recursive copy) ----
 const pathMod = () => __builtins.get("path");
+// `realpath` of Node resolves `..` in the text before it looks at the first component. The
+// component before a `..` does not have to exist. The `native` variants leave that to the system.
+const stepwisePath = (path) => pathMod().resolve(toPath(path));
 
 function cpOptions(options) {
   if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
