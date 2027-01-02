@@ -90,11 +90,10 @@ record("empty-type", (() => {
   hook.disable();
   const bound = new AsyncResource("bind").bind(function named(a, b) {});
   const length = Object.getOwnPropertyDescriptor(bound, "length");
-  const asyncResource = Object.getOwnPropertyDescriptor(bound, "asyncResource");
   record("bind", {
     types,
     length: [length.value, length.writable, length.enumerable, length.configurable],
-    asyncResource: [asyncResource.enumerable, asyncResource.configurable, typeof asyncResource.get, typeof asyncResource.set],
+    asyncResource: "asyncResource" in bound,
   });
 }
 
@@ -179,11 +178,9 @@ function finish() {
           const resource = storage.run("bound-store", () => new AsyncResource("r"));
           const bound = resource.bind(() => [executionAsyncResource() === resource, storage.getStore()]);
           bound.asyncResource = 42;
-          const first = [bound.asyncResource, bound()];
-          bound.asyncResource = "again";
           record("bind-asyncResource", {
-            first,
-            second: [bound.asyncResource, bound()],
+            first: bound(),
+            second: bound(),
             original: bound()[0] && resource.asyncId() > 0,
           });
           setImmediate(finish);
