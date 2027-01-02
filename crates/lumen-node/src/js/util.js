@@ -1152,6 +1152,38 @@ function storeOption(long, value, options, values) {
   }
 }
 
+// Checks one field of the parseArgs config. Nested fields are properties, the top level are arguments.
+function checkConfigField(value, name, type) {
+  const valid = type === "object" ? value !== null && typeof value === "object" && !Array.isArray(value)
+    : type === "Array" ? Array.isArray(value)
+    : typeof value === type;
+  if (valid) return;
+  const kind = name.includes(".") ? "property" : "argument";
+  const expected = type === "Array" ? "an instance of Array" : `of type ${type}`;
+  throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" ${kind} must be ${expected}. Received ${describeReceived(value)}`);
+}
+
+function checkOptionConfig(option, name) {
+  checkConfigField(option, name, "object");
+  const type = Object.hasOwn(option, "type") ? option.type : undefined;
+  if (type !== "string" && type !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}.type" property must be ('string|boolean'). Received ${describeReceived(type)}`);
+  }
+  if (Object.hasOwn(option, "short")) {
+    checkConfigField(option.short, `${name}.short`, "string");
+    if (option.short.length !== 1) {
+      throw codedError(TypeError, "ERR_INVALID_ARG_VALUE", `The property '${name}.short' must be a single character. Received ${inspect(option.short)}`);
+    }
+  }
+  const multiple = Object.hasOwn(option, "multiple") ? option.multiple : false;
+  checkConfigField(multiple, `${name}.multiple`, "boolean");
+  const value = Object.hasOwn(option, "default") ? option.default : undefined;
+  if (value === undefined) return;
+  if (!multiple) return checkConfigField(value, `${name}.default`, type);
+  checkConfigField(value, `${name}.default`, "Array");
+  for (let i = 0; i < value.length; i++) checkConfigField(value[i], `${name}.default[${i}]`, type);
+}
+
 function parseArgs(config) {
   config = config || {};
   const args = config.args ?? (typeof process !== "undefined" && process.argv ? process.argv.slice(2) : []);
@@ -1163,18 +1195,13 @@ function parseArgs(config) {
     : false;
   const options = config.options ?? {};
 
-  if (typeof allowNegative !== "boolean") {
-    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "allowNegative" argument must be of type boolean.');
-  }
-  if (typeof options !== "object" || options === null) {
-    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object.');
-  }
-  for (const name of Object.keys(options)) {
-    const opt = options[name];
-    if (typeof opt !== "object" || opt === null || (opt.type !== "string" && opt.type !== "boolean")) {
-      throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `options.${name}.type must be "string" or "boolean".`);
-    }
-  }
+  checkConfigField(args, "args", "Array");
+  checkConfigField(strict, "strict", "boolean");
+  checkConfigField(allowPositionals, "allowPositionals", "boolean");
+  checkConfigField(returnTokens, "tokens", "boolean");
+  checkConfigField(allowNegative, "allowNegative", "boolean");
+  checkConfigField(options, "options", "object");
+  for (const name of Object.keys(options)) checkOptionConfig(options[name], `options.${name}`);
 
   const tokens = tokenizeArgs(args, options);
   const result = { values: Object.create(null), positionals: [] };
