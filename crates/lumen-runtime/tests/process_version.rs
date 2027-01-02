@@ -1,6 +1,17 @@
 use lumen_runtime::{Completion, Runtime};
 
 #[test]
+fn process_reports_the_release_of_lumen() {
+    let source = format!(
+        "if (process.versions.lumen !== '{}') throw Error(process.versions.lumen);",
+        env!("CARGO_PKG_VERSION")
+    );
+    if let Completion::Throw { name, message } = Runtime::new().eval(&source).unwrap() {
+        panic!("{name}: {message}");
+    }
+}
+
+#[test]
 fn process_reports_the_node_version_that_lumen_follows() {
     let source = r#"
         const { version, versions } = process;
