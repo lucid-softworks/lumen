@@ -44,6 +44,12 @@ fn assert_partial_and_nan() {
                 // A rejected pair must be rejected again when it comes back.
                 [{ x: [{ a: 2 }], y: [{ a: 2 }] }, { x: [shared], y: [shared] }],
             ]);
+            // Only canonical indices are items. Other numeric keys are compared like any property.
+            for (const key of ["01", "4294967295"]) {
+                const array = (value) => Object.assign([], { [key]: value });
+                expectAll("partialDeepStrictEqual", true, [[array(1), array(1)], [array(1), []]]);
+                expectAll("partialDeepStrictEqual", false, [[[], array(1)], [array(2), array(1)]]);
+            }
             const cycle = { n: 1 }, expectedCycle = {};
             cycle.self = cycle;
             expectedCycle.self = expectedCycle;
