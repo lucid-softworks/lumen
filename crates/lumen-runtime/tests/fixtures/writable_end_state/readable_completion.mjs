@@ -1547,4 +1547,52 @@ for (const [data, size, expected, closed] of [
   s.destroy();
 }
 
+// Output written reentrantly by a data listener during an active
+// drain queues behind the buffered chunks instead of recursing
+// into a nested drain that would overtake the in-flight chunk.
+{
+  const s = new PassThrough();
+  const first = [];
+  const second = [];
+  const events = [];
+  s.write("a");
+  s.write("b");
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.on("data", chunk => {
+    first.push(chunk.toString());
+    if (chunk.toString() === "a") s.write("c");
+  });
+  s.on("data", chunk => second.push(chunk.toString()));
+  await turn();
+  await turn();
+  assert.deepEqual(first, ["a", "b", "c"]);
+  assert.deepEqual(second, ["a", "b", "c"]);
+  s.end();
+  await turn();
+  await turn();
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
+// With nothing else buffered, a reentrant write still emits
+// directly inside the running listener, as in Node.
+{
+  const s = new PassThrough();
+  const first = [];
+  const second = [];
+  s.write("a");
+  s.on("data", chunk => {
+    first.push(chunk.toString());
+    if (chunk.toString() === "a") s.write("c");
+  });
+  s.on("data", chunk => second.push(chunk.toString()));
+  await turn();
+  await turn();
+  assert.deepEqual(first, ["a", "c"]);
+  assert.deepEqual(second, ["c", "a"]);
+  s.destroy();
+}
+
 globalThis.passed = true;

@@ -192,9 +192,13 @@ defineMethods(Readable, class extends Stream {
       // Flowing mode was activated between writes, but resume() only
       // scheduled the drain. Queue behind the buffered chunks and drain
       // them first so new output cannot overtake existing output.
+      // If a drain is already running (a data listener wrote this
+      // chunk reentrantly), leave it for that drain's loop instead of
+      // recursing: the recursive drain would reach later listeners
+      // before the in-flight chunk does.
       state.buffer.push(chunk);
       state.length += state.objectMode ? 1 : chunk.length;
-      flow(this);
+      if (!state.flowRunning) flow(this);
     }
     else {
       state.buffer.push(chunk);
@@ -532,11 +536,17 @@ function scheduleFlow(stream) {
 
 function flow(stream) {
   const state = stream._readableState;
-  while (state.flowing && state.buffer.length) {
-    const chunk = state.buffer.shift();
-    state.length -= state.objectMode ? 1 : chunk.length;
-    state.dataEmitted = true;
-    stream.emit("data", chunk);
+  if (state.flowRunning) return;
+  state.flowRunning = true;
+  try {
+    while (state.flowing && state.buffer.length) {
+      const chunk = state.buffer.shift();
+      state.length -= state.objectMode ? 1 : chunk.length;
+      state.dataEmitted = true;
+      stream.emit("data", chunk);
+    }
+  } finally {
+    state.flowRunning = false;
   }
   maybeEmitEnd(stream);
 }
