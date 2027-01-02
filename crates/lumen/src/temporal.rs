@@ -77,7 +77,7 @@ pub fn days_in_month(y: i64, m: u8) -> u8 {
     }
 }
 /// Days since 1970-01-01 (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -85,7 +85,7 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
 }
-fn civil_from_days(z: i64) -> (i64, u8, u8) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u8, u8) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;
@@ -10609,14 +10609,16 @@ fn install_now(it: &mut Interp, ns: &Gc) {
     }
     fn now_zone(i: &mut Interp, v: &Value) -> Result<Rc<str>, Value> {
         match v {
-            Value::Undefined => Ok(Rc::from("UTC")),
+            Value::Undefined => Ok(Rc::from(crate::tz::system().name)),
             _ => tz_from_field(i, v),
         }
     }
     it.def_method(&now, "instant", 0, |i, _t, _| {
         Ok(make(i, "Temporal.Instant", Temporal::Instant(now_ns())))
     });
-    it.def_method(&now, "timeZoneId", 0, |_i, _t, _| Ok(Value::str("UTC")));
+    it.def_method(&now, "timeZoneId", 0, |_i, _t, _| {
+        Ok(Value::str(crate::tz::system().name))
+    });
     it.def_method(&now, "zonedDateTimeISO", 0, |i, _t, a| {
         let tz = now_zone(i, &arg(a, 0))?;
         let e = now_ns();

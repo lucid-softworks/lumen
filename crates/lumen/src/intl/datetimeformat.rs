@@ -361,7 +361,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
     let time_zone = {
         let v = ab(i.get_member(&options, "timeZone"))?;
         if matches!(v, Value::Undefined) {
-            "UTC".to_string()
+            crate::tz::system().name.to_string()
         } else {
             let raw = ab(i.to_string(&v))?.to_string();
             match canonicalize_time_zone(&raw) {
