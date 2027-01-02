@@ -119,7 +119,7 @@
 
   // The Node.js version whose behavior Lumen follows. Packages choose their code by it.
   process.version = "v26.15.1";
-  process.versions = { node: "26.15.1", lumen: "0.1.1", v8: "0.0.0" };
+  process.versions = { node: "26.15.1", lumen: proc.version(), v8: "0.0.0" };
 
   // Real OS-identity / control surface over the native ops. These need the (about-to-be-deleted)
   // `__proc` namespace, so they are wired here rather than in the lumen-node JS glue.
