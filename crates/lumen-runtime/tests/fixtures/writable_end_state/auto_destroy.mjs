@@ -488,6 +488,43 @@ for (const reentrantEnd of [true, false]) {
   assert.ok(results[0][1] && results[1][1], String(reentrantEnd));
 }
 
+// Callbacks owed by the outer frame count as outstanding work too:
+// with no end() queued nothing parks, but a writable-only finished()
+// registered inside the nested hook (after destroy(), before the
+// outer callback runs) still waits for the async cleanup error.
+{
+  const cleanupError = new Error("cleanup");
+  let cleanupDone = false;
+  let releaseFirst;
+  const results = [];
+  const s = new Writable({
+    emitClose: false,
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "1") releaseFirst = cb;
+      else {
+        cb();
+        this.destroy();
+        finished(s, { writable: true, readable: false }, error => results.push([error, cleanupDone]));
+        finishedPromise(s, { writable: true, readable: false }).then(
+          () => results.push([null, cleanupDone]), error => results.push([error, cleanupDone]));
+      }
+    },
+    destroy(_error, cb) { setImmediate(() => { cleanupDone = true; cb(cleanupError); }); },
+  });
+  s.on("error", () => {});
+  s.write("1", () => {});
+  s.write("2");
+  releaseFirst();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(results.length, 2);
+  assert.equal(results[0][0], cleanupError);
+  assert.equal(results[1][0], cleanupError);
+  assert.ok(results[0][1] && results[1][1]);
+}
+
 // Callbacks parked by finishAfterOuter count as outstanding work:
 // observers registered inside the outer write callback wait for the
 // async cleanup error instead of settling on the canceled finish.

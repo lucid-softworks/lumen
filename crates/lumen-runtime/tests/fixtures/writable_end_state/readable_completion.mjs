@@ -143,6 +143,49 @@ for (const Stream of [Duplex, Transform, PassThrough]) {
   assert.equal(s.closed, true);
 }
 
+// A readable listener installed after end() still gets its EOF
+// wake-up: the exact-sized read leaves the buffered EOF to a second
+// notification instead of stranding whole-stream completion.
+for (const install of ["sync", "microtask", "turn"]) {
+  for (const laterEOF of [false, true]) {
+    const s = new Duplex({
+      read() {},
+      final(cb) {
+        this.push("x");
+        if (laterEOF) setImmediate(() => this.push(null));
+        else this.push(null);
+        cb();
+      },
+    });
+    const events = [];
+    const reads = [];
+    s.on("end", () => events.push("end"));
+    s.on("finish", () => events.push("finish"));
+    s.on("close", () => events.push("close"));
+    finished(s, error => events.push(error ? "callback-error" : "callback"));
+    finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+    s.end();
+    const listen = () => s.on("readable", () => reads.push(s.read(1)?.toString() ?? null));
+    if (install === "sync") listen();
+    else if (install === "microtask") queueMicrotask(listen);
+    else await turn().then(listen);
+    await turn();
+    await turn();
+    await turn();
+    await turn();
+    assert.equal(reads[0], "x", install + ":" + laterEOF);
+    // Node v26 strands this exact-sized late read; Lumen completes it
+    // like the parent implementation.
+    if (!process.versions.lumen) continue;
+    assert.ok(events.includes("end"), install + ":" + laterEOF);
+    assert.ok(events.includes("close"), install + ":" + laterEOF);
+    assert.ok(events.includes("callback"), install + ":" + laterEOF);
+    assert.ok(events.includes("promise"), install + ":" + laterEOF);
+    assert.equal(s.closed, true, install + ":" + laterEOF);
+    assert.equal(s.readableLength, 0, install + ":" + laterEOF);
+  }
+}
+
 // EOF supplied outside the synchronous finalizer is later than the read.
 for (const mode of ["finish", "endCallback", "later"]) {
   const s = new Duplex({

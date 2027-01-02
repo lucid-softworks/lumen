@@ -157,12 +157,14 @@ defineMethods(Readable, class extends Stream {
         if (drainedDelivery) writable.drainedDeliveryId = 0;
         const drainedCheckpoint = writable.drainedCheckpointId || 0;
         if (drainedCheckpoint) writable.drainedCheckpointId = 0;
-        if ((writable.finalPending && writable.readAfterEnd) ||
+        const eofConsumed = (writable.finalPending && writable.readAfterEnd) ||
             (drained && ((drainedDelivery !== 0 && drainedDelivery === __asyncContext.executionAsyncId()) ||
               (drainedCheckpoint !== 0 && drainedCheckpoint === __asyncContext.microtaskCheckpoint() &&
                 __asyncContext.inMicrotaskCheckpoint()) ||
-              (drainedDelivery === 0 && drainedCheckpoint === 0 && __asyncContext.inMicrotaskCheckpoint()))))
-          maybeEmitEnd(this, true);
+              (drainedDelivery === 0 && drainedCheckpoint === 0 && __asyncContext.inMicrotaskCheckpoint())));
+        if (eofConsumed) maybeEmitEnd(this, true);
+        else if (state.eofBufferedDispatches === undefined)
+          state.eofBufferedDispatches = state.consumerDispatches || 0;
         return false;
       }
       maybeEmitEnd(this);
@@ -535,6 +537,7 @@ function readableListenerAdded(stream, event) {
 
 function scheduleBufferedReadable(stream, state, pushed = false, separateEOF = false) {
   if (state.readableScheduled && !separateEOF) return;
+  if (state.readableScheduled && separateEOF && state.ended) { state.pendingEOFWake = true; return; }
   // During delivery, only a read followed by new data warrants another
   // notification. Re-arming once() must not replay the remaining bytes.
   // An EOF wake-up requested before the running handler reads is the
@@ -550,13 +553,23 @@ function scheduleBufferedReadable(stream, state, pushed = false, separateEOF = f
     // An explicit read can queue end before this job runs. Only actual
     // delivery cancels an outstanding EOF notification.
     if (state.destroyed || (!state.length && (!state.ended || deliveredReadableEnds.has(state)))) return;
+    if (stream.listenerCount("readable") > 0)
+      state.consumerDispatches = (state.consumerDispatches || 0) + 1;
     state.readableDispatch = { read: false };
     try {
       stream.emit("readable");
     } finally {
+      const dispatchRead = state.readableDispatch?.read;
       state.readableDispatch = null;
       if (state.pendingEOFWake) {
         state.pendingEOFWake = false;
+        scheduleBufferedReadable(stream, state, true, true);
+      } else if (dispatchRead && (state.consumerDispatches || 0) === (state.eofBufferedDispatches || 0) + 1 &&
+          state.ended && !state.length && !state.endEmitted &&
+          !deliveredReadableEnds.has(state) && autoClosingDuplex(stream) &&
+          stream.listenerCount("readable") > 0 && !stream._writableState?.initialRead) {
+        // The handler read, but an exact-sized read leaves the buffered
+        // EOF no notification to consume it. Wake once more for EOF.
         scheduleBufferedReadable(stream, state, true, true);
       }
     }
@@ -1947,7 +1960,8 @@ function finished(stream, opts, cb) {
       }
       const pending = (active?.dispatched && !active.completed) ||
         pendingCount > 0 || wState.corkBuffer.length ||
-        wState.finishScheduled || wState.finalPending || wState.cancelPending || wState.deferPending;
+        wState.finishScheduled || wState.finalPending || wState.cancelPending || wState.deferPending ||
+        (wState.outerDeferredOwed > 0 && wState.advanceDepth > 0);
       if ((!wantWritable && rState) || (!wantReadable && !pending)) settle(error);
     }
   } else if (error) {
