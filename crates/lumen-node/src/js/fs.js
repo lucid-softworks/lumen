@@ -376,7 +376,11 @@ class ReadFileContext {
     }, error => this.close(error));
   }
   close(error) {
-    nodeFs.close(this.fd, closeError => this.callback(error || closeError || null, this.result));
+    nodeFs.close(this.fd, closeError => {
+      const err = error || closeError;
+      if (err) this.callback(err);
+      else this.callback(null, this.result);
+    });
   }
 }
 
@@ -680,7 +684,10 @@ async function readdirAsync(path, options) {
 // Invoke user callbacks outside promise reactions so thrown errors reach the
 // uncaught-exception handler and can never trigger a second callback.
 function deliverFs(promise, cb, ...extra) {
-  promise.then(value => process.nextTick(() => cb(null, value, ...extra)),
+  promise.then(value => process.nextTick(() => {
+                 if (value === undefined && extra.length === 0) cb(null);
+                 else cb(null, value, ...extra);
+               }),
                error => process.nextTick(() => cb(error)));
 }
 function callbackify(fn) {
