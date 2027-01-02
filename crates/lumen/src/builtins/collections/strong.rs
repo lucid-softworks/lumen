@@ -78,7 +78,11 @@ pub(super) fn install_map_like(
         if is_set { 1 } else { 2 },
         adder,
     );
-    if !is_set {
+    if is_set {
+        if let Some(Value::Obj(add)) = proto.borrow().props.get("add").map(|p| p.value()) {
+            it.extra_protos.insert("%SetAdd%", add);
+        }
+    } else {
         it.def_method(&proto, "get", 1, super::lookup::map_get);
     }
     let has_fn: NativeFn = if is_set {

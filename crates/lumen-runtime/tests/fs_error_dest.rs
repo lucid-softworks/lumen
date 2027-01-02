@@ -4,11 +4,12 @@ use lumen_runtime::Runtime;
 fn two_path_fs_errors_name_the_destination() {
     let dir = std::env::temp_dir().join(format!("lumen-fs-error-dest-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let base = dir.display().to_string().replace('\\', "/");
+    let from = dir.join("missing");
+    let to = dir.join("no-directory").join("target");
     let source = format!(
         r#"
             import fs from "node:fs";
-            const from = "{base}/missing", to = "{base}/no-directory/target";
+            const from = {from:?}, to = {to:?};
             const check = (error, syscall) => {{
                 if (error?.code !== "ENOENT" || error.syscall !== syscall) throw Error(`${{syscall}}: ${{error}}`);
                 if (error.path !== from || error.dest !== to) throw Error(`${{syscall}}: ${{error.path}}, ${{error.dest}}`);

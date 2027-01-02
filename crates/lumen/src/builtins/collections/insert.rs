@@ -48,10 +48,14 @@ pub(crate) fn set_add_owned(i: &mut Interp, this: &Value, key: Value) -> Result<
     let Some(data) = data(i, this, CollectionKind::Set) else {
         return Err(i.make_error("TypeError", "method called on an incompatible receiver"));
     };
+    insert_set_key(data, key);
+    Ok(())
+}
+
+pub(super) fn insert_set_key(data: &mut CollectionData, key: Value) {
     // Set iteration exposes either side of the pair. Both must contain canonical +0.
     let key = canonicalize_map_key(key);
     data.insert(key.clone(), key);
-    Ok(())
 }
 
 pub(super) fn map_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
