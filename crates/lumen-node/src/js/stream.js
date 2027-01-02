@@ -224,7 +224,10 @@ defineMethods(Readable, class extends Stream {
           state.readableHookSeq = state.duplexHookSeq || 0;
           scheduleBufferedReadable(this, state, true);
         }
-      } else this.emit("readable");
+      } else {
+        state.deliveringReadable = (state.deliveringReadable || 0) + 1;
+        try { this.emit("readable"); } finally { state.deliveringReadable--; }
+      }
     }
     // A read made by a listener during this delivery belongs to the
     // active write. Its marker must survive that write's callback,
@@ -246,7 +249,11 @@ defineMethods(Readable, class extends Stream {
     state.readStarted = true;
     if (state.objectMode) {
       if (state.readableDispatch && size !== 0) state.readableDispatch.read = true;
-      if (size === 0 || state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
+      if (size === 0 || state.buffer.length === 0) {
+        if (state.readableDispatch || state.deliveringReadable) maybeEndAfterRead(this, size, 0);
+        else maybeEmitEnd(this, true);
+        return null;
+      }
       state.dataEmitted = true;
       state.length--;
       const value = state.buffer.shift();
@@ -258,7 +265,11 @@ defineMethods(Readable, class extends Stream {
     if (!Number.isInteger(wanted) || wanted < 0) throw new RangeError("The value of size is out of range");
     // A read can request more data even when the buffer is too short.
     if (state.readableDispatch && requested !== 0) state.readableDispatch.read = true;
-    if (wanted === 0 || state.buffer.length === 0) { maybeEmitEnd(this, true); return null; }
+    if (wanted === 0 || state.buffer.length === 0) {
+      if (state.readableDispatch || state.deliveringReadable) maybeEndAfterRead(this, requested, 0);
+      else maybeEmitEnd(this, true);
+      return null;
+    }
     if (state.length < wanted) {
       if (!state.ended) return null;
       wanted = state.length;
@@ -592,7 +603,7 @@ function autoClosingDuplex(stream) {
 
 // Reading exactly the requested amount leaves EOF for the next read.
 function maybeEndAfterRead(stream, size, count) {
-  if (size === count && autoClosingDuplex(stream)) return;
+  if (count > 0 && size === count && autoClosingDuplex(stream)) return;
   // Draining the last chunk while _final is pending cannot use
   // readAfterEnd, which finalPending suppresses. Remember the drain
   // separately; push(null) may only consume it from a microtask job,
@@ -601,7 +612,8 @@ function maybeEndAfterRead(stream, size, count) {
   // which covers a drain delivered after its callback.
   const readable = stream._readableState;
   const writable = stream._writableState;
-  if (writable && !(writable.ended && !writable.finalPending && !writable.finishQueued && !writable.finished) &&
+  if (writable && (count > 0 || writable.finalPending || writable.finishQueued || writable.finished) &&
+      !(writable.ended && !writable.finalPending && !writable.finishQueued && !writable.finished) &&
       !writable.destroyed && !readable.destroyed &&
       !readable.ended && !readable.buffer.length && autoClosingDuplex(stream)) {
     writable.drainedWhileFinalPending = true;

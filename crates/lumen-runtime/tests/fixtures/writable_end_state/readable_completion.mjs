@@ -1821,6 +1821,59 @@ for (const sameCheckpoint of [true, false]) {
   }
 }
 
+// A sized-read loop's final empty read seals the drain for an EOF
+// produced in the same delivery: the exact-sized successful read
+// skips the drain mark, so the empty read must record it instead.
+for (const sameDelivery of [true, false]) {
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      setImmediate(() => {
+        this.push("x");
+        if (sameDelivery) this.push(null);
+        cb();
+        if (!sameDelivery) setImmediate(() => this.push(null));
+      });
+    },
+  });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => {
+    delivered = "";
+    let chunk;
+    while ((chunk = s.read(1)) !== null) delivered += chunk.toString();
+  });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered, "x", String(sameDelivery));
+  if (sameDelivery) {
+    assert.ok(events.includes("end"), String(sameDelivery));
+    assert.ok(events.includes("close"), String(sameDelivery));
+    assert.ok(events.includes("callback"), String(sameDelivery));
+    assert.ok(events.includes("promise"), String(sameDelivery));
+    assert.equal(s.closed, true, String(sameDelivery));
+  } else {
+    assert.deepEqual(events, ["finish"], String(sameDelivery));
+    assert.equal(s.closed, false, String(sameDelivery));
+    s.read(0);
+    await turn();
+    await turn();
+    assert.ok(events.includes("end"), String(sameDelivery));
+    assert.ok(events.includes("close"), String(sameDelivery));
+    assert.ok(events.includes("callback"), String(sameDelivery));
+    assert.ok(events.includes("promise"), String(sameDelivery));
+    assert.equal(s.closed, true, String(sameDelivery));
+  }
+}
+
 // A delivery read recorded before finalization reaches EOF through
 // a microtask-only flush, but not through a tick/immediate flush.
 for (const defer of [
