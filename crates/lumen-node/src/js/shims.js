@@ -856,10 +856,10 @@
     if (BOXED_TAGS.has(tagOf(expected)) && !sameHiddenValue(actual, expected)) return false;
     if (expected instanceof Map && !partialCollectionMatch(actual, expected, true, seen)) return false;
     if (expected instanceof Set && !partialCollectionMatch(actual, expected, false, seen)) return false;
-    if (ArrayBuffer.isView(expected) && !(expected instanceof DataView)) {
-      return tagOf(actual) === tagOf(expected) && partialArrayMatch(actual, expected, seen);
-    }
-    if (Array.isArray(expected) && !partialArrayMatch(actual, expected, seen)) return false;
+    const isTypedArray = ArrayBuffer.isView(expected) && !(expected instanceof DataView);
+    if (isTypedArray && tagOf(actual) !== tagOf(expected)) return false;
+    const hasItems = isTypedArray || Array.isArray(expected);
+    if (hasItems && !partialArrayMatch(actual, expected, seen)) return false;
     const actualIsError = actual instanceof Error;
     const expectedIsError = expected instanceof Error;
     if (actualIsError !== expectedIsError) return false;
@@ -872,8 +872,8 @@
       }
     }
     for (const k of enumerableKeys(expected, true)) {
-      // The items of an array were matched by order above.
-      if (Array.isArray(expected) && isArrayIndex(k)) continue;
+      // The items of arrays and typed arrays were matched by order above.
+      if (hasItems && isArrayIndex(k)) continue;
       if (!(k in actual)) return false;
       if (!partialMatch(actual[k], expected[k], seen)) return false;
     }
