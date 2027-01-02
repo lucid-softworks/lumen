@@ -166,7 +166,7 @@ impl TableEntity {
 }
 
 pub struct MemEntity {
-    /// Even grow(0) replaces the JS buffer on success for unshared memory.
+    /// Even grow(0) replaces the JS buffer wrapper on success.
     pub grown: bool,
     pub bytes: Vec<u8>,
     pub shared: Option<(u64, lumen_host::SharedMem)>,
@@ -795,7 +795,6 @@ impl Store {
         }
         let mem = &mut self.memories[mem_addr];
         let max = mem.max;
-        let is_shared = mem.is_shared();
         let grown_from = mem.with_bytes_mut(|bytes| {
             let old_pages = (bytes.len() / PAGE_SIZE) as u32;
             let new_pages = old_pages.saturating_add(delta as u32);
@@ -814,11 +813,8 @@ impl Store {
         });
         match grown_from {
             Some(old_pages) => {
-                // Unshared memory always detaches and replaces its ArrayBuffer, even on grow(0).
-                // Shared memory replaces its SharedArrayBuffer wrapper only when the byte length grows.
-                if !is_shared || delta > 0 {
-                    mem.grown = true;
-                }
+                // Every successful grow (including grow(0)) replaces the cached JS buffer wrapper.
+                mem.grown = true;
                 old_pages
             }
             None => -1,

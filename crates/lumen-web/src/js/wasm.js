@@ -59,7 +59,10 @@ class Memory {
       if (!descriptor || typeof descriptor !== "object") {
         throw new TypeError("WebAssembly.Memory(): Argument 0 must be a memory descriptor");
       }
-      const initial = descriptor.initial !== undefined ? descriptor.initial : 0;
+      const initial = descriptor.initial;
+      if (initial === undefined) {
+        throw new TypeError("WebAssembly.Memory(): initial is required");
+      }
       const maximum = descriptor.maximum;
       const shared = Boolean(descriptor.shared);
       if (shared && maximum === undefined) {

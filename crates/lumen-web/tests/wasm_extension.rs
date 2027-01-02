@@ -289,6 +289,10 @@ fn shared_wasm_memory_uses_shared_array_buffer_and_shares_writes_and_growth() {
     let mut engine = Engine::new();
     install(&mut engine, &[lumen_web::wasm_extension()]);
     let script = r#"
+        let missingInitialErr = false;
+        try { new WebAssembly.Memory({maximum:2, shared:true}); }
+        catch (err) { missingInitialErr = err instanceof TypeError; }
+
         let missingMaxErr = false;
         try { new WebAssembly.Memory({initial:1, shared:true}); }
         catch (err) { missingMaxErr = err instanceof TypeError; }
@@ -297,16 +301,25 @@ fn shared_wasm_memory_uses_shared_array_buffer_and_shares_writes_and_growth() {
         try { new WebAssembly.Memory({initial:2, maximum:1, shared:true}); }
         catch (err) { invalidRangeErr = err instanceof RangeError; }
 
-        const memory = new WebAssembly.Memory({initial:1, maximum:2, shared:true});
+        let reads = 0;
+        const memory = new WebAssembly.Memory({
+            get initial() { return ++reads; },
+            maximum: 2,
+            shared: true,
+        });
         const original = memory.buffer;
         const tag = Object.prototype.toString.call(original);
         const isSab = original instanceof SharedArrayBuffer;
         const oldView = new Uint8Array(original);
         oldView[0] = 37;
 
-        // grow(0) keeps the same SharedArrayBuffer instance
+        // grow(0) refreshes the SharedArrayBuffer wrapper while aliasing the same bytes
         const prev0 = memory.grow(0);
-        const sameAfterZero = memory.buffer === original;
+        const afterZero = memory.buffer;
+        const replacedAfterZero = afterZero !== original && afterZero instanceof SharedArrayBuffer;
+        const zeroView = new Uint8Array(afterZero);
+        zeroView[5] = 61;
+        const aliasedAfterZero = oldView[5] === 61 && zeroView[0] === 37;
 
         // Import shared env.m (limits flag=3: min=1, max=2, shared=true),
         // initialize byte 1 to 45, export r(addr) -> i32.load8_u, w(addr, v) -> i32.store8, g() -> memory.grow(1).
@@ -349,20 +362,54 @@ fn shared_wasm_memory_uses_shared_array_buffer_and_shares_writes_and_growth() {
         oldView[4] = 88;
         let pastMaxErr = false;
         try { memory.grow(1); } catch (err) { pastMaxErr = err instanceof RangeError; }
+        const failedGrowPreservesIdentity = memory.buffer === grown;
+
+        // Binary validation & CompileError for invalid memory limits (declared & imported)
+        // LEB128(65536) = [0x80, 0x80, 0x04]; LEB128(65537) = [0x81, 0x80, 0x04]
+        const invalidModules = [
+            // Declared shared memory min=2 > max=1
+            Uint8Array.of(0,97,115,109,1,0,0,0, 5,4,1, 3,2,1),
+            // Declared memory min=65537 (exceeds memory32 65536-page limit)
+            Uint8Array.of(0,97,115,109,1,0,0,0, 5,5,1, 0, 0x81,0x80,0x04),
+            // Declared shared memory max=65537
+            Uint8Array.of(0,97,115,109,1,0,0,0, 5,6,1, 3, 1, 0x81,0x80,0x04),
+            // Imported shared memory min=2 > max=1
+            Uint8Array.of(0,97,115,109,1,0,0,0, 2,11,1, 3,101,110,118, 1,109, 2, 3,2,1),
+            // Imported memory min=65537
+            Uint8Array.of(0,97,115,109,1,0,0,0, 2,12,1, 3,101,110,118, 1,109, 2, 0, 0x81,0x80,0x04),
+            // Imported shared memory max=65537
+            Uint8Array.of(0,97,115,109,1,0,0,0, 2,13,1, 3,101,110,118, 1,109, 2, 3, 1, 0x81,0x80,0x04),
+        ];
+        let allInvalidRejected = true;
+        for (const bad of invalidModules) {
+            if (WebAssembly.validate(bad)) allInvalidRejected = false;
+            try { new WebAssembly.Module(bad); allInvalidRejected = false; }
+            catch (err) { if (!(err instanceof WebAssembly.CompileError)) allInvalidRejected = false; }
+        }
+        // Valid 65536-page boundary for declared & imported shared memory
+        const validMaxDeclared = WebAssembly.validate(
+            Uint8Array.of(0,97,115,109,1,0,0,0, 5,6,1, 3, 1, 0x80,0x80,0x04)
+        );
+        const validMaxImported = WebAssembly.validate(
+            Uint8Array.of(0,97,115,109,1,0,0,0, 2,13,1, 3,101,110,118, 1,109, 2, 3, 1, 0x80,0x80,0x04)
+        );
 
         [
+            missingInitialErr,
             missingMaxErr,
             invalidRangeErr,
+            reads,
             mismatchLinkErr,
             tag,
             isSab,
             prev0,
-            sameAfterZero,
+            replacedAfterZero,
+            aliasedAfterZero,
             wasmSawJsWrite,
             jsSawDataSeg,
             jsSawWasmWrite,
             prevGrow,
-            grown !== original,
+            grown !== afterZero,
             grown instanceof SharedArrayBuffer,
             original.byteLength,
             oldView.length,
@@ -373,12 +420,16 @@ fn shared_wasm_memory_uses_shared_array_buffer_and_shares_writes_and_growth() {
             newView[4],
             r(3),
             r(4),
-            pastMaxErr
+            pastMaxErr,
+            failedGrowPreservesIdentity,
+            allInvalidRejected,
+            validMaxDeclared,
+            validMaxImported
         ].join(",")
     "#;
     assert_eq!(
         eval(&mut engine, script),
-        "true,true,true,[object SharedArrayBuffer],true,1,true,37,45,99,1,true,true,65536,65536,131072,131072,37,77,88,77,88,true"
+        "true,true,true,1,true,[object SharedArrayBuffer],true,1,true,true,37,45,99,1,true,true,65536,65536,131072,131072,37,77,88,77,88,true,true,true,true,true"
     );
 }
 
