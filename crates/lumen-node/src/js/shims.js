@@ -693,28 +693,35 @@
     return Reflect.ownKeys(value).filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
   }
 
+  const isObject = (value) => value !== null && typeof value === "object";
+
   function collectionEqual(a, b, isMap, strict, seen) {
     if (a.size !== b.size) return false;
-    let remaining;
+    const sameValue = (key, other) => !isMap || deepEq(a.get(key), b.get(other), strict, seen);
+    // Keys of `b` without an identical entry in `a`. Object keys of a Map are always searched.
+    const rest = new Set();
+    for (const key of b.keys()) {
+      if (a.has(key) && !(isMap && isObject(key)) && sameValue(key, key)) continue;
+      // Node never pairs null with undefined when `b` has both.
+      if (!isObject(key) && (strict || (key == null && b.has(null) && b.has(undefined)))) return false;
+      rest.add(key);
+    }
+    // Loose equality isn't transitive, so the order of the search can change the result. Like Node,
+    // try the first candidate, then the others from the end. Each candidate matches only once.
+    const candidates = [...rest];
+    let start = 0, end = candidates.length - 1, fromStart = true;
     for (const key of a.keys()) {
-      // Primitive keys retain the collection's native SameValueZero lookup.
-      if (key === null || typeof key !== "object") {
-        if (!b.has(key) || (isMap && !deepEq(a.get(key), b.get(key), strict, seen))) return false;
-        continue;
-      }
-      // Equal-looking keys can have different values. Match the entire entry
-      // and consume each candidate once, even when the key identity is shared.
-      remaining ??= new Set(b.keys());
-      let matched = false;
-      for (const candidate of remaining) {
-        if (candidate === null || typeof candidate !== "object") continue;
-        if (!deepEq(key, candidate, strict, seen)) continue;
-        if (isMap && !deepEq(a.get(key), b.get(candidate), strict, seen)) continue;
-        remaining.delete(candidate);
-        matched = true;
-        break;
-      }
-      if (!matched) return false;
+      if (b.has(key) && !rest.has(key)) continue;
+      // The values of an identical primitive key are already known to differ.
+      const matches = (other) => (isObject(key) || !Object.is(key, other))
+        && deepEq(key, other, strict, seen) && sameValue(key, other);
+      if (fromStart && matches(candidates[start])) { start++; continue; }
+      const first = fromStart ? start + 1 : start;
+      let i = end;
+      while (i >= first && !matches(candidates[i])) i--;
+      if (i < first) return false;
+      fromStart = i !== end;
+      candidates[i] = candidates[end--];
     }
     return true;
   }
@@ -733,7 +740,7 @@
       // An own `byteLength` can hide a difference in the real lengths.
       return bytesEqual(x, y);
     }
-    if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
+    if (tag !== other) return false;
     // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
     return (tag === "Object" && other === "Object") || Object.is(boxedValue(a), boxedValue(b));
   }
@@ -743,6 +750,8 @@
   const { getTime: dateGetTime } = Date.prototype;
   function deepEq(a, b, strict, seen) {
     if (strict ? Object.is(a, b) : a === b) return true;
+    // `==` would convert an object to compare it with a primitive. Node doesn't.
+    if (isObject(a) !== isObject(b)) return false;
     if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
       return strict ? Object.is(a, b) : a == b;
     }
