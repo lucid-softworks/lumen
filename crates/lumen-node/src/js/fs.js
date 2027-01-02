@@ -70,25 +70,29 @@ function makeStats(raw, bigint = false) {
   return stat;
 }
 
-// A Dirent (readdir withFileTypes).
+// Node stores the numeric UV_DIRENT_* type under a symbol, not a string key.
+const kDirentType = Symbol("type");
+const direntTypes = {
+  other: 0, file: 1, dir: 2, symlink: 3, fifo: 4, socket: 5, char: 6, block: 7,
+};
+
 class Dirent {
-  constructor(name, kind, parentPath) {
+  constructor(name, type, parentPath) {
     this.name = name;
     this.parentPath = parentPath;
-    this.path = parentPath;
-    this._kind = kind;
+    this[kDirentType] = type;
   }
-  isFile() { return this._kind === "file"; }
-  isDirectory() { return this._kind === "dir"; }
-  isSymbolicLink() { return this._kind === "symlink"; }
-  isBlockDevice() { return false; }
-  isCharacterDevice() { return false; }
-  isFIFO() { return false; }
-  isSocket() { return false; }
+  isFile() { return this[kDirentType] === direntTypes.file; }
+  isDirectory() { return this[kDirentType] === direntTypes.dir; }
+  isSymbolicLink() { return this[kDirentType] === direntTypes.symlink; }
+  isBlockDevice() { return this[kDirentType] === direntTypes.block; }
+  isCharacterDevice() { return this[kDirentType] === direntTypes.char; }
+  isFIFO() { return this[kDirentType] === direntTypes.fifo; }
+  isSocket() { return this[kDirentType] === direntTypes.socket; }
 }
 
 function makeDirent(name, kind, parentPath) {
-  return new Dirent(name, kind, parentPath);
+  return new Dirent(name, direntTypes[kind], parentPath);
 }
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
