@@ -882,9 +882,8 @@ function sameContents(a, b, tag, seen, skipPrototype) {
     if (!left || !right || a.byteLength !== b.byteLength || !bytesEqual(left, right)) return false;
   } else if (ArrayBuffer.isView(a)) {
     if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if (!deepStrictEqual(a[i], b[i], seen, skipPrototype)) return false;
-    }
+    const x = typedArrayBits(a), y = typedArrayBits(b);
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
   }
   if (tag === "Map") {
     if (a.size !== b.size) return false;
