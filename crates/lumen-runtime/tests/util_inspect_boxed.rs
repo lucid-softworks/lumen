@@ -1,6 +1,6 @@
 use lumen_runtime::{Completion, Runtime};
 
-// Expected strings are the output of Node 24.14.1.
+// Expected strings are the output of Node.js 26.15.1.
 #[test]
 fn inspect_shows_the_primitive_inside_a_boxed_value() {
     let source = r#"
@@ -17,7 +17,7 @@ fn inspect_shows_the_primitive_inside_a_boxed_value() {
             [Object(Symbol('q')), '[Symbol: Symbol(q)]'], [new Count(3), '[Number (Count): 3]'],
             [setPrototypeOf(Object('ab'), null), "[String (null prototype): 'ab']"],
             [setPrototypeOf(Object(Symbol('a')), null), '[Symbol (null prototype): Symbol(a)]'],
-            [new Proxy(Object(5), {}), '[Number: 5]'],
+            [new Proxy(Object(5), {}), 'Proxy([Number: 5])'],
             [[Object(1), { a: Object('') }], "[ [Number: 1], { a: [String: ''] } ]"],
             [new Map([[Object(1), Object('k')]]), "Map(1) { [Number: 1] => [String: 'k'] }"],
             [Object(12345), '[Number: 12_345]', { numericSeparator: true }],
