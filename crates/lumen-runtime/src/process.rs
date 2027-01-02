@@ -92,6 +92,8 @@ pub(crate) fn extension() -> Extension {
             (
                 "__proc",
                 ops![
+                    // Releases bump this in Cargo.toml.
+                    "version" (0) => |_, _, _| Ok(Value::str(env!("CARGO_PKG_VERSION"))),
                     "isTerminal" (1) => |_, _, args| {
                         use std::io::IsTerminal;
                         Ok(Value::Bool(if matches!(args.first(), Some(Value::Bool(true))) {
