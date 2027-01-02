@@ -107,9 +107,10 @@ function readdirResult(entries, root, options) {
   if (!options?.withFileTypes) return entries.map(([raw, , dir]) => name(within(dir, raw)));
   const parentPath = (dir) => {
     if (!dir.length) return root;
-    if (!binary) return join(root, name(dir));
-    const base = typeof root === "string" ? [Buffer.from(join(root, sep))] : [root, Buffer.from(sep)];
-    return Buffer.concat([...base, dir]);
+    const isText = typeof root === "string";
+    if (isText && !binary) return join(root, name(dir));
+    const base = isText ? [Buffer.from(join(root, sep))] : [root, Buffer.from(sep)];
+    return Buffer.concat([...base, Buffer.from(name(dir))]);
   };
   return entries.map(([raw, kind, dir]) => makeDirent(name(raw), kind, parentPath(dir)));
 }
@@ -120,8 +121,17 @@ function rawNamesEncoding(options) {
 }
 // The arguments of a native listing: path, readdir or opendir, recursive, names as bytes.
 function readdirArgs(path, options) {
-  const raw = rawNamesEncoding(options);
-  return [raw === "buffer" ? openPath(path) : toPath(path), true, !!options?.recursive, !!raw];
+  checkEncoding(encOf(options));
+  return [openPath(path), true, !!options?.recursive, !!rawNamesEncoding(options)];
+}
+// The root that entries are reported under. A Buffer stays one, on Windows too.
+const readdirRoot = (path, native) => (path instanceof Uint8Array ? path : native);
+function checkEncoding(encoding) {
+  if (!encoding || encoding === "buffer" || Buffer.isEncoding(encoding)) return;
+  const received = typeof encoding === "string" ? `'${encoding}'` : String(encoding);
+  throw Object.assign(new TypeError(`The argument 'encoding' is invalid encoding. Received ${received}`), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
 }
 function checkRecursive(options) {
   if (options?.recursive != null && typeof options.recursive !== "boolean") {
@@ -471,8 +481,9 @@ const nodeFs = {
     const args = readdirArgs(path, options);
     checkRecursive(options);
     const [root, , recursive, raw] = args;
-    if (!recursive && !raw && !options?.withFileTypes) return __fs_native.readdirSync(root);
-    return readdirResult(__node.readdirTypes(...args), root, options);
+    const plain = !recursive && !raw && !options?.withFileTypes;
+    if (plain && typeof root === "string") return __fs_native.readdirSync(root);
+    return readdirResult(__node.readdirTypes(...args), readdirRoot(path, root), options);
   },
   unlinkSync(path) {
     __fs_native.unlinkSync(toPath(path));
@@ -695,7 +706,7 @@ async function asyncStat(op, path, options) {
 }
 async function readdirAsync(path, options) {
   const args = readdirArgs(path, options);
-  return readdirResult(await pathOp("scandir", ...args), args[0], options);
+  return readdirResult(await pathOp("scandir", ...args), readdirRoot(path, args[0]), options);
 }
 
 // Invoke user callbacks outside promise reactions so thrown errors reach the
@@ -760,7 +771,7 @@ nodeFs.mkdir = function (path, options, cb) {
 nodeFs.readdir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }
   assertCallback(cb);
-  toPath(path);
+  readdirArgs(path, options);
   checkRecursive(options);
   deliverFs(fsPromises.readdir(path, options), cb);
 };

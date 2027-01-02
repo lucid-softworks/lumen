@@ -127,6 +127,57 @@ fn directory_entries_use_the_requested_encoding() {
     assert_eq!(output, format!("{top}\n{top},{nested}\n{hex}\n{top}\n"));
 }
 
+#[test]
+fn a_buffer_path_stays_a_buffer_in_every_encoding() {
+    let dir = tree("readdir-buffer-root");
+    let output = run(
+        &dir,
+        r#"
+        const fs = require("node:fs"), { sep } = require("node:path");
+        const root = Buffer.from("root"), text = (v) => Buffer.isBuffer(v) ? `<${v}>` : v;
+        const show = (list) => console.log(list.slice(0, 5).map((e) =>
+            e.name ? `${text(e.parentPath)}:${text(e.name)}` : text(e)).join().replaceAll(sep, "/"));
+        const types = { recursive: true, withFileTypes: true };
+        show(fs.readdirSync(root));
+        show(fs.readdirSync(root, types));
+        show(fs.readdirSync(root, { ...types, encoding: "hex" }));
+        fs.promises.readdir(root, { ...types, encoding: "hex" }).then(show);
+        "#,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    let text = "<root>:0,<root>:a,<root>:empty,<root>:z,<root/a>:1";
+    let hex = "<root>:30,<root>:61,<root>:656d707479,<root>:7a,<root/61>:31";
+    assert_eq!(output, format!("0,a,empty,z\n{text}\n{hex}\n{hex}\n"));
+}
+
+#[test]
+fn an_unknown_encoding_is_rejected_before_reading() {
+    let dir = tree("readdir-bad-encoding");
+    let output = run(
+        &dir,
+        r#"
+        const fs = require("node:fs"), invalid = (e) => console.log(e.code === "ERR_INVALID_ARG_VALUE");
+        const unexpected = () => console.log("accepted");
+        (async () => {
+            const bad = "not-a-real-encoding";
+            // The directory does not exist, and `recursive` is also wrong in the last one.
+            for (const options of [bad, { encoding: bad }, { encoding: "BUFFER" }, { encoding: bad, recursive: 1 }]) {
+                try { fs.readdirSync("missing", options); unexpected(); } catch (e) { invalid(e); }
+                try { fs.readdir("missing", options, unexpected); unexpected(); } catch (e) { invalid(e); }
+                await fs.promises.readdir("missing", options).then(unexpected, invalid);
+            }
+            console.log(fs.readdirSync("root", { encoding: "HEX" }).join());
+            console.log(fs.readdirSync("root", { encoding: null }).join());
+        })();
+        "#,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        output,
+        format!("{}30,61,656d707479,7a\n0,a,empty,z\n", "true\n".repeat(12))
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn listings_keep_names_that_are_not_utf8() {
@@ -154,7 +205,11 @@ fn listings_keep_names_that_are_not_utf8() {
         show(fs.readdirSync(root, { encoding: "buffer" }));
         show(fs.readdirSync(root, options));
         showTypes(fs.readdirSync(root, { ...options, withFileTypes: true }));
-        show(fs.readdirSync(Buffer.from("726f6f742f656d7074792f64fd", "hex"), options));
+        const inner = Buffer.from("726f6f742f656d7074792f64fd", "hex");
+        show(fs.readdirSync(inner, options));
+        show(fs.readdirSync(inner, { recursive: true, encoding: "hex" }));
+        show(fs.readdirSync(inner));
+        showTypes(fs.readdirSync(inner, { encoding: "latin1", withFileTypes: true }));
         show(fs.readdirSync(root, { recursive: true }));
         fs.promises.readdir(root, options).then(show);
         "#,
@@ -163,6 +218,7 @@ fn listings_keep_names_that_are_not_utf8() {
     assert_eq!(
         output,
         "64fd\n64fd,64fd2ffe\nroot/empty,64fd,726f6f742f656d7074792f64fd,fe\nfe\n\
+         fe\n\u{fffd}\n726f6f742f656d7074792f64fd,\u{fe}\n\
          d\u{fffd},d\u{fffd}/\u{fffd}\n64fd,64fd2ffe\n"
     );
 }
