@@ -184,6 +184,7 @@ function Socket(options) {
   if (options === null || typeof options !== "object") options = {};
   if (options.fd !== undefined) fdNotSupported("new Socket({ fd })");
   Duplex.call(this, {});
+  transportWritableStates.add(this._writableState);
   this._writableState.deferWriteDispatch = true;
   this._id = null;
   this.connecting = false;
@@ -248,6 +249,7 @@ defineMethods(Socket, class extends Duplex {
     const host = options.host !== undefined ? String(options.host) : "localhost";
     if (this._closeEmitted) {
       this._resetForReconnect();
+      transportWritableStates.add(this._writableState);
       this.destroyed = this._sawEof = this._hadError = false;
       this._closeEmitted = this._closeDelivered = false;
       this._peerWriteError = undefined;

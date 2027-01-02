@@ -131,7 +131,10 @@ pub enum Coroutine {
 impl Coroutine {
     #[inline]
     pub(crate) fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
-        match self {
+        // A parked top-level await must not put driver callbacks in a
+        // module checkpoint. Restore the driver for every backend.
+        let module_body = i.module_body;
+        let result = match self {
             #[cfg(all(
                 feature = "fibers",
                 target_os = "linux",
@@ -140,7 +143,9 @@ impl Coroutine {
             Coroutine::Fiber(c) => c.resume(i, signal),
             Coroutine::Thread(c) => c.resume(i, signal),
             Coroutine::Vm(c) => c.resume(i, signal),
-        }
+        };
+        i.module_body = module_body;
+        result
     }
     /// Whether the body has finished (further resumes are no-ops).
     #[inline]
@@ -264,6 +269,9 @@ impl Drop for ThreadCoro {
 /// Park the running coroutine, hand `msg` (a `Yield` or `Await`) to the driver, and block until
 /// resumed. Restores the body's scalar context (which the driver mutated while it ran).
 fn park(i: &mut Interp, msg: Suspend) -> Resume {
+    // An await resumes its evaluation. A synchronous generator yield
+    // instead inherits the checkpoint of the next caller.
+    let module_body = matches!(msg, Suspend::Await(_)).then_some(i.module_body);
     let (gen_strict, gen_depth, gen_tco) = (i.strict, i.depth, i.tco_ok);
     #[cfg(all(
         feature = "fibers",
@@ -275,6 +283,7 @@ fn park(i: &mut Interp, msg: Suspend) -> Resume {
         // SAFETY: Fiber::resume passes the live interpreter on every handoff,
         // and the driver stays suspended until this stack yields or returns.
         let i = unsafe { &mut *interp };
+        i.module_body = module_body.unwrap_or(i.module_body);
         (i.strict, i.depth, i.tco_ok) = (gen_strict, gen_depth, gen_tco);
         return resumed;
     }
@@ -288,6 +297,7 @@ fn park(i: &mut Interp, msg: Suspend) -> Resume {
         Ok((InterpPtr(interp), r)) => {
             // SAFETY: the driver sent its live interpreter and is now blocked in `recv`.
             let i = unsafe { &mut *interp };
+            i.module_body = module_body.unwrap_or(i.module_body);
             (i.strict, i.depth, i.tco_ok) = (gen_strict, gen_depth, gen_tco);
             r
         }

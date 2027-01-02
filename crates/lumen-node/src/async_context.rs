@@ -3,6 +3,8 @@ use lumen_host::{ops, AsyncLifecycle, Ctx, MicrotaskReporter, OpDecl, PromiseHoo
 pub const OPS: &[OpDecl] = ops![
     "capture" (0) => capture,
     "currentJob" (0) => current_job,
+    "inMicrotaskCheckpoint" (0) => in_microtask_checkpoint,
+    "microtaskCheckpoint" (0) => microtask_checkpoint,
     "exchange" (1) => exchange,
     "queueMicrotask" (1) => queue_microtask,
     "reportPromiseHookError" (1) => report_promise_hook_error,
@@ -23,6 +25,18 @@ fn arg(args: &[Value], index: usize) -> Value {
 
 fn current_job(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
     Ok(Value::Num(ctx.current_async_job_id() as f64))
+}
+
+// Node evaluates ES modules in a promise job. Lumen may enter the module
+// body directly before its first await, outside a tracked microtask.
+fn in_microtask_checkpoint(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(
+        ctx.current_async_job_id() != 0 || ctx.evaluating_module(),
+    ))
+}
+
+fn microtask_checkpoint(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(ctx.current_microtask_checkpoint() as f64))
 }
 
 fn capture(ctx: &mut Ctx, _: Value, _: &[Value]) -> Result<Value, Value> {

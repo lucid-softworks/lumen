@@ -1239,6 +1239,8 @@ pub struct Interp {
     pub(crate) short_circuit: bool,
     /// The `import.meta` object for the module currently executing (None in script code).
     pub(crate) import_meta: Option<Value>,
+    /// Active module job, independent of import.meta retained across suspension.
+    pub(crate) module_body: bool,
     /// Default referrer for a bare `import()` in script code (so relative specifiers resolve).
     pub(crate) import_base: String,
     /// Loaded module namespace objects, keyed by canonical specifier (for `import()` + caching).
@@ -1368,6 +1370,11 @@ pub struct Interp {
     pub(crate) track_async_jobs: bool,
     pub(crate) async_job_sequence: u64,
     pub(crate) active_async_job: u64,
+    /// Generation of the current microtask checkpoint: starts at 1 (the
+    /// module body shares it with the first drain) and increments when
+    /// the outermost microtask drain finishes.
+    pub(crate) microtask_checkpoint: u64,
+    pub(crate) microtask_drain_depth: u32,
     /// Promise lifecycle hooks. `None` keeps every promise fast path enabled.
     pub(crate) promise_hooks: Option<Box<PromiseHooks>>,
     pub(crate) promise_init_parent: Value,
@@ -2086,6 +2093,7 @@ impl Interp {
             wk_syms: Vec::new(),
             short_circuit: false,
             import_meta: None,
+            module_body: false,
             import_base: String::new(),
             modules: crate::modules::RealmModuleMap::new(module_realm.clone()),
             module_recs: crate::modules::RealmModuleMap::new(module_realm.clone()),
@@ -2168,6 +2176,8 @@ impl Interp {
             track_async_jobs: false,
             async_job_sequence: 0,
             active_async_job: 0,
+            microtask_checkpoint: 1,
+            microtask_drain_depth: 0,
             promise_hooks: None,
             promise_init_parent: Value::Undefined,
             promise_hook_errors: Vec::new(),
@@ -2938,11 +2948,23 @@ impl Interp {
         self.track_async_jobs = true;
     }
 
+    /// Whether execution is inside a module job. Synchronous requires inherit their caller.
+    pub fn evaluating_module(&self) -> bool {
+        self.module_body
+    }
+
     /// The current microtask job's identity, or zero outside a job. Nested job execution gets a
     /// different identity and restores the enclosing job's identity on return. Enable tracking
     /// before running user code with [`Interp::enable_async_job_tracking`].
     pub fn current_async_job_id(&self) -> u64 {
         self.active_async_job
+    }
+
+    /// The generation of the microtask checkpoint currently executing
+    /// (or of the next drain when outside one). Increments whenever the
+    /// outermost microtask queue drain completes.
+    pub fn current_microtask_checkpoint(&self) -> u64 {
+        self.microtask_checkpoint
     }
 
     /// Install promise lifecycle hooks, replacing any previous set. Passing hooks that are all

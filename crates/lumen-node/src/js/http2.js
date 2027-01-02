@@ -92,6 +92,7 @@ class ClientHttp2Stream extends Duplex {
 
   constructor(session, id, headers, options = {}) {
     super({});
+    transportWritableStates.add(this._writableState);
     this._writableState.deferWriteDispatch = true;
     this.session = session;
     this.id = id;
@@ -499,6 +500,7 @@ class ServerHttp2Stream extends Duplex {
 
   constructor(session, id, headers) {
     super({});
+    transportWritableStates.add(this._writableState);
     this._writableState.deferWriteDispatch = true;
     this.session = session;
     this.id = id;
@@ -868,6 +870,7 @@ let warnedConnectionHeader = false;
 class Http2ServerResponse extends Writable {
   constructor(stream) {
     super({});
+    transportWritableStates.add(this._writableState);
     this._writableState.deferWriteDispatch = true;
     this.stream = stream;
     this.statusCode = 200;

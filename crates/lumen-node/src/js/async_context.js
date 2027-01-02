@@ -13,7 +13,8 @@ const __asyncContext = (() => {
   const promiseFrames = [];
   let activeDepth = 0;
   let nextId = 1;
-  let current = { id: 1, trigger: 0, resource: {}, job: 0 };
+  let invocationSeq = 0;
+  let current = { id: 1, trigger: 0, resource: {}, job: 0, host: true, invocation: ++invocationSeq };
   let deliveringDestroy = false;
   let pendingHookUpdate = false;
   // Node snapshots active hooks for the whole nested dispatch. enable()/disable()
@@ -28,6 +29,7 @@ const __asyncContext = (() => {
   const hostOptions = { __proto__: null, requireManualDestroy: true };
   let hooksEverEnabled = false;
   const managedResourceKey = Symbol("managedResource");
+  const hostRunKey = Symbol("hostRun");
 
   function executionInfo() {
     const job = ops.currentJob();
@@ -169,7 +171,7 @@ const __asyncContext = (() => {
       if (observing) {
         const info = promiseInfo(promise, undefined, false);
         stack.push(current);
-        current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob() };
+        current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob(), host: true, invocation: ++invocationSeq };
         frame.pushed = true;
         emitPromiseEvent("before", current.id);
       }
@@ -382,13 +384,13 @@ const __asyncContext = (() => {
 
     static {
       // The host bridge must use the same private lifecycle operations as runInAsyncScope().
-      resourceBefore = (resource) => resource.#before();
+      resourceBefore = (resource) => resource.#before(true);
       resourceAfter = (resource) => resource.#after();
     }
 
-    #before() {
+    #before(host = false) {
       const info = this.#info;
-      const next = { id: info.id, trigger: info.trigger, resource: info.resource, job: ops.currentJob() };
+      const next = { id: info.id, trigger: info.trigger, resource: info.resource, job: ops.currentJob(), host, invocation: ++invocationSeq };
       stack.push(current);
       current = next;
       activeDepth++;
@@ -406,6 +408,27 @@ const __asyncContext = (() => {
         if (hooks.size) emit("after", current.id);
       } finally {
         restoreResource();
+      }
+    }
+
+    [hostRunKey](callback, thisArg, ...args) {
+      let previous = ops.capture();
+      let entered = false;
+      try {
+        this.#before(true);
+        entered = true;
+        previous = ops.exchange(this.#context);
+        return Reflect.apply(callback, thisArg, args);
+      } finally {
+        ops.exchange(previous);
+        if (entered) {
+          try {
+            this.#after();
+          } catch (error) {
+            ops.exchange(previous);
+            throw error;
+          }
+        }
       }
     }
 
@@ -576,7 +599,8 @@ const __asyncContext = (() => {
   }
 
   function invokeCallback(resource, callback, thisArg, args = []) {
-    return resource.runInAsyncScope(() => {
+    const run = resource[hostRunKey] ? resource[hostRunKey].bind(resource) : resource.runInAsyncScope.bind(resource);
+    return run(() => {
       try {
         return Reflect.apply(callback, thisArg, args);
       } catch (error) {
@@ -585,14 +609,34 @@ const __asyncContext = (() => {
     });
   }
 
+  // A deferred stream dispatch can submit a chain of ticks that Node
+  // would drain before promise jobs. Only nextTick inherits this marker.
+  let tickOrigin;
+  // Nested ticks retain the FIFO order of their outermost callbacks.
+  let tickRoot;
+  function withTickOrigin(origin, callback) {
+    const previous = tickOrigin;
+    origin.dispatched = nextId;
+    tickOrigin = origin;
+    try { return callback(); }
+    finally { tickOrigin = previous; }
+  }
   const rawNextTick = process.nextTick;
   process.nextTick = function (callback, ...args) {
     checkFunction(callback, "callback");
     const resource = new AsyncResource("TickObject", { requireManualDestroy: true });
+    const origin = tickOrigin;
+    const root = tickRoot || { id: nextId, beforeJobs: !ops.inMicrotaskCheckpoint() };
     rawNextTick(() => {
+      const previous = tickOrigin;
+      const previousRoot = tickRoot;
+      tickRoot = root;
+      tickOrigin = origin;
       try {
         invokeCallback(resource, callback, undefined, args);
       } finally {
+        tickRoot = previousRoot;
+        tickOrigin = previous;
         resource.emitDestroy();
       }
     });
@@ -691,6 +735,29 @@ const __asyncContext = (() => {
   __builtins.set("async_hooks", exports);
   return {
     AsyncResource,
+    withTickOrigin,
+    tickOrigin: () => tickOrigin,
+    // Resource IDs give submission and dispatch boundaries without adding queue entries.
+    captureTickOrigin: () => ({
+      submitted: nextId,
+      beforeJobs: !ops.inMicrotaskCheckpoint(),
+      preJobTick: tickRoot?.beforeJobs,
+    }),
+    tickPrecedesDispatch: origin => tickRoot?.id > origin.submitted && tickRoot.id <= origin.dispatched,
+    inPreJobTick: () => tickRoot?.beforeJobs,
+    inMicrotaskCheckpoint: ops.inMicrotaskCheckpoint,
+    microtaskCheckpoint: ops.microtaskCheckpoint,
+    executionAsyncId: () => executionInfo().id,
+    // The innermost host invocation, ignoring synchronous user scopes.
+    // Stream delivery seals compare this so a drain made inside a
+    // short-lived resource scope still matches its EOF outside it.
+    invocationAsyncId: () => {
+      const job = ops.currentJob();
+      for (let entry = current, i = stack.length; ; entry = stack[--i]) {
+        if (entry.host && (job === 0 || entry.job === job)) return entry.invocation;
+        if (i === 0) return job === 0 ? entry.invocation : -job;
+      }
+    },
     managedResource: (type, resource, initialize) => new AsyncResource(type, {
       requireManualDestroy: true,
       [managedResourceKey]: { resource, initialize },

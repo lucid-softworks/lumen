@@ -669,6 +669,22 @@ impl Interp {
         self.run_list_at(body, env, entry, None)
     }
 
+    // Only asynchronous graph evaluation establishes a module checkpoint.
+    // Synchronous require and deferred namespace access run on the caller's
+    // stack. Their module keys are still needed for locations and frames.
+    pub(crate) fn run_module_job(
+        &mut self,
+        body: &[Stmt],
+        env: &Env,
+        entry: Option<crate::snapshot::aot::Body>,
+        key: &str,
+    ) -> Completion {
+        let previous = std::mem::replace(&mut self.module_body, true);
+        let result = self.run_list_at(body, env, entry, Some(key));
+        self.module_body = previous;
+        result
+    }
+
     pub(crate) fn run_list_at(
         &mut self,
         body: &[Stmt],
@@ -3991,11 +4007,16 @@ impl Interp {
 
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
+        self.microtask_drain_depth += 1;
         while !self.is_interrupted() && self.poll_execution().is_ok() {
             let Some(job) = self.microtasks.pop_front() else {
                 break;
             };
             self.run_job(job, true);
+        }
+        self.microtask_drain_depth -= 1;
+        if self.microtask_drain_depth == 0 {
+            self.microtask_checkpoint = self.microtask_checkpoint.wrapping_add(1).max(1);
         }
     }
 

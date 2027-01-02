@@ -24,15 +24,42 @@ fn run_with_runtime(mut runtime: Runtime, name: &str, source: &str) {
 
 #[test]
 fn destroy_before_finish_cancels_only_work_that_has_not_started() {
+    run_all_tiers(
+        "destroy_before_finish.mjs",
+        include_str!("fixtures/writable_end_state/destroy_before_finish.mjs"),
+    );
+}
+
+#[test]
+fn writable_closes_after_successful_completion() {
+    run_all_tiers(
+        "auto_destroy.mjs",
+        include_str!("fixtures/writable_end_state/auto_destroy.mjs"),
+    );
+}
+
+#[test]
+fn corked_reentrant_writes_keep_submission_order() {
+    run_all_tiers(
+        "corked_reentrant_writes.mjs",
+        include_str!("fixtures/writable_end_state/corked_reentrant_writes.mjs"),
+    );
+}
+
+#[test]
+fn duplex_readable_completion_is_independent_of_pipeline_finish() {
+    run_all_tiers(
+        "readable_completion.mjs",
+        include_str!("fixtures/writable_end_state/readable_completion.mjs"),
+    );
+}
+
+fn run_all_tiers(name: &str, source: &str) {
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         let mut runtime = Runtime::new();
         runtime.engine().set_tier(tier);
         runtime.engine().set_tier_threshold(0);
-        run_with_runtime(
-            runtime,
-            "destroy_before_finish.mjs",
-            include_str!("fixtures/writable_end_state/destroy_before_finish.mjs"),
-        );
+        run_with_runtime(runtime, name, source);
     }
 }
 

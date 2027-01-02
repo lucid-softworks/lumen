@@ -3,6 +3,8 @@
 // The timer wrappers bootstrap before node:async_hooks.
 
 const legacyPipeErrorPairs = new WeakSet();
+// Private dispatch shared by EventEmitter and stream EOF notifications.
+let emitListenerSnapshot;
 // Proxies that stand for a plain object of Node's, so util.inspect does not label them.
 const hostProxies = new WeakSet([globalThis.process.env]);
 const activeTimerResources = globalThis.__timers.activeResources;
@@ -151,6 +153,9 @@ const boxedValue = (v) => __node.boxedPrimitive(v);
 
 // A registry the module system fills in; each builtin registers itself as it is defined.
 const __builtins = new Map();
+// Socket and HTTP transports drive close from their own lifecycle.
+// Binding or wrapping a public destroy method does not transfer ownership.
+const transportWritableStates = new WeakSet();
 // Private opt-in for transports whose abort signal requires a protocol-specific
 // error wrapper. Weak keys do not retain closed streams or expose a public hook.
 const transportAbortHandlers = new WeakMap();

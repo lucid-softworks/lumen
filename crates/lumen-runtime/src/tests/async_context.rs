@@ -1275,3 +1275,27 @@ fn promise_hook_errors_in_onerror_do_not_reenter_reporting() {
     );
     assert_eq!(output.lines(), ["2"]);
 }
+
+#[test]
+fn direct_native_module_context_is_scoped_to_entry() {
+    let (mut runtime, _, _) = test_runtime();
+    runtime
+        .run_native("entry.mjs", true, |ctx| {
+            assert!(ctx.evaluating_module());
+            Ok(Value::Undefined)
+        })
+        .unwrap();
+    assert!(!runtime.engine().ctx().evaluating_module());
+    let result = runtime.run_native("throw.mjs", true, |ctx| {
+        assert!(ctx.evaluating_module());
+        Err(Value::from_string("failure".into()))
+    });
+    assert!(result.is_err());
+    assert!(!runtime.engine().ctx().evaluating_module());
+    runtime
+        .run_native("entry.cjs", false, |ctx| {
+            assert!(!ctx.evaluating_module());
+            Ok(Value::Undefined)
+        })
+        .unwrap();
+}
