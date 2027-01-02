@@ -151,6 +151,37 @@ fn a_buffer_path_stays_a_buffer_in_every_encoding() {
 }
 
 #[test]
+fn options_are_read_as_often_as_in_node() {
+    let dir = tree("readdir-getters");
+    let output = run(
+        &dir,
+        r#"
+        const fs = require("node:fs");
+        let reads;
+        // True on odd reads only.
+        const options = () => (reads = 0, { get recursive() { return ++reads % 2 === 1; } });
+        const show = (list) => console.log(reads, list.length);
+        (async () => {
+            show(fs.readdirSync("root", options()));
+            show(await new Promise((done) => fs.readdir("root", options(), (_, list) => done(list))));
+            show(await fs.promises.readdir("root", options()));
+            // A change after the call has no effect.
+            for (const call of [
+                (o) => new Promise((done) => fs.readdir("root", o, (_, list) => done(list))),
+                (o) => fs.promises.readdir("root", o),
+            ]) {
+                const changed = { recursive: true }, list = call(changed);
+                Object.assign(changed, { recursive: false, withFileTypes: true, encoding: "hex" });
+                console.log((await list).slice(0, 2).join());
+            }
+        })();
+        "#,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(output, "3 9\n3 9\n1 9\n0,a\n0,a\n");
+}
+
+#[test]
 fn an_unknown_encoding_is_rejected_before_reading() {
     let dir = tree("readdir-bad-encoding");
     let output = run(
