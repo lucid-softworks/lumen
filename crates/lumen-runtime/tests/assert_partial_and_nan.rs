@@ -45,6 +45,25 @@ fn assert_partial_and_nan() {
                 // A rejected pair must be rejected again when it comes back.
                 [{ x: [{ a: 2 }], y: [{ a: 2 }] }, { x: [shared], y: [shared] }],
             ]);
+            // Holes in the expected array take a position, but not a given one.
+            expectAll("partialDeepStrictEqual", true, [
+                [[1, 2, 3], [2, , ]],
+                [[1, 2], [, 1]],
+                [[1, 2], [, 2]],
+                [[, 1], [1, , ]],
+                [[, 1, 2], [1, 2]],
+                [[1, , 2], [1, 2]],
+                [[1, , { a: 1, b: 2 }], [, { a: 1 }]],
+                [[1, , ], [, , ]],
+            ]);
+            expectAll("partialDeepStrictEqual", false, [
+                [[1, 2], [2, , ]],
+                [[1, 2, 3], [3, , ]],
+                [[1, , ], [1, 2]],
+                [[, , 1], [1, 1]],
+                [[, 1, 2], [2, 1]],
+                [[1, 2], [, 3]],
+            ]);
             // Only canonical indices are items. Other numeric keys are compared like any property.
             for (const key of ["01", "4294967295"]) {
                 const array = (value) => Object.assign([], { [key]: value });
