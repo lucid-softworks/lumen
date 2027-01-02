@@ -1752,6 +1752,8 @@ function pipeline(...args) {
 }
 
 function assertPipeable(part) {
+  // Compatibility destinations own their destroyed-state completion path.
+  if (http2CompatibilityDestinations.has(part)) return;
   const w = part?._writableState, r = part?._readableState;
   if (w?.destroyed || w?.closed || r?.destroyed || r?.closed) {
     const err = new Error("Cannot pipe to a closed or destroyed stream");
