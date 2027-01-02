@@ -1491,14 +1491,14 @@ function dispatchWrite(stream, entry, inline = false) {
     if (current.kind === "batch") {
       // The batch is complete before any item callback runs.
       current.completed = true;
-      if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; });
-      else if (holdForFinish) { finishHeldCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return cb; }); finishHeldErr = err; state.deferPending++; }
+      if (deferToAdvance) deferredCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct, synchronous); return cb; });
+      else if (holdForFinish) { finishHeldCbs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct, synchronous); return cb; }); finishHeldErr = err; state.deferPending++; }
       else if (finishAfterOuter) {
-        const pairs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct); return [cb, err]; });
+        const pairs = current.batch.map(item => { const cb = takeCb(item); completeWrite(stream, item, err, false, direct, synchronous); return [cb, err]; });
         (state.finishAfterCbs ??= []).push(...pairs);
         if (pairs.some(([cb]) => cb)) { state.deferPending++; state.finishAfterPending = (state.finishAfterPending || 0) + 1; }
       }
-      else for (const item of current.batch) completeWrite(stream, item, err, deferSync, direct);
+      else for (const item of current.batch) completeWrite(stream, item, err, deferSync, direct, synchronous);
     } else {
       if (deferToAdvance) deferredCbs = [takeCb(current)];
       if (holdForFinish) { finishHeldCbs = [takeCb(current)]; finishHeldErr = err; state.deferPending++; }
@@ -1507,7 +1507,7 @@ function dispatchWrite(stream, entry, inline = false) {
         (state.finishAfterCbs ??= []).push([cb, err]);
         if (cb) { state.deferPending++; state.finishAfterPending = (state.finishAfterPending || 0) + 1; }
       }
-      completeWrite(stream, current, err, deferToAdvance || holdForFinish || finishAfterOuter ? false : deferSync, direct);
+      completeWrite(stream, current, err, deferToAdvance || holdForFinish || finishAfterOuter ? false : deferSync, direct, synchronous);
     }
     // A synchronous hook can still push output, enqueue work or destroy
     // the stream after cb(). Keep its queue position until it returns.
@@ -1707,10 +1707,10 @@ function settleWriteFailure(stream, state, error, synchronous) {
   if (synchronous) for (const cb of ends) cb(error);
 }
 
-function completeWrite(stream, entry, error, deferCallback = false, direct = false) {
+function completeWrite(stream, entry, error, deferCallback = false, direct = false, synchronousCompletion = false) {
   const state = stream._writableState;
   state.length -= entry.length;
-  if (state.ended && state.length === 0) state.endDrained = true;
+  if (state.ended && state.length === 0 && (!state.closed || synchronousCompletion)) state.endDrained = true;
   const cb = entry.cb;
   entry.cb = null;
   // The write has its result even while its callback is running and

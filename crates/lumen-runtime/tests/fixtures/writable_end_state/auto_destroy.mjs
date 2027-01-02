@@ -1248,6 +1248,62 @@ for (const emitClose of [true, false]) {
   await turn();
   assert.deepEqual(results, [failure, failure]);
 }
+// A queued write completing after _destroy has finished cannot
+// retroactively turn a premature close into success: endDrained
+// freezes at close, so the skipped _final reports premature close.
+// Draining while a retained _destroy is still pending still counts.
+for (const mode of ["exact", "retained-destroy", "no-second-write"]) {
+  const events = [];
+  let releaseFirst;
+  let releaseDestroy;
+  let finalRan = false;
+  const s = new Writable({
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "1") releaseFirst = cb;
+      else queueMicrotask(cb);
+    },
+    final(cb) { finalRan = true; cb(); },
+    destroy(error, cb) {
+      if (mode === "retained-destroy") releaseDestroy = () => cb(null);
+      else cb(error);
+    },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", () => {});
+  const results = [];
+  finished(s, error => results.push(["cb", error ?? null]));
+  finishedPromise(s).then(() => results.push(["promise", null]), error => results.push(["promise", error]));
+  s.write("1");
+  if (mode !== "no-second-write") s.write("2");
+  s.end();
+  setImmediate(() => { releaseFirst(); s.destroy(); });
+  await turn();
+  await turn();
+  await turn();
+  if (mode === "retained-destroy") {
+    releaseDestroy();
+    await turn();
+    await turn();
+  }
+  const byName = Object.fromEntries(results);
+  assert.equal(s.errored, null, mode);
+  if (mode === "exact") {
+    assert.equal(finalRan, false, mode);
+    assert.ok(!events.includes("finish"), mode);
+    assert.equal(byName.cb?.code, "ERR_STREAM_PREMATURE_CLOSE", mode);
+    assert.equal(byName.promise?.code, "ERR_STREAM_PREMATURE_CLOSE", mode);
+  } else if (mode === "retained-destroy") {
+    assert.equal(finalRan, false, mode);
+    assert.ok(!events.includes("finish"), mode);
+    assert.equal(byName.cb, null, mode);
+    assert.equal(byName.promise, null, mode);
+  } else {
+    assert.equal(finalRan, true, mode);
+    assert.equal(byName.cb, null, mode);
+    assert.equal(byName.promise, null, mode);
+  }
+}
+
 // A completed inline write whose user callback is still queued also keeps
 // late writable-only finished observers pending until cleanup settles.
 {
