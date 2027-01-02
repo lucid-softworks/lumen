@@ -5,6 +5,16 @@ use crate::value::{canonical_index, Property};
 use std::rc::Rc;
 
 impl Props {
+    /// After a dense miss, far-ahead writes may still have a named entry.
+    /// Keep the dense-only case allocation free, including out-of-bounds reads.
+    pub(crate) fn far_index(&self, index: u32) -> Option<&Property> {
+        if !self.has_far.get() {
+            return None;
+        }
+        self.find_entry(&index_key(index as usize))
+            .map(|slot| &self.entries[slot].1)
+    }
+
     /// The entry slot for `key`. Small maps (≤ [`super::shapes::INDEX_THRESHOLD`] entries — most objects) have
     /// no hash index at all: lookup is a short linear scan and inserts never hash or rehash.
     /// The index is built once when a map grows past the threshold and is authoritative from
