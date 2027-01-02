@@ -1,6 +1,6 @@
 use lumen_runtime::{Completion, Runtime};
 
-// Expected values and error codes come from Node.js 24.22.3.
+// Expected values and error codes come from Node.js 26.15.1.
 fn check(source: &str) {
     let helpers = r#"
         const same = (actual, expected, label) => {
@@ -54,8 +54,8 @@ fn buffer_from_reads_its_json_form_and_rejects_other_values() {
 fn buffer_allocations_reject_an_invalid_size() {
     check(
         r#"
-        const { SlowBuffer } = require('node:buffer');
-        for (const allocate of [Buffer.alloc, Buffer.allocUnsafe, Buffer.allocUnsafeSlow, SlowBuffer]) {
+        same('SlowBuffer' in require('node:buffer'), false, 'SlowBuffer');
+        for (const allocate of [Buffer.alloc, Buffer.allocUnsafe, Buffer.allocUnsafeSlow]) {
             same(allocate.call(Buffer, 3).length, 3, 'valid size');
             for (const size of [-1, NaN, Infinity]) {
                 throws(() => allocate.call(Buffer, size), 'ERR_OUT_OF_RANGE', 'RangeError');
@@ -214,7 +214,8 @@ fn buffer_codecs_and_lengths_follow_js_code_units() {
         same(Buffer.from(text, 'ascii').toString('hex'), 'e93d0000', 'low bytes');
         same(Buffer.from(text, 'utf16le').toString('ucs2'), text, 'preserve lone surrogate');
         same(Buffer.from([65, 0, 66]).toString('utf16le'), 'A', 'odd trailing byte');
-        same(Buffer.from('ŁB', 'hex')[0], 171, 'hex low bytes');
+        same(Buffer.from('41ŁB42', 'hex').toString(), 'A', 'hex stops at other characters');
+        same(Buffer.from('QŁUI=', 'base64').toString(), 'AB', 'base64 skips other characters');
         const view = Buffer.from([0, 251, 255, 0]).subarray(1, 3);
         same(view.toString('base64'), '+/8=', 'standard padding');
         same(view.toString('base64url'), '-_8', 'URL alphabet');
@@ -240,7 +241,9 @@ fn buffer_validation_and_search_respect_view_boundaries() {
             same(isUtf8(Buffer.from(hex, 'hex')), false, hex);
         }
         same(isUtf8(Buffer.from('😀')), true, 'four byte scalar');
-        same(view.indexOf('A', 1, 'ucs2'), 0, 'round offset down');
+        same(view.indexOf('A', 1, 'ucs2'), 2, 'an odd offset skips the split character');
+        same(view.indexOf(Buffer.from('A', 'ucs2'), 1, 'ucs2'), 0, 'round offset down for bytes');
+        same(view.lastIndexOf('A', 3, 'ucs2'), 2, 'round offset down backwards');
         same(view.indexOf('A', 3, 'ucs2'), -1, 'not enough bytes');
         same(view.lastIndexOf('A', -2, 'ucs2'), 2, 'negative offset');
         same(view.indexOf('', Infinity, 'ucs2'), 4, 'empty needle');
