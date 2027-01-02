@@ -775,7 +775,6 @@
   // Buffers, DataViews and boxed primitives hold their value outside their enumerable keys.
   const tagOf = (v) => Object.prototype.toString.call(v).slice(8, -1);
   const BYTE_TAGS = new Set(["ArrayBuffer", "SharedArrayBuffer"]);
-  const BOXED_TAGS = new Set(["Number", "String", "Boolean", "Symbol", "BigInt"]);
   function sameHiddenValue(a, b) {
     const tag = tagOf(a), other = tagOf(b);
     const left = dataViewBytes(a), right = dataViewBytes(b);
@@ -794,6 +793,16 @@
   // Recursive equality. `strict` compares with SameValueZero + prototypes; loose uses `==` on
   // primitives and ignores prototypes, like Node's deepEqual.
   const { getTime: dateGetTime } = Date.prototype;
+  // These methods throw without the internal slot, so a changed prototype can't hide or fake the type.
+  const hasSlot = (method) => (v) => { try { method.call(v); return true; } catch { return false; } };
+  const getterOf = (type, key) => Object.getOwnPropertyDescriptor(type.prototype, key).get;
+  const isDate = hasSlot(dateGetTime);
+  const isMap = hasSlot(getterOf(Map, "size"));
+  const isSet = hasSlot(getterOf(Set, "size"));
+  const hasSource = hasSlot(getterOf(RegExp, "source"));
+  const isRegExp = (v) => v !== RegExp.prototype && hasSource(v);
+  const isBuffer = hasSlot(getterOf(ArrayBuffer, "byteLength"));
+  const isSharedBuffer = hasSlot(getterOf(SharedArrayBuffer, "byteLength"));
   const looseEq = (a, b) => a == b || (a !== a && b !== b);
   function deepEq(a, b, strict, seen) {
     if (strict ? Object.is(a, b) : a === b) return true;
@@ -803,12 +812,12 @@
       return strict ? Object.is(a, b) : looseEq(a, b);
     }
     if (strict && Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
-    if (a instanceof Date || b instanceof Date) {
-      if (!(a instanceof Date && b instanceof Date)) return false;
+    if (isDate(a) || isDate(b)) {
+      if (!(isDate(a) && isDate(b))) return false;
       if (!Object.is(dateGetTime.call(a), dateGetTime.call(b))) return false;
     }
-    if (a instanceof RegExp || b instanceof RegExp) {
-      if (!(a instanceof RegExp && b instanceof RegExp)) return false;
+    if (isRegExp(a) || isRegExp(b)) {
+      if (!(isRegExp(a) && isRegExp(b))) return false;
       if (a.source !== b.source || a.flags !== b.flags || a.lastIndex !== b.lastIndex) return false;
     }
     // Track only active pairs. A rejected candidate must leave no matches
@@ -900,8 +909,16 @@
     return true;
   }
 
-  // The bytes of an ArrayBuffer, a SharedArrayBuffer or a DataView.
-  const rawBytes = (v) => BYTE_TAGS.has(tagOf(v)) ? new Uint8Array(v) : dataViewBytes(v);
+  // The types whose contents are not in their keys.
+  function kindOf(v) {
+    if (Array.isArray(v)) return "Array";
+    if (ArrayBuffer.isView(v)) return typedArrayName(v) ?? "DataView";
+    if (isSet(v)) return "Set";
+    if (isMap(v)) return "Map";
+    if (isDate(v)) return "Date";
+    if (isRegExp(v)) return "RegExp";
+    if (isBuffer(v) || isSharedBuffer(v)) return "ArrayBuffer";
+  }
 
   // `expected` (a subset) deep-strict-matches the corresponding parts of `actual`.
   function partialMatch(actual, expected, seen) {
@@ -920,43 +937,61 @@
     return matched;
   }
 
+  // Follows the order of Node's objectComparisonStart. An object whose tag is just "Object",
+  // such as a Map without its prototype, is compared only by its keys.
   function partialObjectMatch(actual, expected, seen) {
-    if (tagOf(actual) !== tagOf(expected) || Array.isArray(actual) !== Array.isArray(expected)) return false;
-    for (const type of [Map, Set, Date, RegExp, Promise, WeakMap, WeakSet]) {
-      if (actual instanceof type !== expected instanceof type) return false;
-    }
+    // Checked first because URL and URLSearchParams have no tag of their own in Lumen.
     if (!sameURLValue(actual, expected)) return false;
-    // Weak collections and promises can't be read, so only the same object is equal.
-    if (expected instanceof WeakMap || expected instanceof WeakSet || expected instanceof Promise) return false;
-    if (expected instanceof Date && !Object.is(dateGetTime.call(actual), dateGetTime.call(expected))) return false;
-    if (expected instanceof RegExp) {
+    if (actual[Symbol.toStringTag] === undefined && tagOf(actual) === "Object") {
+      return tagOf(expected) === "Object" && partialKeysMatch(actual, expected, false, seen);
+    }
+    const kind = kindOf(actual);
+    if (kind !== kindOf(expected)) return false;
+    const isView = ArrayBuffer.isView(actual);
+    if (kind === undefined) {
+      if (tagOf(actual) !== tagOf(expected) || !partialValueMatch(actual, expected, seen)) return false;
+    } else if (!isView && actual[Symbol.toStringTag] !== expected[Symbol.toStringTag]) return false;
+    const hasItems = kind === "Array" || (isView && kind !== "DataView");
+    if (hasItems) {
+      const [items, expectedItems] = isView ? [typedArrayBits(actual), typedArrayBits(expected)] : [actual, expected];
+      if (!partialArrayMatch(items, expectedItems, seen)) return false;
+    } else if (kind === "Map" || kind === "Set") {
+      if (!partialCollectionMatch(actual, expected, kind === "Map", seen)) return false;
+    } else if (kind === "Date") {
+      if (!Object.is(dateGetTime.call(actual), dateGetTime.call(expected))) return false;
+    } else if (kind === "RegExp") {
       const { source, flags, lastIndex } = expected;
       if (actual.source !== source || actual.flags !== flags || actual.lastIndex !== lastIndex) return false;
+    } else if (kind !== undefined) {
+      const bytes = (v) => dataViewBytes(v) ?? new Uint8Array(v);
+      if (!partialArrayMatch(bytes(actual), bytes(expected), seen)) return false;
     }
-    const expectedBytes = rawBytes(expected);
-    if (expectedBytes && !partialArrayMatch(rawBytes(actual), expectedBytes, seen)) return false;
-    if (BOXED_TAGS.has(tagOf(expected)) && !sameHiddenValue(actual, expected)) return false;
-    if (expected instanceof Map && !partialCollectionMatch(actual, expected, true, seen)) return false;
-    if (expected instanceof Set && !partialCollectionMatch(actual, expected, false, seen)) return false;
-    const isTypedArray = ArrayBuffer.isView(expected) && !(expected instanceof DataView);
-    const hasItems = isTypedArray || Array.isArray(expected);
-    if (isTypedArray && !partialArrayMatch(typedArrayBits(actual), typedArrayBits(expected), seen)) return false;
-    if (Array.isArray(expected) && !partialArrayMatch(actual, expected, seen)) return false;
-    const actualIsError = actual instanceof Error;
-    const expectedIsError = expected instanceof Error;
-    if (actualIsError !== expectedIsError) return false;
-    if (actualIsError) {
-      if (!Object.is(actual.name, expected.name)) return false;
-      if (expected.message !== "" && !Object.is(actual.message, expected.message)) return false;
-      for (const key of ["cause", "errors"]) {
-        if (!Object.prototype.hasOwnProperty.call(expected, key)) continue;
-        if (!Object.prototype.hasOwnProperty.call(actual, key)) return false;
-        if (!partialMatch(actual[key], expected[key], seen)) return false;
+    // The items of arrays and typed arrays were matched by order above.
+    return partialKeysMatch(actual, expected, hasItems, seen);
+  }
+
+  // Errors, boxed primitives and the objects that can't be read.
+  function partialValueMatch(actual, expected, seen) {
+    const isError = (v) => isNativeError(v) || v instanceof Error;
+    if (isError(actual) !== isError(expected)) return false;
+    if (isError(expected)) {
+      for (const key of ["message", "name", "cause", "errors"]) {
+        // Enumerable fields are compared with the other keys.
+        if (Object.prototype.propertyIsEnumerable.call(expected, key)) continue;
+        const value = expected[key];
+        if (value === undefined || (key === "message" && value === "")) continue;
+        if (!partialMatch(actual[key], value, seen)) return false;
       }
+      if (Object.hasOwn(expected, "cause") && !Object.hasOwn(actual, "cause")) return false;
     }
+    if (!Object.is(boxedValue(actual), boxedValue(expected))) return false;
+    // Weak collections and promises can't be read, so only the same object is equal.
+    return ![WeakMap, WeakSet, Promise].some((type) => actual instanceof type);
+  }
+
+  function partialKeysMatch(actual, expected, skipItems, seen) {
     for (const k of enumerableKeys(expected, true)) {
-      // The items of arrays and typed arrays were matched by order above.
-      if (hasItems && isArrayIndex(k)) continue;
+      if (skipItems && isArrayIndex(k)) continue;
       if (!Object.prototype.propertyIsEnumerable.call(actual, k)) return false;
       if (!partialMatch(actual[k], expected[k], seen)) return false;
     }
