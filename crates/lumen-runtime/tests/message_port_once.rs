@@ -397,6 +397,38 @@ fn event_target_once_removal_does_not_read_target_properties() {
                 q.close();
             }
         }
+
+        // Overwriting channel.port1/port2 must not break the captured empty hook.
+        {
+            const c = new MessageChannel();
+            const p = c.port1;
+            const q = c.port2;
+            c.port1 = null;
+            c.port2 = null;
+            try {
+                const noop = () => {};
+                p.addEventListener("message", noop);
+                if (p.hasRef() !== true) throw Error("reassigned channel: add did not ref");
+                p.removeEventListener("message", noop);
+                if (p.hasRef() !== false) throw Error("reassigned channel: remove did not unref");
+
+                const log = [];
+                p.addEventListener("message", ev => log.push(ev.data), { once: true });
+                q.postMessage("first");
+                q.postMessage("next");
+                await new Promise(r => setTimeout(r, 50));
+                if (
+                    JSON.stringify(log) !== '["first"]'
+                    || p.hasRef() !== false
+                    || receiveMessageOnPort(p)?.message !== "next"
+                ) {
+                    throw Error(`reassigned channel once mismatch: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
+                }
+            } finally {
+                p.close();
+                q.close();
+            }
+        }
         "#;
     for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
         Runtime::with_tier(Some(tier))

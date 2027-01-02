@@ -507,10 +507,11 @@
   class MessageChannel extends (globalThis.MessageChannel ?? Object) {
     constructor() {
       super();
-      Object.setPrototypeOf(this.port1, MessagePort.prototype);
-      Object.setPrototypeOf(this.port2, MessagePort.prototype);
-      registerMessageEmptyHook?.(this.port1, () => stopAndUnrefPort(this.port1));
-      registerMessageEmptyHook?.(this.port2, () => stopAndUnrefPort(this.port2));
+      const { port1, port2 } = this;
+      Object.setPrototypeOf(port1, MessagePort.prototype);
+      Object.setPrototypeOf(port2, MessagePort.prototype);
+      registerMessageEmptyHook?.(port1, () => stopAndUnrefPort(port1));
+      registerMessageEmptyHook?.(port2, () => stopAndUnrefPort(port2));
     }
   }
 
