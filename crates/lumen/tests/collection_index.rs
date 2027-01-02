@@ -43,6 +43,72 @@ fn same_value_zero_and_identity_keys() {
 }
 
 #[test]
+fn set_constructor_preserves_order_identity_and_canonical_zero() {
+    check(
+        r#"
+        const a = {}, b = {}, input = [-0, a, NaN, 0, b, NaN, a, undefined];
+        const result = new Set(input);
+        input.fill(null);
+        const keys = [...result];
+        assert(keys.length === 5 && Object.is(keys[0], 0));
+        assert(keys[1] === a && Number.isNaN(keys[2]) && keys[3] === b);
+        assert(keys[4] === undefined && !result.has(null));
+        const values = Array.from({length: 512}, (_, n) => n % 300);
+        assert([...new Set(values)].every((n, index) => n === index));
+        assert(new Set(values).size === 300);
+        "#,
+    );
+}
+
+#[test]
+fn set_constructor_observes_iterator_and_live_element_reads() {
+    check(
+        r#"
+        const custom = [1, 2];
+        let reads = 0;
+        Object.defineProperty(custom, Symbol.iterator, {
+            get() { reads++; return function* () { yield 9; }; }
+        });
+        assert(new Set(custom).has(9) && reads === 1);
+        const sparse = [1, , 3];
+        Object.setPrototypeOf(sparse, {1: 7, [Symbol.iterator]: Array.prototype.values});
+        assert([...new Set(sparse)].join() === '1,7,3');
+        const live = [1, 2, 3];
+        Object.defineProperty(live, 1, {get() { live[2] = 8; return 4; }});
+        assert([...new Set(live)].join() === '1,4,8');
+        const proto = Object.getPrototypeOf([].values());
+        const next = proto.next;
+        let steps = 0;
+        proto.next = function() { steps++; return next.call(this); };
+        try { new Set([1, 2]); } finally { proto.next = next; }
+        assert(steps === 3);
+        "#,
+    );
+}
+
+#[test]
+fn set_constructor_interleaves_overridden_add_and_closes_on_throw() {
+    check(
+        r#"
+        const input = [1, 2];
+        const log = [];
+        class Custom extends Set {
+            add(value) {
+                log.push(value);
+                if (value === 1) input[1] = 7;
+                else throw new Error('stop');
+            }
+        }
+        const proto = Object.getPrototypeOf([].values());
+        proto.return = function() { log.push('closed'); return {}; };
+        try { new Custom(input); } catch (e) { log.push(e.message); }
+        finally { delete proto.return; }
+        assert(log.join() === '1,7,closed,stop');
+        "#,
+    );
+}
+
+#[test]
 fn live_iterators_survive_delete_clear_and_reinsert() {
     check(
         r#"

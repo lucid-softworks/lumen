@@ -440,17 +440,31 @@ class Buffer extends Uint8Array {
     }
     throw fillError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "string" argument must be of type string or an instance of Buffer or ArrayBuffer. Received ' + describeReceived(str));
   }
-  static concat(list, totalLength) {
-    if (totalLength === undefined) {
-      totalLength = 0;
-      for (const b of list) totalLength += b.length;
-    }
-    const out = new Buffer(totalLength);
+  static concat(list, length) {
+    if (!Array.isArray(list)) throw instanceTypeError(list, "list", "Array");
+    // Node doesn't look at the length of an empty list.
+    if (list.length === 0) return new Buffer(0);
+    if (length !== undefined) checkIndex(length, "length", Number.MAX_SAFE_INTEGER);
+    // Check every item, including those that a short length leaves out.
+    let total = 0;
+    const read = (i) => {
+      const item = list[i];
+      if (!isUint8Array(item)) throw instanceTypeError(item, `list[${i}]`);
+      return item;
+    };
+    for (let i = 0; i < list.length; i++) total += read(i).length;
+    if (length === undefined) length = total;
+    const out = new Buffer(length);
     let offset = 0;
-    for (const b of list) {
-      if (offset >= totalLength) break;
-      out.set(b.subarray(0, Math.min(b.length, totalLength - offset)), offset);
-      offset += b.length;
+    // A getter can return another value now, so check what is copied too.
+    for (let i = 0; i < list.length; i++) {
+      const item = read(i);
+      if (offset + item.length > length) {
+        out.set(item.subarray(0, length - offset), offset);
+        break;
+      }
+      out.set(item, offset);
+      offset += item.length;
     }
     return out;
   }
@@ -749,12 +763,6 @@ for (const name of Object.getOwnPropertyNames(Buffer.prototype)) {
   });
 }
 
-// Node deprecated SlowBuffer (it used to return an un-pooled Buffer); we never pool, so it is just
-// an un-pooled allocation.
-function SlowBuffer(length) {
-  return Buffer.allocUnsafeSlow(length);
-}
-
 // Coerce the ArrayBuffer and TypedArray inputs that isAscii/isUtf8 accept into a byte view,
 // throwing Node's ERR_INVALID_ARG_TYPE for anything else (notably strings, which Node rejects).
 function bytesOf(input, name) {
@@ -835,7 +843,6 @@ const kStringMaxLength = 536870888;
 globalThis.Buffer = Buffer;
 __builtins.set("buffer", {
   Buffer,
-  SlowBuffer,
   // Node exposes MAX_LENGTH/MAX_STRING_LENGTH here too (mirrors the k* aliases below).
   constants: { MAX_LENGTH: kMaxLength, MAX_STRING_LENGTH: kStringMaxLength },
   kMaxLength,

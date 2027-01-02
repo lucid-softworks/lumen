@@ -329,6 +329,35 @@ mod tests {
     }
 
     #[test]
+    fn sparse_reads_and_searches_recheck_prototypes_and_far_entries() {
+        exercise(
+            r#"
+            function read(a, k) { return a[k]; }
+            const a = [0, , 2];
+            for (let n = 0; n < 100; n++) {
+                if (read(a, 1) !== undefined || read(a, 5) !== undefined) throw 1;
+            }
+            if (!a.includes(undefined) || a.indexOf(undefined) !== -1) throw 2;
+            if (a.findIndex(v => v === undefined) !== 1) throw 3;
+            Array.prototype[1] = 7;
+            Object.prototype[5] = 8;
+            if (read(a, 1) !== 7 || read(a, 5) !== 8 || !a.includes(7)) throw 4;
+            delete Array.prototype[1];
+            delete Object.prototype[5];
+            if (read(a, 1) !== undefined || read(a, 5) !== undefined) throw 5;
+            a[100000] = 42;
+            if (read(a, 100000) !== 42 || !a.includes(42, 99999)) throw 6;
+            let calls = 0;
+            Object.defineProperty(a, 100000, {get() { calls++; return this === a ? 9 : 0; }});
+            if (read(a, 100000) !== 9 || !a.includes(9, 100000) || calls !== 2) throw 7;
+            Object.setPrototypeOf(a, {get 1() { return this[2]; }});
+            if (read(a, 1) !== 2) throw 8;
+            'ok'
+        "#,
+        );
+    }
+
+    #[test]
     fn numeric_view_aliases_and_assignment_results() {
         exercise(
             r#"

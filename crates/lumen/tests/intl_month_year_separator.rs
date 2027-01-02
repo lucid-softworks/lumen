@@ -5,7 +5,7 @@ use lumen::{bytecode::Tier, Completion, Engine};
 
 #[test]
 fn month_name_and_year_without_a_day_have_no_comma() {
-    // Expected strings are the output of Node v22.24.0.
+    // Expected strings are the output of Node.js 26.15.1.
     let source = r#"
         const same = (actual, expected) => {
             if (actual !== expected) throw new Error(`got ${actual}, expected ${expected}`);

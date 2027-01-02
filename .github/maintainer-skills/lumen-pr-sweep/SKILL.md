@@ -23,6 +23,8 @@ Use GitHub as shared history across maintainers and runs. Read the description, 
 
 Inspect the complete diff, surrounding behavior, linked issue, tests and interactions with earlier merges. Check the base branch's contributing rules, including model disclosure, new dependencies, PR title and UI evidence. Inspect failed check logs to distinguish regressions from unrelated infrastructure. For first-time or unfamiliar contributors, check prior merged work, spend extra time tracing edge cases and test coverage, and explain the project's conventions with a concrete example or focused test. Apply the same acceptance criteria to everyone.
 
+Check Node.js compatibility against the latest Node.js 26 release only, and name the version in the review. Don't request changes for a difference that exists only in Node.js 24 or earlier. See "Node.js reference version" in docs/development.md.
+
 Refresh state, head SHA and other reviewers' actions immediately before writing. Use T3 PR tools when available or equivalent GitHub tools. Pin reviews and merges to the reviewed head. If it moved, reassess the new revision before acting. Defer a repeatedly changing PR and continue. Never approve your own PR or bypass protections.
 
 - **Needs work.** Submit one Request Changes review with a useful summary comment. Include the failing behavior, why it matters, where it occurs and how to verify a fix. Use inline comments where helpful. Avoid a second standalone comment duplicating the review. Move on immediately.

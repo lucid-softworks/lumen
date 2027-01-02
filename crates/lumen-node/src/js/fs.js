@@ -70,28 +70,56 @@ function makeStats(raw, bigint = false) {
   return stat;
 }
 
-// A Dirent (readdir withFileTypes).
+// Node stores the numeric UV_DIRENT_* type under a symbol, not a string key.
+const kDirentType = Symbol("type");
+const direntTypes = {
+  other: 0, file: 1, dir: 2, symlink: 3, fifo: 4, socket: 5, char: 6, block: 7,
+};
+
 class Dirent {
-  constructor(name, kind, parentPath) {
+  constructor(name, type, parentPath) {
     this.name = name;
     this.parentPath = parentPath;
-    this.path = parentPath;
-    this._kind = kind;
+    this[kDirentType] = type;
   }
-  isFile() { return this._kind === "file"; }
-  isDirectory() { return this._kind === "dir"; }
-  isSymbolicLink() { return this._kind === "symlink"; }
-  isBlockDevice() { return false; }
-  isCharacterDevice() { return false; }
-  isFIFO() { return false; }
-  isSocket() { return false; }
+  isFile() { return this[kDirentType] === direntTypes.file; }
+  isDirectory() { return this[kDirentType] === direntTypes.dir; }
+  isSymbolicLink() { return this[kDirentType] === direntTypes.symlink; }
+  isBlockDevice() { return this[kDirentType] === direntTypes.block; }
+  isCharacterDevice() { return this[kDirentType] === direntTypes.char; }
+  isFIFO() { return this[kDirentType] === direntTypes.fifo; }
+  isSocket() { return this[kDirentType] === direntTypes.socket; }
 }
 
 function makeDirent(name, kind, parentPath) {
-  return new Dirent(name, kind, parentPath);
+  return new Dirent(name, direntTypes[kind], parentPath);
 }
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
+
+// A function that puts a path into the encoding asked for: text by default, or a Buffer. It is
+// made before the operation, so that a bad encoding has no effect on the disk.
+function pathEncoder(options) {
+  if (typeof options === "string") options = { encoding: options };
+  if (options != null && typeof options !== "object" && typeof options !== "function") {
+    throw Object.assign(
+      new TypeError('The "options" argument must be of type string or an instance of Object'),
+      { code: "ERR_INVALID_ARG_TYPE" }
+    );
+  }
+  const encoding = options?.encoding;
+  if (encoding && encoding !== "buffer" && !Buffer.isEncoding(encoding)) {
+    throw Object.assign(
+      new TypeError(`The argument 'encoding' is invalid encoding. Received '${String(encoding)}'`),
+      { code: "ERR_INVALID_ARG_VALUE" }
+    );
+  }
+  return (path) => {
+    if (!encoding) return path;
+    const bytes = Buffer.from(path);
+    return encoding === "buffer" ? bytes : bytes.toString(encoding);
+  };
+}
 
 // The mode of a file or directory to create, which may be an octal string. A bad one must
 // throw: ignoring it would create the file with the default, wider permissions.
@@ -129,6 +157,16 @@ function parseCopyMode(mode) {
   // copyFile truncates fractions, so -0.5 and 7.5 are valid.
   if (!(mode > -1 && mode < 8)) throw outOfRange("mode", ">= 0 && <= 7", mode);
   return mode | 0;
+}
+
+// Default only an omitted length to zero: coercing bad input can erase a file.
+function truncateLength(len = 0) {
+  if (typeof len !== "number") {
+    throw Object.assign(new TypeError('The "len" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isInteger(len)) throw outOfRange("len", "an integer", len);
+  if (!Number.isSafeInteger(len)) throw outOfRange("len", ">= -9007199254740991 && <= 9007199254740991", len);
+  return Math.max(0, len);
 }
 
 function outOfRange(name, requirement, received) {
@@ -267,6 +305,21 @@ function flagToMode(flags) {
 
 // Resolve the options at call time. A callback may only receive errors from the operation
 // itself, not argument validation errors, and the caller can mutate its options afterwards.
+function symlinkArgs(target, path, type) {
+  if (type !== undefined && type !== null && !["dir", "file", "junction"].includes(type)) {
+    throw Object.assign(new TypeError(
+      `The argument 'type' must be one of: 'dir', 'file', 'junction', null, undefined. Received ${__builtins.get("util").inspect(type)}`
+    ), { code: "ERR_INVALID_ARG_VALUE" });
+  }
+  target = toPath(target);
+  path = toPath(path);
+  if (process.platform === "win32") {
+    // A junction holds a full path. Other links hold the target as given, but Windows does not
+    // follow one with forward slashes.
+    target = type === "junction" ? pathMod().resolve(path, "..", target) : target.replaceAll("/", "\\");
+  }
+  return [target, path, type];
+}
 function mkdirArgs(path, options) {
   const isMode = typeof options === "number" || typeof options === "string";
   const mode = parseMode(isMode ? options : options?.mode);
@@ -457,11 +510,12 @@ const nodeFs = {
     const raw = __node.lstat(toPath(path), options?.throwIfNoEntry === false, bigint);
     return raw === undefined ? undefined : makeStats(raw, bigint);
   },
-  readlinkSync(path) {
-    return __node.readlink(toPath(path));
+  readlinkSync(path, options) {
+    const encode = pathEncoder(options);
+    return encode(__node.readlink(toPath(path)));
   },
-  symlinkSync(target, path) {
-    __node.symlink(toPath(target), toPath(path));
+  symlinkSync(target, path, type) {
+    __node.symlink(...symlinkArgs(target, path, type));
   },
   accessSync(path, mode) {
     __node.access(toPath(path));
@@ -476,19 +530,20 @@ const nodeFs = {
     __node.lutimes(toPath(path), toUnixSeconds(atime), toUnixSeconds(mtime));
   },
   mkdtempSync(prefix, options) {
-    const dir = __node.mkdtemp(toPath(prefix));
-    return encOf(options) === "buffer" ? Buffer.from(dir, "utf8") : dir;
+    const encode = pathEncoder(options);
+    return encode(__node.mkdtemp(toPath(prefix)));
   },
   mkdtempDisposableSync(prefix, options) {
-    const path = nodeFs.mkdtempSync(prefix, options);
+    const encode = pathEncoder(options);
+    const dir = nodeFs.mkdtempSync(prefix);
     // Capture the absolute path before callers can change cwd or mutate a Buffer.
-    const raw = toPath(path);
-    const fullPath = __builtins.get("path").isAbsolute(raw) ? raw : process.cwd() + "/" + raw;
+    const fullPath = __builtins.get("path").isAbsolute(dir) ? dir : process.cwd() + "/" + dir;
     const remove = () => nodeFs.rmSync(fullPath, { recursive: true });
-    return { path, remove, [Symbol.dispose]: remove };
+    return { path: encode(dir), remove, [Symbol.dispose]: remove };
   },
-  realpathSync(path) {
-    return __node.realpath(toPath(path));
+  realpathSync(path, options) {
+    const encode = pathEncoder(options);
+    return encode(__node.realpath(toPath(path)));
   },
   statfsSync(path) {
     return __node.statfs(toPath(path));
@@ -506,7 +561,7 @@ const nodeFs = {
     return makeStats(__fs_native.fstatSync(fd, bigint), bigint);
   },
   ftruncateSync(fd, len) {
-    __fs_native.ftruncateSync(fd, Number(len) || 0);
+    __fs_native.ftruncateSync(fd, truncateLength(len));
   },
   truncateSync(path, len) {
     if (typeof path === "number") return nodeFs.ftruncateSync(path, len);
@@ -709,12 +764,27 @@ nodeFs.readFile = function (...args) {
   fsBinding.open(path, 0, 0o666, req);
 };
 for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
-                    "link", "stat", "lstat", "statfs", "readlink", "symlink", "access", "chown",
-                    "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
+                    "link", "stat", "lstat", "statfs", "symlink", "access", "chown",
+                    "lchown", "utimes", "lutimes", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
+}
+// A bad encoding throws here and does not reach the callback.
+for (const name of ["readlink", "mkdtemp", "realpath"]) {
+  nodeFs[name] = function (path, options, cb) {
+    if (typeof options === "function") { cb = options; options = undefined; }
+    assertCallback(cb);
+    const encode = pathEncoder(options);
+    deliverFs(fsPromises[name](path).then(encode), cb);
+  };
 }
 nodeFs.realpath.native = nodeFs.realpath;
 // These overloads validate before returning, including when the I/O will fail.
+nodeFs.symlink = function (target, path, type, cb) {
+  if (typeof type === "function") { cb = type; type = undefined; }
+  const args = symlinkArgs(target, path, type);
+  assertCallback(cb);
+  deliverFs(pathOp("symlink", ...args), cb);
+};
 nodeFs.mkdir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }
   const args = mkdirArgs(path, options);
@@ -745,7 +815,17 @@ nodeFs.lchmod = (path, mode, cb) => {
 nodeFs.fchown = callbackify((fd, uid, gid) => fileOp("fchown", fd, Number(uid), Number(gid)));
 nodeFs.futimes = callbackify((fd, a, m) => fileOp("futimes", fd, toUnixSeconds(a), toUnixSeconds(m)));
 nodeFs.fstat = callbackify((fd, options) => asyncStat("fstat", fd, options));
-nodeFs.ftruncate = callbackify((fd, len) => fileOp("ftruncate", fd, Number(len) || 0));
+// Callback forms must reject invalid lengths synchronously, before any I/O.
+function truncateCallback(operation) {
+  return function (target, len, cb) {
+    if (typeof len === "function") { cb = len; len = undefined; }
+    const size = truncateLength(len);
+    assertCallback(cb);
+    deliverFs(operation(target, size), cb);
+  };
+}
+nodeFs.truncate = truncateCallback((path, len) => fsPromises.truncate(path, len));
+nodeFs.ftruncate = truncateCallback((fd, len) => fileOp("ftruncate", fd, len));
 nodeFs.fsync = callbackify(fd => fileOp("fsync", fd));
 nodeFs.fdatasync = callbackify(fd => fileOp("fdatasync", fd));
 nodeFs.close = (fd, cb = (error) => { if (error) throw error; }) => {
@@ -1572,7 +1652,7 @@ class FileHandle {
   async chmod(mode) { return fileOp("fchmod", this.fd, parseRequiredMode(mode)); }
   async chown(uid, gid) { return fileOp("fchown", this.fd, Number(uid), Number(gid)); }
   stat(options) { return asyncStat("fstat", this.fd, options); }
-  async truncate(len) { return fileOp("ftruncate", this.fd, Number(len) || 0); }
+  async truncate(len) { return fileOp("ftruncate", this.fd, truncateLength(len)); }
   async utimes(a, m) { return fileOp("futimes", this.fd, toUnixSeconds(a), toUnixSeconds(m)); }
   sync() { return fileOp("fsync", this.fd); }
   datasync() { return fileOp("fdatasync", this.fd); }
@@ -1652,8 +1732,11 @@ const fsPromises = {
   stat: (path, options) => asyncStat("stat", path, options),
   async lstat(path, options) { return asyncStat("lstat", path, { bigint: options?.bigint }); },
   async statfs(path) { return pathOp("statfs", toPath(path)); },
-  async readlink(path) { return pathOp("readlink", toPath(path)); },
-  async symlink(target, path) { return pathOp("symlink", toPath(target), toPath(path)); },
+  async readlink(path, options) {
+    const encode = pathEncoder(options);
+    return encode(await pathOp("readlink", toPath(path)));
+  },
+  async symlink(target, path, type) { return pathOp("symlink", ...symlinkArgs(target, path, type)); },
   async access(path) { return pathOp("access", toPath(path)); },
   async chmod(path, mode) { return pathOp("chmod", toPath(path), parseRequiredMode(mode)); },
   async lchmod(path, mode) { return pathOp("lchmod", toPath(path), parseRequiredMode(mode)); },
@@ -1662,19 +1745,23 @@ const fsPromises = {
   async utimes(path, a, m) { return pathOp("utimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
   async lutimes(path, a, m) { return pathOp("lutimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
   async truncate(path, len) {
-    return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, Number(len) || 0));
+    return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, truncateLength(len)));
   },
   async mkdtemp(prefix, options) {
-    const dir = await pathOp("mkdtemp", toPath(prefix));
-    return encOf(options) === "buffer" ? Buffer.from(dir, "utf8") : dir;
+    const encode = pathEncoder(options);
+    return encode(await pathOp("mkdtemp", toPath(prefix)));
   },
   async mkdtempDisposable(prefix, options) {
-    const path = await fsPromises.mkdtemp(prefix, options);
-    const fullPath = pathMod().resolve(toPath(path));
+    const encode = pathEncoder(options);
+    const dir = await fsPromises.mkdtemp(prefix);
+    const fullPath = pathMod().resolve(dir);
     const remove = () => fsPromises.rm(fullPath, { recursive: true });
-    return { __proto__: null, path, remove, [Symbol.asyncDispose]: remove };
+    return { __proto__: null, path: encode(dir), remove, [Symbol.asyncDispose]: remove };
   },
-  async realpath(path) { return pathOp("realpath", toPath(path)); },
+  async realpath(path, options) {
+    const encode = pathEncoder(options);
+    return encode(await pathOp("realpath", toPath(path)));
+  },
   async opendir(path) {
     const p = toPath(path);
     const entries = await pathOp("scandir", p, false);

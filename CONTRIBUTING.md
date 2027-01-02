@@ -60,6 +60,8 @@ Only completed runs for the current commit on the PR where you comment qualify. 
 
 Follow the [development guide](docs/development.md) to build and test Lumen. Implement features without adding external dependencies. Cargo Git dependencies from `https://github.com/lucid-softworks/<repo>` count as first-party. CI checks Cargo and npm manifests and lockfiles for new packages, including transitive dependencies.
 
+Node.js 26 is the reference for Node.js compatibility. Compare your change with it and give the exact version in the PR. See [Node.js reference version](docs/development.md#nodejs-reference-version).
+
 ## Maintainer setup
 
 If you maintain Lumen, install the optional [PR sweep skill](.github/maintainer-skills/lumen-pr-sweep/SKILL.md) from a trusted checkout of `main`. Sign in to GitHub CLI with an account that has write access to `lucid-softworks/lumen`, then run this command from the repository root in Bash.

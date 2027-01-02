@@ -52,12 +52,12 @@ pub fn op_from_string(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Val
             .into_iter()
             .map(|u| u as u8)
             .collect(),
-        // Both permissive decoders read the low byte of each JS code unit.
+        // A code unit above 0xff is an invalid digit for both permissive decoders.
         "hex" if source.is_ascii() => decode_hex(source.bytes(), source.len()),
         "base64" | "base64url" if source.is_ascii() => decode_base64(source.bytes(), source.len()),
         "hex" | "base64" | "base64url" => {
             let units = string_utf16_units(source);
-            let low = units.iter().map(|&u| u as u8);
+            let low = units.iter().map(|&u| u8::try_from(u).unwrap_or(0xff));
             if enc.as_str() == "hex" {
                 decode_hex(low, units.len())
             } else {
@@ -189,7 +189,12 @@ pub fn op_search(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, V
     {
         return Ok(Value::Num(-1.0));
     }
-    let start = (from as usize).min(bytes.len() - needle.len()) / step * step;
+    let mut start = (from as usize).min(bytes.len() - needle.len());
+    // Only a forward search for a string skips the character that an odd offset splits.
+    if *string_needle && !*reverse {
+        start = start.next_multiple_of(step);
+    }
+    let start = start / step * step;
     let found = if *reverse {
         (0..=start)
             .rev()

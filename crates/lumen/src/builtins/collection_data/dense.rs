@@ -4,6 +4,10 @@ use crate::value::Value;
 
 const LIMIT: usize = 65536;
 const MAX_GAP: usize = 64;
+// Once direct storage exists, allow out-of-order fills within its first
+// KiB. An early spill otherwise forces a hash probe on every later insert
+// that misses the dense index, even after the frontier catches up.
+const INITIAL_WINDOW: usize = 1024 / std::mem::size_of::<u32>();
 const EMPTY: u32 = u32::MAX;
 
 // Keep absent indexes to one pointer in string-keyed and weak collections.
@@ -21,8 +25,8 @@ impl DenseIndex {
     pub(super) fn candidate(&self, key: &Value, entry_slot: usize) -> Option<usize> {
         let index = integer_key(key)?;
         let len = self.0.as_ref().map_or(0, |slots| slots.len());
-        (index <= len + MAX_GAP && (entry_slot < EMPTY as usize || self.get(index).is_some()))
-            .then_some(index)
+        let nearby = index <= len + MAX_GAP || (len != 0 && index < INITIAL_WINDOW);
+        (nearby && (entry_slot < EMPTY as usize || self.get(index).is_some())).then_some(index)
     }
 
     pub(super) fn get(&self, index: usize) -> Option<usize> {
@@ -77,6 +81,47 @@ mod tests {
             Some(Value::Num(n)) => Some(*n),
             _ => None,
         }
+    }
+
+    #[test]
+    fn out_of_order_fills_keep_the_initial_window_dense() {
+        let mut data = CollectionData::default();
+        data.insert(Value::Num(0.), Value::Num(0.));
+        for n in (1..INITIAL_WINDOW).rev() {
+            data.insert(Value::Num(n as f64), Value::Num(n as f64));
+        }
+        assert!(data.index.is_empty());
+        assert_eq!(data.len(), INITIAL_WINDOW);
+        for n in 0..INITIAL_WINDOW {
+            assert_eq!(number(&data, n as f64), Some(n as f64));
+        }
+        let keys: Vec<_> = data
+            .iter()
+            .map(|(k, _)| k.as_num_opt().unwrap() as usize)
+            .collect();
+        assert_eq!(
+            keys,
+            std::iter::once(0)
+                .chain((1..INITIAL_WINDOW).rev())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn early_spill_in_the_window_is_updated_and_reinserted_once() {
+        let mut data = CollectionData::default();
+        let key = Value::Num((INITIAL_WINDOW - 1) as f64);
+        data.insert(key.clone(), Value::Num(1.));
+        assert!(data.dense.0.is_none());
+        data.insert(Value::Num(0.), Value::Num(2.));
+        data.insert(key.clone(), Value::Num(3.));
+        assert_eq!(data.len(), 2);
+        assert_eq!(data.lookup(&key).unwrap().as_num_opt(), Some(3.));
+        assert!(data.remove(&key));
+        assert!(!data.contains(&key));
+        data.insert(key.clone(), Value::Num(4.));
+        assert_eq!(data.dense.lookup(&key), Some(2));
+        assert_eq!(data.len(), 2);
     }
 
     #[test]

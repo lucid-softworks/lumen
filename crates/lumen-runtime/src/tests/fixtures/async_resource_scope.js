@@ -1,5 +1,5 @@
 const assert = require('node:assert/strict');
-const { AsyncLocalStorage, AsyncResource, createHook, executionAsyncId } =
+const { AsyncLocalStorage, AsyncResource, createHook, executionAsyncId, executionAsyncResource } =
     require('node:async_hooks');
 const storage = new AsyncLocalStorage();
 const resources = new Map();
@@ -95,6 +95,7 @@ for (const useStatic of [false, true]) {
 
         function callback(value) {
             'use strict';
+            if (useStatic) resource ??= executionAsyncResource();
             assert.equal(this, expected, 'bound callback receiver');
             assert.equal(value, 7, 'bound callback argument');
             checkScope(resource, 'bound');
@@ -112,7 +113,6 @@ for (const useStatic of [false, true]) {
             resource = new AsyncResource('BoundTest');
             return resource.bind(callback, ...args);
         });
-        if (useStatic) resource = bound.asyncResource;
         assert.equal(bound.length, 1, 'bound callback arity');
 
         storage.run('caller', () => {

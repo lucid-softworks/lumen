@@ -237,11 +237,20 @@ function formatValue(value, options, seen, depth) {
   if (value === null) return "null";
 
   const original = value;
-  value = unwrapProxy(value);
-  if (value === null) return "<Revoked Proxy>";
+  let labels = 0;
+  for (let target; (target = __node.proxyTarget(value)) !== undefined; value = target) {
+    if (target !== null && !hostProxies.has(value)) labels++;
+  }
+  if (value !== null) {
+    const custom = formatCustom(value, original, options, seen, depth);
+    if (custom !== undefined) return custom;
+    if (seen.has(value)) return "[Circular *1]";
+  }
+  const text = value === null ? "<Revoked Proxy>" : formatObject(value, options, seen, depth);
+  return "Proxy(".repeat(labels) + text + ")".repeat(labels);
+}
 
-  const custom = formatCustom(value, original, options, seen, depth);
-  if (custom !== undefined) return custom;
+function formatObject(value, options, seen, depth) {
   if (typeof value === "function") {
     const name = functionName(value);
     return name ? `[Function: ${name}]` : "[Function (anonymous)]";
@@ -260,7 +269,6 @@ function formatValue(value, options, seen, depth) {
     return `<Buffer ${hex}${value.length > 50 ? " ..." : ""}>`;
   }
 
-  if (seen.has(value)) return "[Circular *1]";
   const truncated = options.depth !== null && depth > options.depth;
   const nullProto = Object.getPrototypeOf(value) === null;
   const boxed = formatBoxed(value, options);
@@ -346,9 +354,13 @@ function formatValue(value, options, seen, depth) {
 
 const formatRegExp = /%[sdifjoOc%]/g;
 
+const searchParamsPrototype = globalThis.URLSearchParams?.prototype;
+const urlPrototype = globalThis.URL.prototype;
+const urlHrefGetter = Object.getOwnPropertyDescriptor(urlPrototype, "href").get;
+
 // Whether `%s` would only reach a built-in toString(), which says less than inspect() does.
-function hasBuiltInToString(value) {
-  value = unwrapProxy(value);
+function hasBuiltInToString(original) {
+  const value = unwrapProxy(original);
   if (value === null) return true;
   const methods = ["toString", Symbol.toPrimitive].filter((key) => typeof value[key] === "function");
   if (methods.length === 0) return true;
@@ -356,6 +368,20 @@ function hasBuiltInToString(value) {
   let owner = value;
   while (owner !== null && !hasOwnMethod(owner)) owner = Object.getPrototypeOf(owner);
   if (owner === value || owner === null) return false;
+  // %s uses the query string, not the custom inspection of URLSearchParams.
+  // Do not stringify through a proxy or read a replaced backing getter.
+  if (owner === searchParamsPrototype)
+    return original !== value || !Array.isArray(Object.getOwnPropertyDescriptor(value, "_list")?.value);
+  if (owner === urlPrototype) {
+    const c = Object.getOwnPropertyDescriptor(value, "_c")?.value;
+    if (original !== value || !c || typeof Object.getOwnPropertyDescriptor(c, "href")?.value !== "string") return true;
+    // URL.toString reads href. Only use it when that accessor is the built-in one.
+    for (let proto = value; proto !== null; proto = Object.getPrototypeOf(proto)) {
+      const descriptor = Object.getOwnPropertyDescriptor(proto, "href");
+      if (descriptor) return descriptor.get !== urlHrefGetter;
+    }
+    return true;
+  }
   const descriptor = Object.getOwnPropertyDescriptor(owner, "constructor");
   const constructor = descriptor && descriptor.value;
   return typeof constructor === "function" && globalThis[constructor.name] === constructor;
@@ -860,6 +886,7 @@ function deepStrictEqual(a, b, seen, skipPrototype) {
 }
 
 function sameContents(a, b, tag, seen, skipPrototype) {
+  if (!sameURLValue(a, b)) return false;
   if (isNativeError(a) || isNativeError(b)) {
     if (!sameErrorFields(a, b, (x, y) => deepStrictEqual(x, y, seen, skipPrototype))) return false;
   }
@@ -1151,6 +1178,38 @@ function storeOption(long, value, options, values) {
   }
 }
 
+// Checks one field of the parseArgs config. Nested fields are properties, the top level are arguments.
+function checkConfigField(value, name, type) {
+  const valid = type === "object" ? value !== null && typeof value === "object" && !Array.isArray(value)
+    : type === "Array" ? Array.isArray(value)
+    : typeof value === type;
+  if (valid) return;
+  const kind = name.includes(".") ? "property" : "argument";
+  const expected = type === "Array" ? "an instance of Array" : `of type ${type}`;
+  throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}" ${kind} must be ${expected}. Received ${describeReceived(value)}`);
+}
+
+function checkOptionConfig(option, name) {
+  checkConfigField(option, name, "object");
+  const type = Object.hasOwn(option, "type") ? option.type : undefined;
+  if (type !== "string" && type !== "boolean") {
+    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `The "${name}.type" property must be ('string|boolean'). Received ${describeReceived(type)}`);
+  }
+  if (Object.hasOwn(option, "short")) {
+    checkConfigField(option.short, `${name}.short`, "string");
+    if (option.short.length !== 1) {
+      throw codedError(TypeError, "ERR_INVALID_ARG_VALUE", `The property '${name}.short' must be a single character. Received ${inspect(option.short)}`);
+    }
+  }
+  const multiple = Object.hasOwn(option, "multiple") ? option.multiple : false;
+  checkConfigField(multiple, `${name}.multiple`, "boolean");
+  const value = Object.hasOwn(option, "default") ? option.default : undefined;
+  if (value === undefined) return;
+  if (!multiple) return checkConfigField(value, `${name}.default`, type);
+  checkConfigField(value, `${name}.default`, "Array");
+  for (let i = 0; i < value.length; i++) checkConfigField(value[i], `${name}.default[${i}]`, type);
+}
+
 function parseArgs(config) {
   config = config || {};
   const args = config.args ?? (typeof process !== "undefined" && process.argv ? process.argv.slice(2) : []);
@@ -1162,18 +1221,13 @@ function parseArgs(config) {
     : false;
   const options = config.options ?? {};
 
-  if (typeof allowNegative !== "boolean") {
-    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "allowNegative" argument must be of type boolean.');
-  }
-  if (typeof options !== "object" || options === null) {
-    throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", 'The "options" argument must be of type object.');
-  }
-  for (const name of Object.keys(options)) {
-    const opt = options[name];
-    if (typeof opt !== "object" || opt === null || (opt.type !== "string" && opt.type !== "boolean")) {
-      throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", `options.${name}.type must be "string" or "boolean".`);
-    }
-  }
+  checkConfigField(args, "args", "Array");
+  checkConfigField(strict, "strict", "boolean");
+  checkConfigField(allowPositionals, "allowPositionals", "boolean");
+  checkConfigField(returnTokens, "tokens", "boolean");
+  checkConfigField(allowNegative, "allowNegative", "boolean");
+  checkConfigField(options, "options", "object");
+  for (const name of Object.keys(options)) checkOptionConfig(options[name], `options.${name}`);
 
   const tokens = tokenizeArgs(args, options);
   const result = { values: Object.create(null), positionals: [] };

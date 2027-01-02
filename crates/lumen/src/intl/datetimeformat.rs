@@ -813,15 +813,6 @@ fn do_format_ms(o: &Gc, ms: f64, kind: u8) -> String {
         .into_iter()
         .map(|(_, v)| v)
         .collect();
-    // ICU uses the original narrow no-break space in parts. Its single
-    // formatted string uses an ordinary space for these patterns.
-    let locale = o.borrow().builtin_slot("__dtf_locale");
-    let s = match locale {
-        Some(Value::Str(tag)) if localized::lookup(&tag).is_some() && s.contains('\u{202f}') => {
-            s.replace('\u{202f}', " ")
-        }
-        _ => s,
-    };
     crate::intl::numberformat::xlate_digits(&s, &dtf_nu(o))
 }
 
@@ -2089,6 +2080,12 @@ fn build_parts_for(o: &Gc, ms: f64, kind: u8, layout: RangeLayout) -> Vec<(&'sta
         parts.push(("day", format!("{d}")));
         lit(&mut parts, "/");
         parts.push(("year", format!("{y}")));
+    }
+    // CLDR has narrow no-break spaces. Node shows them as ordinary spaces in dates.
+    for (_, text) in &mut parts {
+        if text.contains('\u{202f}') {
+            *text = text.replace('\u{202f}', " ");
+        }
     }
     parts
 }

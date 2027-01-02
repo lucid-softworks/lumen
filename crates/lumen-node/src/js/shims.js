@@ -356,8 +356,8 @@
     const encode = typeof custom === "function" ? custom : querystring.escape;
     const pairs = [];
     for (const k of Object.keys(obj)) {
-      const ek = encode(k);
       const v = obj[k];
+      const ek = encode(k);
       if (Array.isArray(v)) {
         // A custom encoder can change the array while we read it.
         const length = v.length;
@@ -693,28 +693,81 @@
     return Reflect.ownKeys(value).filter(key => Object.prototype.propertyIsEnumerable.call(value, key));
   }
 
+  const isObject = (value) => value !== null && typeof value === "object";
+
+  function setMightHaveLoosePrim(a, b, prim) {
+    switch (typeof prim) {
+      case "undefined":
+        return !b.has(null) && a.has(null);
+      case "object": // null only (callers filter out non-null objects)
+        return !b.has(undefined) && a.has(undefined);
+      case "symbol":
+        return false;
+      case "string":
+        prim = +prim;
+        // Fall through
+      case "number":
+        return prim === prim;
+      default:
+        return true;
+    }
+  }
+
+  function compareSmallSets(a, b, val, iteratorB, strict, seen) {
+    const iteratorA = a.values();
+    const firstA = iteratorA.next().value;
+    if (deepEq(firstA, val, strict, seen)) {
+      if (b.size === 1) return true;
+      const secondA = iteratorA.next().value;
+      return b.has(secondA) || deepEq(secondA, iteratorB.next().value, strict, seen);
+    }
+    return a.size !== 1
+      && deepEq(iteratorA.next().value, val, strict, seen)
+      && (b.size === 1 || b.has(firstA) || deepEq(firstA, iteratorB.next().value, strict, seen));
+  }
+
   function collectionEqual(a, b, isMap, strict, seen) {
     if (a.size !== b.size) return false;
-    let remaining;
+    const sameValue = (key, other) => !isMap || deepEq(a.get(key), b.get(other), strict, seen);
+    let rest;
+    if (!isMap) {
+      const iteratorB = b.values();
+      for (const val of iteratorB) {
+        if (a.has(val)) continue;
+        if (!isObject(val) && (strict || !setMightHaveLoosePrim(a, b, val))) return false;
+        if (rest === undefined) {
+          if (a.size < 3) return compareSmallSets(a, b, val, iteratorB, strict, seen);
+          rest = new Set();
+        }
+        rest.add(val);
+      }
+      if (rest === undefined) return true;
+    } else {
+      // Keys of `b` without an identical entry in `a`. Object keys of a Map are always searched.
+      rest = new Set();
+      for (const key of b.keys()) {
+        if (a.has(key) && !isObject(key) && sameValue(key, key)) continue;
+        // Node never pairs null with undefined when `b` has both.
+        if (!isObject(key) && (strict || (key == null && b.has(null) && b.has(undefined)))) return false;
+        rest.add(key);
+      }
+    }
+    // Loose equality isn't transitive, so the order of the search can change the result. Like Node,
+    // try the first candidate, then the others from the end. Each candidate matches only once.
+    const candidates = [...rest];
+    let start = 0, end = candidates.length - 1, fromStart = true;
     for (const key of a.keys()) {
-      // Primitive keys retain the collection's native SameValueZero lookup.
-      if (key === null || typeof key !== "object") {
-        if (!b.has(key) || (isMap && !deepEq(a.get(key), b.get(key), strict, seen))) return false;
-        continue;
-      }
-      // Equal-looking keys can have different values. Match the entire entry
-      // and consume each candidate once, even when the key identity is shared.
-      remaining ??= new Set(b.keys());
-      let matched = false;
-      for (const candidate of remaining) {
-        if (candidate === null || typeof candidate !== "object") continue;
-        if (!deepEq(key, candidate, strict, seen)) continue;
-        if (isMap && !deepEq(a.get(key), b.get(candidate), strict, seen)) continue;
-        remaining.delete(candidate);
-        matched = true;
-        break;
-      }
-      if (!matched) return false;
+      if (b.has(key) && !rest.has(key)) continue;
+      // The values of an identical primitive key are already known to differ.
+      const matches = (other) => (isObject(key) || !Object.is(key, other))
+        && deepEq(key, other, strict, seen) && sameValue(key, other);
+      if (fromStart && matches(candidates[start])) { start++; continue; }
+      const first = fromStart ? start + 1 : start;
+      let i = end;
+      while (i >= first && !matches(candidates[i])) i--;
+      if (i < first) return false;
+      fromStart = i !== end;
+      candidates[i] = candidates[end--];
     }
     return true;
   }
@@ -733,7 +786,7 @@
       // An own `byteLength` can hide a difference in the real lengths.
       return bytesEqual(x, y);
     }
-    if ((BOXED_TAGS.has(tag) || BOXED_TAGS.has(other)) && tag !== other) return false;
+    if (tag !== other) return false;
     // An own Symbol.toStringTag can hide the boxed tag. Node compares only keys for the "Object" tag.
     return (tag === "Object" && other === "Object") || Object.is(boxedValue(a), boxedValue(b));
   }
@@ -744,6 +797,8 @@
   const looseEq = (a, b) => a == b || (a !== a && b !== b);
   function deepEq(a, b, strict, seen) {
     if (strict ? Object.is(a, b) : a === b) return true;
+    // `==` would convert an object to compare it with a primitive. Node doesn't.
+    if (isObject(a) !== isObject(b)) return false;
     if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) {
       return strict ? Object.is(a, b) : looseEq(a, b);
     }
@@ -772,7 +827,7 @@
     if (isNativeError(a) || isNativeError(b)) {
       if (!sameErrorFields(a, b, (x, y) => deepEq(x, y, strict, seen))) return false;
     }
-    if (!sameHiddenValue(a, b)) return false;
+    if (!sameURLValue(a, b) || !sameHiddenValue(a, b)) return false;
     if (Array.isArray(a) || Array.isArray(b)) {
       if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     }
@@ -870,6 +925,7 @@
     for (const type of [Map, Set, Date, RegExp, Promise, WeakMap, WeakSet]) {
       if (actual instanceof type !== expected instanceof type) return false;
     }
+    if (!sameURLValue(actual, expected)) return false;
     // Weak collections and promises can't be read, so only the same object is equal.
     if (expected instanceof WeakMap || expected instanceof WeakSet || expected instanceof Promise) return false;
     if (expected instanceof Date && !Object.is(dateGetTime.call(actual), dateGetTime.call(expected))) return false;
@@ -990,16 +1046,55 @@
     throw error;
   }
 
+  const invalidArg = (code, message) => Object.assign(new TypeError(message), { code });
+
+  // Without this, calling something that isn't a function would count as the expected exception.
+  function checkFn(fn) {
+    if (typeof fn === "function") return;
+    throw invalidArg("ERR_INVALID_ARG_TYPE", `The "fn" argument must be of type function. Received ${describeReceived(fn)}`);
+  }
+
+  // `throws(fn, "text")` takes the text as the message, never as the expected error.
+  function checkExpectedError(expected, argCount) {
+    if (expected == null || typeof expected === "function" || typeof expected === "object") return;
+    if (typeof expected === "string" && argCount < 3) return;
+    throw invalidArg("ERR_INVALID_ARG_TYPE",
+      `The "error" argument must be of type function or an instance of Error, RegExp, or Object. Received ${describeReceived(expected)}`);
+  }
+
+  // Passing the thrown text as the message looks like a check of the error, but checks nothing.
+  function checkAmbiguousMessage(err, message) {
+    const fromError = typeof err === "object" && err !== null;
+    if ((fromError ? err.message : err) !== message) return;
+    throw invalidArg("ERR_AMBIGUOUS_ARGUMENT",
+      `The "error/message" argument is ambiguous. The error ${fromError ? "message " : ""}"${message}" is identical to the message.`);
+  }
+
+  // An object without keys would match any error.
+  function checkEmptyExpected(err, expected) {
+    if (typeof expected !== "object" || expected === null || expected instanceof RegExp || expected instanceof Error) return;
+    if (err === null || typeof err !== "object" || Object.keys(expected).length > 0) return;
+    throw invalidArg("ERR_INVALID_ARG_VALUE",
+      `The argument 'error' may not be an empty object. Received ${__builtins.get("util").inspect(expected)}`);
+  }
+
   function throws(fn, expected, message) {
-    if (typeof expected === "string") { message = expected; expected = undefined; }
+    checkFn(fn);
     let err, thrown = false;
     try { fn(); } catch (e) { thrown = true; err = e; }
+    // Node runs the function before it checks the other arguments.
+    checkExpectedError(expected, arguments.length);
+    const textOnly = typeof expected === "string";
+    if (textOnly) { message = expected; expected = undefined; }
     if (!thrown) fail(message || "Missing expected exception.");
+    if (textOnly) checkAmbiguousMessage(err, message);
+    checkEmptyExpected(err, expected);
     if (expected !== undefined && !matchError(err, expected)) {
       throw new AssertionError({ message: message || "The error did not match the expected criteria.", actual: err, expected, operator: "throws" });
     }
   }
   function doesNotThrow(fn, expected, message) {
+    checkFn(fn);
     if (typeof expected === "string") { message = expected; expected = undefined; }
     try { fn(); } catch (e) {
       if (matchUnwantedError(e, expected)) {
@@ -1009,11 +1104,16 @@
     }
   }
   async function rejects(promiseOrFn, expected, message) {
-    if (typeof expected === "string") { message = expected; expected = undefined; }
     let err, rejected = false;
     try { await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn); }
     catch (e) { rejected = true; err = e; }
+    // Checked after the await, so that the rejection is always handled.
+    checkExpectedError(expected, arguments.length);
+    const textOnly = typeof expected === "string";
+    if (textOnly) { message = expected; expected = undefined; }
     if (!rejected) fail(message || "Missing expected rejection.");
+    if (textOnly) checkAmbiguousMessage(err, message);
+    checkEmptyExpected(err, expected);
     if (expected !== undefined && !matchError(err, expected)) {
       throw new AssertionError({ message: message || "The error did not match the expected criteria.", actual: err, expected, operator: "rejects" });
     }

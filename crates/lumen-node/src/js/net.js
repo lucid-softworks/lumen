@@ -184,6 +184,7 @@ function Socket(options) {
   if (options === null || typeof options !== "object") options = {};
   if (options.fd !== undefined) fdNotSupported("new Socket({ fd })");
   Duplex.call(this, {});
+  this._writableState.deferWriteDispatch = true;
   this._id = null;
   this.connecting = false;
   this.pending = true;

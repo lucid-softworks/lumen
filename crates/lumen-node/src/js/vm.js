@@ -66,6 +66,7 @@
           return __node.vmGet(target, key);
         },
       });
+      hostProxies.add(global);
       contexts.set(sandbox, { scope: proxyFor(sandbox), global, names: Object.create(null) });
     }
     return sandbox;

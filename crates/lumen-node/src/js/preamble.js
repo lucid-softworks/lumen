@@ -3,6 +3,8 @@
 // The timer wrappers bootstrap before node:async_hooks.
 
 const legacyPipeErrorPairs = new WeakSet();
+// Proxies that stand for a plain object of Node's, so util.inspect does not label them.
+const hostProxies = new WeakSet([globalThis.process.env]);
 const activeTimerResources = globalThis.__timers.activeResources;
 const __node = globalThis.__node;
 const __os = globalThis.__os;
@@ -116,6 +118,14 @@ function sameErrorFields(a, b, equal) {
     if (!equal(a[key], b[key])) return false;
   }
   return true;
+}
+
+// Node compares URLs by href, but URLSearchParams only by their enumerable properties.
+const { URL: URLClass, URLSearchParams: ParamsClass } = globalThis;
+function sameURLValue(a, b) {
+  const left = a instanceof URLClass, right = b instanceof URLClass;
+  if (left || right) return left && right && a.href === b.href;
+  return (a instanceof ParamsClass) === (b instanceof ParamsClass);
 }
 
 function bytesEqual(a, b) {
