@@ -271,6 +271,50 @@ for (const mode of ["outer-destroy", "nested-destroy", "outer-clean"]) {
   }
 }
 
+// Sequential synchronous writes: a finish queued reentrantly by the
+// second write waits for the first write's still-queued callback, but
+// still runs ahead of the second write's own callback.
+for (const mode of ["earlier-destroy", "own-destroy", "clean"]) {
+  const failure = new Error("failure");
+  const events = [];
+  let finalRan = false;
+  const s = new Writable({
+    write(chunk, _encoding, cb) {
+      events.push("hook:" + chunk.toString());
+      if (chunk.toString() === "2") this.end(() => events.push("end-cb"));
+      cb();
+    },
+    final(cb) { finalRan = true; events.push("final"); cb(); },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", () => events.push("error"));
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.write("1", error => {
+    events.push("cb1");
+    if (mode === "earlier-destroy") s.destroy(failure);
+  });
+  s.write("2", error => {
+    events.push("cb2");
+    if (mode === "own-destroy") s.destroy(failure);
+  });
+  await turn();
+  await turn();
+  await turn();
+  if (mode === "earlier-destroy") {
+    assert.equal(finalRan, false, mode);
+    assert.ok(!events.includes("finish"), mode);
+    assert.equal(finishedResult, failure, mode);
+    assert.ok(events.indexOf("cb1") < events.indexOf("cb2"), mode);
+  } else {
+    assert.equal(finalRan, true, mode);
+    assert.ok(events.includes("finish"), mode);
+    assert.equal(finishedResult, null, mode);
+    assert.ok(events.indexOf("cb1") < events.indexOf("final"), mode);
+    assert.ok(events.indexOf("final") < events.indexOf("cb2"), mode);
+  }
+}
+
 // A deferred synchronous write callback that destroys the stream settles
 // the accepted end callbacks with that error, even though finish committed.
 for (const destroyError of [true, false]) {

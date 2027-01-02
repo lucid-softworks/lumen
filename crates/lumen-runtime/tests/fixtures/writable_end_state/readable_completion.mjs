@@ -1015,6 +1015,36 @@ for (const api of ["callback", "promise"]) {
   await turn();
 }
 
+// A receiving stage ended from outside after pipeline setup also
+// retains its predecessor: the destination finishing first must not
+// settle success ahead of a later source failure.
+for (const api of ["callback", "promise"]) {
+  const failure = Object.assign(new Error("source failure"), { code: "SRC_FAIL" });
+  const dest = new PassThrough({ autoDestroy: false });
+  const source = Readable.from((async function* () { yield "chunk"; await turn(); await turn(); throw failure; })());
+  source.on("error", () => {});
+  dest.on("error", () => {});
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  if (api === "callback") pipeline(source, dest, complete);
+  else pipelinePromise(source, dest).then(() => complete(null), complete);
+  setImmediate(() => dest.end());
+  for (let i = 0; i < 10; i++) await turn();
+  assert.equal(results.length, 1, api);
+  assert.equal(results[0], failure, api + " identity");
+}
+{ // control: no external end, the source failure decides as usual
+  const failure = Object.assign(new Error("source failure"), { code: "SRC_FAIL" });
+  const dest = new PassThrough({ autoDestroy: false });
+  const source = Readable.from((async function* () { yield "chunk"; await turn(); await turn(); throw failure; })());
+  source.on("error", () => {});
+  dest.on("error", () => {});
+  const results = [];
+  pipelinePromise(source, dest).then(() => results.push("done"), error => results.push(error));
+  for (let i = 0; i < 10; i++) await turn();
+  assert.equal(results.length, 1);
+  assert.equal(results[0], failure);
+}
 // A manual backpressure-respecting producer over a writable-only Duplex
 // with a synchronous hook: the hook runs inline and drain still fires.
 {

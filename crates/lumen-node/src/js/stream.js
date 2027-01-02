@@ -1402,7 +1402,7 @@ function dispatchWrite(stream, entry, inline = false) {
     // frame still owes its deferred callbacks, and Node settles the
     // finish only after those run (but before this write's own callback).
     const finishAfterOuter = inline && synchronous && deferSync && !state.cancelDestroyedWrites &&
-      state.outerDeferredOwed > 0 && nextPeek?.kind === "finish";
+      (state.outerDeferredOwed > 0 || state.deferPending > 0) && nextPeek?.kind === "finish";
     let deferredCbs = null;
     const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {
@@ -1491,13 +1491,12 @@ function dispatchWrite(stream, entry, inline = false) {
     // callbacks (finishAfterCbs) then run after the finish advance.
     const peeked = state.pendingIndex < state.pending.length
       ? state.pending[state.pendingIndex] : state.corkBuffer[0];
-    if (inline && peeked?.kind === "finish" && state.outerDeferredOwed > 0 && !state.finishAdvanceDeferred) {
+    if (inline && peeked?.kind === "finish" && (state.outerDeferredOwed > 0 || state.finishAfterCbs?.length) && !state.finishAdvanceDeferred) {
       state.finishAdvanceDeferred = true;
       queueMicrotask(() => {
-        state.finishAdvanceDeferred = false;
         synchronous = true;
         try { advance(); }
-        finally { synchronous = false; }
+        finally { synchronous = false; state.finishAdvanceDeferred = false; }
         const afterCbs = state.finishAfterCbs;
         if (afterCbs?.length) {
           state.finishAfterCbs = null;
@@ -2082,6 +2081,7 @@ function runPipeline(args, cb, drainOutput) {
           remaining--;
         }
       };
+      const retained = new Set();
       const observe = (node, opts, isCancellable = false) => {
         remaining++;
         const entry = { node, settled: false, cleanup: () => {} };
@@ -2110,22 +2110,50 @@ function runPipeline(args, cb, drainOutput) {
         if (node === current) continue;
         if (node._writableState?.disabled && node._readableState && !node._readableState.disabled) {
           observe(node, {}, index < latestGeneratorOutput);
+          retained.add(node);
           continue;
         }
         if (index <= latestGeneratorOutput) {
           // A receiving stage that was already finished settles its
           // writable-only observer immediately; retain the predecessor's
           // completion so a later write-after-end error still lands.
-          if (index === prefinishedStage - 1 && node._readableState && !node._readableState.disabled)
+          if (index === prefinishedStage - 1 && node._readableState && !node._readableState.disabled) {
             observe(node, { writable: false });
+            retained.add(node);
+          }
           continue;
         }
-        if (node._readableState && !node._readableState.disabled)
+        if (node._readableState && !node._readableState.disabled) {
           observe(node, { writable: false });
+          retained.add(node);
+        }
         if (node._writableState) observe(node, { readable: false });
       }
       observe(current, { readable: false });
-      cleanupDestination = () => { for (const cleanup of observers) cleanup(); };
+      // A receiving stage ended from outside after setup must not let
+      // the pipeline succeed ahead of its predecessor: retain the
+      // predecessor's completion when the stage finishes, before its
+      // own observer decrements.
+      const stageFinishListeners = [];
+      for (const [index, node] of nodes.entries()) {
+        if (index === 0 || !node._writableState || http2CompatibilityDestinations.has(node)) continue;
+        const predIndex = index - 1;
+        const onStageFinish = () => {
+          if (done || predIndex < latestGeneratorOutput) return;
+          const pred = nodes[predIndex];
+          if (!pred || retained.has(pred)) return;
+          if (!pred._readableState || pred._readableState.disabled) return;
+          retained.add(pred);
+          observe(pred, { writable: false });
+        };
+        if (typeof node.prependListener === "function") node.prependListener("finish", onStageFinish);
+        else node.on("finish", onStageFinish);
+        stageFinishListeners.push([node, onStageFinish]);
+      }
+      cleanupDestination = () => {
+        for (const cleanup of observers) cleanup();
+        for (const [node, listener] of stageFinishListeners) node.removeListener("finish", listener);
+      };
     } else {
       // Terminal generator output has no writable side, but a
       // writable-disabled source still gets the whole-stream observer.
