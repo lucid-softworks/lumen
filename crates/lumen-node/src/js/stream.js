@@ -1754,15 +1754,39 @@ function runPipeline(args, cb, drainOutput) {
       // its final callback. A generator may have stopped its input early.
       let remaining = 0;
       const observers = [];
-      const observe = (node, opts) => {
+      // Inputs a generator may stop consuming early are destroyed without
+      // EOF by design; their whole-stream observers must not turn that
+      // intentional cancellation into a premature-close failure, nor keep
+      // the pipeline waiting when the generator never touches them.
+      const cancellable = [];
+      const releaseCancellable = () => {
+        for (const entry of cancellable) {
+          if (entry.settled) continue;
+          const rState = entry.node._readableState;
+          if (rState.ended || deliveredReadableEnds.has(rState)) continue;
+          entry.settled = true;
+          entry.cleanup();
+          remaining--;
+        }
+      };
+      const observe = (node, opts, isCancellable = false) => {
         remaining++;
-        observers.push(finished(node, opts, err => {
-          if (err) return finish(err);
-          if (node === current) completedDestination = current;
+        const entry = { node, settled: false, cleanup: () => {} };
+        if (isCancellable) cancellable.push(entry);
+        entry.cleanup = finished(node, opts, err => {
+          if (entry.settled) return;
+          entry.settled = true;
+          if (err) {
+            if (!(isCancellable && err.code === "ERR_STREAM_PREMATURE_CLOSE")) return finish(err);
+          } else if (node === current) {
+            completedDestination = current;
+            releaseCancellable();
+          }
           // Leave queued teardown errors from finish listeners in control.
           if (--remaining === 0)
             queueMicrotask(() => process.nextTick(() => finish(current._writableState.errored)));
-        }));
+        });
+        observers.push(entry.cleanup);
       };
       // Observe the two sides independently. An intermediate can still
       // be cleaning up after both of its pipe endpoints have completed.
@@ -1772,7 +1796,7 @@ function runPipeline(args, cb, drainOutput) {
       for (const [index, node] of nodes.entries()) {
         if (node === current) continue;
         if (node._writableState?.disabled && node._readableState && !node._readableState.disabled) {
-          observe(node, {});
+          observe(node, {}, index < latestGeneratorOutput);
           continue;
         }
         if (index <= latestGeneratorOutput) continue;
@@ -1785,21 +1809,46 @@ function runPipeline(args, cb, drainOutput) {
     } else {
       // Terminal generator output has no writable side, but a
       // writable-disabled source still gets the whole-stream observer.
+      // Inputs before a generator get the same intentional-cancellation
+      // treatment as the writable-terminal branch.
       const observers = [];
       let remaining = 0;
+      const cancellable = [];
+      const releaseCancellable = () => {
+        for (const entry of cancellable) {
+          if (entry.settled) continue;
+          const rState = entry.node._readableState;
+          if (rState.ended || deliveredReadableEnds.has(rState)) continue;
+          entry.settled = true;
+          entry.cleanup();
+          remaining--;
+        }
+      };
       const settle = err => {
         if (err) return finish(err);
         if (--remaining === 0) finish(null);
       };
-      for (const node of nodes) {
+      for (const [index, node] of nodes.entries()) {
         if (node === current) continue;
         if (node._writableState?.disabled && node._readableState && !node._readableState.disabled) {
           remaining++;
-          observers.push(finished(node, {}, settle));
+          const entry = { node, settled: false, cleanup: () => {} };
+          const isCancellable = index < latestGeneratorOutput;
+          if (isCancellable) cancellable.push(entry);
+          entry.cleanup = finished(node, {}, err => {
+            if (entry.settled) return;
+            entry.settled = true;
+            if (err && isCancellable && err.code === "ERR_STREAM_PREMATURE_CLOSE") err = null;
+            settle(err);
+          });
+          observers.push(entry.cleanup);
         }
       }
       remaining++;
-      finished(current, settle);
+      finished(current, err => {
+        if (!err) releaseCancellable();
+        settle(err);
+      });
       cleanupDestination = () => { for (const cleanup of observers) cleanup(); };
     }
   }

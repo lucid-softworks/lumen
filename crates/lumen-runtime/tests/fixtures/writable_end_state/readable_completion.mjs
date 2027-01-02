@@ -640,6 +640,45 @@ for (const api of ["callback", "promise"]) {
   output.resume();
 }
 
+// A writable-disabled source consumed by a generator that stops early is
+// destroyed without EOF by design; that intentional cancellation is not a
+// premature close, but a real _destroy error after full consumption is.
+for (const api of ["callback", "promise"]) {
+  for (const mode of ["break", "return", "all-cleanup-error"]) {
+    const failure = new Error("cleanup");
+    const source = new Duplex({ writable: false, objectMode: true, read() {} });
+    if (mode === "all-cleanup-error")
+      source._destroy = (error, cb) => setImmediate(() => cb(failure));
+    const output = new PassThrough({ objectMode: true });
+    const got = [];
+    output.on("data", chunk => got.push(chunk));
+    output.resume();
+    const results = [];
+    const complete = error => results.push(error ?? "done");
+    const gen = mode === "return"
+      ? async function* () { return; }
+      : async function* (input) {
+          for await (const chunk of input) { yield chunk; if (mode === "break") break; }
+        };
+    if (api === "callback") pipeline(source, gen, output, complete);
+    else pipelinePromise(source, gen, output).then(complete, complete);
+    queueMicrotask(() => {
+      source.push("x");
+      source.push("y");
+      if (mode === "all-cleanup-error") source.push(null);
+    });
+    await turn();
+    await turn();
+    if (mode === "all-cleanup-error") {
+      assert.deepEqual(results, [failure]);
+      assert.deepEqual(got, ["x", "y"]);
+    } else {
+      assert.deepEqual(results, ["done"]);
+      assert.deepEqual(got, mode === "break" ? ["x"] : []);
+    }
+  }
+}
+
 // With no readable side at all, the destination still owns its teardown.
 for (const api of ["callback", "promise"]) {
   const failure = new Error("cleanup");
