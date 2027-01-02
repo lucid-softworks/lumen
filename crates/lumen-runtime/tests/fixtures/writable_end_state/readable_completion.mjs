@@ -851,6 +851,77 @@ for (const api of ["callback", "promise"]) {
   assert.equal(code, "ERR_STREAM_UNABLE_TO_PIPE");
 }
 
+// A receiving stage that already finished (but was not destroyed) does not
+// settle the pipeline early: the predecessor's completion is retained so
+// the write-after-end error lands, while an empty source still succeeds.
+for (const api of ["callback", "promise"]) {
+  const dest = new PassThrough({ autoDestroy: false });
+  dest.end("old");
+  await turn();
+  await turn();
+  assert.equal(dest.writableFinished, true);
+  const source = Readable.from((async function* () { await turn(); yield "newdata"; })());
+  source.on("error", () => {});
+  dest.on("error", () => {});
+  const results = [];
+  const complete = error => results.push(error?.code ?? "done");
+  if (api === "callback") pipeline(source, dest, complete);
+  else pipelinePromise(source, dest).then(() => complete(null), complete);
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["ERR_STREAM_WRITE_AFTER_END"]);
+}
+{
+  const dest = new PassThrough({ autoDestroy: false });
+  dest.end("old");
+  await turn();
+  await turn();
+  const results = [];
+  pipelinePromise(Readable.from([]), dest)
+    .then(() => results.push("done"), error => results.push(error));
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+}
+{
+  const dest = new PassThrough({ autoDestroy: false });
+  dest.end("old");
+  await turn();
+  await turn();
+  const source = Readable.from((async function* () { await new Promise(() => {}); yield "x"; })());
+  const results = [];
+  pipelinePromise(source, dest)
+    .then(() => results.push("done"), error => results.push(error));
+  await turn();
+  await turn();
+  assert.deepEqual(results, []);
+  source.destroy();
+  await turn();
+}
+
+// A manual backpressure-respecting producer over a writable-only Duplex
+// with a synchronous hook: the hook runs inline and drain still fires.
+{
+  const events = [];
+  const sink = new Duplex({
+    readable: false,
+    highWaterMark: 0,
+    write(chunk, _encoding, cb) { events.push("hook:" + chunk); cb(); },
+  });
+  sink.on("drain", () => events.push("drain"));
+  const acceptedA = sink.write("a", () => events.push("cb:a"));
+  const acceptedB = sink.write("b", () => events.push("cb:b"));
+  await turn();
+  await turn();
+  assert.equal(acceptedA, true);
+  assert.equal(acceptedB, true);
+  assert.ok(events.indexOf("hook:a") >= 0);
+  assert.ok(events.indexOf("hook:a") < events.indexOf("hook:b"));
+  assert.ok(events.includes("cb:a"));
+  assert.ok(events.includes("cb:b"));
+}
+
 // Writes stay synchronous with autoDestroy disabled: hook eligibility is
 // independent of automatic cleanup.
 for (const autoDestroy of [false, true]) {

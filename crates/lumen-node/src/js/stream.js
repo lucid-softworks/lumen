@@ -1213,7 +1213,7 @@ function queueWrite(stream, entry, admitOnly = false) {
   const state = stream._writableState;
   // Capture submission order before deferred dispatch. A later end()
   // may be in a different checkpoint from the write it waits for.
-  if (duplexKinds.has(state) && !stream._readableState.disabled &&
+  if (duplexKinds.has(state) && (!stream._readableState.disabled || entry.kind !== "finish") &&
       (autoClosingDuplex(stream) || (!state.autoDestroy && ownsWritableClose(state))))
     entry.tickOrigin = __asyncContext.captureTickOrigin();
   if (state.active || admitOnly) {
@@ -1794,6 +1794,7 @@ function runPipeline(args, cb, drainOutput) {
 
   // Validate every receiving stage before pipe() installs listeners or starts
   // flowing. An empty source still needs a destination with end().
+  let prefinishedStage = -1;
   for (let i = 1; i < parts.length; i++) {
     const part = parts[i];
     if (typeof part === "function") continue;
@@ -1803,6 +1804,8 @@ function runPipeline(args, cb, drainOutput) {
       throw err;
     }
     assertPipeable(part);
+    if (prefinishedStage < 0 && part._writableState?.finished &&
+        !http2CompatibilityDestinations.has(part)) prefinishedStage = i;
   }
 
   const nodes = [];
@@ -1965,7 +1968,14 @@ function runPipeline(args, cb, drainOutput) {
           observe(node, {}, index < latestGeneratorOutput);
           continue;
         }
-        if (index <= latestGeneratorOutput) continue;
+        if (index <= latestGeneratorOutput) {
+          // A receiving stage that was already finished settles its
+          // writable-only observer immediately; retain the predecessor's
+          // completion so a later write-after-end error still lands.
+          if (index === prefinishedStage - 1 && node._readableState && !node._readableState.disabled)
+            observe(node, { writable: false });
+          continue;
+        }
         if (node._readableState && !node._readableState.disabled)
           observe(node, { writable: false });
         if (node._writableState) observe(node, { readable: false });
