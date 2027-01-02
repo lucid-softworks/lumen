@@ -138,6 +138,34 @@ for (const batched of [false, true]) {
   assert.ok(events.indexOf("write-cb") < events.indexOf("destroy-hook"));
 }
 
+// A deferred synchronous write callback that destroys the stream settles
+// the accepted end callbacks with that error, even though finish committed.
+for (const destroyError of [true, false]) {
+  const failure = new Error("failure");
+  const events = [];
+  const s = new Writable({
+    write(_chunk, _encoding, cb) { events.push("hook"); cb(); },
+    final(cb) { events.push("final"); cb(); },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", () => events.push("error"));
+  let endResult = "pending";
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.write("x", () => { events.push("write-cb"); s.destroy(destroyError ? failure : undefined); });
+  s.end(error => { endResult = error ?? null; });
+  await turn();
+  await turn();
+  if (destroyError) {
+    assert.equal(endResult, failure);
+    assert.equal(s.errored, failure);
+  } else {
+    assert.equal(endResult?.code, "ERR_STREAM_DESTROYED");
+  }
+  assert.ok(events.includes("finish"));
+  assert.equal(finishedResult, null);
+}
+
 // Whichever side completes last must deliver its event before destruction.
 for (const readableFirst of [false, true]) {
   const s = new Duplex({ read() {} });
@@ -721,6 +749,32 @@ for (const api of ["callback", "promise"]) {
   await turn();
   assert.equal(s.errored, failure);
   assert.ok(events.includes(failure));
+}
+
+// Without a _final hook, finish commits at a checkpoint after jobs the
+// asynchronous write hook queued during completion, so its destroy wins.
+{
+  const failure = new Error("failure");
+  const events = [];
+  const s = new Writable({
+    write(_chunk, _encoding, cb) {
+      events.push("hook");
+      queueMicrotask(() => { cb(); queueMicrotask(() => s.destroy(failure)); });
+    },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  let endResult = "pending";
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.end("x", error => { endResult = error ?? null; });
+  await turn();
+  await turn();
+  assert.equal(endResult, failure);
+  assert.equal(finishedResult, failure);
+  assert.ok(events.includes(failure));
+  assert.ok(!events.includes("finish"));
+  assert.equal(s.writableFinished, false);
 }
 
 // At close an empty EOF is complete even without a delivered end event.

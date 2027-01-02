@@ -796,6 +796,8 @@ defineMethods(Writable, class extends Stream {
         // callback here. Their EOF is later than a same-turn read.
         const awaitingEOF = state.readAfterEnd && !this._readableState.ended;
         if (finalError) queueMicrotask(() => settle(finalError));
+        else if (entry.deferPendingAtFinish && state.destroyed)
+          settle(state.errored ?? destroyedOperationError("end"));
         else settle(null);
         // Queue deferred destruction ahead of jobs submitted by finish
         // listeners; jobs the finalizer queued earlier still run first.
@@ -817,10 +819,13 @@ defineMethods(Writable, class extends Stream {
         if (state.readAfterEnd) finishDeferredRead(this, state);
         if (!inline) return deliverFinish();
         state.finalPending = true;
-        queueMicrotask(() => {
-          state.finalPending = false;
-          done();
-        });
+        const runFinish = () => { state.finalPending = false; deliverFinish(); };
+        if (entry.asyncOrigin) {
+          // An async write completion committed finish ahead of jobs the
+          // hook queued during that completion; let them run first.
+          if (__asyncContext.inMicrotaskCheckpoint()) process.nextTick(runFinish);
+          else queueMicrotask(runFinish);
+        } else queueMicrotask(() => { state.finalPending = false; done(); });
         return;
       }
       // Only deferred dispatch needs to restore the finalizer's position.
@@ -874,6 +879,7 @@ defineMethods(Writable, class extends Stream {
           // Commit finish now, but let the hook return before automatic
           // destruction can preempt a subsequent destroy(error).
           state.finishQueued = true;
+          entry.deferPendingAtFinish = state.deferPending > 0;
           // A plain writer can reserve its finish position at callback
           // time. It has no remaining readable output to coordinate.
           if (inlineWritable) {
@@ -1207,7 +1213,8 @@ function queueWrite(stream, entry, admitOnly = false) {
   const state = stream._writableState;
   // Capture submission order before deferred dispatch. A later end()
   // may be in a different checkpoint from the write it waits for.
-  if (duplexKinds.has(state) && !stream._readableState.disabled && autoClosingDuplex(stream))
+  if (duplexKinds.has(state) && !stream._readableState.disabled &&
+      (autoClosingDuplex(stream) || (!state.autoDestroy && ownsWritableClose(state))))
     entry.tickOrigin = __asyncContext.captureTickOrigin();
   if (state.active || admitOnly) {
     state.pending.push(entry);
@@ -1401,6 +1408,7 @@ function dispatchWrite(stream, entry, inline = false) {
     if (next) {
       if (defer) startWrite(stream, state, next, null);
       else if (inline && next.kind === "finish") {
+        if (!synchronous) next.asyncOrigin = true;
         state.tickOrigin = next.tickOrigin;
         // Pressure has already deferred the finish off the write stack.
         next.finish(!pressureDeferred);

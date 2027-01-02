@@ -851,6 +851,27 @@ for (const api of ["callback", "promise"]) {
   assert.equal(code, "ERR_STREAM_UNABLE_TO_PIPE");
 }
 
+// Writes stay synchronous with autoDestroy disabled: hook eligibility is
+// independent of automatic cleanup.
+for (const autoDestroy of [false, true]) {
+  const pass = new PassThrough({ autoDestroy });
+  pass.write("x");
+  assert.equal(pass.read()?.toString(), "x");
+  const transform = new Transform({
+    autoDestroy,
+    transform(chunk, _encoding, cb) { cb(null, chunk); },
+  });
+  transform.write("y");
+  assert.equal(transform.read()?.toString(), "y");
+  const duplex = new Duplex({
+    autoDestroy,
+    read() {},
+    write(chunk, _encoding, cb) { this.push(chunk); cb(); },
+  });
+  duplex.write("z");
+  assert.equal(duplex.read()?.toString(), "z");
+}
+
 // A zero highWaterMark writer still drains once it becomes empty, so a
 // pipeline through it in flowing mode settles instead of stalling.
 for (const api of ["callback", "promise"]) {
