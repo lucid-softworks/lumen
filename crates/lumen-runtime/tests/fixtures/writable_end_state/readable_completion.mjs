@@ -1667,4 +1667,76 @@ for (const defer of [cb => setImmediate(cb), cb => process.nextTick(cb)]) {
   assert.equal(s.closed, true);
 }
 
+// A finished() observer covering every enabled side waits for
+// close on a one-sided Duplex, so asynchronous cleanup errors win.
+for (const side of ["writable", "readable"]) {
+  const failure = new Error("cleanup failed");
+  const s = side === "writable"
+    ? new Duplex({ read() {}, writable: false, destroy(_error, cb) { setImmediate(() => cb(failure)); } })
+    : new Duplex({ read() {}, readable: false, destroy(_error, cb) { setImmediate(() => cb(failure)); } });
+  let callback = "pending";
+  let promise = "pending";
+  finished(s, { [side]: false }, error => { callback = error ?? "ok"; });
+  finishedPromise(s, { [side]: false }).then(() => { promise = "ok"; }, error => { promise = error; });
+  if (side === "writable") { s.resume(); s.push(null); }
+  else s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(callback, failure, side);
+  assert.equal(promise, failure, side);
+  assert.equal(s.closed, true, side);
+}
+
+// Pipeline observes a writable-disabled source whole-stream, so
+// its asynchronous cleanup error settles both pipeline APIs.
+for (const api of ["callback", "promise"]) {
+  const failure = new Error("cleanup failed");
+  const source = new Duplex({
+    read() {},
+    writable: false,
+    destroy(_error, cb) { setImmediate(() => cb(failure)); },
+  });
+  const dest = new PassThrough();
+  const order = [];
+  let result = "pending";
+  source.on("error", () => order.push("source-error"));
+  source.on("close", () => order.push("source-close"));
+  const complete = error => { result = error ?? "ok"; order.push("pipeline"); };
+  if (api === "callback") pipeline(source, dest, complete);
+  else pipelinePromise(source, dest).then(complete, complete);
+  source.push("data");
+  source.push(null);
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(result, failure, api);
+  assert.ok(order.indexOf("pipeline") > order.indexOf("source-close"), api);
+}
+
+// Control: an enabled-writable source's late cleanup error does
+// not reopen an already-completed pipeline.
+{
+  const failure = new Error("cleanup failed");
+  const source = new Duplex({
+    read() {},
+    destroy(_error, cb) { setImmediate(() => cb(failure)); },
+  });
+  const dest = new PassThrough();
+  dest.resume();
+  let result = "pending";
+  pipelinePromise(source, dest).then(
+    () => { result = "ok"; },
+    error => { result = error; },
+  );
+  source.push("data");
+  source.push(null);
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(result, "ok");
+}
+
 globalThis.passed = true;

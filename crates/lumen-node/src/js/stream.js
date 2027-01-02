@@ -1439,6 +1439,7 @@ function Duplex(opts) {
     deliveredReadableEnds.add(this._readableState);
   }
   if (opts.writable === false) {
+    this._writableState.disabled = true;
     this._writableState.ended = this._writableState.finished = true;
   }
   this.writable = opts.writable !== false;
@@ -1558,8 +1559,12 @@ function finished(stream, opts, cb) {
     if (!keepError) stream.removeListener("error", onerror);
   };
   // A writable-only Duplex still waits for cleanup. Watching just one side
-  // of a two-sided stream instead completes at that side's event.
-  const wholeStream = wantWritable && (!rState || rState.disabled || wantReadable);
+  // of a two-sided stream instead completes at that side's event. Coverage
+  // is whole-stream when every enabled side is wanted; a disabled side
+  // (Duplex({writable:false})) needs no separate want.
+  const readableEnabled = !!rState && !rState.disabled;
+  const writableEnabled = !!wState && !wState.disabled;
+  const wholeStream = (!readableEnabled || wantReadable) && (!writableEnabled || wantWritable);
   const waitForClose = generic && wholeStream && wState.autoDestroy && wState.emitClose;
   const settle = (err, fromEvent = false) => {
     if (called) return;
@@ -1741,13 +1746,42 @@ function runPipeline(args, cb, drainOutput) {
       };
       // Observe the two sides independently. An intermediate can still
       // be cleaning up after both of its pipe endpoints have completed.
-      for (const node of nodes.slice(latestGeneratorOutput + 1)) {
-        if (node !== current && node._readableState && !node._readableState.disabled)
+      // A writable-disabled source is outside that slice, but its
+      // readable side is the whole stream: observe it whole-stream so
+      // an asynchronous _destroy error still settles the pipeline.
+      for (const [index, node] of nodes.entries()) {
+        if (node === current) continue;
+        if (node._writableState?.disabled && node._readableState && !node._readableState.disabled) {
+          observe(node, {});
+          continue;
+        }
+        if (index <= latestGeneratorOutput) continue;
+        if (node._readableState && !node._readableState.disabled)
           observe(node, { writable: false });
         if (node._writableState) observe(node, { readable: false });
       }
+      observe(current, { readable: false });
       cleanupDestination = () => { for (const cleanup of observers) cleanup(); };
-    } else finished(current, finish);
+    } else {
+      // Terminal generator output has no writable side, but a
+      // writable-disabled source still gets the whole-stream observer.
+      const observers = [];
+      let remaining = 0;
+      const settle = err => {
+        if (err) return finish(err);
+        if (--remaining === 0) finish(null);
+      };
+      for (const node of nodes) {
+        if (node === current) continue;
+        if (node._writableState?.disabled && node._readableState && !node._readableState.disabled) {
+          remaining++;
+          observers.push(finished(node, {}, settle));
+        }
+      }
+      remaining++;
+      finished(current, settle);
+      cleanupDestination = () => { for (const cleanup of observers) cleanup(); };
+    }
   }
   return current || nodes[nodes.length - 1];
 }
