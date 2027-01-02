@@ -374,7 +374,7 @@
   }
   function stopAndUnrefPort(port) {
     port._started = false;
-    unrefPort(port);
+    port.unref();
   }
   // Use the EventTarget list as the source of truth, including removals
   // during dispatch. Node adapters share identity with the original callback.

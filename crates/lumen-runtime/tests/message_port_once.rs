@@ -351,13 +351,12 @@ fn event_target_once_removal_does_not_read_target_properties() {
             if (reads !== 0) throw Error(`removeEventListener touched getter: reads=${reads}`);
         }
 
-        // MessagePort still stops and unrefs even if public hook/unref properties are shadowed.
+        // MessagePort still stops and unrefs if the public hook property is shadowed.
         {
             const { port1: p, port2: q } = new MessageChannel();
             try {
                 const log = [];
                 p._onMessageListenersEmpty = () => {};
-                p.unref = () => {};
                 p.addEventListener("message", ev => log.push(ev.data), { once: true });
                 q.postMessage("first");
                 q.postMessage("next");
@@ -367,9 +366,33 @@ fn event_target_once_removal_does_not_read_target_properties() {
                     || p.hasRef() !== false
                     || receiveMessageOnPort(p)?.message !== "next"
                 ) {
-                    throw Error(`shadowed port props broke cleanup: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
+                    throw Error(`shadowed hook prop broke cleanup: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
                 }
             } finally {
+                p.close();
+                q.close();
+            }
+        }
+
+        // Shadowing public unref() preserves reference state while still stopping delivery.
+        {
+            const { port1: p, port2: q } = new MessageChannel();
+            try {
+                const log = [];
+                p.unref = () => {};
+                p.addEventListener("message", ev => log.push(ev.data), { once: true });
+                q.postMessage("first");
+                q.postMessage("next");
+                await new Promise(r => setTimeout(r, 50));
+                if (
+                    JSON.stringify(log) !== '["first"]'
+                    || p.hasRef() !== true
+                    || receiveMessageOnPort(p)?.message !== "next"
+                ) {
+                    throw Error(`shadowed unref mismatch: log=${JSON.stringify(log)} hasRef=${p.hasRef()}`);
+                }
+            } finally {
+                delete p.unref;
                 p.close();
                 q.close();
             }
