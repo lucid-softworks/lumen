@@ -23,7 +23,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, TaskRegistry, Value};
 
+mod times;
 mod worker;
+pub use times::{set_file_times, set_path_times};
 pub use worker::{dispatch, op_file_async};
 
 pub fn extension() -> Extension {
@@ -550,10 +552,10 @@ fn op_pwrite_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
 /// A Node `Stats`-shaped raw object from a handle's metadata (JS `makeStats` adds the methods).
 fn stat_value(ctx: &mut Ctx, meta: &std::fs::Metadata, bigint: bool) -> Value {
     let ms = |t: std::io::Result<std::time::SystemTime>| -> f64 {
-        t.ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs_f64() * 1000.0)
-            .unwrap_or(0.0)
+        t.map_or(0.0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(after) => after.as_secs_f64() * 1000.0,
+            Err(before) => before.duration().as_secs_f64() * -1000.0,
+        })
     };
     let ns = |t: std::io::Result<std::time::SystemTime>| -> i128 {
         t.map_or(0, |t| match t.duration_since(std::time::UNIX_EPOCH) {
@@ -714,80 +716,27 @@ fn op_fchmod_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     Ok(Value::Undefined)
 }
 
+/// `fchownSync(fd, uid, gid)`. Windows has no numeric owners, and Node ignores the call there.
 fn op_fchown_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let uid = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))? as u32;
     let gid = ctx.coerce_number(args.get(2).unwrap_or(&Value::Undefined))? as u32;
     let handle = fd_handle(ctx, args)?;
     #[cfg(unix)]
-    {
-        let result = std::os::unix::fs::fchown(&*handle.file.borrow(), Some(uid), Some(gid))
-            .map(|()| Value::Undefined)
-            .map_err(|error| io_error(ctx, "fchown", "fd", error));
-        result
-    }
+    std::os::unix::fs::fchown(&*handle.file.borrow(), Some(uid), Some(gid))
+        .map_err(|error| io_error(ctx, "fchown", "fd", error))?;
     #[cfg(not(unix))]
-    {
-        let _ = (uid, gid, handle);
-        Err(ctx.make_error("Error", "ENOSYS: fchown is not supported on this platform"))
-    }
+    let _ = (uid, gid, handle);
+    Ok(Value::Undefined)
 }
 
 /// `futimesSync(fd, atimeSec, mtimeSec)` — set access/modification times on an open handle.
-/// Backed by the BSD `futimes(2)` (present on macOS and glibc Linux); a clean error elsewhere.
 fn op_futimes_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let atime = ctx.coerce_number(args.get(1).unwrap_or(&Value::Undefined))?;
     let mtime = ctx.coerce_number(args.get(2).unwrap_or(&Value::Undefined))?;
     let handle = fd_handle(ctx, args)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = handle.file.borrow().as_raw_fd();
-        let times = [timeval_from_secs(atime), timeval_from_secs(mtime)];
-        // SAFETY: `fd` is a live descriptor from the handle; `times` is a valid 2-element array.
-        let rc = unsafe { futimes(fd, times.as_ptr()) };
-        if rc != 0 {
-            return Err(io_error(
-                ctx,
-                "futime",
-                "fd",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        Ok(Value::Undefined)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (atime, mtime, handle);
-        let err = ctx.make_error("Error", "ENOSYS: futimes is not supported on this platform");
-        let _ = ctx.set_member(&err, "code", Value::str("ENOSYS"));
-        Err(err)
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[repr(C)]
-struct Timeval {
-    tv_sec: i64,
-    tv_usec: i32,
-}
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct Timeval {
-    tv_sec: i64,
-    tv_usec: i64,
-}
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn timeval_from_secs(secs: f64) -> Timeval {
-    let s = secs.floor();
-    let usec = ((secs - s) * 1_000_000.0).round();
-    Timeval {
-        tv_sec: s as i64,
-        tv_usec: usec as _,
-    }
-}
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-extern "C" {
-    fn futimes(fd: i32, times: *const Timeval) -> i32;
+    set_file_times(&handle.file.borrow(), atime, mtime)
+        .map_err(|e| io_error(ctx, "futime", "fd", e))?;
+    Ok(Value::Undefined)
 }
 
 // ---- async ops (threadpool + TaskRegistry; called only by the js_init glue) ----
