@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/lucid-softworks/lumen/compare/v0.3.0...v0.3.1) - 2027-01-02
+
+### Fixed
+
+- *(intl)* use ordinary spaces in date parts like Node.js 26 ([#1748](https://github.com/lucid-softworks/lumen/pull/1748))
+- *(engine)* use the Windows time zone for local dates and Intl ([#1702](https://github.com/lucid-softworks/lumen/pull/1702))
+- *(fs)* report what a recursive mkdir created ([#1719](https://github.com/lucid-softworks/lumen/pull/1719))
+- *(fs)* create and delete links to directories on Windows ([#1721](https://github.com/lucid-softworks/lumen/pull/1721))
+- *(fs)* preserve non-UTF-8 path output bytes ([#1759](https://github.com/lucid-softworks/lumen/pull/1759))
+- *(assert)* match Node.js compareSmallSets for loose Set deepEqual ([#1758](https://github.com/lucid-softworks/lumen/pull/1758))
+- *(url)* hide backing fields and preserve readable inspection ([#1757](https://github.com/lucid-softworks/lumen/pull/1757))
+- *(fs)* validate truncate lengths before changing file contents ([#1756](https://github.com/lucid-softworks/lumen/pull/1756))
+- *(fs)* match the Node 26 Dirent property layout ([#1754](https://github.com/lucid-softworks/lumen/pull/1754))
+- *(assert)* compare Set items and Map keys loosely in deepEqual ([#1745](https://github.com/lucid-softworks/lumen/pull/1745))
+- *(util)* label proxies in inspect like Node.js 26 ([#1747](https://github.com/lucid-softworks/lumen/pull/1747))
+- *(buffer)* follow the Node.js 26 changes in decoding and search ([#1746](https://github.com/lucid-softworks/lumen/pull/1746))
+- *(fs)* return paths in the encoding asked for ([#1728](https://github.com/lucid-softworks/lumen/pull/1728))
+- *(assert)* reject arguments that make throws pass unchecked ([#1708](https://github.com/lucid-softworks/lumen/pull/1708))
+- *(path)* keep reserved device names in win32 paths ([#1706](https://github.com/lucid-softworks/lumen/pull/1706))
+- *(buffer)* validate the arguments of Buffer.concat ([#1705](https://github.com/lucid-softworks/lumen/pull/1705))
+- *(querystring)* read property values before encoding keys ([#1712](https://github.com/lucid-softworks/lumen/pull/1712))
+- *(util)* validate the parseArgs config ([#1707](https://github.com/lucid-softworks/lumen/pull/1707))
+- *(stream)* run an idle Writable hook before write returns ([#1701](https://github.com/lucid-softworks/lumen/pull/1701))
+- *(process)* report the Node.js 26 version ([#1749](https://github.com/lucid-softworks/lumen/pull/1749))
+
+### Performance
+
+- *(lumen)* skip prototype walks for proven sparse array misses ([#1731](https://github.com/lucid-softworks/lumen/pull/1731))
+- *(lumen)* keep nearby out-of-order integer keys in the dense index ([#1730](https://github.com/lucid-softworks/lumen/pull/1730))
+- *(lumen)* build Sets directly from dense arrays with intrinsic iteration ([#1715](https://github.com/lucid-softworks/lumen/pull/1715))
+
+### Testing
+
+- use Node.js 26 as the reference version ([#1733](https://github.com/lucid-softworks/lumen/pull/1733))
+
 ## [0.3.0](https://github.com/lucid-softworks/lumen/compare/v0.2.1...v0.3.0) - 2027-01-01
 
 ### Fixed
