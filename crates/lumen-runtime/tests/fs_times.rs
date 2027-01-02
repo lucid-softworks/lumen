@@ -126,7 +126,8 @@ fn times_are_read_like_node() {
         same("string", set("1234567890.25"), 1234567890250);
         same("rounded up to a second", Math.round(set(1.9999999)), 2000);
         same("negative number", isNow(set(-5)), true);
-        same("infinite string", isNow(set("Infinity")), true);
+        for (const time of ["Infinity", "-Infinity"]) same(time, isNow(set(time)), true);
+        same("negative string", set("-5.5"), -5500);
         for (const time of [NaN, Infinity, "2001-02-03", null, undefined, {}, true]) {
             const invalid = "ERR_INVALID_ARG_TYPE";
             same(`utimesSync ${time}`, code(() => fs.utimesSync(file, time, 1)), invalid);

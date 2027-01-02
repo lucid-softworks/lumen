@@ -19,11 +19,26 @@ fn cp_preserve_timestamps() {
             ["tree/file", () => fs.cpSync("src","tree",{...options,recursive:true})],
             ["copy", () => fs.promises.cp("src/file","copy",options)],
         ]) {
-            fs.utimesSync("src/file", 1000000000, 1000000010);
+            for (const [atime, mtime] of [
+                [1000000000, 1000000010],
+                [1700000000.123456, 1600000000.654321],
+                // A number cannot name a time before 1970.
+                [new Date(-5500), new Date(-86400250)],
+                ["-0.5", "1600000000.5"],
+            ]) {
+                fs.utimesSync("src/file", atime, mtime);
+                const expected = fs.statSync("src/file");
+                await copy();
+                const result = fs.statSync(path);
+                for (const time of ["atimeMs", "mtimeMs"]) {
+                    // A double cannot hold every step of the clock.
+                    if (Math.abs(result[time] - expected[time]) > 0.001)
+                        throw Error(`${path} ${time}: ${result[time]}, expected ${expected[time]}`);
+                }
+            }
+            fs.utimesSync("src/file", new Date(-5500), new Date(-5500));
             await copy();
-            const result = fs.statSync(path);
-            if (result.atimeMs !== 1000000000000 || result.mtimeMs !== 1000000010000)
-                throw Error("timestamps " + path + " " + result.atimeMs + " " + result.mtimeMs);
+            if (fs.statSync(path).mtimeMs !== -5500) throw Error(`${path} ${fs.statSync(path).mtimeMs}`);
         }
     "#,
     )

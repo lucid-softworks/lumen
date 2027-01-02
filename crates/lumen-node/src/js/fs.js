@@ -602,7 +602,7 @@ nodeFs.realpathSync.native = nodeFs.realpathSync;
 function toUnixSeconds(time, name = "time") {
   if (typeof time === "string" && !Number.isNaN(Number(time))) {
     const seconds = Number(time);
-    return seconds === Infinity ? Date.now() / 1000 : seconds;
+    return Number.isFinite(seconds) ? seconds : Date.now() / 1000;
   }
   if (Number.isFinite(time)) return time < 0 ? Date.now() / 1000 : time;
   if (time instanceof Date) return time.getTime() / 1000;
@@ -1002,7 +1002,9 @@ function* copyEntry(src, dest, o, asyncCopy) {
     ? o.mode & ~nodeFs.constants.COPYFILE_EXCL : o.mode;
   yield call("copyFile", src, dest, mode);
   if (srcStat) {
-    yield call("utimes", dest, srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000);
+    // Not through `utimes`, which takes a negative number for now. A file can be older than 1970.
+    const times = [srcStat.atimeMs / 1000, srcStat.mtimeMs / 1000];
+    yield asyncCopy ? pathOp("utimes", dest, ...times) : __node.utimes(dest, ...times);
   }
 }
 function cpSyncImpl(src, dest, o) {
