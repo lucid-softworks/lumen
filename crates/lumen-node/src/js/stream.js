@@ -612,8 +612,11 @@ function maybeEndAfterRead(stream, size, count) {
   // which covers a drain delivered after its callback.
   const readable = stream._readableState;
   const writable = stream._writableState;
-  if (writable && (count > 0 || writable.finalPending || writable.finishQueued || writable.finished) &&
-      !(writable.ended && !writable.finalPending && !writable.finishQueued && !writable.finished) &&
+  const activeWrite = writable?.active;
+  const inWriteDelivery = !!activeWrite && activeWrite.kind !== "finish" && activeWrite.dispatched &&
+    !activeWrite.completed && (readable.deliveringReadable || readable.readableDispatch);
+  if (writable && (count > 0 || writable.finalPending || writable.finishQueued || writable.finished || inWriteDelivery) &&
+      !(writable.ended && !writable.finalPending && !writable.finishQueued && !writable.finished && !inWriteDelivery) &&
       !writable.destroyed && !readable.destroyed &&
       !readable.ended && !readable.buffer.length && autoClosingDuplex(stream)) {
     writable.drainedWhileFinalPending = true;
@@ -779,6 +782,9 @@ defineMethods(Writable, class extends Stream {
           code: "ERR_STREAM_ALREADY_FINISHED",
         });
         queueMicrotask(() => cb(error));
+      } else if (cb && state.finalError) {
+        const error = state.finalError;
+        queueMicrotask(() => cb(error));
       } else if (cb) {
         state.endCallbacks.push(cb);
       }
@@ -869,6 +875,7 @@ defineMethods(Writable, class extends Stream {
       state.finalPending = true;
       state.finishScheduled = null;
       const failFinal = err => {
+        state.finalError = err;
         if (state.cancelFileWrites) { this.destroy(err); settle(err); }
         else {
           state.errored = err;
@@ -907,6 +914,7 @@ defineMethods(Writable, class extends Stream {
           // waits until end() returns.
           const ends = state.endCallbacks.splice(0);
           state.errored = err;
+          state.finalError = err;
           if (state.autoDestroy && usesGenericDestroy(state)) this.destroy(err);
           else queueMicrotask(() => this.emit("error", err));
           queueMicrotask(() => { for (const callback of ends) callback(err); });
@@ -1146,6 +1154,20 @@ function cancelPendingWrites(state) {
     state.cancelPending += canceled;
     queueMicrotask(() => { state.cancelPending -= canceled; });
   }
+  // Callbacks parked behind a queued finish retire here when
+  // cancellation bypasses the gate that would otherwise drain them.
+  const parked = state.finishAfterCbs;
+  if (parked?.length) {
+    state.finishAfterCbs = null;
+    const parkedCount = state.finishAfterPending || 0;
+    state.finishAfterPending = 0;
+    queueMicrotask(() => {
+      state.deferPending -= parkedCount;
+      state.deferExecuting = (state.deferExecuting || 0) + 1;
+      try { for (const [cb, cbErr] of parked) if (cb) cb(cbErr); }
+      finally { state.deferExecuting--; }
+    });
+  }
   if (state.finishQueued) return;
   for (const cb of state.endCallbacks.splice(0)) {
     state.cancelPending++;
@@ -1191,7 +1213,7 @@ function checkedEncoding(encoding) {
 
 function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
-  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, cancelPending: 0, deferPending: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false, emitClose: opts.emitClose !== false };
+  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, finalError: null, active: null, pending: [], pendingIndex: 0, cancelPending: 0, deferPending: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false, emitClose: opts.emitClose !== false };
   state.decodeStrings = opts.decodeStrings !== false;
   state.defaultEncoding = opts.defaultEncoding ? checkedEncoding(opts.defaultEncoding) : "utf8";
   // Only the completion callback must be distinct for each write. A late

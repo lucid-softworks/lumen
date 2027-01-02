@@ -1874,6 +1874,54 @@ for (const sameDelivery of [true, false]) {
   }
 }
 
+// A drain during the last write's own delivery seals even with no
+// finalizer in flight: ended is set but no finalization flag is, and
+// the EOF pushed later in that same write invocation still consumes.
+for (const sameTurn of [true, false]) {
+  const s = new Duplex({
+    read() {},
+    write(chunk, _encoding, cb) {
+      setImmediate(() => {
+        this.push(chunk);
+        cb();
+        if (sameTurn) this.push(null);
+        else setImmediate(() => this.push(null));
+      });
+    },
+  });
+  const events = [];
+  let delivered = null;
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { delivered = s.read(); });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end("x");
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x", String(sameTurn));
+  if (sameTurn) {
+    assert.ok(events.includes("end"), String(sameTurn));
+    assert.ok(events.includes("close"), String(sameTurn));
+    assert.ok(events.includes("callback"), String(sameTurn));
+    assert.ok(events.includes("promise"), String(sameTurn));
+    assert.equal(s.closed, true, String(sameTurn));
+  } else {
+    assert.deepEqual(events, ["finish"], String(sameTurn));
+    assert.equal(s.closed, false, String(sameTurn));
+    s.read(0);
+    await turn();
+    await turn();
+    assert.ok(events.includes("end"), String(sameTurn));
+    assert.ok(events.includes("callback"), String(sameTurn));
+    assert.ok(events.includes("promise"), String(sameTurn));
+    assert.equal(s.closed, true, String(sameTurn));
+  }
+}
+
 // A delivery read recorded before finalization reaches EOF through
 // a microtask-only flush, but not through a tick/immediate flush.
 for (const defer of [

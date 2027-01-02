@@ -271,6 +271,41 @@ for (const mode of ["outer-destroy", "nested-destroy", "outer-clean"]) {
   }
 }
 
+// When the nested write hook destroys the stream after cb(), the
+// cancellation path retires callbacks parked by finishAfterOuter
+// instead of losing them behind the bypassed finish gate.
+for (const destroyWhere of ["hook", "outer-callback"]) {
+  const failure = new Error("failure");
+  const calls = [];
+  let releaseFirst;
+  const s = new Writable({
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "1") releaseFirst = cb;
+      else if (destroyWhere === "hook") { cb(); s.destroy(failure); }
+      else cb();
+    },
+    final(cb) { cb(); },
+  });
+  s.on("error", () => {});
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.write("1", error => {
+    calls.push(["cb1", error ?? null]);
+    if (destroyWhere === "outer-callback") s.destroy(failure);
+  });
+  s.write("2", error => calls.push(["cb2", error ?? null]));
+  s.end(() => calls.push(["end-cb"]));
+  releaseFirst();
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(calls.map(([name]) => name).sort(), ["cb1", "cb2", "end-cb"].sort(), destroyWhere);
+  assert.equal(calls[0][0], "cb1", destroyWhere);
+  assert.equal(calls.find(([name]) => name === "cb2")?.[1] ?? null, null, destroyWhere);
+  assert.equal(calls.filter(([name]) => name === "cb2").length, 1, destroyWhere);
+  assert.equal(finishedResult, failure, destroyWhere);
+}
+
 // Sequential synchronous writes: a finish queued reentrantly by the
 // second write waits for the first write's still-queued callback, but
 // still runs ahead of the second write's own callback.
@@ -1417,5 +1452,44 @@ for (const emitClose of [false, true]) {
   assert.equal(s.writableFinished, false);
 }
 
+
+// A failed _final is a terminal result for repeated end() calls:
+// with autoDestroy off, later end callbacks settle with that failure
+// instead of being appended to a queue nothing drains.
+for (const mode of ["same-turn", "later-turn", "async-final"]) {
+  const failure = new Error("failure");
+  const s = new Writable({
+    autoDestroy: false,
+    final(cb) {
+      if (mode === "async-final") setImmediate(() => cb(failure));
+      else cb(failure);
+    },
+  });
+  s.on("error", () => {});
+  const results = [];
+  s.end(error => results.push(["first", error ?? null]));
+  s.end(error => results.push(["second", error ?? null]));
+  if (mode === "later-turn") {
+    await turn();
+    await turn();
+    s.end(error => results.push(["third", error ?? null]));
+  }
+  await turn();
+  await turn();
+  await turn();
+  const byName = Object.fromEntries(results);
+  assert.equal(byName.first, failure, mode);
+  assert.equal(byName.second, failure, mode);
+  if (mode === "later-turn") assert.equal(byName.third, failure, mode);
+}
+{ // Successful final: repeated ends settle null as before.
+  const s = new Writable({ autoDestroy: false, final(cb) { cb(); } });
+  const results = [];
+  s.end(error => results.push(error ?? null));
+  s.end(error => results.push(error ?? null));
+  await turn();
+  await turn();
+  assert.deepEqual(results, [null, null]);
+}
 
 globalThis.passed = true;
