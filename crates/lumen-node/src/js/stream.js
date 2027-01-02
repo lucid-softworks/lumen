@@ -884,7 +884,12 @@ defineMethods(Writable, class extends Stream {
           // time. It has no remaining readable output to coordinate.
           if (inlineWritable) {
             entry.finishTick = __asyncContext.inMicrotaskCheckpoint();
-            if (entry.finishTick) process.nextTick(deliverFinish);
+            // Join the tick queue behind ticks the hook already queued
+            // when completing from a macrotask; a microtask would drain
+            // ahead of them there. Module-level completion (async id 1)
+            // keeps the microtask checkpoint behavior.
+            if (entry.finishTick || __asyncContext.executionAsyncId() > 1)
+              process.nextTick(deliverFinish);
             else queueMicrotask(deliverFinish);
           } else if (!inHook) process.nextTick(done);
         }

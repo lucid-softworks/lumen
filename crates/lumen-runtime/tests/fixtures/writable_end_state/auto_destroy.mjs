@@ -166,6 +166,40 @@ for (const destroyError of [true, false]) {
   assert.equal(finishedResult, null);
 }
 
+// An async finalizer completing from a macrotask joins the tick queue
+// behind ticks already queued, so their destroy(error) is not preempted
+// by clean auto-destruction.
+for (const fromImmediate of [false, true]) {
+  const failure = new Error("failure");
+  const events = [];
+  const s = new Writable({
+    final(cb) {
+      events.push("final");
+      if (fromImmediate) {
+        setImmediate(() => {
+          process.nextTick(() => { events.push("tick-destroy"); s.destroy(failure); });
+          cb();
+        });
+      } else {
+        process.nextTick(cb);
+        process.nextTick(() => { events.push("tick-destroy"); s.destroy(failure); });
+      }
+    },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(s.errored, failure);
+  assert.ok(events.includes(failure));
+  assert.ok(events.indexOf("tick-destroy") < events.indexOf("finish"));
+  assert.ok(events.includes("finish"));
+}
+
 // Whichever side completes last must deliver its event before destruction.
 for (const readableFirst of [false, true]) {
   const s = new Duplex({ read() {} });
