@@ -71,3 +71,70 @@ fn paths_are_returned_in_the_encoding_asked_for() {
     let _ = std::fs::remove_dir_all(&dir);
     result.unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_path_outputs_are_encoded_from_the_original_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = std::env::temp_dir().join(format!("lumen-fs-path-bytes-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let name = b"file-\xff-\xe2\x82-\xf0\x9f\x8c\x8d";
+    let file = dir.join(OsStr::from_bytes(name));
+    let link = dir.join("link");
+    if let Err(error) = std::fs::write(&file, b"test") {
+        // As in fs_copy_byte_paths, some macOS filesystems disallow such names.
+        std::fs::write(dir.join("control"), b"ok").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        if cfg!(target_os = "macos") && matches!(error.raw_os_error(), Some(22 | 92)) {
+            return;
+        }
+        panic!("native byte path: {error}");
+    }
+    std::os::unix::fs::symlink(OsStr::from_bytes(name), &link).unwrap();
+    let canonical = std::fs::canonicalize(&file).unwrap();
+    let source = format!(
+        r#"
+        import fs from "node:fs";
+        const link = {link:?};
+        const target = Buffer.from({name:?});
+        const real = Buffer.from({real:?});
+        const callback = (fn) => (...args) => new Promise((resolve, reject) =>
+            fn(...args, (error, value) => error ? reject(error) : resolve(value)));
+        // Expected output bytes and their encodings come from Node.js 26.15.1's
+        // readlink, realpath.native and promises.realpath.
+        const forms = [
+            ["readlinkSync", fs.readlinkSync, target],
+            ["readlink", callback(fs.readlink), target],
+            ["promises.readlink", fs.promises.readlink, target],
+            ["realpathSync.native", fs.realpathSync.native, real],
+            ["realpath.native", callback(fs.realpath.native), real],
+            ["promises.realpath", fs.promises.realpath, real],
+            // Lumen's non-native aliases use the same OS-backed canonicalization.
+            ["realpathSync", fs.realpathSync, real],
+            ["realpath", callback(fs.realpath), real],
+        ];
+        for (const [label, fn, bytes] of forms) {{
+            for (const enc of [undefined, null, "buffer", "utf8", "hex", "base64", "latin1", "ascii", "utf16le", "base64url"]) {{
+                const expected = enc === "buffer" ? bytes : bytes.toString(enc ?? "utf8");
+                for (const options of [enc, {{ encoding: enc }}]) {{
+                    const result = await fn(link, options);
+                    if (enc === "buffer") {{
+                        if (!Buffer.isBuffer(result) || result.toString("hex") !== bytes.toString("hex"))
+                            throw Error(label + ": " + result.toString("hex"));
+                    }} else if (result !== expected) {{
+                        throw Error(label + " " + enc + ": " + result);
+                    }}
+                }}
+            }}
+        }}
+        "#,
+        real = canonical.as_os_str().as_bytes(),
+    );
+    let result = Runtime::new()
+        .eval_module(&source, "fs_path_bytes.mjs")
+        .map(|_| ());
+    std::fs::remove_dir_all(&dir).unwrap();
+    result.unwrap();
+}

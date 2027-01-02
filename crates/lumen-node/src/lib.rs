@@ -142,6 +142,7 @@ pub fn extension() -> Extension {
                     "pathAsync" (3) => op_path_async,
                     "readBytesAsync" (3) => op_read_bytes_async,
                     "realpath" (1) => op_realpath,
+                    "realpathBytes" (1) => op_realpath_bytes,
                     "loadNativeAddon" (1) => napi::op_load_addon,
                     "stackFrameNames" (2) => op_stack_frame_names,
                     "proxyTarget" (1) => op_proxy_target,
@@ -569,7 +570,7 @@ fn op_path_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value
     };
     let callback = Some(cb.clone());
     match &**op {
-        "realpath" => realpath_io(ctx, args, callback),
+        "realpath" => realpath_io(ctx, args, callback, true),
         "readlink" => readlink_io(ctx, args, callback),
         "access" => access_io(ctx, args, callback),
         "stat" => stat_io(ctx, args, callback),
@@ -609,10 +610,33 @@ fn op_path_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value
 /// Canonicalize (resolve symlinks) for the module cache key; falls back to the input when the
 /// path doesn't exist yet (matching how the JS resolver probes candidates).
 fn op_realpath(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
-    realpath_io(ctx, args, None)
+    realpath_io(ctx, args, None, false)
 }
 
-fn realpath_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
+fn op_realpath_bytes(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
+    realpath_io(ctx, args, None, true)
+}
+
+// Filesystem output encodings consume bytes, not a lossy intermediate string.
+// Keep the existing UTF-8 conversion on platforms without Unix byte paths.
+fn path_output_bytes(ctx: &mut Ctx, path: &Path) -> Result<Value, Value> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        ctx.make_uint8array(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        ctx.make_uint8array(path.to_string_lossy().as_bytes())
+    }
+}
+
+fn realpath_io(
+    ctx: &mut Ctx,
+    args: &[Value],
+    callback: Option<Value>,
+    bytes: bool,
+) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     dispatch(
         ctx,
@@ -621,7 +645,8 @@ fn realpath_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result
             let result = std::fs::canonicalize(&p);
             (p, result)
         },
-        |_, (p, result)| match result {
+        move |ctx, (p, result)| match result {
+            Ok(c) if bytes => path_output_bytes(ctx, &c),
             Ok(c) => Ok(Value::from_string(c.to_string_lossy().into_owned())),
             Err(_) => Ok(Value::from_string(p)),
         },
@@ -1417,7 +1442,7 @@ fn readlink_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result
             (p, result)
         },
         |ctx, (p, result)| match result {
-            Ok(target) => Ok(Value::from_string(target.to_string_lossy().into_owned())),
+            Ok(target) => path_output_bytes(ctx, &target),
             Err(e) => Err(fs_error(ctx, "readlink", &p, &e)),
         },
     )
