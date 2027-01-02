@@ -50,6 +50,20 @@ fn assert_partial_and_nan() {
                 expectAll("partialDeepStrictEqual", true, [[array(1), array(1)], [array(1), []]]);
                 expectAll("partialDeepStrictEqual", false, [[[], array(1)], [array(2), array(1)]]);
             }
+            // Typed arrays compare their other properties too.
+            const bytes = (items, extra) => Object.assign(new Uint8Array(items), extra);
+            expectAll("partialDeepStrictEqual", true, [
+                [bytes([1], { extra: 1 }), bytes([1], { extra: 1 })],
+                [bytes([1], { extra: 1 }), bytes([1])],
+                [bytes([1, 2, 3], { extra: 1, other: 2 }), bytes([1, 3], { extra: 1 })],
+            ]);
+            expectAll("partialDeepStrictEqual", false, [
+                [bytes([1]), bytes([1], { extra: 1 })],
+                [bytes([1], { extra: 2 }), bytes([1], { extra: 1 })],
+                [bytes([1, 2, 3]), bytes([1, 3], { extra: 1 })],
+                [bytes([1, 2, 3], { extra: 2 }), bytes([1, 3], { extra: 1 })],
+                [bytes([1]), bytes([1], { "01": 1 })],
+            ]);
             const cycle = { n: 1 }, expectedCycle = {};
             cycle.self = cycle;
             expectedCycle.self = expectedCycle;
