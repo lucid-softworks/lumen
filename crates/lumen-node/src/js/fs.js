@@ -405,8 +405,10 @@ const nodeFs = {
     }
     // A numeric fd reads via the handle; a path reads the file.
     if (typeof path === "number") {
-      const bytes = nodeFs.readvBytes(path);
       const enc = encOf(options);
+      // Node asks for the size first, except for UTF-8 text, so a bad descriptor fails there.
+      if (enc !== "utf8" && enc !== "utf-8") nodeFs.fstatSync(path);
+      const bytes = nodeFs.readvBytes(path);
       return enc ? bytes.toString(enc) : bytes;
     }
     const enc = encOf(options);

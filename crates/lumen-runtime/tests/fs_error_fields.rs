@@ -74,6 +74,9 @@ fn file_errors_have_the_fields_of_node() {
         fs.closeSync(closed);
         for (const fd of [closed, 9999]) {
             sync("read fd", () => fs.readSync(fd, buffer), "EBADF", "read");
+            sync("read all of fd", () => fs.readFileSync(fd), "EBADF", "fstat");
+            sync("read all of fd as hex", () => fs.readFileSync(fd, "hex"), "EBADF", "fstat");
+            sync("read all of fd as text", () => fs.readFileSync(fd, "utf8"), "EBADF", "read");
             sync("write fd", () => fs.writeSync(fd, buffer), "EBADF", "write");
             sync("fstat", () => fs.fstatSync(fd), "EBADF", "fstat");
             sync("fsync", () => fs.fsyncSync(fd), "EBADF", "fsync");
@@ -86,6 +89,7 @@ fn file_errors_have_the_fields_of_node() {
         fs.closeSync(reader);
         const writer = fs.openSync(path.join(root, "written"), "w");
         sync("read from a writer", () => fs.readSync(writer, buffer), "EBADF", "read");
+        sync("read all of a writer", () => fs.readFileSync(writer), "EBADF", "read");
         fs.closeSync(writer);
 
         const rejected = (promise) => promise.then(() => undefined, (error) => error);
