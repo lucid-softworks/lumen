@@ -186,6 +186,35 @@ for (const install of ["sync", "microtask", "turn"]) {
   }
 }
 
+// A prepended readable listener installed after an inline EOF is
+// woken for the buffered EOF just like on/once subscriptions are.
+// Node v26 strands this too; Lumen completes it like the parent.
+for (const prepend of ["prependOnceListener", "prependListener"]) {
+  const s = new Duplex({
+    read() {},
+    final(cb) { this.push(null); cb(); },
+  });
+  const events = [];
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  s[prepend]("readable", () => s.read());
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  if (process.versions.lumen) {
+    assert.ok(events.includes("end"), prepend);
+    assert.ok(events.includes("close"), prepend);
+    assert.ok(events.includes("callback"), prepend);
+    assert.ok(events.includes("promise"), prepend);
+    assert.equal(s.closed, true, prepend);
+  }
+}
+
 // EOF supplied outside the synchronous finalizer is later than the read.
 for (const mode of ["finish", "endCallback", "later"]) {
   const s = new Duplex({

@@ -457,6 +457,28 @@ for (const mode of ["clean", "failure"]) {
   }
 }
 
+// finished() with { error: false } never registers the error
+// listener, so the count is zero immediately and in the callback;
+// the default keeps its handler through settlement (Node parity).
+for (const errorOpt of [false, undefined, true]) {
+  const s = new Writable({ write(_chunk, _encoding, cb) { cb(); } });
+  let countInCallback = null;
+  let callbackError = "pending";
+  finished(s, errorOpt === undefined ? {} : { error: errorOpt }, error => {
+    countInCallback = s.listenerCount("error");
+    callbackError = error ?? null;
+  });
+  const immediate = s.listenerCount("error");
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(immediate, errorOpt === false ? 0 : 1, String(errorOpt));
+  assert.equal(countInCallback, errorOpt === false ? 0 : 1, String(errorOpt));
+  assert.equal(callbackError, null, String(errorOpt));
+  if (errorOpt === false) assert.throws(() => s.emit("error", new Error("late")));
+}
+
 // Finish-held callbacks count as outstanding work: observers attached
 // synchronously after write()+destroy() wait for the async cleanup
 // error instead of settling on the still-held callback's account.
@@ -628,6 +650,56 @@ for (const Writer of [Writable, Duplex]) {
   assert.ok(events.indexOf("tick-destroy") < events.indexOf(failure));
   assert.ok(!events.includes("finish"));
   assert.equal(finishedResult, failure);
+}
+
+// A canceled generic write whose callback is deferred still records
+// its failure: destroy() with no error followed by cb(failure) in the
+// deferred successor settles every observer with that failure.
+for (const withUserCb of [false, true]) {
+  const failure = new Error("failure");
+  const calls = [];
+  const s = new Writable({
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "1") queueMicrotask(cb);
+      else { this.destroy(); cb(failure); }
+    },
+  });
+  s.on("error", () => {});
+  finished(s, error => calls.push(["cb", error ?? null]));
+  finishedPromise(s).then(() => calls.push(["promise", null]), error => calls.push(["promise", error]));
+  s.write("1");
+  if (withUserCb) s.write("2", error => calls.push(["cb2", error ?? null]));
+  else s.write("2");
+  s.end(error => calls.push(["end", error ?? null]));
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(s.errored, failure, String(withUserCb));
+  const byName = Object.fromEntries(calls);
+  assert.equal(byName.end, failure, String(withUserCb));
+  assert.equal(byName.cb, failure, String(withUserCb));
+  assert.equal(byName.promise, failure, String(withUserCb));
+  if (withUserCb) assert.equal(byName.cb2, failure, String(withUserCb));
+}
+{ // destroy() with no error and a successful cb stays a clean close.
+  const s = new Writable({
+    write(chunk, _encoding, cb) {
+      if (chunk.toString() === "1") queueMicrotask(cb);
+      else { this.destroy(); cb(); }
+    },
+  });
+  s.on("error", () => {});
+  let result = "pending";
+  finished(s, error => { result = error ?? null; });
+  s.write("1");
+  s.write("2");
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(s.errored, null);
+  assert.equal(result, null);
 }
 
 // A checkpoint-deferred final write keeps its queued ticks ahead of

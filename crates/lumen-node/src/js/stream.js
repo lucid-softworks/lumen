@@ -306,6 +306,16 @@ defineMethods(Readable, class extends Stream {
     readableListenerAdded(this, ev);
     return res;
   }
+  prependListener(ev, fn) {
+    const res = super.prependListener(ev, fn);
+    if (ev === "readable" && this._readableState?.ended) readableListenerAdded(this, ev);
+    return res;
+  }
+  prependOnceListener(ev, fn) {
+    const res = super.prependOnceListener(ev, fn);
+    if (ev === "readable" && this._readableState?.ended) readableListenerAdded(this, ev);
+    return res;
+  }
 
   removeListener(ev, fn) {
     const res = super.removeListener(ev, fn);
@@ -1709,6 +1719,12 @@ function completeWrite(stream, entry, error, deferCallback = false, direct = fal
   // A synchronous transform releases the queue immediately, but the
   // caller cannot observe its write callback until write() returns.
   if (deferCallback) {
+    // A canceled write's failure is still its result even when the
+    // callback itself is deferred past the cancellation advance.
+    if (error && state.cancelDestroyedWrites && !state.errored) {
+      state.errored = error;
+      if (stream._readableState) stream._readableState.errored = error;
+    }
     // Transport streams do not own close: a deferred failure still has
     // to reach destroy(error) so the error propagates instead of being
     // absorbed by the queued callback alone.
@@ -1955,7 +1971,7 @@ function finished(stream, opts, cb) {
   stream.on("end", onend);
   stream.on("finish", onfinish);
   stream.on("close", onclose);
-  stream.on("error", onerror);
+  if (opts.error !== false) stream.on("error", onerror);
   // Already errored/destroyed before we attached — fire on the next tick.
   const error = recordedError();
   if (generic && wState.destroyed) {
