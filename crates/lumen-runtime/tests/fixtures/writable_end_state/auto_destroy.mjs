@@ -702,6 +702,57 @@ for (const withUserCb of [false, true]) {
   assert.equal(result, null);
 }
 
+// A finish queued reentrantly from a nested write stays behind the
+// still-executing deferred callback too: deferPending is already
+// spent and nothing is owed, but the executing callback has not yet
+// had its chance to destroy the stream.
+for (const [destroyAfter, Stream] of [[true, Writable], [true, Duplex], [false, Writable]]) {
+  const failure = new Error("failure");
+  const events = [];
+  let finalRan = false;
+  const s = new Stream({
+    read() {},
+    write(chunk, _encoding, cb) {
+      events.push("hook:" + chunk.toString());
+      if (chunk.toString() === "2") this.end(error => results.push(["end", error ?? null]));
+      cb();
+    },
+    final(cb) { finalRan = true; events.push("final"); cb(); },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  const results = [];
+  const opts = Stream === Duplex ? { writable: true, readable: false } : undefined;
+  finished(s, opts, error => results.push(["finished", error ?? null]));
+  finishedPromise(s, opts).then(() => results.push(["promise", null]), error => results.push(["promise", error]));
+  s.write("1", error => {
+    events.push("cb1");
+    s.write("2", error2 => results.push(["cb2", error2 ?? null]));
+    if (destroyAfter) s.destroy(failure);
+    events.push("cb1-after");
+  });
+  await turn();
+  await turn();
+  await turn();
+  await turn();
+  const byName = Object.fromEntries(results);
+  if (destroyAfter) {
+    assert.equal(finalRan, false, Stream.name);
+    assert.ok(!events.includes("finish"), Stream.name);
+    assert.equal(byName.cb2 ?? null, null, Stream.name);
+    assert.equal(byName.end, failure, Stream.name);
+    assert.equal(byName.finished, failure, Stream.name);
+    assert.equal(byName.promise, failure, Stream.name);
+    assert.equal(s.errored, failure, Stream.name);
+  } else {
+    assert.equal(finalRan, true, Stream.name);
+    assert.ok(events.includes("finish"), Stream.name);
+    assert.equal(byName.finished, null, Stream.name);
+    assert.equal(byName.promise, null, Stream.name);
+    assert.ok(events.indexOf("cb1-after") < events.indexOf("final"), Stream.name);
+  }
+}
+
 // A checkpoint-deferred final write keeps its queued ticks ahead of
 // the no-_final finish: the successor dispatched after a checkpoint
 // mismatch (or enqueued synchronously behind an async write) carries

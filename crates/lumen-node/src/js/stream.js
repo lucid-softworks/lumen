@@ -1485,7 +1485,7 @@ function dispatchWrite(stream, entry, inline = false) {
     // frame still owes its deferred callbacks, and Node settles the
     // finish only after those run (but before this write's own callback).
     const finishAfterOuter = inline && synchronous && deferSync && !state.cancelDestroyedWrites &&
-      (state.outerDeferredOwed > 0 || state.deferPending > 0) && nextPeek?.kind === "finish";
+      (state.outerDeferredOwed > 0 || state.deferPending > 0 || state.deferExecuting > 0) && nextPeek?.kind === "finish";
     let deferredCbs = null;
     const takeCb = item => { const cb = item.cb; item.cb = null; return cb; };
     if (current.kind === "batch") {

@@ -13,7 +13,8 @@ const __asyncContext = (() => {
   const promiseFrames = [];
   let activeDepth = 0;
   let nextId = 1;
-  let current = { id: 1, trigger: 0, resource: {}, job: 0, host: true };
+  let invocationSeq = 0;
+  let current = { id: 1, trigger: 0, resource: {}, job: 0, host: true, invocation: ++invocationSeq };
   let deliveringDestroy = false;
   let pendingHookUpdate = false;
   // Node snapshots active hooks for the whole nested dispatch. enable()/disable()
@@ -170,7 +171,7 @@ const __asyncContext = (() => {
       if (observing) {
         const info = promiseInfo(promise, undefined, false);
         stack.push(current);
-        current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob(), host: true };
+        current = { id: info.id, trigger: info.trigger, resource: promise, job: ops.currentJob(), host: true, invocation: ++invocationSeq };
         frame.pushed = true;
         emitPromiseEvent("before", current.id);
       }
@@ -389,7 +390,7 @@ const __asyncContext = (() => {
 
     #before(host = false) {
       const info = this.#info;
-      const next = { id: info.id, trigger: info.trigger, resource: info.resource, job: ops.currentJob(), host };
+      const next = { id: info.id, trigger: info.trigger, resource: info.resource, job: ops.currentJob(), host, invocation: ++invocationSeq };
       stack.push(current);
       current = next;
       activeDepth++;
@@ -752,8 +753,8 @@ const __asyncContext = (() => {
     // short-lived resource scope still matches its EOF outside it.
     invocationAsyncId: () => {
       for (let entry = current, i = stack.length; ; entry = stack[--i]) {
-        if (entry.host) return entry.id;
-        if (i === 0) return entry.id;
+        if (entry.host) return entry.invocation;
+        if (i === 0) return entry.invocation;
       }
     },
     managedResource: (type, resource, initialize) => new AsyncResource(type, {

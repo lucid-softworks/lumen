@@ -2042,6 +2042,44 @@ for (const mode of ["scope-push", "cb-outside-scope", "separate-eof"]) {
   assert.equal(s.closed, true, mode);
 }
 
+// Successive firings of one interval are distinct invocations: a
+// drain sealed on the first firing does not accept the EOF pushed
+// on the second, so a later destroy still reports its failure.
+{
+  const failure = new Error("failure-3");
+  const events = [];
+  let handle;
+  let firing = 0;
+  const s = new Duplex({
+    read() {},
+    final(cb) {
+      handle = setInterval(() => {
+        firing++;
+        if (firing === 1) { this.push("x"); cb(); }
+        else if (firing === 2) this.push(null);
+        else { clearInterval(handle); this.destroy(failure); }
+      }, 5);
+    },
+  });
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.once("readable", () => { s.read(); });
+  let finishedResult = "pending";
+  let promiseResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  finishedPromise(s).then(() => { promiseResult = null; }, error => { promiseResult = error; });
+  s.end();
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await turn();
+  assert.ok(!events.includes("end"));
+  assert.equal(s.errored, failure);
+  assert.equal(finishedResult, failure);
+  assert.equal(promiseResult, failure);
+  assert.ok(events.includes("close"));
+  clearInterval(handle);
+}
+
 // A delivery read recorded before finalization reaches EOF through
 // a microtask-only flush, but not through a tick/immediate flush.
 for (const defer of [
