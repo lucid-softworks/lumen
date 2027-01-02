@@ -828,6 +828,9 @@
     return true;
   }
 
+  // The bytes of an ArrayBuffer, a SharedArrayBuffer or a DataView.
+  const rawBytes = (v) => BYTE_TAGS.has(tagOf(v)) ? new Uint8Array(v) : dataViewBytes(v);
+
   // `expected` (a subset) deep-strict-matches the corresponding parts of `actual`.
   function partialMatch(actual, expected, seen) {
     if (Object.is(actual, expected)) return true;
@@ -846,14 +849,22 @@
 
   function partialObjectMatch(actual, expected, seen) {
     if (Array.isArray(actual) !== Array.isArray(expected)) return false;
-    for (const type of [Map, Set, Date, RegExp, WeakMap, WeakSet]) {
+    for (const type of [Map, Set, Date, RegExp, Promise, WeakMap, WeakSet]) {
       if (actual instanceof type !== expected instanceof type) return false;
     }
-    // Weak collections can't be read, so only the same object is equal.
-    if (expected instanceof WeakMap || expected instanceof WeakSet) return false;
+    // Weak collections and promises can't be read, so only the same object is equal.
+    if (expected instanceof WeakMap || expected instanceof WeakSet || expected instanceof Promise) return false;
     if (expected instanceof Date && !Object.is(dateGetTime.call(actual), dateGetTime.call(expected))) return false;
-    if (expected instanceof RegExp && !deepEq(actual, expected, true)) return false;
-    if (BOXED_TAGS.has(tagOf(expected)) && !sameHiddenValue(actual, expected)) return false;
+    if (expected instanceof RegExp) {
+      const { source, flags, lastIndex } = expected;
+      if (actual.source !== source || actual.flags !== flags || actual.lastIndex !== lastIndex) return false;
+    }
+    const expectedBytes = rawBytes(expected);
+    if (expectedBytes) {
+      if (tagOf(actual) !== tagOf(expected)) return false;
+      if (!partialArrayMatch(rawBytes(actual), expectedBytes, seen)) return false;
+    }
+    if ((BOXED_TAGS.has(tagOf(actual)) || BOXED_TAGS.has(tagOf(expected))) && !sameHiddenValue(actual, expected)) return false;
     if (expected instanceof Map && !partialCollectionMatch(actual, expected, true, seen)) return false;
     if (expected instanceof Set && !partialCollectionMatch(actual, expected, false, seen)) return false;
     const isTypedArray = ArrayBuffer.isView(expected) && !(expected instanceof DataView);
@@ -866,15 +877,16 @@
     if (actualIsError) {
       if (!Object.is(actual.name, expected.name)) return false;
       if (expected.message !== "" && !Object.is(actual.message, expected.message)) return false;
-      if (Object.prototype.hasOwnProperty.call(expected, "cause")) {
-        if (!Object.prototype.hasOwnProperty.call(actual, "cause")) return false;
-        if (!partialMatch(actual.cause, expected.cause, seen)) return false;
+      for (const key of ["cause", "errors"]) {
+        if (!Object.prototype.hasOwnProperty.call(expected, key)) continue;
+        if (!Object.prototype.hasOwnProperty.call(actual, key)) return false;
+        if (!partialMatch(actual[key], expected[key], seen)) return false;
       }
     }
     for (const k of enumerableKeys(expected, true)) {
       // The items of arrays and typed arrays were matched by order above.
       if (hasItems && isArrayIndex(k)) continue;
-      if (!(k in actual)) return false;
+      if (!Object.prototype.propertyIsEnumerable.call(actual, k)) return false;
       if (!partialMatch(actual[k], expected[k], seen)) return false;
     }
     return true;
