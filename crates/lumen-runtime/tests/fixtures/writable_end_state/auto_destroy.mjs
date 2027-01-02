@@ -77,6 +77,38 @@ for (const mode of ["sync", "async", "throw"]) {
   assert.equal(s.errored, failure);
 }
 
+// A queued finalizer keeps its finish checkpoint: a destroy(error)
+// queued by the hook after cb() runs before automatic destruction.
+for (const asyncFinal of [false, true]) {
+  const failure = new Error("boom-failure");
+  const events = [];
+  const s = new Writable({
+    write(_chunk, _encoding, cb) { queueMicrotask(cb); },
+    final(cb) {
+      const complete = () => {
+        cb();
+        queueMicrotask(() => this.destroy(failure));
+      };
+      if (asyncFinal) queueMicrotask(complete);
+      else complete();
+    },
+    destroy(error, cb) { events.push(["destroy-hook", error]); cb(error); },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  s.on("close", () => events.push("close"));
+  let endResult = "pending";
+  s.end("x", error => { endResult = error ?? null; });
+  await turn();
+  await turn();
+  assert.ok(events.some(e => Array.isArray(e) && e[0] === "destroy-hook" && e[1] === failure), String(asyncFinal));
+  assert.ok(events.indexOf(failure) > events.findIndex(e => Array.isArray(e) && e[0] === "destroy-hook"), String(asyncFinal));
+  assert.ok(events.includes("finish"), String(asyncFinal));
+  assert.ok(events.includes("close"), String(asyncFinal));
+  assert.equal(endResult, null, String(asyncFinal));
+  assert.equal(s.errored, failure, String(asyncFinal));
+}
+
 // Whichever side completes last must deliver its event before destruction.
 for (const readableFirst of [false, true]) {
   const s = new Duplex({ read() {} });
@@ -503,6 +535,29 @@ for (const emitClose of [true, false]) {
   complete();
   await turn();
   assert.deepEqual(results, ["ERR_STREAM_PREMATURE_CLOSE"]);
+}
+// A canceled undispatched write keeps late writable-only finished
+// observers pending until asynchronous cleanup settles.
+{
+  const failure = new Error("cleanup failed");
+  let release;
+  const s = new Writable({
+    emitClose: false,
+    write(_chunk, _encoding, cb) { queueMicrotask(cb); },
+    destroy(_error, cb) { release = cb; },
+  });
+  s.on("error", () => {});
+  s.write("x");
+  s.destroy();
+  const results = [];
+  finished(s, { readable: false }, error => results.push(error));
+  finishedPromise(s, { readable: false }).then(() => results.push("ok"), error => results.push(error));
+  await turn();
+  assert.deepEqual(results, []);
+  release(failure);
+  await turn();
+  await turn();
+  assert.deepEqual(results, [failure, failure]);
 }
 // At close an empty EOF is complete even without a delivered end event.
 // Buffered data still needs a consumer. Check observers on both sides of close.

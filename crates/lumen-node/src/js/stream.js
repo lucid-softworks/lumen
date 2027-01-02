@@ -757,6 +757,11 @@ defineMethods(Writable, class extends Stream {
         return;
       }
       let finalError;
+      // Deferred plain-writable finalizers keep the finish checkpoint
+      // for automatic destruction only: finish itself stays in order,
+      // but a destroy(error) queued by the hook after cb() must win
+      // over the clean auto-destroy.
+      const deferDestroy = !inline;
       const done = () => {
         if (state.finished || (finishCanceled(state) && !state.finishQueued)) return;
         state.finishQueued = false;
@@ -781,7 +786,8 @@ defineMethods(Writable, class extends Stream {
           state.initialRead = null;
           pending.read();
         }
-        maybeAutoDestroy(this);
+        if (deferDestroy) queueMicrotask(() => maybeAutoDestroy(this));
+        else maybeAutoDestroy(this);
       };
       const deliverFinish = () => {
         if (ownsWritableClose(state)) state.finishScheduled = entry;
@@ -854,7 +860,7 @@ defineMethods(Writable, class extends Stream {
             entry.finishTick = __asyncContext.inMicrotaskCheckpoint();
             if (entry.finishTick) process.nextTick(deliverFinish);
             else queueMicrotask(deliverFinish);
-          } else if (!inHook) queueMicrotask(done);
+          } else if (!inHook) process.nextTick(done);
         }
       };
       try {
@@ -1047,23 +1053,37 @@ function takePendingWrites(state) {
 }
 
 function settlePendingWrites(state, notify) {
+  let canceled = 0;
   for (const entry of takePendingWrites(state)) {
     if (entry.kind === "finish") continue; // End callbacks can outlive the finish entry.
     for (const write of entry.kind === "batch" ? entry.batch : [entry]) {
+      canceled++;
       const cb = write.cb;
       write.cb = null;
       if (cb) notify(cb);
     }
   }
+  return canceled;
 }
 
 function cancelPendingWrites(state) {
   const writeError = destroyedWriteError(state);
   const endError = state.errored || destroyedOperationError("end");
-  settlePendingWrites(state, cb => queueMicrotask(() => cb(writeError)));
+  // Keep queued cancellation visible until the canceled writes
+  // retire, so a late finished() observer cannot settle ahead of
+  // teardown. The decrement job queues behind every cancel callback.
+  const notify = cb => queueMicrotask(() => cb(writeError));
+  const canceled = settlePendingWrites(state, notify);
+  if (canceled) {
+    state.cancelPending += canceled;
+    queueMicrotask(() => { state.cancelPending -= canceled; });
+  }
   if (state.finishQueued) return;
   for (const cb of state.endCallbacks.splice(0)) {
-    queueMicrotask(() => cb(endError));
+    state.cancelPending++;
+    queueMicrotask(() => {
+      try { cb(endError); } finally { state.cancelPending--; }
+    });
   }
 }
 
@@ -1103,7 +1123,7 @@ function checkedEncoding(encoding) {
 
 function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
-  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false, emitClose: opts.emitClose !== false };
+  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, cancelPending: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false, emitClose: opts.emitClose !== false };
   state.decodeStrings = opts.decodeStrings !== false;
   state.defaultEncoding = opts.defaultEncoding ? checkedEncoding(opts.defaultEncoding) : "utf8";
   // Only the completion callback must be distinct for each write. A late
@@ -1607,7 +1627,7 @@ function finished(stream, opts, cb) {
     if (wState.closed) settle(closeError());
     else if (!waitForClose) {
       // A late single-side observer can settle once that side is inactive.
-      const pending = wState.active?.dispatched || wState.finishScheduled || wState.finalPending;
+      const pending = wState.active?.dispatched || wState.finishScheduled || wState.finalPending || wState.cancelPending;
       if ((!wantWritable && rState) || (!wantReadable && !pending)) settle(error);
     }
   } else if (error) {
