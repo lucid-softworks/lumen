@@ -1370,6 +1370,11 @@ pub struct Interp {
     pub(crate) track_async_jobs: bool,
     pub(crate) async_job_sequence: u64,
     pub(crate) active_async_job: u64,
+    /// Generation of the current microtask checkpoint: starts at 1 (the
+    /// module body shares it with the first drain) and increments when
+    /// the outermost microtask drain finishes.
+    pub(crate) microtask_checkpoint: u64,
+    pub(crate) microtask_drain_depth: u32,
     /// Promise lifecycle hooks. `None` keeps every promise fast path enabled.
     pub(crate) promise_hooks: Option<Box<PromiseHooks>>,
     pub(crate) promise_init_parent: Value,
@@ -2171,6 +2176,8 @@ impl Interp {
             track_async_jobs: false,
             async_job_sequence: 0,
             active_async_job: 0,
+            microtask_checkpoint: 1,
+            microtask_drain_depth: 0,
             promise_hooks: None,
             promise_init_parent: Value::Undefined,
             promise_hook_errors: Vec::new(),
@@ -2951,6 +2958,13 @@ impl Interp {
     /// before running user code with [`Interp::enable_async_job_tracking`].
     pub fn current_async_job_id(&self) -> u64 {
         self.active_async_job
+    }
+
+    /// The generation of the microtask checkpoint currently executing
+    /// (or of the next drain when outside one). Increments whenever the
+    /// outermost microtask queue drain completes.
+    pub fn current_microtask_checkpoint(&self) -> u64 {
+        self.microtask_checkpoint
     }
 
     /// Install promise lifecycle hooks, replacing any previous set. Passing hooks that are all

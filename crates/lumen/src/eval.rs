@@ -4007,11 +4007,16 @@ impl Interp {
 
     /// Run the checkpoint to quiescence, including jobs queued by earlier reactions.
     pub(crate) fn drain_microtasks(&mut self) {
+        self.microtask_drain_depth += 1;
         while !self.is_interrupted() && self.poll_execution().is_ok() {
             let Some(job) = self.microtasks.pop_front() else {
                 break;
             };
             self.run_job(job, true);
+        }
+        self.microtask_drain_depth -= 1;
+        if self.microtask_drain_depth == 0 {
+            self.microtask_checkpoint = self.microtask_checkpoint.wrapping_add(1).max(1);
         }
     }
 

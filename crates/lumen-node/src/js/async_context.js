@@ -729,6 +729,7 @@ const __asyncContext = (() => {
     tickPrecedesDispatch: origin => tickRoot?.id > origin.submitted && tickRoot.id <= origin.dispatched,
     inPreJobTick: () => tickRoot?.beforeJobs,
     inMicrotaskCheckpoint: ops.inMicrotaskCheckpoint,
+    microtaskCheckpoint: ops.microtaskCheckpoint,
     executionAsyncId: () => executionInfo().id,
     managedResource: (type, resource, initialize) => new AsyncResource(type, {
       requireManualDestroy: true,

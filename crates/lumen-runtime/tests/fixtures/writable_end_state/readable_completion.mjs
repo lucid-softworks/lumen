@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHook } from "node:async_hooks";
 import { once } from "node:events";
 import { Duplex, PassThrough, Readable, Transform, Writable, finished, pipeline } from "node:stream";
 import { finished as finishedPromise, pipeline as pipelinePromise } from "node:stream/promises";
@@ -1758,6 +1759,65 @@ for (const sameTurn of [true, false]) {
     assert.ok(events.includes("callback"), String(sameTurn));
     assert.ok(events.includes("promise"), String(sameTurn));
     assert.equal(s.closed, true, String(sameTurn));
+  }
+}
+
+// With async hooks assigning per-reaction execution IDs, a drain
+// sealed in one promise reaction still reaches an EOF from the next
+// reaction of the same microtask checkpoint; an EOF from a later
+// macrotask still expires it.
+for (const sameCheckpoint of [true, false]) {
+  const hook = createHook({});
+  hook.enable();
+  try {
+    const s = new Duplex({
+      read() {},
+      final(cb) {
+        Promise.resolve().then(() => {
+          this.push("x");
+          if (sameCheckpoint) {
+            Promise.resolve().then(() => { this.push(null); cb(); });
+          } else {
+            cb();
+            setImmediate(() => this.push(null));
+          }
+        });
+      },
+    });
+    const events = [];
+    let delivered = null;
+    s.on("end", () => events.push("end"));
+    s.on("finish", () => events.push("finish"));
+    s.on("close", () => events.push("close"));
+    s.once("readable", () => { delivered = s.read(); });
+    finished(s, error => events.push(error ? "callback-error" : "callback"));
+    finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+    await turn();
+    s.end();
+    await turn();
+    await turn();
+    await turn();
+    await turn();
+    assert.equal(delivered?.toString(), "x", String(sameCheckpoint));
+    if (sameCheckpoint) {
+      assert.ok(events.includes("end"), String(sameCheckpoint));
+      assert.ok(events.includes("close"), String(sameCheckpoint));
+      assert.ok(events.includes("callback"), String(sameCheckpoint));
+      assert.ok(events.includes("promise"), String(sameCheckpoint));
+      assert.equal(s.closed, true, String(sameCheckpoint));
+    } else {
+      assert.deepEqual(events, ["finish"], String(sameCheckpoint));
+      assert.equal(s.closed, false, String(sameCheckpoint));
+      s.read(0);
+      await turn();
+      await turn();
+      assert.ok(events.includes("end"), String(sameCheckpoint));
+      assert.ok(events.includes("callback"), String(sameCheckpoint));
+      assert.ok(events.includes("promise"), String(sameCheckpoint));
+      assert.equal(s.closed, true, String(sameCheckpoint));
+    }
+  } finally {
+    hook.disable();
   }
 }
 
