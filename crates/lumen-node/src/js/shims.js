@@ -695,16 +695,62 @@
 
   const isObject = (value) => value !== null && typeof value === "object";
 
+  function setMightHaveLoosePrim(a, b, prim) {
+    switch (typeof prim) {
+      case "undefined":
+        return !b.has(null) && a.has(null);
+      case "object": // null only (callers filter out non-null objects)
+        return !b.has(undefined) && a.has(undefined);
+      case "symbol":
+        return false;
+      case "string":
+        prim = +prim;
+        // Fall through
+      case "number":
+        return prim === prim;
+      default:
+        return true;
+    }
+  }
+
+  function compareSmallSets(a, b, val, iteratorB, strict, seen) {
+    const iteratorA = a.values();
+    const firstA = iteratorA.next().value;
+    if (deepEq(firstA, val, strict, seen)) {
+      if (b.size === 1) return true;
+      const secondA = iteratorA.next().value;
+      return b.has(secondA) || deepEq(secondA, iteratorB.next().value, strict, seen);
+    }
+    return a.size !== 1
+      && deepEq(iteratorA.next().value, val, strict, seen)
+      && (b.size === 1 || b.has(firstA) || deepEq(firstA, iteratorB.next().value, strict, seen));
+  }
+
   function collectionEqual(a, b, isMap, strict, seen) {
     if (a.size !== b.size) return false;
     const sameValue = (key, other) => !isMap || deepEq(a.get(key), b.get(other), strict, seen);
-    // Keys of `b` without an identical entry in `a`. Object keys of a Map are always searched.
-    const rest = new Set();
-    for (const key of b.keys()) {
-      if (a.has(key) && !(isMap && isObject(key)) && sameValue(key, key)) continue;
-      // Node never pairs null with undefined when `b` has both.
-      if (!isObject(key) && (strict || (key == null && b.has(null) && b.has(undefined)))) return false;
-      rest.add(key);
+    let rest;
+    if (!isMap) {
+      const iteratorB = b.values();
+      for (const val of iteratorB) {
+        if (a.has(val)) continue;
+        if (!isObject(val) && (strict || !setMightHaveLoosePrim(a, b, val))) return false;
+        if (rest === undefined) {
+          if (a.size < 3) return compareSmallSets(a, b, val, iteratorB, strict, seen);
+          rest = new Set();
+        }
+        rest.add(val);
+      }
+      if (rest === undefined) return true;
+    } else {
+      // Keys of `b` without an identical entry in `a`. Object keys of a Map are always searched.
+      rest = new Set();
+      for (const key of b.keys()) {
+        if (a.has(key) && !isObject(key) && sameValue(key, key)) continue;
+        // Node never pairs null with undefined when `b` has both.
+        if (!isObject(key) && (strict || (key == null && b.has(null) && b.has(undefined)))) return false;
+        rest.add(key);
+      }
     }
     // Loose equality isn't transitive, so the order of the search can change the result. Like Node,
     // try the first candidate, then the others from the end. Each candidate matches only once.
