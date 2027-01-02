@@ -559,6 +559,26 @@ for (const emitClose of [true, false]) {
   await turn();
   assert.deepEqual(results, [failure, failure]);
 }
+// A completed inline write whose user callback is still queued also keeps
+// late writable-only finished observers pending until cleanup settles.
+{
+  const failure = new Error("cleanup failed");
+  let release;
+  const s = new PassThrough({ emitClose: false });
+  s._destroy = (_error, cb) => { release = cb; };
+  s.on("error", () => {});
+  s.write("x", () => {});
+  s.destroy();
+  const results = [];
+  finished(s, { readable: false }, error => results.push(error));
+  finishedPromise(s, { readable: false }).then(() => results.push("ok"), error => results.push(error));
+  await turn();
+  assert.deepEqual(results, []);
+  release(failure);
+  await turn();
+  await turn();
+  assert.deepEqual(results, [failure, failure]);
+}
 // At close an empty EOF is complete even without a delivered end event.
 // Buffered data still needs a consumer. Check observers on both sides of close.
 for (const buffered of [false, true]) {

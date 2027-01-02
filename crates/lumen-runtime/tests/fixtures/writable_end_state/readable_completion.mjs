@@ -679,6 +679,54 @@ for (const api of ["callback", "promise"]) {
   }
 }
 
+// Buffered EOF that a returning generator never reads is still released:
+// an idle input will not emit end or close without a read.
+for (const api of ["callback", "promise"]) {
+  const source = new Duplex({ writable: false, read() {} });
+  source.push(null);
+  const output = new PassThrough();
+  const got = [];
+  output.on("data", chunk => got.push(chunk));
+  output.resume();
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  const gen = async function* () { return; };
+  if (api === "callback") pipeline(source, gen, output, complete);
+  else pipelinePromise(source, gen, output).then(complete, complete);
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+  assert.deepEqual(got, []);
+}
+{
+  const source = new Duplex({ writable: false, read() {} });
+  source.push(null);
+  const results = [];
+  pipelinePromise(source, async function* () { return; })
+    .then(() => results.push("done"), error => results.push(error));
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+}
+// Same release with buffered data ahead of the unconsumed EOF.
+for (const api of ["callback", "promise"]) {
+  const source = new Duplex({ writable: false, objectMode: true, read() {} });
+  const output = new PassThrough({ objectMode: true });
+  const got = [];
+  output.on("data", chunk => got.push(chunk));
+  output.resume();
+  const results = [];
+  const complete = error => results.push(error ?? "done");
+  const gen = async function* () { return; };
+  if (api === "callback") pipeline(source, gen, output, complete);
+  else pipelinePromise(source, gen, output).then(complete, complete);
+  queueMicrotask(() => { source.push("x"); source.push("y"); source.push(null); });
+  await turn();
+  await turn();
+  assert.deepEqual(results, ["done"]);
+  assert.deepEqual(got, []);
+}
+
 // With no readable side at all, the destination still owns its teardown.
 for (const api of ["callback", "promise"]) {
   const failure = new Error("cleanup");

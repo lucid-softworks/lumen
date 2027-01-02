@@ -1123,7 +1123,7 @@ function checkedEncoding(encoding) {
 
 function writableState(stream, opts) {
   const objectMode = !!(opts.objectMode || opts.writableObjectMode);
-  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, cancelPending: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false, emitClose: opts.emitClose !== false };
+  const state = { writable: true, ended: false, finished: false, destroyed: false, closed: false, corked: 0, corkBuffer: [], errored: null, active: null, pending: [], pendingIndex: 0, cancelPending: 0, deferPending: 0, objectMode, highWaterMark: opts.highWaterMark === undefined ? getDefaultHighWaterMark(objectMode) : Number(opts.highWaterMark), length: 0, needDrain: false, endCallbacks: [], autoDestroy: opts.autoDestroy !== false, emitClose: opts.emitClose !== false };
   state.decodeStrings = opts.decodeStrings !== false;
   state.defaultEncoding = opts.defaultEncoding ? checkedEncoding(opts.defaultEncoding) : "utf8";
   // Only the completion callback must be distinct for each write. A late
@@ -1415,7 +1415,11 @@ function completeWrite(stream, entry, error, deferCallback = false) {
   if (deferCallback) {
     if (cb) {
       const canceledEnds = state.afterWrite = [];
+      // A completed inline write whose user callback is still queued is
+      // not retired yet; late observers must keep it visible.
+      state.deferPending++;
       queueMicrotask(() => {
+        state.deferPending--;
         if (state.afterWrite === canceledEnds) state.afterWrite = null;
         try { cb(error); }
         finally {
@@ -1627,7 +1631,7 @@ function finished(stream, opts, cb) {
     if (wState.closed) settle(closeError());
     else if (!waitForClose) {
       // A late single-side observer can settle once that side is inactive.
-      const pending = wState.active?.dispatched || wState.finishScheduled || wState.finalPending || wState.cancelPending;
+      const pending = wState.active?.dispatched || wState.finishScheduled || wState.finalPending || wState.cancelPending || wState.deferPending;
       if ((!wantWritable && rState) || (!wantReadable && !pending)) settle(error);
     }
   } else if (error) {
@@ -1763,7 +1767,9 @@ function runPipeline(args, cb, drainOutput) {
         for (const entry of cancellable) {
           if (entry.settled) continue;
           const rState = entry.node._readableState;
-          if (rState.ended || deliveredReadableEnds.has(rState)) continue;
+          // Buffered EOF that was never delivered still releases: an idle
+          // input will not emit end/close without a read.
+          if (deliveredReadableEnds.has(rState)) continue;
           entry.settled = true;
           entry.cleanup();
           remaining--;
@@ -1818,7 +1824,7 @@ function runPipeline(args, cb, drainOutput) {
         for (const entry of cancellable) {
           if (entry.settled) continue;
           const rState = entry.node._readableState;
-          if (rState.ended || deliveredReadableEnds.has(rState)) continue;
+          if (deliveredReadableEnds.has(rState)) continue;
           entry.settled = true;
           entry.cleanup();
           remaining--;
