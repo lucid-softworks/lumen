@@ -192,6 +192,31 @@ for (const Writer of [Writable, Duplex]) {
   assert.ok(events.indexOf("write-cb") < events.indexOf("final"));
 }
 
+// Finish-held callbacks run only after write() returns, so a caller
+// closing over the assignment of write()'s result does not hit the TDZ.
+{
+  const events = [];
+  const s = new Writable({
+    write(_chunk, _encoding, cb) { this.end(() => events.push("end-cb")); cb(); },
+    final(cb) { events.push("final"); cb(); },
+  });
+  s.on("finish", () => events.push("finish"));
+  let captured = "pending";
+  let capturedErr = null;
+  const ok = s.write("x", () => {
+    try { captured = ok; } catch (err) { capturedErr = err; }
+    events.push("write-cb");
+  });
+  events.push("write-returns:" + ok);
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(capturedErr, null);
+  assert.equal(captured, true);
+  assert.ok(events.indexOf("write-returns:true") < events.indexOf("write-cb"));
+  assert.ok(events.indexOf("write-cb") < events.indexOf("final"));
+}
+
 // A deferred synchronous write callback that destroys the stream settles
 // the accepted end callbacks with that error, even though finish committed.
 for (const destroyError of [true, false]) {
@@ -252,6 +277,36 @@ for (const fromImmediate of [false, true]) {
   assert.ok(events.includes(failure));
   assert.ok(events.indexOf("tick-destroy") < events.indexOf("finish"));
   assert.ok(events.includes("finish"));
+}
+
+// The no-_final fallback completing from a macrotask joins the tick
+// queue behind ticks the hook queued before cb(), like the _final path.
+for (const Writer of [Writable, Duplex]) {
+  const failure = new Error("failure");
+  const events = [];
+  const s = new Writer({
+    read() {},
+    write(_chunk, _encoding, cb) {
+      setImmediate(() => {
+        process.nextTick(() => { events.push("tick-destroy"); s.destroy(failure); });
+        cb();
+      });
+    },
+  });
+  s.on("finish", () => events.push("finish"));
+  s.on("error", error => events.push(error));
+  let finishedResult = "pending";
+  finished(s, error => { finishedResult = error ?? null; });
+  s.write("x");
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(s.errored, failure);
+  assert.ok(events.includes(failure));
+  assert.ok(events.indexOf("tick-destroy") < events.indexOf(failure));
+  assert.ok(!events.includes("finish"));
+  assert.equal(finishedResult, failure);
 }
 
 // Whichever side completes last must deliver its event before destruction.

@@ -823,7 +823,7 @@ defineMethods(Writable, class extends Stream {
         if (entry.asyncOrigin) {
           // An async write completion committed finish ahead of jobs the
           // hook queued during that completion; let them run first.
-          if (__asyncContext.inMicrotaskCheckpoint()) process.nextTick(runFinish);
+          if (__asyncContext.inMicrotaskCheckpoint() || __asyncContext.executionAsyncId() > 1) process.nextTick(runFinish);
           else queueMicrotask(runFinish);
         } else queueMicrotask(() => { state.finalPending = false; done(); });
         return;
@@ -1425,6 +1425,20 @@ function dispatchWrite(stream, entry, inline = false) {
     finishHeldCbs = null;
     for (const cb of cbs) if (cb) cb(finishHeldErr);
   };
+  // The held callbacks and the finish advance run after write() returns,
+  // so a caller closing over the assignment of write()'s result is safe.
+  const deferFinishHeld = deferAdvance => {
+    queueMicrotask(() => {
+      synchronous = true;
+      try { runFinishHeld(); advance(deferAdvance); }
+      finally { synchronous = false; }
+      if (successor && successor.kind !== "finish") {
+        const next = successor;
+        successor = undefined;
+        startWrite(stream, state, next);
+      }
+    });
+  };
   const advance = (defer = false) => {
     state.advanceDepth = (state.advanceDepth || 0) + 1;
     try { advanceInner(defer); } finally { state.advanceDepth--; }
@@ -1457,12 +1471,12 @@ function dispatchWrite(stream, entry, inline = false) {
     if (!entry) {
       // A throw after cb() exits the iterative dispatch loop. Release the
       // completed write and leave any successor runnable before rethrowing.
-      if (completed) { runFinishHeld(); advance(true); }
+      if (completed) { if (finishHeldCbs) deferFinishHeld(true); else advance(true); }
       throw err;
     }
     done(err);
   }
-  if (completed) { runFinishHeld(); advance(); }
+  if (completed) { if (finishHeldCbs) deferFinishHeld(false); else advance(); }
   synchronous = false;
   // A synchronous write can supply EOF itself, or hand the read on to
   // the next queued write or finalizer. A held callback ends that window.
