@@ -3,6 +3,8 @@
 // The timer wrappers bootstrap before node:async_hooks.
 
 const legacyPipeErrorPairs = new WeakSet();
+// Proxies that stand for a plain object of Node's, so util.inspect does not label them.
+const hostProxies = new WeakSet([globalThis.process.env]);
 const activeTimerResources = globalThis.__timers.activeResources;
 const __node = globalThis.__node;
 const __os = globalThis.__os;
