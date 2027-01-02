@@ -115,9 +115,9 @@ function pathEncoder(options) {
     );
   }
   return (path) => {
-    if (!encoding) return path;
+    if (!encoding && typeof path === "string") return path;
     const bytes = Buffer.from(path);
-    return encoding === "buffer" ? bytes : bytes.toString(encoding);
+    return encoding === "buffer" ? bytes : bytes.toString(encoding || "utf8");
   };
 }
 
@@ -543,7 +543,7 @@ const nodeFs = {
   },
   realpathSync(path, options) {
     const encode = pathEncoder(options);
-    return encode(__node.realpath(toPath(path)));
+    return encode(__node.realpathBytes(toPath(path)));
   },
   statfsSync(path) {
     return __node.statfs(toPath(path));
@@ -774,7 +774,8 @@ for (const name of ["readlink", "mkdtemp", "realpath"]) {
     if (typeof options === "function") { cb = options; options = undefined; }
     assertCallback(cb);
     const encode = pathEncoder(options);
-    deliverFs(fsPromises[name](path).then(encode), cb);
+    // Read bytes before encoding; default promise text would discard non-UTF-8 bytes.
+    deliverFs(fsPromises[name](path, name === "mkdtemp" ? undefined : "buffer").then(encode), cb);
   };
 }
 nodeFs.realpath.native = nodeFs.realpath;
