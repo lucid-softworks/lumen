@@ -94,6 +94,26 @@ fn assert_partial_and_nan() {
             cycle.self = cycle;
             expectedCycle.self = expectedCycle;
             expectAll("partialDeepStrictEqual", true, [[cycle, expectedCycle]]);
+            // Cycles of sets match only when they have the same length.
+            const ring = (length) => {
+                const sets = Array.from({ length }, () => new Set());
+                sets.forEach((set, i) => set.add(sets[(i + 1) % length]));
+                return sets[0];
+            };
+            expectAll("partialDeepStrictEqual", true, [[ring(1), ring(1)], [ring(2), ring(2)]]);
+            expectAll("partialDeepStrictEqual", false, [[ring(2), ring(1)], [ring(1), ring(2)], [ring(3), ring(2)]]);
+
+            // The type must match on both sides.
+            const typed = [new Uint8Array([1]), new Int8Array([1]), buffer([1]), Object(1), new Date(0)];
+            for (const value of typed) {
+                expectAll("partialDeepStrictEqual", false, [[value, {}], [{}, value]]);
+            }
+            expectAll("partialDeepStrictEqual", false, [
+                [new Uint8Array([1]), { 0: 1 }],
+                [new Uint8Array([1]), [1]],
+                [new Uint8Array([1]), new Int8Array([1])],
+                [new Uint8Array([1]), buffer([1])],
+            ]);
 
             const nan = [[NaN, NaN], [[NaN], [NaN]], [{ a: NaN }, { a: NaN }], [new Map([[1, NaN]]), new Map([[1, NaN]])]];
             expectAll("deepEqual", true, nan);
