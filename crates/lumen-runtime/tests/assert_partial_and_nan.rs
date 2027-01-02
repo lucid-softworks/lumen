@@ -7,6 +7,7 @@ fn assert_partial_and_nan() {
         .eval_module(
             r#"
             import assert from "node:assert";
+            import { isDeepStrictEqual } from "node:util";
             const passes = (method, a, b) => {
                 try { assert[method](a, b); return true; } catch (e) { if (e.code !== "ERR_ASSERTION") throw e; return false; }
             };
@@ -124,6 +125,42 @@ fn assert_partial_and_nan() {
             expectAll("deepStrictEqual", true, [[new Float64Array([NaN]), new Float64Array([NaN])]]);
             expectAll("deepStrictEqual", false, [[new Float32Array([0]), new Float32Array([-0])]]);
             expectAll("deepEqual", true, [[new Float32Array([0]), new Float32Array([-0])]]);
+
+            // Typed arrays of different types are never equal, even with the same items.
+            expectAll("deepEqual", false, [
+                [new Float64Array([1]), new Uint8Array([1])],
+                [new Float32Array(), new Float64Array()],
+            ]);
+            expectAll("deepEqual", true, [[Buffer.from([1]), new Uint8Array([1])]]);
+
+            // Strict comparisons of typed arrays tell apart NaN values with different bits.
+            const fromBits = (Floats, Bits, one, nan) => {
+                // `skip` items before the view and one after it, which the comparison must ignore.
+                const view = (skip, ...items) => {
+                    const all = new Bits(skip + items.length + 1).fill(one);
+                    all.set(items, skip);
+                    return new Floats(all.buffer, skip * Bits.BYTES_PER_ELEMENT, items.length);
+                };
+                const next = typeof nan === "bigint" ? nan + 1n : nan + 1;
+                const same = [[view(0, nan), view(0, nan)], [view(0, next), view(2, next)]];
+                const different = [[view(0, nan), view(0, next)], [view(1, nan), view(0, next)]];
+                const nested = different.map(([a, b]) => [{ a }, { a: b }]);
+                const longer = [[view(0, one, next), view(0, next)]];
+                for (const method of ["deepStrictEqual", "partialDeepStrictEqual"]) {
+                    expectAll(method, true, same);
+                    expectAll(method, false, [...different, ...nested, [view(0, one, nan), view(0, next)]]);
+                }
+                expectAll("deepStrictEqual", false, longer);
+                expectAll("partialDeepStrictEqual", true, longer);
+                expectAll("notDeepStrictEqual", true, different);
+                for (const [pairs, expected] of [[same, true], [different, false]]) {
+                    for (const [a, b] of pairs) assert.equal(isDeepStrictEqual(a, b), expected);
+                }
+            };
+            fromBits(Float64Array, BigUint64Array, 0x3ff0000000000000n, 0x7ff8000000000000n);
+            fromBits(Float32Array, Uint32Array, 0x3f800000, 0x7fc00000);
+            fromBits(Float16Array, Uint16Array, 0x3c00, 0x7e00);
+            expectAll("partialDeepStrictEqual", false, [[new Float64Array([1, 0]), new Float64Array([-0])]]);
             "#,
             "assert_partial_and_nan.mjs",
         )
