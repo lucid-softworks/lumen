@@ -29,6 +29,21 @@ fn buffer_concat_arguments() {
             assert.equal(Buffer.concat([ab, ab], 3).toString(), "aba");
             assert.equal(Buffer.concat([ab], 4).toString("hex"), "61620000");
             assert.equal(Buffer.concat([ab], 0).length, 0);
+            // Items are read by index: once to check them and once to copy them.
+            for (const length of [undefined, 1]) {
+                let reads = 0;
+                const list = [null];
+                Object.defineProperty(list, 0, { get() { return Buffer.from([++reads]); } });
+                assert.deepEqual([Buffer.concat(list, length)[0], reads], [2, 2]);
+                const iterable = [ab];
+                iterable[Symbol.iterator] = function* () { yield Buffer.from("z"); };
+                assert.equal(Buffer.concat(iterable, length).toString(), length ? "a" : "ab");
+            }
+            // The value that is copied must be valid too.
+            let reads = 0;
+            const changing = [ab, null];
+            Object.defineProperty(changing, 1, { get() { return ++reads > 1 ? 5 : ab; } });
+            assert.throws(() => Buffer.concat(changing), TypeError);
             assert.equal(Buffer.concat([vm.runInNewContext("new Uint8Array([100])")]).toString(), "d");
             "#,
             "buffer_concat_arguments.mjs",
