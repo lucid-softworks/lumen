@@ -1493,4 +1493,58 @@ for (const once of [false, true]) {
   assert.equal(s.closed, true);
 }
 
+// An already-active reader gets a separate EOF wake-up even when
+// the same finalizer produced the data, once no initial read is
+// pending to rescue the EOF afterwards.
+for (const [data, size, expected, closed] of [
+  ["x", 1, ["x", "eof"], true],
+  ["xy", 1, ["x", "y"], false],
+  ["xy", 2, ["xy", "eof"], true],
+]) {
+  const s = new Duplex({
+    read() {},
+    final(cb) { this.push(data); this.push(null); cb(); },
+  });
+  const values = [];
+  const events = [];
+  s.on("end", () => events.push("end"));
+  s.on("finish", () => events.push("finish"));
+  s.on("close", () => events.push("close"));
+  s.on("readable", () => {
+    const chunk = s.read(size);
+    values.push(chunk === null ? "eof" : chunk.toString());
+  });
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  await turn();
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.deepEqual(values, expected, data + "/" + size);
+  assert.equal(s.closed, closed, data + "/" + size);
+  if (closed) {
+    assert.ok(events.includes("callback"), data + "/" + size);
+    assert.ok(events.includes("promise"), data + "/" + size);
+  } else s.destroy();
+}
+{
+  const s = new Duplex({
+    read() {},
+    final(cb) { this.push("x"); this.push(null); cb(); },
+  });
+  let wakes = 0;
+  s.on("readable", () => { wakes++; });
+  await turn();
+  await turn();
+  s.end();
+  await turn();
+  await turn();
+  assert.equal(wakes, 2);
+  assert.equal(s.closed, false);
+  assert.equal(s.readableLength, 1);
+  s.destroy();
+}
+
 globalThis.passed = true;

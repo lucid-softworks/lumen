@@ -136,10 +136,12 @@ defineMethods(Readable, class extends Stream {
             // Transform exposes EOF separately from its last output.
             // A plain Duplex coalesces both into one notification,
             // unless the queued data notification came from an
-            // earlier hook than this finalizer: an exact-sized read
+            // earlier hook than this finalizer, or no initial read is
+            // pending to rescue EOF afterwards: an exact-sized read
             // then needs a separate EOF wake-up to consume it.
             scheduleBufferedReadable(this, state, true, duplexKinds.get(writable) === Transform ||
-              (state.readableScheduled && state.readableHookSeq !== state.duplexHookSeq));
+              (state.readableScheduled && state.readableHookSeq !== state.duplexHookSeq) ||
+              !writable.initialRead);
           } else if (!earlierTick || (pending.observers && this.emit !== EventEmitter.prototype.emit))
             this.emit("readable");
           else if (pending.observers) {
