@@ -135,6 +135,29 @@ fn assert_partial_and_nan() {
                 [new Uint8Array([1]), buffer([1])],
             ]);
 
+            // A changed prototype must not hide the value of an object, or fake its type.
+            const bare = (value) => Object.setPrototypeOf(value, null);
+            const sameDates = [[bare(new Date(0)), new Date(0)], [new Date(0), bare(new Date(0))], [bare(new Date(0)), bare(new Date(0))]];
+            const otherDates = [[bare(new Date(1)), new Date(0)], [new Date(1), bare(new Date(0))], [bare(new Date(1)), bare(new Date(0))]];
+            for (const method of ["partialDeepStrictEqual", "deepEqual"]) {
+                expectAll(method, true, [...sameDates, [Object.create(Date.prototype), {}], [Object.create(RegExp.prototype), {}]]);
+                expectAll(method, false, [...otherDates, [Object.create(Date.prototype), new Date(0)], [/a/, Object.create(RegExp.prototype)]]);
+            }
+            expectAll("deepStrictEqual", true, sameDates.slice(2));
+            expectAll("deepStrictEqual", false, otherDates);
+            expectAll("partialDeepStrictEqual", true, [
+                [new Error("a"), bare(new Error("a"))],
+                [Object.create(Map.prototype), Object.create(Map.prototype)],
+                [Object.create(Error.prototype), {}],
+            ]);
+            expectAll("partialDeepStrictEqual", false, [
+                [bare(new Error("a")), bare(new Error("b"))],
+                [bare(Object(1)), bare(Object(2))],
+                [bare(new Uint8Array([1])), bare(new Uint8Array([2]))],
+                [Object.create(Map.prototype), new Map()],
+                [Object.create(Set.prototype), new Set()],
+            ]);
+
             const nan = [[NaN, NaN], [[NaN], [NaN]], [{ a: NaN }, { a: NaN }], [new Map([[1, NaN]]), new Map([[1, NaN]])]];
             expectAll("deepEqual", true, nan);
             expectAll("notDeepEqual", false, nan);
