@@ -48,7 +48,7 @@ jobs:
       - if: matrix.platform.os == 'ubuntu-latest'
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: '24'
+          node-version: '26'
           package-manager-cache: false
       - name: Build unprofiled release binary
         if: matrix.platform.os != 'ubuntu-latest' || matrix.binary == 'lumen'
