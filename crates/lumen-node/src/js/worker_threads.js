@@ -16,6 +16,8 @@
 {
   const EventEmitter = __builtins.get("events");
   const pathMod = __builtins.get("path");
+  const registerMessageEmptyHook = globalThis.__lumenRegisterMessageEmptyHook;
+  delete globalThis.__lumenRegisterMessageEmptyHook;
 
   const SHARE_ENV = Symbol.for("nodejs.worker_threads.SHARE_ENV");
   const environmentData = new Map();
@@ -367,6 +369,13 @@
   // Node ports share the web queue, but message listeners control both
   // delivery and event-loop liveness. Keep raw EventTarget listeners intact.
   const referencedPorts = new Set();
+  function unrefPort(port) {
+    if (referencedPorts.delete(port) && !referencedPorts.size) __node.setPortRef(false);
+  }
+  function stopAndUnrefPort(port) {
+    port._started = false;
+    port.unref();
+  }
   // Use the EventTarget list as the source of truth, including removals
   // during dispatch. Node adapters share identity with the original callback.
   const originalListener = new WeakMap();
@@ -428,7 +437,7 @@
       return this;
     }
     unref() {
-      if (referencedPorts.delete(this) && !referencedPorts.size) __node.setPortRef(false);
+      unrefPort(this);
       return this;
     }
     hasRef() { return referencedPorts.has(this); }
@@ -475,14 +484,9 @@
     removeEventListener(type, fn, options) {
       validatePortListener(fn);
       if (fn == null) return;
-      const hadMessages = this._listeners.get("message")?.length;
       const capture = options === true || !!options?.capture;
       if (!capture) fn = portListener(this, type, fn)?.callback ?? fn;
       super.removeEventListener(type, fn, capture);
-      if (hadMessages && !this._listeners.get("message")?.length) {
-        this._started = false;
-        this.unref();
-      }
     }
     on(type, fn) {
       return addPortListener(this, type, fn, false);
@@ -503,8 +507,11 @@
   class MessageChannel extends (globalThis.MessageChannel ?? Object) {
     constructor() {
       super();
-      Object.setPrototypeOf(this.port1, MessagePort.prototype);
-      Object.setPrototypeOf(this.port2, MessagePort.prototype);
+      const { port1, port2 } = this;
+      Object.setPrototypeOf(port1, MessagePort.prototype);
+      Object.setPrototypeOf(port2, MessagePort.prototype);
+      registerMessageEmptyHook?.(port1, () => stopAndUnrefPort(port1));
+      registerMessageEmptyHook?.(port2, () => stopAndUnrefPort(port2));
     }
   }
 

@@ -123,11 +123,13 @@ defineTypeTag(CustomEvent);
 
 const dispatchingEvents = new WeakSet();
 const nodePortMessages = new WeakMap();
+const messageEmptyHooks = new WeakMap();
 
 function removeListenerAt(target, type, list, index) {
   list[index].removed = true;
   list.splice(index, 1);
   if (type === "abort") updateAbortSignalRetention(target);
+  if (type === "message" && !list.length) messageEmptyHooks.get(target)?.();
 }
 
 class EventTarget {
@@ -346,3 +348,12 @@ globalThis.CustomEvent = CustomEvent;
 globalThis.EventTarget = EventTarget;
 globalThis.AbortSignal = AbortSignal;
 globalThis.AbortController = AbortController;
+
+Object.defineProperty(globalThis, "__lumenRegisterMessageEmptyHook", {
+  value(target, cb) {
+    if (!messageEmptyHooks.has(target)) messageEmptyHooks.set(target, cb);
+  },
+  enumerable: false,
+  configurable: true,
+  writable: false,
+});
