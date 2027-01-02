@@ -343,7 +343,8 @@ defineMethods(Writable, class extends Stream {
     const admission = http2WriteAdmissions.get(state);
     if (admission) entry.admission = admission.next++;
     if (state.corked) state.corkBuffer.push(entry); else queueWrite(this, entry);
-    if (state.syncWriteError) return false;
+    // An inline hook can destroy the writer before returning.
+    if (state.destroyed || state.syncWriteError) return false;
     // A hook can complete synchronously even with highWaterMark: 0.
     if (entry.dispatched && state.length === 0) return true;
     if (state.length >= state.highWaterMark) state.needDrain = true;
@@ -812,7 +813,9 @@ defineMethods(Duplex, class extends Readable {
     const {encoding, highWaterMark} = this._readableState;
     this._readableState = new Readable({encoding, highWaterMark})._readableState;
     if (this.listenerCount("data")) this._readableState.flowing = true;
-    this._writableState = writableState(this, {highWaterMark: this._writableState.highWaterMark});
+    const previous = this._writableState;
+    this._writableState = writableState(this, {highWaterMark: previous.highWaterMark});
+    this._writableState.deferWriteDispatch = previous.deferWriteDispatch;
     this.readable = this.writable = true;
   }
 });

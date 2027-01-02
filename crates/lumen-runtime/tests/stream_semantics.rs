@@ -265,6 +265,54 @@ fn writable_bound_destroy_preserves_idle_hook_timing() {
 }
 
 #[test]
+fn writable_inline_destroy_returns_false_and_settles_callback_once() {
+    let source = r#"
+        const assert = require("node:assert/strict");
+        const { Writable, Duplex } = require("node:stream");
+        globalThis.destroyCases = [];
+        for (const Writer of [Writable, Duplex]) {
+            for (const highWaterMark of [0, 1, 16]) {
+                const events = [];
+                const w = new Writer({
+                    highWaterMark,
+                    read() {},
+                    write(chunk, encoding, done) {
+                        events.push("hook");
+                        this.destroy();
+                        done();
+                    },
+                });
+                destroyCases.push({events, w});
+                w.on("close", () => events.push("close"));
+                w.on("drain", () => events.push("drain"));
+                w.on("error", err => events.push(err.code));
+                const accepted = w.write("x", err => {
+                    assert.equal(err == null, true);
+                    events.push("callback");
+                });
+                events.push(`after:${accepted}:${w.destroyed}`);
+                assert.deepEqual(events, ["hook", "after:false:true"]);
+            }
+        }
+    "#;
+    let verify = r#"
+        for (const {events, w} of destroyCases) {
+            assert.deepEqual(events, ["hook", "after:false:true", "close", "callback"]);
+            assert.equal(w.writableLength, 0);
+        }
+    "#;
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut runtime = Runtime::with_tier(Some(tier));
+        runtime.engine().set_tier_threshold(0);
+        for code in [source, verify] {
+            if let Completion::Throw { name, message } = runtime.eval(code).unwrap() {
+                panic!("{tier:?}: {name}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn writable_accounts_for_synchronous_callback_errors() {
     let source = r#"
         const assert = require("node:assert/strict");
