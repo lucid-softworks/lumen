@@ -933,11 +933,12 @@
 
   function throws(fn, expected, message) {
     checkFn(fn);
+    let err, thrown = false;
+    try { fn(); } catch (e) { thrown = true; err = e; }
+    // Node runs the function before it checks the other arguments.
     checkExpectedError(expected, arguments.length);
     const textOnly = typeof expected === "string";
     if (textOnly) { message = expected; expected = undefined; }
-    let err, thrown = false;
-    try { fn(); } catch (e) { thrown = true; err = e; }
     if (!thrown) fail(message || "Missing expected exception.");
     if (textOnly) checkAmbiguousMessage(err, message);
     checkEmptyExpected(err, expected);
@@ -956,12 +957,13 @@
     }
   }
   async function rejects(promiseOrFn, expected, message) {
-    checkExpectedError(expected, arguments.length);
-    const textOnly = typeof expected === "string";
-    if (textOnly) { message = expected; expected = undefined; }
     let err, rejected = false;
     try { await (typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn); }
     catch (e) { rejected = true; err = e; }
+    // Checked after the await, so that the rejection is always handled.
+    checkExpectedError(expected, arguments.length);
+    const textOnly = typeof expected === "string";
+    if (textOnly) { message = expected; expected = undefined; }
     if (!rejected) fail(message || "Missing expected rejection.");
     if (textOnly) checkAmbiguousMessage(err, message);
     checkEmptyExpected(err, expected);
