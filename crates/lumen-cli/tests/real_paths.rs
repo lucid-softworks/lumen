@@ -165,7 +165,7 @@ fn realpath_follows_links_and_reports_missing_files() {
             for (const realpath of steps) {{
                 check("empty", await realpath(""), root);
                 check("behind a file", await realpath("dir/file/..").catch(error), at("dir"));
-                const lost = await realpath("missing/../dir/lost/x").catch(error);
+                const lost = await realpath(`${{root}}/missing/../dir/lost/x`).catch(error);
                 check("missing after ..", lost, `ENOENT lstat ${{at("dir", "lost")}}`);
             }}
             const missing = at("dir", "missing"), deep = path.join(missing, "deep");
