@@ -779,8 +779,10 @@
     if (a instanceof Map && b instanceof Map && !collectionEqual(a, b, true, strict, seen)) return false;
     if (a instanceof Set && b instanceof Set && !collectionEqual(a, b, false, strict, seen)) return false;
     if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b) && !(a instanceof DataView)) {
-      if (a.length !== b.length) return false;
-      for (let i = 0; i < a.length; i++) if (!(strict ? Object.is(a[i], b[i]) : a[i] === b[i])) return false;
+      if (typedArrayName(a) !== typedArrayName(b) || a.length !== b.length) return false;
+      // Raw bits tell 0 from -0, and one NaN from another.
+      const x = strict ? typedArrayBits(a) : a, y = strict ? typedArrayBits(b) : b;
+      for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
     }
     const ka = enumerableKeys(a, strict), kb = enumerableKeys(b, strict);
     if (ka.length !== kb.length) return false;
@@ -867,7 +869,8 @@
     if (expected instanceof Set && !partialCollectionMatch(actual, expected, false, seen)) return false;
     const isTypedArray = ArrayBuffer.isView(expected) && !(expected instanceof DataView);
     const hasItems = isTypedArray || Array.isArray(expected);
-    if (hasItems && !partialArrayMatch(actual, expected, seen)) return false;
+    if (isTypedArray && !partialArrayMatch(typedArrayBits(actual), typedArrayBits(expected), seen)) return false;
+    if (Array.isArray(expected) && !partialArrayMatch(actual, expected, seen)) return false;
     const actualIsError = actual instanceof Error;
     const expectedIsError = expected instanceof Error;
     if (actualIsError !== expectedIsError) return false;
