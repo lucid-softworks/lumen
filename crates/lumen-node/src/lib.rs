@@ -20,7 +20,10 @@
 //!   dependency-free loader) — [ ] the full ~150-function N-API, references, threadsafe funcs
 //! - [ ] ESM `import` of `node:` specifiers (this is the CommonJS surface); `require('esm')`
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lumen_host::{ops, Ctx, Extension, SpawnHandle, Value};
 
@@ -183,7 +186,7 @@ pub fn extension() -> Extension {
                     "mkdir" (3) => op_mkdir,
                     "rename" (2) => op_rename,
                     "copyFile" (3) => op_copy_file,
-                    "readdirTypes" (1) => op_readdir_types,
+                    "readdirTypes" (4) => op_readdir_types,
                     "readlink" (1) => op_readlink,
                     "symlink" (2) => op_symlink,
                     "access" (1) => op_access,
@@ -1291,7 +1294,8 @@ fn copy_file_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Resul
     )
 }
 
-/// `readdirTypes(path)` — directory entries as `[name, kind]` pairs for `withFileTypes`.
+/// `readdirTypes(path, readdir, recursive, raw)`: entries as `[name, kind, parent]`, where
+/// `parent` is the directory an entry is in, relative to `path`. `raw` gives names as bytes.
 fn op_readdir_types(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     readdir_types_io(ctx, args, None)
 }
@@ -1301,42 +1305,82 @@ fn readdir_types_io(
     args: &[Value],
     callback: Option<Value>,
 ) -> Result<Value, Value> {
-    let p = arg_path(ctx, args)?;
-    let sorted = matches!(args.get(1), Some(Value::Bool(true)));
+    let root = lumen_fs::path_arg(ctx, args, 0)?;
+    let flag = |index| matches!(args.get(index), Some(Value::Bool(true)));
+    let (readdir, recursive, raw) = (flag(1), flag(2), flag(3));
     dispatch(
         ctx,
         callback,
-        move || {
-            let entries = std::fs::read_dir(&p).map_err(|e| (p, e))?;
-            let mut items = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let kind = match entry.file_type() {
-                    Ok(ft) if ft.is_dir() => "dir",
-                    Ok(ft) if ft.is_symlink() => "symlink",
-                    Ok(ft) if ft.is_file() => "file",
-                    _ => "other",
-                };
-                items.push((name, kind));
+        move || list_directory(&root, readdir, recursive),
+        move |ctx, result: Result<_, (PathBuf, std::io::Error)>| {
+            let items =
+                result.map_err(|(p, e)| fs_error(ctx, "scandir", &p.to_string_lossy(), &e))?;
+            let mut entries = Vec::with_capacity(items.len());
+            for (name, kind, parent) in items {
+                let name = entry_name(ctx, &name, raw)?;
+                let parent = entry_name(ctx, parent.as_os_str(), raw)?;
+                entries.push(ctx.make_array(vec![name, Value::str(kind), parent]));
             }
-            // Only readdir requests the same Rust string order as lumen-fs.
-            // opendir and glob consume the filesystem's native order.
-            if sorted {
-                items.sort_by(|a, b| a.0.cmp(&b.0));
-            }
-            Ok(items)
-        },
-        |ctx, result: Result<_, (String, std::io::Error)>| {
-            let items = result.map_err(|(p, e)| fs_error(ctx, "scandir", &p, &e))?;
-            let pairs = items
-                .into_iter()
-                .map(|(name, kind)| {
-                    ctx.make_array(vec![Value::from_string(name), Value::str(kind)])
-                })
-                .collect();
-            Ok(ctx.make_array(pairs))
+            Ok(ctx.make_array(entries))
         },
     )
+}
+
+type DirectoryEntry = (OsString, &'static str, Arc<Path>);
+
+/// Lists `root`, and with `recursive` each directory before those below it. Like Node,
+/// `readdir` enters a linked directory and `opendir` does not.
+fn list_directory(
+    root: &Path,
+    readdir: bool,
+    recursive: bool,
+) -> Result<Vec<DirectoryEntry>, (PathBuf, std::io::Error)> {
+    let mut items = Vec::new();
+    let mut dirs = VecDeque::from([Arc::<Path>::from(Path::new(""))]);
+    while let Some(parent) = dirs.pop_front() {
+        let path = match parent.as_os_str().is_empty() {
+            true => root.to_path_buf(),
+            false => root.join(&parent),
+        };
+        let entries = std::fs::read_dir(&path).map_err(|e| (path.clone(), e))?;
+        let start = items.len();
+        for entry in entries.flatten() {
+            let kind = match entry.file_type() {
+                Ok(ft) if ft.is_dir() => "dir",
+                Ok(ft) if ft.is_symlink() => "symlink",
+                Ok(ft) if ft.is_file() => "file",
+                _ => "other",
+            };
+            items.push((entry.file_name(), kind, parent.clone()));
+        }
+        // Only readdir requests the same Rust string order as lumen-fs.
+        // opendir and glob consume the filesystem's native order.
+        if readdir {
+            items[start..].sort_by(|a, b| a.0.to_string_lossy().cmp(&b.0.to_string_lossy()));
+        }
+        if recursive {
+            dirs.extend(items[start..].iter().filter_map(|(name, kind, _)| {
+                let enter =
+                    *kind == "dir" || (readdir && *kind == "symlink" && path.join(name).is_dir());
+                enter.then(|| parent.join(name).into())
+            }));
+        }
+    }
+    Ok(items)
+}
+
+/// A file name for JS. As bytes it keeps what is not valid UTF-8 on Unix.
+fn entry_name(ctx: &mut Ctx, name: &OsStr, raw: bool) -> Result<Value, Value> {
+    #[cfg(unix)]
+    if raw {
+        use std::os::unix::ffi::OsStrExt;
+        return ctx.make_uint8array(name.as_bytes());
+    }
+    let name = name.to_string_lossy();
+    if raw {
+        return ctx.make_uint8array(name.as_bytes());
+    }
+    Ok(Value::from_string(name.into_owned()))
 }
 
 /// `readlink(path)`.

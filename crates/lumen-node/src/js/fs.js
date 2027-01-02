@@ -91,58 +91,44 @@ function makeDirent(name, kind, parentPath) {
   return new Dirent(name, kind, parentPath);
 }
 
-// The walk behind `recursive: true`: each directory before those below it, in the order
-// they were found. It yields a directory to list, and a symlink to test for a directory
-// when `followLinks` is set, so that sync and async callers can share it.
-function recursiveWalker(root, followLinks) {
-  const { join } = pathMod();
-  const entries = [];
-  function* walk() {
-    const dirs = [""];
-    for (const dir of dirs) {
-      const parent = dir ? join(root, dir) : root;
-      for (const [name, kind] of yield { list: parent }) {
-        const relative = dir ? join(dir, name) : name;
-        entries.push({ relative, name, kind, parent });
-        if (kind === "dir" ||
-            (followLinks && kind === "symlink" && (yield { link: join(parent, name) }))) {
-          dirs.push(relative);
-        }
-      }
-    }
-  }
-  return { walk: walk(), entries };
+// The entries of a listing as Node gives them, in the encoding asked for. Each entry comes
+// with the directory it is in, relative to `root` and empty for `root` itself.
+function readdirResult(entries, root, options) {
+  const { join, sep } = pathMod();
+  const encoding = rawNamesEncoding(options);
+  const binary = encoding === "buffer";
+  const name = (raw) => {
+    if (!encoding) return raw;
+    const bytes = Buffer.from(raw);
+    return binary ? bytes : bytes.toString(encoding);
+  };
+  const within = (dir, raw) =>
+    !dir.length ? raw : encoding ? Buffer.concat([dir, Buffer.from(sep), raw]) : dir + sep + raw;
+  if (!options?.withFileTypes) return entries.map(([raw, , dir]) => name(within(dir, raw)));
+  const parentPath = (dir) => {
+    if (!dir.length) return root;
+    if (!binary) return join(root, name(dir));
+    const base = typeof root === "string" ? [Buffer.from(join(root, sep))] : [root, Buffer.from(sep)];
+    return Buffer.concat([...base, dir]);
+  };
+  return entries.map(([raw, kind, dir]) => makeDirent(name(raw), kind, parentPath(dir)));
 }
-function recursiveEntriesSync(root, sorted, followLinks) {
-  const { walk, entries } = recursiveWalker(root, followLinks);
-  let step = walk.next();
-  while (!step.done) {
-    const { list, link } = step.value;
-    let found;
-    if (link === undefined) found = __node.readdirTypes(list, sorted);
-    else try { found = nodeFs.statSync(link).isDirectory(); } catch { found = false; }
-    step = walk.next(found);
-  }
-  return entries;
+// The encoding to apply to the bytes of a name, if it is not the usual text.
+function rawNamesEncoding(options) {
+  const encoding = encOf(options);
+  return encoding && !/^utf-?8$/i.test(encoding) ? encoding : undefined;
 }
-async function recursiveEntriesAsync(root, sorted, followLinks) {
-  const { walk, entries } = recursiveWalker(root, followLinks);
-  let step = walk.next();
-  while (!step.done) {
-    const { list, link } = step.value;
-    let found;
-    if (link === undefined) found = await pathOp("scandir", list, sorted);
-    else try { found = (await asyncStat("stat", link)).isDirectory(); } catch { found = false; }
-    step = walk.next(found);
-  }
-  return entries;
+// The arguments of a native listing: path, readdir or opendir, recursive, names as bytes.
+function readdirArgs(path, options) {
+  const raw = rawNamesEncoding(options);
+  return [raw === "buffer" ? openPath(path) : toPath(path), true, !!options?.recursive, !!raw];
 }
-const entriesToDirents = (entries) =>
-  entries.map(({ name, kind, parent }) => makeDirent(name, kind, parent));
-function readdirRecursiveResult(entries, options) {
-  if (options.withFileTypes) return entriesToDirents(entries);
-  const binary = encOf(options) === "buffer";
-  return entries.map(({ relative }) => binary ? Buffer.from(relative, "utf8") : relative);
+function checkRecursive(options) {
+  if (options?.recursive != null && typeof options.recursive !== "boolean") {
+    throw Object.assign(new TypeError('The "options.recursive" property must be of type boolean'), {
+      code: "ERR_INVALID_ARG_TYPE",
+    });
+  }
 }
 
 const encOf = (options) => (typeof options === "string" ? options : options && options.encoding);
@@ -482,20 +468,11 @@ const nodeFs = {
     __node.rm(toPath(path), !!(options && options.recursive), !!(options && options.force));
   },
   readdirSync(path, options) {
-    const p = toPath(path);
-    if (options?.recursive != null && typeof options.recursive !== "boolean") {
-      throw Object.assign(new TypeError('The "options.recursive" property must be of type boolean'), {
-        code: "ERR_INVALID_ARG_TYPE",
-      });
-    }
-    if (options?.recursive) {
-      return readdirRecursiveResult(recursiveEntriesSync(p, true, true), options);
-    }
-    if (options && options.withFileTypes) {
-      return __node.readdirTypes(p, true).map(([name, kind]) => makeDirent(name, kind, p));
-    }
-    const names = __fs_native.readdirSync(p);
-    return encOf(options) === "buffer" ? names.map((n) => Buffer.from(n, "utf8")) : names;
+    const args = readdirArgs(path, options);
+    checkRecursive(options);
+    const [root, , recursive, raw] = args;
+    if (!recursive && !raw && !options?.withFileTypes) return __fs_native.readdirSync(root);
+    return readdirResult(__node.readdirTypes(...args), root, options);
   },
   unlinkSync(path) {
     __fs_native.unlinkSync(toPath(path));
@@ -717,14 +694,8 @@ async function asyncStat(op, path, options) {
   return raw === undefined ? undefined : makeStats(raw, bigint);
 }
 async function readdirAsync(path, options) {
-  const p = toPath(path);
-  if (options?.recursive) {
-    return readdirRecursiveResult(await recursiveEntriesAsync(p, true, true), options);
-  }
-  const entries = await pathOp("scandir", p, true);
-  if (options?.withFileTypes) return entries.map(([name, kind]) => makeDirent(name, kind, p));
-  const binary = encOf(options) === "buffer";
-  return entries.map(([name]) => binary ? Buffer.from(name, "utf8") : name);
+  const args = readdirArgs(path, options);
+  return readdirResult(await pathOp("scandir", ...args), args[0], options);
 }
 
 // Invoke user callbacks outside promise reactions so thrown errors reach the
@@ -773,7 +744,7 @@ nodeFs.readFile = function (...args) {
   };
   fsBinding.open(path, 0, 0o666, req);
 };
-for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
+for (const name of ["writeFile", "appendFile", "rmdir", "rm", "unlink", "rename",
                     "link", "stat", "lstat", "statfs", "readlink", "symlink", "access", "chown",
                     "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
@@ -785,6 +756,13 @@ nodeFs.mkdir = function (path, options, cb) {
   const args = mkdirArgs(path, options);
   assertCallback(cb);
   deliverFs(pathOp("mkdir", ...args), cb);
+};
+nodeFs.readdir = function (path, options, cb) {
+  if (typeof options === "function") { cb = options; options = undefined; }
+  assertCallback(cb);
+  toPath(path);
+  checkRecursive(options);
+  deliverFs(fsPromises.readdir(path, options), cb);
 };
 nodeFs.copyFile = function (from, to, mode, cb) {
   if (typeof mode === "function") { cb = mode; mode = undefined; }
@@ -1196,9 +1174,8 @@ class Dir {
 // Like Node, a recursive Dir lists a linked directory without entering it.
 function opendirSyncImpl(path, options) {
   const p = toPath(path);
-  if (options?.recursive) return new Dir(p, entriesToDirents(recursiveEntriesSync(p, false, false)));
-  const entries = __node.readdirTypes(p).map(([name, kind]) => makeDirent(name, kind, p));
-  return new Dir(p, entries);
+  const entries = __node.readdirTypes(p, false, !!options?.recursive);
+  return new Dir(p, readdirResult(entries, p, { withFileTypes: true }));
 }
 nodeFs.opendirSync = function (path, options) { return opendirSyncImpl(path, options); };
 // ---- openAsBlob ----
@@ -1744,11 +1721,8 @@ const fsPromises = {
   async realpath(path) { return pathOp("realpath", toPath(path)); },
   async opendir(path, options) {
     const p = toPath(path);
-    if (options?.recursive) {
-      return new Dir(p, entriesToDirents(await recursiveEntriesAsync(p, false, false)));
-    }
-    const entries = await pathOp("scandir", p, false);
-    return new Dir(p, entries.map(([name, kind]) => makeDirent(name, kind, p)));
+    const entries = await pathOp("scandir", p, false, !!options?.recursive);
+    return new Dir(p, readdirResult(entries, p, { withFileTypes: true }));
   },
   glob: (pattern, options) => {
     return (async function* () { for (const m of await globAsync(pattern, options)) yield m; })();

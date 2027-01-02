@@ -55,12 +55,17 @@ fn recursive_listings_hold_every_level() {
             for await (const entry of await fs.promises.opendir("root", { recursive: true })) list.push(entry);
             check(sorted(list) === full.split(",").sort().join());
             await fs.promises.readdir("missing", { recursive: true }).catch((e) => check(e.code === "ENOENT"));
+            check((await fs.promises.readdir("root", { recursive: 1 })).length === 9);
+            for (const recursive of [1, 0]) {
+                try { fs.readdir("root", { recursive }, () => check(false)); check(false); }
+                catch (e) { check(e.code === "ERR_INVALID_ARG_TYPE"); }
+            }
             fs.readdir("root", { recursive: true }, (err, list) => check(!err && names(list) === expected));
         })();
         "#,
     );
     std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(output, "true\n".repeat(13));
+    assert_eq!(output, "true\n".repeat(16));
 }
 
 #[cfg(unix)]
@@ -89,5 +94,75 @@ fn readdir_enters_linked_directories_and_opendir_does_not() {
     assert_eq!(
         output,
         format!("{names}\n{full}\nroot/broken,root/link\n{names}\n")
+    );
+}
+
+#[test]
+fn directory_entries_use_the_requested_encoding() {
+    let dir = tree("readdir-encoding");
+    let output = run(
+        &dir,
+        r#"
+        const fs = require("node:fs"), { join, sep } = require("node:path");
+        const list = (root, options) => fs.readdirSync(root, { withFileTypes: true, ...options });
+        const text = (value) => Buffer.isBuffer(value) ? `<${value}>` : value;
+        const show = (entries) => console.log(
+            entries.map((e) => `${text(e.parentPath)}:${text(e.name)}`).join().replaceAll(sep, "/"));
+        show(list("root", { encoding: "buffer" }));
+        show(list("root", { encoding: "buffer", recursive: true }));
+        show(list(join("root", "a"), { encoding: "hex", recursive: true }));
+        fs.promises.readdir("root", { encoding: "buffer", withFileTypes: true }).then(show);
+        "#,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    let top = "root:<0>,root:<a>,root:<empty>,root:<z>";
+    let nested = "<root/a>:<1>,<root/a>:<b>,<root/a/b>:<2>,<root/a/b>:<c>,<root/a/b/c>:<3>";
+    let hex = "root/a:31,root/a:62,root/a/62:32,root/a/62:63,root/a/622f63:33";
+    // The separator is a part of the encoded path.
+    let hex = if cfg!(windows) {
+        hex.replace("622f63", "625c63")
+    } else {
+        hex.into()
+    };
+    assert_eq!(output, format!("{top}\n{top},{nested}\n{hex}\n{top}\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn listings_keep_names_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let name = |bytes| std::ffi::OsStr::from_bytes(bytes);
+    let dir = tree("readdir-bytes");
+    let inner = dir.join("root/empty").join(name(b"d\xfd"));
+    if let Err(err) = std::fs::create_dir(&inner) {
+        // Some macOS volumes reject these names with EINVAL or EILSEQ.
+        let rejected = cfg!(target_os = "macos") && matches!(err.raw_os_error(), Some(22 | 92));
+        assert!(rejected, "{err}");
+        eprintln!("Skipping byte names: {err}");
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    std::fs::write(inner.join(name(b"\xfe")), []).unwrap();
+    let output = run(
+        &dir,
+        r#"
+        const fs = require("node:fs"), root = "root/empty";
+        const hex = (value) => Buffer.isBuffer(value) ? value.toString("hex") : value;
+        const show = (list) => console.log(list.map(hex).join());
+        const showTypes = (list) => show(list.flatMap((e) => [e.parentPath, e.name]));
+        const options = { recursive: true, encoding: "buffer" };
+        show(fs.readdirSync(root, { encoding: "buffer" }));
+        show(fs.readdirSync(root, options));
+        showTypes(fs.readdirSync(root, { ...options, withFileTypes: true }));
+        show(fs.readdirSync(Buffer.from("726f6f742f656d7074792f64fd", "hex"), options));
+        show(fs.readdirSync(root, { recursive: true }));
+        fs.promises.readdir(root, options).then(show);
+        "#,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        output,
+        "64fd\n64fd,64fd2ffe\nroot/empty,64fd,726f6f742f656d7074792f64fd,fe\nfe\n\
+         d\u{fffd},d\u{fffd}/\u{fffd}\n64fd,64fd2ffe\n"
     );
 }
