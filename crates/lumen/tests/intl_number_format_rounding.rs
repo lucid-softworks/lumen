@@ -4,7 +4,7 @@ use lumen::{bytecode::Tier, Completion, Engine};
 
 /// NumberFormat.format rounds a value after a carry with the magnitude of the rounded result, and it
 /// reads roundingIncrement as GetNumberOption does (range check, then floor). The expected strings
-/// are Node v24.18.1's.
+/// are Node.js 26.15.1's.
 #[test]
 fn number_format_round_priority_after_carry_and_rounding_increment() {
     let source = r#"
