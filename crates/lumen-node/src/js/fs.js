@@ -503,7 +503,7 @@ const nodeFs = {
     return { path, remove, [Symbol.dispose]: remove };
   },
   realpathSync(path) {
-    return __node.realpath(toPath(path) || ".", "lstat");
+    return __node.realpath(stepwisePath(path), "lstat");
   },
   statfsSync(path) {
     return __node.statfs(toPath(path));
@@ -728,7 +728,7 @@ for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink
                     "lchown", "utimes", "lutimes", "mkdtemp", "realpath", "truncate", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
 }
-nodeFs.realpath = Object.assign(callbackify(async (path) => pathOp("realpath", toPath(path) || ".", "lstat")),
+nodeFs.realpath = Object.assign(callbackify(async (path) => pathOp("realpath", stepwisePath(path), "lstat")),
                                 { native: nodeFs.realpath });
 // These overloads validate before returning, including when the I/O will fail.
 nodeFs.symlink = function (target, path, type, cb) {
@@ -825,6 +825,9 @@ nodeFs.writev = function (fd, buffers, position, cb) {
 
 // ---- cp / cpSync (recursive copy) ----
 const pathMod = () => __builtins.get("path");
+// `realpath` of Node resolves `..` in the text before it looks at the first component. The
+// component before a `..` does not have to exist. The `native` variants leave that to the system.
+const stepwisePath = (path) => pathMod().resolve(toPath(path));
 
 function cpOptions(options) {
   if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {

@@ -150,6 +150,24 @@ fn realpath_follows_links_and_reports_missing_files() {
                 check("link", await realpath(at("link", "file")), at("dir", "file"));
                 check("directory", await realpath(at("link")), at("dir"));
             }}
+            // Only the steps drop a missing component in front of `..` from the text. Windows does
+            // that for every path.
+            const windows = process.platform === "win32";
+            for (const given of ["missing/../dir/file", `${{root}}/dir/missing/x/../../file`]) {{
+                for (const realpath of steps) {{
+                    check(given, await realpath(given).catch(error), at("dir", "file"));
+                }}
+                for (const realpath of native) {{
+                    const expected = windows ? at("dir", "file") : `ENOENT realpath ${{given}}`;
+                    check(`native ${{given}}`, await realpath(given).catch(error), expected);
+                }}
+            }}
+            for (const realpath of steps) {{
+                check("empty", await realpath(""), root);
+                check("behind a file", await realpath("dir/file/..").catch(error), at("dir"));
+                const lost = await realpath("missing/../dir/lost/x").catch(error);
+                check("missing after ..", lost, `ENOENT lstat ${{at("dir", "lost")}}`);
+            }}
             const missing = at("dir", "missing"), deep = path.join(missing, "deep");
             for (const realpath of steps) {{
                 check("missing", await realpath(missing).catch(error), `ENOENT lstat ${{missing}}`);
