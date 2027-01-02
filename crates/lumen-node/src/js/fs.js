@@ -267,6 +267,21 @@ function flagToMode(flags) {
 
 // Resolve the options at call time. A callback may only receive errors from the operation
 // itself, not argument validation errors, and the caller can mutate its options afterwards.
+function symlinkArgs(target, path, type) {
+  if (type !== undefined && type !== null && !["dir", "file", "junction"].includes(type)) {
+    throw Object.assign(new TypeError(
+      `The argument 'type' must be one of: 'dir', 'file', 'junction', null, undefined. Received ${__builtins.get("util").inspect(type)}`
+    ), { code: "ERR_INVALID_ARG_VALUE" });
+  }
+  target = toPath(target);
+  path = toPath(path);
+  if (process.platform === "win32") {
+    // A junction holds a full path. Other links hold the target as given, but Windows does not
+    // follow one with forward slashes.
+    target = type === "junction" ? pathMod().resolve(path, "..", target) : target.replaceAll("/", "\\");
+  }
+  return [target, path, type];
+}
 function mkdirArgs(path, options) {
   const isMode = typeof options === "number" || typeof options === "string";
   const mode = parseMode(isMode ? options : options?.mode);
@@ -460,8 +475,8 @@ const nodeFs = {
   readlinkSync(path) {
     return __node.readlink(toPath(path));
   },
-  symlinkSync(target, path) {
-    __node.symlink(toPath(target), toPath(path));
+  symlinkSync(target, path, type) {
+    __node.symlink(...symlinkArgs(target, path, type));
   },
   accessSync(path, mode) {
     __node.access(toPath(path));
@@ -720,6 +735,12 @@ for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink
 }
 nodeFs.realpath.native = nodeFs.realpath;
 // These overloads validate before returning, including when the I/O will fail.
+nodeFs.symlink = function (target, path, type, cb) {
+  if (typeof type === "function") { cb = type; type = undefined; }
+  const args = symlinkArgs(target, path, type);
+  assertCallback(cb);
+  deliverFs(pathOp("symlink", ...args), cb);
+};
 nodeFs.mkdir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }
   const args = mkdirArgs(path, options);
@@ -1668,7 +1689,7 @@ const fsPromises = {
   async lstat(path, options) { return asyncStat("lstat", path, { bigint: options?.bigint }); },
   async statfs(path) { return pathOp("statfs", toPath(path)); },
   async readlink(path) { return pathOp("readlink", toPath(path)); },
-  async symlink(target, path) { return pathOp("symlink", toPath(target), toPath(path)); },
+  async symlink(target, path, type) { return pathOp("symlink", ...symlinkArgs(target, path, type)); },
   async access(path) { return pathOp("access", toPath(path)); },
   async chmod(path, mode) { return pathOp("chmod", toPath(path), parseRequiredMode(mode)); },
   async lchmod(path, mode) { return pathOp("lchmod", toPath(path), parseRequiredMode(mode)); },

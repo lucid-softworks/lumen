@@ -168,9 +168,25 @@ fn op_exists_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, 
     Ok(Value::Bool(std::path::Path::new(&path).exists()))
 }
 
+/// Deletes a file or a link, and never what the link points to.
+pub fn remove_file(path: &std::path::Path) -> std::io::Result<()> {
+    let result = std::fs::remove_file(path);
+    // On Windows a junction or a symbolic link to a directory is itself a directory, which only
+    // the call for directories deletes.
+    #[cfg(windows)]
+    if result.is_err() {
+        use std::os::windows::fs::FileTypeExt;
+        let metadata = std::fs::symlink_metadata(path);
+        if metadata.is_ok_and(|metadata| metadata.file_type().is_symlink_dir()) {
+            return std::fs::remove_dir(path);
+        }
+    }
+    result
+}
+
 fn op_unlink_sync(ctx: &mut Ctx, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let path = arg_string(ctx, args, 0)?;
-    std::fs::remove_file(&path).map_err(|e| io_error(ctx, "unlinkSync", &path, e))?;
+    remove_file(path.as_ref()).map_err(|e| io_error(ctx, "unlinkSync", &path, e))?;
     Ok(Value::Undefined)
 }
 
