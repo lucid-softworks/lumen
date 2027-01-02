@@ -114,21 +114,35 @@ function readdirResult(entries, root, options) {
   };
   return entries.map(([raw, kind, dir]) => makeDirent(name(raw), kind, parentPath(dir)));
 }
-// The encoding to apply to the bytes of a name, if it is not the usual text.
-function rawNamesEncoding(options) {
-  const encoding = encOf(options);
-  return encoding && !/^utf-?8$/i.test(encoding) ? encoding : undefined;
+// The encoding to apply to the bytes of a name, if it is not the usual text. Only a getter can
+// still give an unknown one here, and Node then uses text.
+function rawNamesEncoding({ encoding }) {
+  if (encoding === "buffer") return encoding;
+  return Buffer.isEncoding(encoding) && !/^utf-?8$/i.test(encoding) ? encoding : undefined;
 }
-// Reads the options of a readdir once, in Node's order, so that a getter or a later change
-// cannot make the check and the listing differ. `args` are those of the native listing: path,
-// readdir or opendir, recursive, names as bytes.
-function readdirCall(path, options, strict) {
-  const encoding = encOf(options);
-  checkEncoding(encoding);
+// The arguments of the native listing (path, readdir or opendir, recursive, names as bytes),
+// with the root and format for `readdirResult`. `form` is "sync", "callback" or "promise".
+// A getter can see and change each read of an option, so the reads are those of Node, in its
+// order. All of them come before the listing, so a later change to the object has no effect.
+function readdirCall(path, options, form) {
+  if (typeof options === "string") options = { encoding: options };
+  options ??= {};
+  if (options.encoding !== "buffer") checkEncoding(options.encoding);
+  if (form === "promise") {
+    const copy = {};
+    for (const key in options) copy[key] = options[key];
+    options = copy;
+  }
   const native = openPath(path);
-  if (strict) checkRecursive(options);
-  const recursive = !!options?.recursive;
-  const format = { encoding, withFileTypes: !!options?.withFileTypes };
+  if (form !== "promise") checkRecursive(options);
+  const recursive = !!options.recursive;
+  // Without `recursive`, the sync and callback forms read `withFileTypes` twice.
+  if (!recursive && form === "callback") options.withFileTypes;
+  let encoding, withFileTypes;
+  if (recursive) ({ withFileTypes, encoding } = options);
+  else ({ encoding, withFileTypes } = options);
+  if (!recursive && form === "sync") withFileTypes = options.withFileTypes;
+  const format = { encoding, withFileTypes: !!withFileTypes };
   return {
     args: [native, true, recursive, !!rawNamesEncoding(format)],
     // Entries are reported under the path as given. A Buffer stays one, on Windows too.
@@ -137,7 +151,7 @@ function readdirCall(path, options, strict) {
   };
 }
 function checkEncoding(encoding) {
-  if (!encoding || encoding === "buffer" || Buffer.isEncoding(encoding)) return;
+  if (!encoding || Buffer.isEncoding(encoding)) return;
   const received = typeof encoding === "string" ? `'${encoding}'` : String(encoding);
   throw Object.assign(new TypeError(`The argument 'encoding' is invalid encoding. Received ${received}`), {
     code: "ERR_INVALID_ARG_VALUE",
@@ -488,7 +502,7 @@ const nodeFs = {
     __node.rm(toPath(path), !!(options && options.recursive), !!(options && options.force));
   },
   readdirSync(path, options) {
-    const { args, root, format } = readdirCall(path, options, true);
+    const { args, root, format } = readdirCall(path, options, "sync");
     const [native, , recursive, raw] = args;
     const plain = !recursive && !raw && !format.withFileTypes;
     if (plain && typeof native === "string") return __fs_native.readdirSync(native);
@@ -779,7 +793,7 @@ nodeFs.mkdir = function (path, options, cb) {
 nodeFs.readdir = function (path, options, cb) {
   if (typeof options === "function") { cb = options; options = undefined; }
   assertCallback(cb);
-  deliverFs(readdirAsync(readdirCall(path, options, true)), cb);
+  deliverFs(readdirAsync(readdirCall(path, options, "callback")), cb);
 };
 nodeFs.copyFile = function (from, to, mode, cb) {
   if (typeof mode === "function") { cb = mode; mode = undefined; }
@@ -1704,7 +1718,7 @@ const fsPromises = {
   async mkdir(path, options) { return pathOp("mkdir", ...mkdirArgs(path, options)); },
   async rmdir(path, options) { return pathOp("rm", toPath(path), !!options?.recursive, false, true); },
   async rm(path, options) { return pathOp("rm", toPath(path), !!options?.recursive, !!options?.force); },
-  async readdir(path, options) { return readdirAsync(readdirCall(path, options, false)); },
+  async readdir(path, options) { return readdirAsync(readdirCall(path, options, "promise")); },
   async unlink(path) { return pathOp("unlink", toPath(path)); },
   async rename(from, to) { return pathOp("rename", toPath(from), toPath(to)); },
   async copyFile(from, to, mode) { return pathOp("copyfile", openPath(from), openPath(to), parseCopyMode(mode)); },

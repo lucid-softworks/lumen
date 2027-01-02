@@ -182,6 +182,61 @@ fn options_are_read_as_often_as_in_node() {
 }
 
 #[test]
+fn option_getters_are_read_in_the_order_of_node() {
+    let dir = tree("readdir-getter-order");
+    let output = run(
+        &dir,
+        r#"
+        const fs = require("node:fs");
+        const forms = [
+            async (options) => fs.readdirSync("root", options),
+            (options) => new Promise((done, fail) =>
+                fs.readdir("root", options, (err, list) => err ? fail(err) : done(list))),
+            (options) => fs.promises.readdir("root", options),
+        ];
+        // `encodings` are the values of the first, second and third read.
+        async function check(recursive, encodings) {
+            for (const call of forms) {
+                let order = "", reads = 0, result;
+                const options = {
+                    get recursive() { order += "r"; return recursive; },
+                    get withFileTypes() { order += "t"; return false; },
+                    get encoding() {
+                        order += "e";
+                        const value = encodings[reads++];
+                        if (value === "throw") throw Error("read " + reads);
+                        return value;
+                    },
+                };
+                try { result = (await call(options)).slice(0, 2).join(); }
+                catch (err) { result = err.code ?? err.message; }
+                console.log(order, result);
+            }
+        }
+        (async () => {
+            await check(true, ["utf8", "hex", "hex"]);
+            await check(false, ["utf8", "hex", "hex"]);
+            await check(true, ["utf8", "utf8", "throw"]);
+            await check(true, ["buffer", "hex"]);
+            await check(true, ["utf8", "buffer"]);
+            await check(true, ["utf8", "utf8", "unknown"]);
+        })();
+        "#,
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    // The output of Node v26.15.1, for the sync, callback and promise forms in turn.
+    let expected = [
+        ["eerrrte 30,61", "eerrrte 30,61", "eerte 30,61"],
+        ["eerrrett 30,61", "eerrrtet 30,61", "eerte 30,61"],
+        ["eerrrte read 3", "eerrrte read 3", "eerte read 3"],
+        ["errrte 30,61", "errrte 30,61", "erte 30,61"],
+        ["ee ERR_INVALID_ARG_VALUE"; 3],
+        ["eerrrte 0,a", "eerrrte 0,a", "eerte 0,a"],
+    ];
+    assert_eq!(output, expected.concat().join("\n") + "\n");
+}
+
+#[test]
 fn an_unknown_encoding_is_rejected_before_reading() {
     let dir = tree("readdir-bad-encoding");
     let output = run(
