@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::time::Duration;
 
+use lumen_host::Tier;
 use lumen_runtime::{Completion, ConsoleOut, Runtime};
 
 #[cfg(unix)]
@@ -97,6 +98,61 @@ fn net_loopback_echo_and_half_close() {
             "server closed",
         ]
     );
+}
+
+#[test]
+fn net_socket_reconnect_preserves_deferred_write_dispatch() {
+    for tier in [Tier::Interp, Tier::Bytecode, Tier::Jit] {
+        let mut rt = Runtime::with_tier(Some(tier));
+        rt.engine().set_tier_threshold(0);
+        let out = Captured::default();
+        rt.engine().ctx().op_state().put(ConsoleOut {
+            out: Box::new(out.clone()),
+            err: Box::new(Captured::default()),
+        });
+        eval_ok(
+            &mut rt,
+            r#"
+            const net = require("node:net");
+            const events = [];
+            const server = net.createServer(sock => {
+                let received = "";
+                sock.on("data", chunk => received += chunk.toString());
+                sock.on("end", () => sock.end(received));
+            });
+            server.listen(0, "127.0.0.1", () => {
+                const client = new net.Socket();
+                const originalWrite = client._write;
+                let connection = 0, received = "";
+                client._write = function(chunk, encoding, done) {
+                    events.push("hook:" + chunk.toString());
+                    return originalWrite.call(this, chunk, encoding, done);
+                };
+                client.on("connect", () => {
+                    const current = String(++connection);
+                    received = "";
+                    client.write(current, err => {
+                        events.push((err ? "error:" : "callback:") + current);
+                        client.end();
+                    });
+                    events.push("after:" + current);
+                });
+                client.on("data", chunk => received += chunk.toString());
+                client.on("close", hadError => {
+                    events.push("close:" + connection + ":" + received + ":" + hadError);
+                    if (connection === 1) client.connect(server.address().port, "127.0.0.1");
+                    else server.close(() => console.log(events.join("|")));
+                });
+                client.connect(server.address().port, "127.0.0.1");
+            });
+            "#,
+        );
+        assert_eq!(
+            out.lines(),
+            ["after:1|hook:1|callback:1|close:1:1:false|after:2|hook:2|callback:2|close:2:2:false"],
+            "{tier:?}"
+        );
+    }
 }
 
 #[test]

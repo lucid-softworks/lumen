@@ -57,3 +57,61 @@ fn querystring_honors_default_separators_and_options() {
         .eval_module(source, "querystring_options.mjs")
         .unwrap();
 }
+
+#[test]
+fn querystring_reads_value_before_encoding_key() {
+    let source = r#"
+        import qs from "node:querystring";
+        const check = (actual, expected) => {
+            actual = JSON.stringify(actual);
+            if (actual !== expected) throw Error(`got ${actual}, expected ${expected}`);
+        };
+
+        const events = [];
+        const obj = { get a() { events.push("get"); return "old"; } };
+        check(qs.stringify(obj, "&", "=", {
+            encodeURIComponent(text) {
+                events.push("encode:" + text);
+                if (text === "a") Object.defineProperty(obj, "a", { value: "new" });
+                return text;
+            },
+        }), '"a=old"');
+        check(events, '["get","encode:a","encode:old"]');
+
+        events.length = 0;
+        const getterError = Error("getter");
+        const encoderError = Error("encoder");
+        let caught;
+        try {
+            qs.stringify({ get a() { throw getterError; } }, "&", "=", {
+                encodeURIComponent() { events.push("encode"); throw encoderError; },
+            });
+        } catch (error) { caught = error; }
+        check(caught === getterError, "true");
+        check(events, "[]");
+
+        caught = undefined;
+        try {
+            qs.stringify({ get a() { events.push("get"); return "old"; } }, "&", "=", {
+                encodeURIComponent() { throw encoderError; },
+            });
+        } catch (error) { caught = error; }
+        check(caught === encoderError, "true");
+        check(events, '["get"]');
+
+        const array = ["old"];
+        const holder = { a: array };
+        check(qs.stringify(holder, "&", "=", {
+            encodeURIComponent(text) {
+                if (text === "a") {
+                    holder.a = ["replacement"];
+                    array.push("added");
+                }
+                return text;
+            },
+        }), '"a=old&a=added"');
+    "#;
+    Runtime::new()
+        .eval_module(source, "querystring_callback_order.mjs")
+        .unwrap();
+}

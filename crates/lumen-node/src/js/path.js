@@ -217,6 +217,9 @@ function win32Root(p) {
   return { device: "", absolute: false, end: 0 };
 }
 
+// Names that Windows opens as a device in any directory. The superscript digits count too.
+const WIN32_RESERVED = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\xb9\xb2\xb3]):/i;
+
 // Normalizing treats `\\?` and `\\.` as the whole device. dirname and parse, like Node, do not.
 function win32Device(p) {
   const root = win32Root(p);
@@ -239,13 +242,20 @@ Object.assign(win32, {
   normalize(p) {
     p = String(p);
     if (p === "") return ".";
-    const { device, absolute, end } = win32Device(p);
+    let { device, absolute, end } = win32Device(p);
+    // Keep `CON:` whole, so that a following `..` can't remove it.
+    const reserved = end === 0 && WIN32_RESERVED.exec(p);
+    if (reserved) {
+      device = reserved[0];
+      end = device.length;
+    }
     let tail = win32Segments(p.slice(end), absolute);
     if (tail === "" && !absolute) tail = ".";
     if (tail !== "" && /[\\/]$/.test(p.slice(end))) tail += "\\";
     // Removing segments must not turn a relative path into a drive or device path.
     if (!absolute && device === "" && (/^[A-Za-z]:/.test(tail) || /:([\\/]|$)/.test(p))) tail = `.\\${tail}`;
-    return device + (absolute ? "\\" : "") + tail;
+    // The prefix makes it a file in the current directory instead of the device.
+    return (reserved ? ".\\" : "") + device + (absolute ? "\\" : "") + tail;
   },
   join(...args) {
     const parts = args.filter((a) => a != null && a !== "").map(String);
@@ -253,6 +263,8 @@ Object.assign(win32, {
     let joined = parts.join("\\");
     // Only a first argument that already starts a UNC path may produce one.
     if (!/^[\\/]{2}[^\\/]/.test(parts[0])) joined = joined.replace(/^[\\/]{2,}/, "\\");
+    // Like Node, leave a path with a reserved name in any part as written.
+    if (joined.split(/[\\/]/).some((part) => WIN32_RESERVED.test(part))) return joined.replace(/\//g, "\\");
     return win32.normalize(joined);
   },
   resolve(...args) {

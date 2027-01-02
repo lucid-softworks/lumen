@@ -36,6 +36,8 @@ mod events;
 mod ffi;
 #[path = "../../lumen-runtime/src/jsx.rs"]
 mod jsx;
+#[cfg(windows)]
+mod junction;
 mod napi;
 pub use napi::cleanup_addons;
 mod net;
@@ -592,7 +594,7 @@ fn op_path_async(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value
             dispatch(
                 ctx,
                 callback,
-                move || std::fs::remove_file(&p).map_err(|e| (p, e)),
+                move || lumen_fs::remove_file(Path::new(&p)).map_err(|e| (p, e)),
                 |ctx, result| {
                     result
                         .map(|()| Value::Undefined)
@@ -894,7 +896,7 @@ fn rm_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value
                 } else if path.len() != p.len() {
                     Err(std::io::ErrorKind::NotADirectory.into())
                 } else {
-                    std::fs::remove_file(path)
+                    lumen_fs::remove_file(Path::new(path))
                 }
             });
             (p, if rmdir { "rmdir" } else { "rm" }, result)
@@ -1423,23 +1425,29 @@ fn symlink_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<
     let link = ctx
         .coerce_string(args.get(1).unwrap_or(&Value::Undefined))?
         .to_string();
+    #[cfg(windows)]
+    let kind = match args.get(2) {
+        Some(Value::Str(kind)) => Some(kind.to_string()),
+        _ => None,
+    };
     dispatch(
         ctx,
         callback,
         move || {
-            // Unix has one symlink call; Windows distinguishes file vs directory links (and needs the
-            // privilege / developer mode to create them), so pick by what the target currently is — the
-            // same heuristic Node uses when its `type` argument is omitted.
             #[cfg(unix)]
             let result = std::os::unix::fs::symlink(&target, &link);
+            // Windows has different links for files and directories. Without a type, the target
+            // decides, and a relative target starts at the directory of the link.
             #[cfg(windows)]
-            let result = if std::fs::metadata(&target)
-                .map(|m| m.is_dir())
-                .unwrap_or(false)
-            {
-                std::os::windows::fs::symlink_dir(&target, &link)
-            } else {
-                std::os::windows::fs::symlink_file(&target, &link)
+            let result = {
+                use std::os::windows::fs::{symlink_dir, symlink_file};
+                let parent = Path::new(&link).parent().unwrap_or(Path::new(""));
+                match kind.as_deref() {
+                    Some("junction") => junction::create(Path::new(&target), Path::new(&link)),
+                    Some("dir") => symlink_dir(&target, &link),
+                    None if parent.join(&target).is_dir() => symlink_dir(&target, &link),
+                    _ => symlink_file(&target, &link),
+                }
             };
             (target, link, result)
         },

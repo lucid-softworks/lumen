@@ -30,6 +30,7 @@
     this._serverSide = false;
     // Keep writes in the Duplex queue until there is a native session.
     const state = this._writableState;
+    state.deferWriteDispatch = true;
     const dispatch = state.dispatch;
     state.dispatch = () => {
       if (this.connecting) this._resumeWrite = dispatch;
