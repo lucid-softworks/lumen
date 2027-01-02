@@ -912,7 +912,62 @@ fn rm_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value
     )
 }
 
-/// `mkdir(path, recursive, mode)` — returns the first created directory (Node's recursive contract).
+/// Creates `path` with its missing parents. Returns the first directory that it created, or `None`
+/// if all of them existed.
+fn create_all(
+    builder: &std::fs::DirBuilder,
+    path: &Path,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::io::ErrorKind;
+    // `components` drops a trailing separator or `.`, which cannot be created.
+    let wanted: std::path::PathBuf = path.components().collect();
+    // Go up to the first parent that exists or can be created.
+    let mut missing = Vec::new();
+    let mut current = wanted.as_path();
+    let mut first = None;
+    loop {
+        let error = match builder.create(current) {
+            Ok(()) => {
+                first = Some(current);
+                break;
+            }
+            Err(error) => error,
+        };
+        let parent = current
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        match parent {
+            Some(parent) if error.kind() == ErrorKind::NotFound => {
+                missing.push(current);
+                current = parent;
+                continue;
+            }
+            _ => {}
+        }
+        // Look at the path as it was given, as Node does: on Unix, `file/` and `file/.` are not the
+        // file, so the reason is another one than for `file`.
+        let found = std::fs::metadata(if missing.is_empty() { path } else { current });
+        let exists = error.kind() == ErrorKind::AlreadyExists;
+        match found {
+            Ok(found) if found.is_dir() => break,
+            // A file is in the way. Windows does not say so when it is above the path.
+            Ok(_) if exists && !missing.is_empty() => return Err(ErrorKind::NotADirectory.into()),
+            Err(reason) if exists => return Err(reason),
+            _ => return Err(error),
+        }
+    }
+    for path in missing.into_iter().rev() {
+        match builder.create(path) {
+            Ok(()) => first = first.or(Some(path)),
+            // Another thread or process can create it first, and `..` always exists.
+            Err(_) if path.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(first.map(Path::to_path_buf))
+}
+
+/// `mkdir(path, recursive, mode)` — a recursive call returns the first directory that it created.
 fn op_mkdir(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
     mkdir_io(ctx, args, None)
 }
@@ -920,8 +975,8 @@ fn op_mkdir(ctx: &mut Ctx, _: Value, args: &[Value]) -> Result<Value, Value> {
 fn mkdir_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Value, Value> {
     let p = arg_path(ctx, args)?;
     let recursive = matches!(args.get(1), Some(Value::Bool(true)));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(recursive);
     #[cfg(unix)]
     if let Some(bits) = args.get(2).and_then(Value::as_num_opt) {
         use std::os::unix::fs::DirBuilderExt;
@@ -932,18 +987,24 @@ fn mkdir_io(ctx: &mut Ctx, args: &[Value], callback: Option<Value>) -> Result<Va
         callback,
         move || {
             let result = if recursive {
-                // A recursive create fails on a trailing `.`, which `components` drops.
-                builder.create(Path::new(&p).components().collect::<std::path::PathBuf>())
+                // Windows resolves `..` and `/` before a call, so `parent` has to see the result.
+                // It also ignores a separator at the end, so `file/` is the file there.
+                #[cfg(windows)]
+                let path = std::path::absolute(&p)
+                    .map(|path| path.components().collect::<std::path::PathBuf>())
+                    .map_err(|_| std::io::ErrorKind::NotFound.into());
+                #[cfg(not(windows))]
+                let path = Ok(Path::new(&p));
+                path.and_then(|path| create_all(&builder, path.as_ref()))
             } else {
-                builder.create(&p)
+                builder.create(&p).map(|()| None)
             };
             (p, result)
         },
-        move |ctx, (p, result)| match result {
-            Ok(()) => Ok(Value::from_string(p)),
-            Err(e) if recursive && e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Ok(Value::Undefined)
-            }
+        |ctx, (p, result)| match result {
+            Ok(first) => Ok(first.map_or(Value::Undefined, |path| {
+                Value::from_string(path.to_string_lossy().into_owned())
+            })),
             Err(e) => Err(fs_error(ctx, "mkdir", &p, &e)),
         },
     )
