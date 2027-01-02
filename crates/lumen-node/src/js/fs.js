@@ -155,6 +155,16 @@ function parseCopyMode(mode) {
   return mode | 0;
 }
 
+// Default only an omitted length to zero: coercing bad input can erase a file.
+function truncateLength(len = 0) {
+  if (typeof len !== "number") {
+    throw Object.assign(new TypeError('The "len" argument must be of type number'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  if (!Number.isInteger(len)) throw outOfRange("len", "an integer", len);
+  if (!Number.isSafeInteger(len)) throw outOfRange("len", ">= -9007199254740991 && <= 9007199254740991", len);
+  return Math.max(0, len);
+}
+
 function outOfRange(name, requirement, received) {
   const err = new RangeError(
     `The value of "${name}" is out of range. It must be ${requirement}. Received ${received}`
@@ -547,7 +557,7 @@ const nodeFs = {
     return makeStats(__fs_native.fstatSync(fd, bigint), bigint);
   },
   ftruncateSync(fd, len) {
-    __fs_native.ftruncateSync(fd, Number(len) || 0);
+    __fs_native.ftruncateSync(fd, truncateLength(len));
   },
   truncateSync(path, len) {
     if (typeof path === "number") return nodeFs.ftruncateSync(path, len);
@@ -751,7 +761,7 @@ nodeFs.readFile = function (...args) {
 };
 for (const name of ["writeFile", "appendFile", "rmdir", "rm", "readdir", "unlink", "rename",
                     "link", "stat", "lstat", "statfs", "symlink", "access", "chown",
-                    "lchown", "utimes", "lutimes", "truncate", "opendir"]) {
+                    "lchown", "utimes", "lutimes", "opendir"]) {
   nodeFs[name] = callbackify((...args) => fsPromises[name](...args));
 }
 // A bad encoding throws here and does not reach the callback.
@@ -801,7 +811,17 @@ nodeFs.lchmod = (path, mode, cb) => {
 nodeFs.fchown = callbackify((fd, uid, gid) => fileOp("fchown", fd, Number(uid), Number(gid)));
 nodeFs.futimes = callbackify((fd, a, m) => fileOp("futimes", fd, toUnixSeconds(a), toUnixSeconds(m)));
 nodeFs.fstat = callbackify((fd, options) => asyncStat("fstat", fd, options));
-nodeFs.ftruncate = callbackify((fd, len) => fileOp("ftruncate", fd, Number(len) || 0));
+// Callback forms must reject invalid lengths synchronously, before any I/O.
+function truncateCallback(operation) {
+  return function (target, len, cb) {
+    if (typeof len === "function") { cb = len; len = undefined; }
+    const size = truncateLength(len);
+    assertCallback(cb);
+    deliverFs(operation(target, size), cb);
+  };
+}
+nodeFs.truncate = truncateCallback((path, len) => fsPromises.truncate(path, len));
+nodeFs.ftruncate = truncateCallback((fd, len) => fileOp("ftruncate", fd, len));
 nodeFs.fsync = callbackify(fd => fileOp("fsync", fd));
 nodeFs.fdatasync = callbackify(fd => fileOp("fdatasync", fd));
 nodeFs.close = (fd, cb = (error) => { if (error) throw error; }) => {
@@ -1628,7 +1648,7 @@ class FileHandle {
   async chmod(mode) { return fileOp("fchmod", this.fd, parseRequiredMode(mode)); }
   async chown(uid, gid) { return fileOp("fchown", this.fd, Number(uid), Number(gid)); }
   stat(options) { return asyncStat("fstat", this.fd, options); }
-  async truncate(len) { return fileOp("ftruncate", this.fd, Number(len) || 0); }
+  async truncate(len) { return fileOp("ftruncate", this.fd, truncateLength(len)); }
   async utimes(a, m) { return fileOp("futimes", this.fd, toUnixSeconds(a), toUnixSeconds(m)); }
   sync() { return fileOp("fsync", this.fd); }
   datasync() { return fileOp("fdatasync", this.fd); }
@@ -1721,7 +1741,7 @@ const fsPromises = {
   async utimes(path, a, m) { return pathOp("utimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
   async lutimes(path, a, m) { return pathOp("lutimes", toPath(path), toUnixSeconds(a), toUnixSeconds(m)); },
   async truncate(path, len) {
-    return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, Number(len) || 0));
+    return withFile(path, "r+", undefined, fd => fileOp("ftruncate", fd, truncateLength(len)));
   },
   async mkdtemp(prefix, options) {
     const encode = pathEncoder(options);
