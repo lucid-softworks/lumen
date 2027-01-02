@@ -1,0 +1,73 @@
+use lumen_runtime::Runtime;
+
+#[test]
+fn paths_are_returned_in_the_encoding_asked_for() {
+    let dir = std::env::temp_dir().join(format!("lumen-fs-path-encoding-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("é")).unwrap();
+    let source = format!(
+        r#"
+            import fs from "node:fs";
+            import {{ join }} from "node:path";
+            const dir = {dir:?};
+            const link = join(dir, "link");
+            fs.symlinkSync(join(dir, "é"), link, "junction");
+            const created = join(dir, "new");
+            fs.mkdirSync(created);
+
+            const callback = (fn) => (...args) => new Promise((resolve, reject) =>
+                fn(...args, (error, path) => error ? reject(error) : resolve(path)));
+            const forms = (name, arg, expected) => [
+                [`${{name}}Sync`, fs[`${{name}}Sync`], arg, expected],
+                [name, callback(fs[name]), arg, expected],
+                [`promises.${{name}}`, fs.promises[name], arg, expected],
+            ];
+            const real = fs.realpathSync(link);
+            const target = fs.readlinkSync(link);
+            const calls = [
+                ...forms("realpath", link, real),
+                ["realpathSync.native", fs.realpathSync.native, link, real],
+                ["realpath.native", callback(fs.realpath.native), link, real],
+                ...forms("readlink", link, target),
+                ...forms("mkdtemp", join(created, "a-"), join(created, "a-")),
+            ];
+            for (const [name, fn, arg, expected] of calls) {{
+                const isStart = name.includes("mkdtemp");
+                for (const options of [undefined, null, "utf8", "buffer", "hex", "base64"]) {{
+                    for (const given of [options, {{ encoding: options }}]) {{
+                        const got = await fn(arg, given);
+                        const text = options === "buffer" ? got.toString() : Buffer.from(got, options ?? "utf8").toString();
+                        if (Buffer.isBuffer(got) !== (options === "buffer")) throw Error(`${{name}} ${{options}}: ${{typeof got}}`);
+                        if (isStart ? !text.startsWith(expected) : text !== expected) throw Error(`${{name}} ${{options}}: ${{got}}`);
+                    }}
+                }}
+                const before = fs.readdirSync(created).length;
+                for (const [options, code] of [
+                    ["nope", "ERR_INVALID_ARG_VALUE"], [{{ encoding: "nope" }}, "ERR_INVALID_ARG_VALUE"], [5, "ERR_INVALID_ARG_TYPE"],
+                ]) {{
+                    let failure;
+                    try {{ await fn(arg, options); }} catch (error) {{ failure = error; }}
+                    if (failure?.code !== code) throw Error(`${{name}} ${{options}}: ${{failure}}`);
+                }}
+                if (fs.readdirSync(created).length !== before) throw Error(`${{name}} created a directory`);
+            }}
+
+            // `remove` needs the path itself, whatever the encoding.
+            for (const encoding of ["buffer", "hex"]) {{
+                const before = fs.readdirSync(created).length;
+                const sync = fs.mkdtempDisposableSync(join(created, "b-"), encoding);
+                const later = await fs.promises.mkdtempDisposable(join(created, "c-"), {{ encoding }});
+                for (const {{ path }} of [sync, later]) {{
+                    const text = encoding === "hex" ? Buffer.from(path, "hex").toString() : path.toString();
+                    if (!fs.statSync(text).isDirectory()) throw Error(`${{encoding}}: ${{path}}`);
+                }}
+                sync.remove();
+                await later.remove();
+                if (fs.readdirSync(created).length !== before) throw Error(`${{encoding}}: not removed`);
+            }}
+            "#
+    );
+    let mut runtime = Runtime::new();
+    let result = runtime.eval_module(&source, "fs_path_encoding.mjs");
+    let _ = std::fs::remove_dir_all(&dir);
+    result.unwrap();
+}
