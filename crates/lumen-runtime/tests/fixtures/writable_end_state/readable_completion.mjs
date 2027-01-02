@@ -1595,4 +1595,76 @@ for (const [data, size, expected, closed] of [
   s.destroy();
 }
 
+// A drain made during the asynchronous flush callback's own data
+// delivery reaches the EOF that same callback pushes next, even
+// outside a microtask checkpoint.
+for (const defer of [cb => setImmediate(cb), cb => process.nextTick(cb)]) {
+  const s = new PassThrough({ flush(cb) { defer(() => cb(null, "last")); } });
+  const events = [];
+  let delivered = null;
+  s.once("readable", () => { delivered = s.read(); });
+  for (const name of ["end", "finish", "close"]) s.on(name, () => events.push(name));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "last");
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+{
+  const s = new Duplex({
+    read() {},
+    final(cb) { setImmediate(() => { this.push("last"); this.push(null); cb(); }); },
+  });
+  const events = [];
+  let delivered = null;
+  s.once("readable", () => { delivered = s.read(); });
+  for (const name of ["end", "finish", "close"]) s.on(name, () => events.push(name));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  s.end();
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "last");
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("close"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
+// A drain from an earlier write does not cross the asynchronous
+// flush boundary on its own: EOF still waits for an explicit read.
+{
+  const s = new PassThrough({ flush(cb) { setImmediate(cb); } });
+  const events = [];
+  let delivered = null;
+  s.once("readable", () => { delivered = s.read(); });
+  for (const name of ["end", "finish", "close"]) s.on(name, () => events.push(name));
+  finished(s, error => events.push(error ? "callback-error" : "callback"));
+  finishedPromise(s).then(() => events.push("promise"), () => events.push("promise-error"));
+  await turn();
+  s.end("x");
+  await turn();
+  await turn();
+  await turn();
+  assert.equal(delivered?.toString(), "x");
+  assert.deepEqual(events, ["finish"]);
+  assert.equal(s.closed, false);
+  s.read(0);
+  await turn();
+  await turn();
+  assert.ok(events.includes("end"));
+  assert.ok(events.includes("callback"));
+  assert.ok(events.includes("promise"));
+  assert.equal(s.closed, true);
+}
+
 globalThis.passed = true;

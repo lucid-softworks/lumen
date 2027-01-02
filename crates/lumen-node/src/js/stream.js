@@ -153,8 +153,12 @@ defineMethods(Readable, class extends Stream {
         }
         const drained = writable.drainedWhileFinalPending;
         if (drained) writable.drainedWhileFinalPending = false;
+        const drainedDelivery = writable.drainedDeliveryId || 0;
+        if (drainedDelivery) writable.drainedDeliveryId = 0;
         if ((writable.finalPending && writable.readAfterEnd) ||
-            (drained && __asyncContext.inMicrotaskCheckpoint())) maybeEmitEnd(this, true);
+            (drained && (__asyncContext.inMicrotaskCheckpoint() ||
+              (drainedDelivery !== 0 && drainedDelivery === __asyncContext.executionAsyncId()))))
+          maybeEmitEnd(this, true);
         return false;
       }
       maybeEmitEnd(this);
@@ -162,8 +166,15 @@ defineMethods(Readable, class extends Stream {
     }
     if (state.destroyed) return false;
     // New data supersedes an earlier drain while _final was pending.
-    // A listener draining this chunk sets the marker again.
-    if (this._writableState) this._writableState.drainedWhileFinalPending = false;
+    // A listener draining this chunk sets the marker again. Stamp
+    // that drain with this delivery's execution so an EOF pushed by
+    // the same asynchronous callback can still consume it, without
+    // extending the marker across a later asynchronous boundary.
+    const deliveryId = this._writableState?.finalPending ? __asyncContext.executionAsyncId() : 0;
+    if (this._writableState) {
+      this._writableState.drainedWhileFinalPending = false;
+      this._writableState.drainedDeliveryId = 0;
+    }
     // A deferred write produced data. An earlier empty read cannot
     // cross that data, even if another read drains it before _final.
     const hadReadAfterEnd = !!this._writableState?.readAfterEnd;
@@ -216,6 +227,8 @@ defineMethods(Readable, class extends Stream {
     // that was absent, or that this push cleared, can only have been
     // recreated by that listener.
     const writable = this._writableState;
+    if (deliveryId && writable?.drainedWhileFinalPending)
+      writable.drainedDeliveryId = deliveryId;
     if ((!hadReadAfterEnd || clearedReadAfterEnd) && writable?.readAfterEnd && writable.active)
       writable.deliveredReadFor = writable.active;
     return state.length < state.highWaterMark;
@@ -811,7 +824,10 @@ defineMethods(Writable, class extends Stream {
         state.finalPending = false;
         // The flush callback is where a microtask-only drain expires:
         // outside a job checkpoint it must not reach a later EOF.
-        if (!__asyncContext.inMicrotaskCheckpoint()) state.drainedWhileFinalPending = false;
+        if (!__asyncContext.inMicrotaskCheckpoint()) {
+          state.drainedWhileFinalPending = false;
+          state.drainedDeliveryId = 0;
+        }
         if (finishCanceled(state)) return;
         // Transports such as net.Socket check finished immediately after
         // calling back to decide whether the native handle can close.
