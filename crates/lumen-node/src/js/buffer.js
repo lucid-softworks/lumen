@@ -447,17 +447,24 @@ class Buffer extends Uint8Array {
     if (length !== undefined) checkIndex(length, "length", Number.MAX_SAFE_INTEGER);
     // Check every item, including those that a short length leaves out.
     let total = 0;
-    for (let i = 0; i < list.length; i++) {
-      if (!isUint8Array(list[i])) throw instanceTypeError(list[i], `list[${i}]`);
-      total += list[i].length;
-    }
+    const read = (i) => {
+      const item = list[i];
+      if (!isUint8Array(item)) throw instanceTypeError(item, `list[${i}]`);
+      return item;
+    };
+    for (let i = 0; i < list.length; i++) total += read(i).length;
     if (length === undefined) length = total;
     const out = new Buffer(length);
     let offset = 0;
-    for (const b of list) {
-      if (offset >= length) break;
-      out.set(b.subarray(0, Math.min(b.length, length - offset)), offset);
-      offset += b.length;
+    // A getter can return another value now, so check what is copied too.
+    for (let i = 0; i < list.length; i++) {
+      const item = read(i);
+      if (offset + item.length > length) {
+        out.set(item.subarray(0, length - offset), offset);
+        break;
+      }
+      out.set(item, offset);
+      offset += item.length;
     }
     return out;
   }
